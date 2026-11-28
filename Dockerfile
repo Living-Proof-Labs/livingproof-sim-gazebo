@@ -6,8 +6,8 @@ FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451
 # and snapshot.ubuntu.com is https-only, so one live-archive install provides
 # the bundle before sources switch to the snapshot. The locked install then
 # pins the snapshot's ca-certificates. A public CA root is not vendored.
-ARG UBUNTU_SNAPSHOT=20261118T000000Z
-ARG UBUNTU_IMAGE_CREATED=2026-11-10T08:36:35Z
+ARG UBUNTU_SNAPSHOT=20261127T000000Z
+ARG UBUNTU_IMAGE_CREATED=2026-11-10T18:35:18Z
 COPY --from=uv-tools /uv /uvx /usr/local/bin/
 COPY tools/gazebo.gpg /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
 COPY tools/ubuntu-packages.lock /tmp/ubuntu-packages.lock
