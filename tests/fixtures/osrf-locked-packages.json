@@ -190,17 +190,17 @@
   },
   {
     "Package": "libgz-gui8",
-    "Version": "8.4.0-1~noble",
+    "Version": "8.5.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.7.1), libgz-common5-events (>= 5.7.1), libgz-common5-graphics (>= 5.7.1), libgz-math7 (>= 7.5.1), libgz-msgs10 (>= 10.3.1), libgz-plugin2 (>= 2.0.4), libgz-rendering8 (>= 8.2.2), libgz-transport13 (>= 13.4.0), libprotobuf32t64 (>= 3.21.12), libqt5core5t64 (>= 5.15.1), libqt5gui5t64 (>= 5.6.0~beta) | libqt5gui5-gles (>= 5.6.0~beta), libqt5qml5 (>= 5.9.0~beta), libqt5quick5 (>= 5.14.1) | libqt5quick5-gles (>= 5.14.1), libqt5widgets5t64 (>= 5.0.2), libstdc++6 (>= 13.1), libtinyxml2-10 (>= 10.0.0)",
-    "SHA256": "697318150ecd6e2f89783c95597e6915bac7036b388df22bac835dbec6c3dc9a"
+    "Depends": "libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-plugin2 (>= 2.0.4), libgz-rendering8 (>= 8.3.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libqt5core5t64 (>= 5.15.1), libqt5gui5t64 (>= 5.6.0~beta) | libqt5gui5-gles (>= 5.6.0~beta), libqt5qml5 (>= 5.9.0~beta), libqt5quick5 (>= 5.14.1) | libqt5quick5-gles (>= 5.14.1), libqt5widgets5t64 (>= 5.0.2), libstdc++6 (>= 13.1), libtinyxml2-10 (>= 10.0.0)",
+    "SHA256": "d0c4d48d001093322fd9a2c95558b750ff10820fd59e91730d9714b6ccde3969"
   },
   {
     "Package": "libgz-gui8-dev",
-    "Version": "8.4.0-1~noble",
+    "Version": "8.5.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-common5-profiler-dev, libgz-gui8 (= 8.4.0-1~noble), libgz-math7-dev, libgz-msgs10-dev, libgz-plugin2-dev, libgz-rendering8-ogre1-dev, libgz-tools2-dev, libgz-transport13-dev, libgz-utils2-dev, libprotobuf-dev, libprotoc-dev, libtinyxml2-dev, qml-module-qt-labs-folderlistmodel, qml-module-qt-labs-platform, qml-module-qt-labs-settings, qml-module-qtcharts, qml-module-qtgraphicaleffects, qml-module-qtqml-models2, qml-module-qtquick-controls, qml-module-qtquick-controls2, qml-module-qtquick-dialogs, qml-module-qtquick-layouts, qml-module-qtquick-templates2, qml-module-qtquick-window2, qml-module-qtquick2, qtbase5-dev, qtdeclarative5-dev, qtquickcontrols2-5-dev",
-    "SHA256": "b636a70c84df0e8c58d03f1c4b335970b6be2a932ab89157e6dee15d4bdb3951"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-common5-profiler-dev, libgz-gui8 (= 8.5.0-1~noble), libgz-math7-dev, libgz-msgs10-dev, libgz-plugin2-dev, libgz-rendering8-ogre1-dev, libgz-tools2-dev, libgz-transport13-dev, libgz-utils2-dev, libprotobuf-dev, libprotoc-dev, libtinyxml2-dev, qml-module-qt-labs-folderlistmodel, qml-module-qt-labs-platform, qml-module-qt-labs-settings, qml-module-qtcharts, qml-module-qtgraphicaleffects, qml-module-qtqml-models2, qml-module-qtquick-controls, qml-module-qtquick-controls2, qml-module-qtquick-dialogs, qml-module-qtquick-layouts, qml-module-qtquick-templates2, qml-module-qtquick-window2, qml-module-qtquick2, qtbase5-dev, qtdeclarative5-dev, qtquickcontrols2-5-dev",
+    "SHA256": "5db441219dba779f2b73226e24e214b53c671694ea01caec252847a657422799"
   },
   {
     "Package": "libgz-launch7",

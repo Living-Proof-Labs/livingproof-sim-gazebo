@@ -41,3 +41,9 @@ same guards against the actual committed lock. Exact `Depends` and `Pre-Depends`
 are checked, including missing dependencies and continuation lines. This is not
 an apt solver: unsupported exact-version alternatives fail explicitly; none
 occur in this captured set. Non-exact constraints remain apt's responsibility.
+
+Refreshed on 2026-11-29 after the OSRF index dropped `libgz-gui8=8.4.0-1~noble`
+and `libgz-gui8-dev=8.4.0-1~noble`, which broke the image build from 2026-11-26.
+Compressed source SHA256 `cf4bdba0a35abbae6d9d52b628c0fd9a7fbd2614eb0ec9a4ca448782d187ab48`.
+Only those two records changed (now `8.5.0-1~noble`); the lock was regenerated with
+`tools/regenerate-ubuntu-lock.sh --refresh --write` at snapshot `20261127T000000Z`.
