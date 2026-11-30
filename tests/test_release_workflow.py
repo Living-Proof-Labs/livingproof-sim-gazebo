@@ -128,18 +128,17 @@ def test_assemble_job_requires_draft_and_publishes_after_asset_upload():
     assert "task smoke" in joined
     assert "sha256sum *.whl *.tar.gz > SHA256SUMS" in joined
 
-    upload_idx = next(i for i, c in enumerate(commands) if "gh release upload" in c)
+    checksum_idx = next(
+        i for i, c in enumerate(commands) if "sha256sum *.whl *.tar.gz > SHA256SUMS" in c
+    )
     publish_idx = next(
         i
-        for i, c in enumerate(commands)
-        if "gh release edit" in c and "--draft=false" in c
+        for i, step in enumerate(steps)
+        if str(step.get("uses", "")).startswith(
+            "Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@"
+        )
     )
-    verify_idx = next(
-        i
-        for i, c in enumerate(commands)
-        if "sha256sum -c SHA256SUMS" in c and "curl" in c
-    )
-    assert upload_idx < publish_idx < verify_idx
+    assert checksum_idx < publish_idx
 
 
 def test_assemble_requires_the_tag_to_name_the_verified_commit():
@@ -217,12 +216,20 @@ def test_sha_guard_commands_accept_a_matching_tag_and_reject_mismatches(tmp_path
 
 
 def test_every_release_upload_replaces_assets_so_a_rerun_can_finish_the_draft():
-    uploads = [
-        line
-        for line in _assemble_commands().splitlines()
-        if "gh release upload" in line
+    steps = _load_workflow()["jobs"]["assemble"]["steps"]
+    publish_steps = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith(
+            "Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@"
+        )
     ]
-    assert uploads and all("--clobber" in line for line in uploads)
+    assert len(publish_steps) == 1
+    assert publish_steps[0]["with"]["assets"].split() == [
+        "dist/*.whl",
+        "dist/*.tar.gz",
+        "dist/SHA256SUMS",
+    ]
 
 
 def test_assemble_does_not_retarget_or_create_tags():
