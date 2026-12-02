@@ -181,6 +181,25 @@ def test_live_archive_ca_certificates_bootstrap_is_logged_and_documented():
     assert re.search(r"not a robot capability result", docs, re.I)
 
 
+def test_live_bootstrap_cannot_replace_locked_development_packages():
+    text = _dockerfile()
+    bootstrap, development = text.split("FROM ubuntu-base AS development\n", 1)
+    assert "FROM ubuntu-base AS ca-bootstrap" in bootstrap
+    assert re.search(
+        r"^FROM ubuntu:24\.04@sha256:[0-9a-f]{64} AS ubuntu-base$", bootstrap, re.M
+    )
+    assert "install -y ca-certificates" in bootstrap
+    assert "install -y ca-certificates" not in development
+    assert "COPY --from=ca-bootstrap" not in development
+    assert (
+        "--mount=type=bind,from=ca-bootstrap,source=/etc/ssl/certs/ca-certificates.crt,"
+        "target=/tmp/bootstrap-ca.pem" in development
+    )
+    assert "snapshot.ubuntu.com" not in bootstrap
+    assert "--allow-downgrades" not in text
+    assert "xargs -a /tmp/ubuntu-packages.lock apt-get" in development
+
+
 def test_the_ca_secret_path_still_works_with_and_without_the_secret():
     text = _dockerfile()
     assert "if [ -f /run/secrets/ca ]; then" in text
@@ -189,8 +208,9 @@ def test_the_ca_secret_path_still_works_with_and_without_the_secret():
         'Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"'
         in text
     )
-    # The snapshot host is https whether or not the secret is present; without
-    # the secret the just-installed bundle is the CA path.
+    # The snapshot stays HTTPS. Its CA is a mounted public bootstrap bundle
+    # when the optional host CA secret is absent.
+    assert 'Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"' in text
     assert "snapshot.ubuntu.com" in text
     compose = (ROOT / "compose.yaml").read_text()
     runner = (ROOT / "tools/run-task.sh").read_text()
