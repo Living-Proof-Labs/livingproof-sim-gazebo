@@ -5,6 +5,7 @@ import argparse
 from email.parser import BytesParser
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -109,6 +110,7 @@ def prepare(release, tag, sha, source, input_dir, output):
     output.mkdir()
     for path in (wheel, sdist):
         shutil.copyfile(path, output / path.name)
+    return [f"{digest(path)}  {path.name}" for path in (wheel, sdist)]
 
 
 def main():
@@ -120,7 +122,7 @@ def main():
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    prepare(
+    checksums = prepare(
         json.loads(args.release.read_text()),
         args.tag,
         args.sha,
@@ -128,6 +130,15 @@ def main():
         args.input,
         args.output,
     )
+    if github_output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(github_output).open("a", encoding="utf-8") as outputs:
+            print(
+                "checksums<<GAZEBO_CHECKSUMS",
+                *checksums,
+                "GAZEBO_CHECKSUMS",
+                sep="\n",
+                file=outputs,
+            )
 
 
 if __name__ == "__main__":

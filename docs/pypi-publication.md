@@ -1,46 +1,48 @@
-# Gazebo PyPI preparation
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This is a disabled receiving workflow, not a PyPI publisher. It does not run a
-manual release step, request an identity token, upload a workflow artifact, or
-contact PyPI. The existing GitHub release and native Gazebo verification stay
-unchanged.
+# Gazebo publication to PyPI
 
-## Automatic handoff
+The immutable GitHub release remains the only source of upload bytes. Native
+Gazebo bindings and the apt lock stay on their existing Ubuntu/OSRF path.
 
-A separate activation should add a dedicated job to the GitHub release pipeline
-after successful assembly and anonymous checksum verification. The sender must
-require the existing successful protected-`main` verification, and confirm the
-exact tag is published, stable, and immutable. It dispatches
-`publish-pypi.yml` on `main` with that tag, source SHA, and its GitHub release
-run ID. GitHub's short-lived workflow token can dispatch this event with
-`actions: write` in that job only; it cannot trigger a new workflow by posting a
-normal release event. For the production path, remove the draft's static
-disable clause in the activation change. No personal token, manual dispatch,
-or permanent enable flag is needed.
+A completed protected-main Verify run starts a separate read-only relay, which
+seals the Verify run ID, attempt, and source SHA in its run title. If either
+Gazebo Common dependency still points at a direct URL or lacks the registry
+floor, the relay does nothing. Otherwise it waits up to about 15 minutes for the
+separate GitHub release workflow at that source. The original native pipeline
+does not wait on or depend on PyPI. The release must be immutable, and its
+publication time must match a unique successful assembly in a completed
+GitHub release attempt at the verified commit.
 
-The receiver requires the repository, protected `main`, the GitHub Actions
-bot, an exact tag/SHA match, a successful main verification run, and the trusted
-release workflow run with its successful assembly job. It checks the original
-release bytes against both GitHub's asset digests and the release's
-`SHA256SUMS`, validates both distribution records, and stages only the
-original wheel and source archive in runner-local storage. It does not execute
-code from the release checkout or rebuild the files for upload.
+The shared dispatch action uses the same repository's short-lived job token to
+start `publish-pypi.yml` on protected main without human dispatch. The receiver
+accepts only that bot, independently reauthenticates the sealed Verify attempt
+and original successful release assembly, checks the GitHub hashes, manifest
+and recorded build provenance, and verifies standalone installations from
+the public registry. Native proof comes from the existing Gazebo release run.
+Any source installation builds only for validation. The upload job takes only
+the same-run wheel and source artifact ID and verified checksums, requests
+OpenID Connect in the repository's main-only `pypi` environment, and adopts the
+released shared publisher. It does not rebuild or upload anything else.
 
-Enable only after Gazebo has a PyPI Trusted Publisher registration and the
-shared uploader is available and verified at a stable release, tracked in
-[Collaboration Guidelines #27](https://github.com/Living-Proof-Labs/collaboration-guidelines/issues/27).
-At activation, isolate upload permissions in the `pypi` environment job and
-pass only the verified Python distributions to it. Reprove the automated
-handoff before enabling live uploads.
+## Activation prerequisites
 
-## Package readiness
+Keep the pull request draft until the Common pin is migrated and a clean
+native wheel/source release can be produced, and the Gazebo Trusted Publisher
+registration is verified on PyPI. The pending registration is not visible to
+a public registry client; it is a review prerequisite, not a runtime flag.
+Do not replace or backfill the ineligible v1.0.22 release. Its wheel and
+source both use the Common 1.0.0 GitHub URL. After activation the next ordinary
+verified, eligible release enters the automatic path. Shared publishing is
+tracked in [Collaboration Guidelines #27](https://github.com/Living-Proof-Labs/collaboration-guidelines/issues/27).
 
-GitHub release v1.0.22 uses a direct GitHub reference to Common 1.0.0 in the
-wheel and source build requirements. The preflight deliberately rejects it.
-A subsequent change must update the local pinned Common policy, move build and
-runtime dependencies to a compatible PyPI release, regenerate the `uv` lock,
-and verify isolated wheel/source installation with the existing native
-Gazebo bindings. It must go through the existing release pipeline and use
-a new immutable version, not replace v1.0.22. Gazebo does not ship an
-independent Debian asset; its system Gazebo dependency and apt lock stay on
-their existing path.
+## Retry
+
+Use the original receiver run linked by the dispatcher and its **Re-run failed
+jobs** action within GitHub's 30-day window. Never dispatch a replacement or
+rebuild release assets. A receiver retry retains the original Verify attempt;
+later attempts cannot invalidate or replace it. If preparation needs a retry,
+it downloads the same immutable GitHub release bytes again. If publication
+may have partially succeeded, compare the PyPI file hashes first. If both
+match, stop; if one is missing, a digest differs, or the original artifact
+is unavailable, investigate rather than retrying blindly.

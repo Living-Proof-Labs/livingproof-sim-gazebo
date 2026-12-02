@@ -116,8 +116,10 @@ def release(tmp_path):
     return files, tmp_path / "output", prepare
 
 
-def test_edges_stage_only_original_python_assets(release):
+def test_edges_stage_only_original_python_assets(release, monkeypatch):
     assets, output, run = release
+    runner_output = output.parent / "outputs"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(runner_output))
     result = run()
     assert result.returncode == 0, result.stderr
     assert sorted(p.name for p in output.iterdir()) == [
@@ -126,6 +128,10 @@ def test_edges_stage_only_original_python_assets(release):
     ]
     for path in output.iterdir():
         assert path.read_bytes() == (assets / path.name).read_bytes()
+        assert (
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
+            in runner_output.read_text()
+        )
 
 
 @pytest.mark.parametrize(
@@ -151,126 +157,59 @@ def test_preparation_fails_closed(release, changes, error):
     assert not output.exists()
 
 
-def test_receiver_is_inert_and_can_only_accept_verified_protected_main():
+def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     workflow = yaml.safe_load((ROOT / ".github/workflows/publish-pypi.yml").read_text())
+    sender = yaml.safe_load((ROOT / ".github/workflows/dispatch-pypi.yml").read_text())
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert set(workflow[True]["workflow_dispatch"]["inputs"]) == {
         "release_tag",
         "source_sha",
         "release_run_id",
     }
+    assert sender[True] == {
+        "workflow_run": {
+            "workflows": ["Gazebo verification"],
+            "types": ["completed"],
+            "branches": ["main"],
+        }
+    }
+    assert "workflow_run.run_attempt" in sender["run-name"]
+    assert "workflow_run.head_sha" in sender["run-name"]
+    assert (
+        "github.event.workflow_run.conclusion == 'success'"
+        in sender["jobs"]["identify"]["if"]
+    )
+    assert sender["jobs"]["identify"]["permissions"] == {
+        "actions": "read",
+        "contents": "read",
+    }
+    dispatch = sender["jobs"]["dispatch"]
+    assert dispatch["permissions"] == {"actions": "write", "contents": "read"}
+    assert dispatch["steps"][0]["uses"].endswith("/dispatch-pypi@v9.14.0")
     assert workflow["permissions"] == {}
-    assert set(workflow["jobs"]) == {"prepare"}
-    prepare = workflow["jobs"]["prepare"]
-    assert prepare["if"].startswith("${{ false &&")
-    for predicate in (
-        "github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo'",
-        "github.ref == 'refs/heads/main'",
-        "github.ref_protected",
-        "github.actor == 'github-actions[bot]'",
-    ):
-        assert predicate in prepare["if"]
+    prepare, publish = (workflow["jobs"][j] for j in ("prepare", "publish"))
+    for job in (prepare, publish):
+        for predicate in (
+            "github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo'",
+            "github.ref == 'refs/heads/main'",
+            "github.ref_protected",
+            "github.actor == 'github-actions[bot]'",
+        ):
+            assert predicate in job["if"]
     assert prepare["permissions"] == {"contents": "read", "actions": "read"}
     assert "environment" not in prepare
-    steps = prepare["steps"]
-    assert steps[0]["with"] == {"persist-credentials": False, "fetch-depth": 0}
-    verify = steps[1]["run"]
-    for check in (
-        'test "$source_sha" = "$EXPECTED_SHA"',
-        'git merge-base --is-ancestor "$source_sha" "$GITHUB_SHA"',
-        "--workflow verify.yml --event push",
-        '--branch main --commit "$source_sha"',
-        "actions/workflows/release.yml",
-        'release["head_repository"]["full_name"] != repository',
-        'release["workflow_id"] != load("workflow")',
-        'job["name"] == "assemble"',
-        'run["conclusion"] == "success"',
-    ):
-        assert check in verify
-    assert "tools/prepare_pypi.py" in steps[2]["run"]
-    assert not any("upload" in step.get("uses", "") for step in steps)
-
-
-@pytest.mark.parametrize(
-    "bad_field",
-    [None, "input_sha", "verify", "release_sha", "workflow", "assemble"],
-)
-def test_exact_run_guard_executes_before_staging(tmp_path, monkeypatch, bad_field):
-    from os import environ
-
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
-
-    git("init", "-q", "-b", "main")
-    git("config", "user.name", "Fixture")
-    git("config", "user.email", "fixture@example.invalid")
-    git("commit", "--allow-empty", "-qm", "verified")
-    sha = git("rev-parse", "HEAD")
-    git("tag", "v1.2.3")
-    repo = "Living-Proof-Labs/livingproof-sim-gazebo"
-    api = tmp_path / "api"
-    api.mkdir()
-    routes = {
-        "verify": [
-            {
-                "headSha": sha,
-                "conclusion": "failure" if bad_field == "verify" else "success",
-            }
-        ],
-        "release": {
-            "head_sha": "a" * 40 if bad_field == "release_sha" else sha,
-            "head_branch": "main",
-            "head_repository": {"full_name": repo},
-            "event": "workflow_run",
-            "workflow_id": 44 if bad_field == "workflow" else 42,
-        },
-        "jobs": {
-            "jobs": [
-                {
-                    "name": "assemble",
-                    "conclusion": "skipped" if bad_field == "assemble" else "success",
-                }
-            ]
-        },
-    }
-    for key, value in routes.items():
-        (api / key).write_text(json.dumps(value))
-    gh = api / "gh"
-    gh.write_text(
-        "#!/bin/bash\n"
-        'case "$1 $2" in\n'
-        "  'run list') cat \"$API/verify\" ;;\n"
-        '  "api repos/$GITHUB_REPOSITORY/actions/workflows/release.yml") echo 42 ;;\n'
-        '  "api repos/$GITHUB_REPOSITORY/actions/runs/123") cat "$API/release" ;;\n'
-        '  "api repos/$GITHUB_REPOSITORY/actions/runs/123/jobs") cat "$API/jobs" ;;\n'
-        "  *) exit 2 ;;\n"
-        "esac\n"
+    assert prepare["steps"][1]["run"] == "python3 tools/pypi_handoff.py receive"
+    assert prepare["steps"][-1]["with"]["retention-days"] == 30
+    assert publish["needs"] == "prepare"
+    assert publish["environment"] == "pypi"
+    assert publish["permissions"] == {"id-token": "write"}
+    assert (
+        publish["steps"][0]["with"]["artifact-ids"]
+        == "${{ needs.prepare.outputs.artifact-id }}"
     )
-    gh.chmod(0o700)
-    for key, value in {
-        "API": str(api),
-        "PATH": f"{api}:{environ['PATH']}",
-        "GITHUB_REPOSITORY": repo,
-        "GITHUB_SHA": sha,
-        "GITHUB_ENV": str(tmp_path / "gha-env"),
-        "RELEASE_TAG": "v1.2.3",
-        "EXPECTED_SHA": "a" * 40 if bad_field == "input_sha" else sha,
-        "RELEASE_RUN_ID": "123",
-    }.items():
-        monkeypatch.setenv(key, value)
-    workflow = yaml.safe_load((ROOT / ".github/workflows/publish-pypi.yml").read_text())
-    guard = workflow["jobs"]["prepare"]["steps"][1]["run"]
-    result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", guard],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
+    assert publish["steps"][1]["uses"].endswith("/publish-pypi@v9.14.0")
+    assert (
+        publish["steps"][1]["with"]["checksums"]
+        == "${{ needs.prepare.outputs.checksums }}"
     )
-    evidence = tmp_path / "gha-env"
-    if bad_field:
-        assert result.returncode != 0
-        assert not evidence.exists()
-    else:
-        assert result.returncode == 0, result.stderr
-        assert evidence.read_text() == f"SOURCE_SHA={sha}\n"
+    assert len(publish["steps"]) == 2
