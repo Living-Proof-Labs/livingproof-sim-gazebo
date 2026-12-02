@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Prepare Gazebo for PyPI
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Exact existing immutable GitHub release (vX.Y.Z)
+        required: true
+        type: string
+      source_sha:
+        description: Verified release source commit
+        required: true
+        type: string
+      release_run_id:
+        description: Trusted GitHub release run with a successful assemble job
+        required: true
+        type: string
+permissions: {}
+jobs:
+  prepare:
+    # Disabled until a reviewed activation adds the sender and released shared publisher.
+    if: >-
+      ${{ false &&
+          github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo' &&
+          github.ref == 'refs/heads/main' && github.ref_protected &&
+          github.actor == 'github-actions[bot]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm exact release source passed main verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          EXPECTED_SHA: ${{ inputs.source_sha }}
+          RELEASE_RUN_ID: ${{ inputs.release_run_id }}
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ && "$RELEASE_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          source_sha="$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")"
+          test "$source_sha" = "$EXPECTED_SHA"
+          git merge-base --is-ancestor "$source_sha" "$GITHUB_SHA"
+          proof="$(mktemp -d)"
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow verify.yml --event push \
+            --branch main --commit "$source_sha" --json conclusion,headSha > "$proof/verify.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml" --jq .id > "$proof/workflow.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN_ID" > "$proof/release.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN_ID/jobs" > "$proof/jobs.json"
+          python3 - "$source_sha" "$GITHUB_REPOSITORY" "$proof" <<'PYTHON'
+          import json
+          from pathlib import Path
+          import sys
+
+          sha, repository, root = sys.argv[1:]
+
+          def load(name):
+              return json.loads((Path(root) / f"{name}.json").read_text())
+
+          if not any(run["headSha"] == sha and run["conclusion"] == "success" for run in load("verify")):
+              raise SystemExit("No successful main verification run for the release commit")
+          release = load("release")
+          if (release["head_sha"] != sha or release["head_branch"] != "main"
+                  or release["head_repository"]["full_name"] != repository
+                  or release["event"] != "workflow_run" or release["workflow_id"] != load("workflow")):
+              raise SystemExit("Handoff does not name the matching trusted release run")
+          assemble = [job for job in load("jobs")["jobs"] if job["name"] == "assemble"]
+          if len(assemble) != 1 or assemble[0]["conclusion"] != "success":
+              raise SystemExit("Handoff requires successful release assembly")
+          PYTHON
+          printf 'SOURCE_SHA=%s\n' "$source_sha" >> "$GITHUB_ENV"
+      - name: Validate and stage the original Python distributions locally
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          temp="$(mktemp -d)"
+          git worktree add --detach "$temp/source" "$SOURCE_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$temp/release.json"
+          mkdir "$temp/input"
+          version="${RELEASE_TAG#v}"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$temp/input" \
+            --pattern "livingproof_sim_gazebo-$version-py3-none-any.whl" \
+            --pattern "livingproof_sim_gazebo-$version.tar.gz" --pattern SHA256SUMS
+          python3 tools/prepare_pypi.py --source "$temp/source" --sha "$SOURCE_SHA" \
+            --release "$temp/release.json" --tag "$RELEASE_TAG" --input "$temp/input" \
+            --output "$temp/verified"
+          echo "Verified original wheel and source archive. No artifacts uploaded."
