@@ -207,9 +207,19 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
         publish["steps"][0]["with"]["artifact-ids"]
         == "${{ needs.prepare.outputs.artifact-id }}"
     )
-    assert publish["steps"][1]["uses"].endswith("/publish-pypi@v9.14.0")
+    assert publish["steps"][0]["with"]["path"] == "pypi-dist/"
+    assert publish["steps"][1]["uses"] == (
+        "Living-Proof-Labs/collaboration-guidelines/.github/actions/verify-pypi@"
+        "03e25e8967c9c9ba482cc2742040348988081bca"
+    )
     assert (
         publish["steps"][1]["with"]["checksums"]
         == "${{ needs.prepare.outputs.checksums }}"
     )
-    assert len(publish["steps"]) == 2
+    assert publish["steps"][2] == {
+        "uses": (
+            "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
+        ),
+        "with": {"packages-dir": "pypi-dist/"},
+    }
+    assert len(publish["steps"]) == 3

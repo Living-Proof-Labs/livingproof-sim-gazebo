@@ -21,9 +21,10 @@ and original successful release assembly, checks the GitHub hashes, manifest
 and recorded build provenance, and verifies standalone installations from
 the public registry. Native proof comes from the existing Gazebo release run.
 Any source installation builds only for validation. The upload job takes only
-the same-run wheel and source artifact ID and verified checksums, requests
-OpenID Connect in the repository's main-only `pypi` environment, and adopts the
-released shared publisher. It does not rebuild or upload anything else.
+the same-run wheel and source artifact ID and verified checksums. The pinned
+shared guard checks those bytes, then the pinned PyPA upload action runs as a
+direct workflow step using OpenID Connect in the repository's main-only `pypi`
+environment. It does not rebuild or upload anything else.
 
 ## Activation prerequisites
 
@@ -45,4 +46,6 @@ later attempts cannot invalidate or replace it. If preparation needs a retry,
 it downloads the same immutable GitHub release bytes again. If publication
 may have partially succeeded, compare the PyPI file hashes first. If both
 match, stop; if one is missing, a digest differs, or the original artifact
-is unavailable, investigate rather than retrying blindly.
+is unavailable, investigate rather than retrying blindly. If the workflow
+itself was faulty, rerunning it uses the original workflow revision; review a
+separate recovery using the original immutable files instead.
