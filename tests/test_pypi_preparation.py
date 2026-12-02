@@ -195,7 +195,19 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     }
     dispatch = sender["jobs"]["dispatch"]
     assert dispatch["permissions"] == {"actions": "write", "contents": "read"}
-    assert dispatch["steps"][0]["uses"].endswith("/dispatch-pypi@v9.14.1")
+    assert dispatch["steps"] == [
+        {
+            "uses": (
+                "Living-Proof-Labs/collaboration-guidelines/.github/actions/dispatch-pypi@"
+                "a150200fe5296e3f2e7fa8ba4eb6628b0858f34b"
+            ),
+            "with": {
+                "source-event": "split-release",
+                "tag": "${{ needs.identify.outputs.tag }}",
+                "source-sha": "${{ github.event.workflow_run.head_sha }}",
+            },
+        }
+    ]
     assert workflow["permissions"] == {}
     prepare, publish = (workflow["jobs"][j] for j in ("prepare", "publish"))
     for job in (prepare, publish):
