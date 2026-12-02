@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dockerfile base images are pinned to a tag plus a multi-architecture index digest.
 
-Vera review of #14. Offline: every ``FROM`` names ``image:tag@sha256:<64 hex>``.
+Vera review of #14. Offline: every external ``FROM`` pins an image tag and digest. A local stage
+may inherit only from a previously declared pinned stage.
 LIVINGPROOF_NETWORK=1: the Docker Hub ``ubuntu`` digest is an OCI image index (not a
 single-platform manifest) that includes linux/amd64, the platform the Gazebo apt
 source here supports. The digest itself is not frozen, so later Renovate digest bumps
@@ -20,7 +21,7 @@ import pytest
 
 DOCKERFILE = Path(__file__).resolve().parents[1] / "Dockerfile"
 FROM = re.compile(
-    r"^FROM\s+(?P<image>[\w./-]+):(?P<tag>[\w.-]+)@sha256:(?P<digest>[0-9a-f]{64})(?:\s+AS\s+\S+)?$",
+    r"^FROM\s+(?P<image>[\w./-]+):(?P<tag>[\w.-]+)@sha256:(?P<digest>[0-9a-f]{64})(?:\s+AS\s+(?P<alias>\S+))?$",
     re.MULTILINE,
 )
 INDEX_TYPES = (
@@ -34,12 +35,19 @@ def _froms() -> list[re.Match[str]]:
 
 
 def test_every_base_image_is_tag_and_digest_pinned():
-    lines = [
-        line for line in DOCKERFILE.read_text().splitlines() if line.startswith("FROM ")
-    ]
-    assert lines
-    assert len(_froms()) == len(lines), lines
-    assert any(m["image"] == "ubuntu" and m["tag"] == "24.04" for m in _froms())
+    aliases = set()
+    for line in DOCKERFILE.read_text().splitlines():
+        if not line.startswith("FROM "):
+            continue
+        if match := FROM.fullmatch(line):
+            if match["alias"]:
+                aliases.add(match["alias"])
+            continue
+        local = re.fullmatch(r"FROM ([\w-]+) AS ([\w-]+)", line)
+        assert local and local[1] in aliases, line
+        aliases.add(local[2])
+    ubuntu = [m for m in _froms() if m["image"] == "ubuntu"]
+    assert len(ubuntu) == 1 and ubuntu[0]["tag"] == "24.04"
 
 
 @pytest.mark.skipif(
