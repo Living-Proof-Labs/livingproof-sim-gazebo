@@ -10,11 +10,11 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def git(*args):
-    return subprocess.check_output(['git', *args], cwd=ROOT, text=True).strip()
+def git(*args, source=None):
+    return subprocess.check_output(['git', *args], cwd=source or ROOT, text=True).strip()
 
 
-def validate(release, tag, version, sha):
+def validate(release, tag, version, sha, *, source=None):
     if not re.fullmatch(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', tag):
         raise ValueError('Expected a stable vX.Y.Z release tag')
     if tag != f'v{version}' or release.get('tag_name') != tag:
@@ -25,10 +25,11 @@ def validate(release, tag, version, sha):
         raise ValueError('Expected an existing published immutable stable release')
     if not re.fullmatch(r'[0-9a-f]{40}', sha):
         raise ValueError('Expected the exact tested source SHA')
-    if git('rev-parse', 'HEAD') != sha or git('rev-parse', f'refs/tags/{tag}^{{commit}}') != sha:
+    if (git('rev-parse', 'HEAD', source=source) != sha
+            or git('rev-parse', f'refs/tags/{tag}^{{commit}}', source=source) != sha):
         raise ValueError('Release tag, checkout and tested source must match')
-    if git('status', '--porcelain'):
-        raise ValueError('Release manuals require a clean source tree')
+    if git('status', '--porcelain', source=source):
+        raise ValueError('Release verification requires a clean source tree')
     return {'channel': 'stable', 'version': version, 'tag': tag,
             'release_id': release['id'], 'immutable': True}
 

@@ -251,8 +251,13 @@ def _release_context(**overrides):
         "github.event.workflow_run.conclusion": "success",
         "github.event.workflow_run.event": "push",
         "github.event.workflow_run.head_branch": "main",
-        "github.event.workflow_run.head_repository.full_name": "owner/repo",
-        "github.repository": "owner/repo",
+        "github.event.workflow_run.head_repository.full_name": "Living-Proof-Labs/livingproof-sim-gazebo",
+        "github.event.workflow_run.head_repository.id": "1436676759",
+        "github.event.workflow_run.path": ".github/workflows/verify.yml",
+        "github.repository": "Living-Proof-Labs/livingproof-sim-gazebo",
+        "github.event.repository.id": "1436676759",
+        "github.ref": "refs/heads/main",
+        "github.ref_protected": True,
         "github.event.workflow_run.head_sha": "a" * 40,
         "github.sha": "a" * 40,
     }
@@ -266,6 +271,9 @@ def _release_allowed(context):
     expression = _load_workflow()["jobs"]["release"]["if"]
     decisions = []
     for term in expression.split("&&"):
+        if " == " not in term:
+            decisions.append(context[term.strip()] is True)
+            continue
         left, right = term.strip().split(" == ")
         expected = right[1:-1] if right.startswith("'") else context[right]
         decisions.append(context[left] == expected)
@@ -284,11 +292,19 @@ def test_release_accepts_only_successful_same_repository_main_push():
         ],
         "head_branch": ["topic", "", "refs/heads/main"],
         "head_repository.full_name": ["attacker/fork", ""],
+        "head_repository.id": ["123", ""],
+        "path": [".github/workflows/wrong.yml", ""],
         "head_sha": ["b" * 40, ""],
     }.items():
         for value in values:
             context = _release_context(**{f"github.event.workflow_run.{field}": value})
             assert not _release_allowed(context), (field, value)
+    for ctx in [
+        {"github.ref": "refs/heads/topic"},
+        {"github.ref_protected": False},
+        {"github.repository": "attacker/fork"},
+    ]:
+        assert not _release_allowed(_release_context(**ctx)), ctx
 
 
 def test_main_moving_requires_verification_of_the_new_revision():
@@ -350,6 +366,8 @@ def test_assembly_guard_precedes_any_build_or_publication():
         "event",
         "head_branch",
         "head_repository.full_name",
+        "head_repository.id",
+        "path",
         "head_sha",
     ],
 )
