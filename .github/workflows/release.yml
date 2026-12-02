@@ -20,7 +20,7 @@ jobs:
       github.event.workflow_run.head_sha == github.sha
     permissions:
       contents: write
-    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release.yml@v9.10.3
+    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release.yml@v9.11.0
     with:
       draft-release: true
   assemble:
@@ -76,24 +76,14 @@ jobs:
           name: release-packages
           path: dist/
           retention-days: 14
-      # --clobber lets a re-run of this failed job finish the existing draft
-      # without moving the tag. A leftover draft stays unpublished.
-      - name: Attach tested assets to the draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
-      - name: Publish the release once every tested asset is attached
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
-      - name: Verify anonymous release asset download
-        run: |
-          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG"
-          tmp="$(mktemp -d)"
-          curl -fsSL "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
-          curl -fsSL "$base/livingproof_sim_gazebo-${VERSION}-py3-none-any.whl" -o "$tmp/livingproof_sim_gazebo-${VERSION}-py3-none-any.whl"
-          curl -fsSL "$base/livingproof_sim_gazebo-${VERSION}.tar.gz" -o "$tmp/livingproof_sim_gazebo-${VERSION}.tar.gz"
-          (cd "$tmp" && sha256sum -c SHA256SUMS)
+      - name: Attach tested assets, publish draft release, and verify public downloads
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@v9.11.0
+        with:
+          tag: ${{ needs.release.outputs.git-tag }}
+          assets: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS
   build-manual:
     outputs:
       artifact-name: ${{ steps.pages-name.outputs.name }}
