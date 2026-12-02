@@ -1,25 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 FROM ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 AS uv-tools
-FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289 AS development
+FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289 AS ubuntu-base
+
+# Get public trust roots without changing packages in the pinned development base.
+FROM ubuntu-base AS ca-bootstrap
+RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
+    if [ -f /run/secrets/ca ]; then sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources; export SSL_CERT_FILE=/run/secrets/ca; fi; \
+    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" update; \
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" install -y ca-certificates --no-install-recommends; \
+    test -s /etc/ssl/certs/ca-certificates.crt; \
+    echo "unpinned live-archive ca-certificates (bootstrap only): $(dpkg-query -W -f='${Version}' ca-certificates)"; \
+    rm -rf /var/lib/apt/lists/*
+
+FROM ubuntu-base AS development
 # UBUNTU_SNAPSHOT must match tools/ubuntu-snapshot.pin and the lock header.
-# ca-certificates is the one unpinned package: the base image has no CA bundle
-# and snapshot.ubuntu.com is https-only, so one live-archive install provides
-# the bundle before sources switch to the snapshot. The locked install then
-# pins the snapshot's ca-certificates. A public CA root is not vendored.
+# Snapshot HTTPS uses a temporary bootstrap trust bundle; the installed
+# development CA package, like the other Ubuntu packages, comes from the snapshot.
 ARG UBUNTU_SNAPSHOT=20261127T000000Z
 ARG UBUNTU_IMAGE_CREATED=2026-11-10T18:35:18Z
 COPY --from=uv-tools /uv /uvx /usr/local/bin/
 COPY tools/gazebo.gpg /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
 COPY tools/ubuntu-packages.lock /tmp/ubuntu-packages.lock
 COPY tools/check-snapshot-id.sh /tmp/check-snapshot-id.sh
-RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
+RUN --mount=type=secret,id=ca,required=false,mode=0444 \
+    --mount=type=bind,from=ca-bootstrap,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/bootstrap-ca.pem \
+    set -eu; \
     chmod 644 /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg; \
     chmod 755 /tmp/check-snapshot-id.sh; \
     /tmp/check-snapshot-id.sh "$UBUNTU_SNAPSHOT" "$UBUNTU_IMAGE_CREATED"; \
-    if [ -f /run/secrets/ca ]; then sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources; export SSL_CERT_FILE=/run/secrets/ca; fi; \
-    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" update; \
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" install -y ca-certificates; \
-    echo "unpinned live-archive ca-certificates: $(dpkg-query -W -f='${Version}' ca-certificates)"; \
+    if [ -f /run/secrets/ca ]; then export SSL_CERT_FILE=/run/secrets/ca; fi; \
     printf '%s\n' \
       'Types: deb' \
       "URIs: https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/" \
@@ -28,9 +37,9 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
       'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
       > /etc/apt/sources.list.d/ubuntu.sources; \
     echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' > /etc/apt/sources.list.d/gazebo-stable.list; \
-    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" update; \
+    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" update; \
     sed -i -e '/^#/d' -e 's/[[:space:]]sha256:[0-9a-f]*//' /tmp/ubuntu-packages.lock; \
-    DEBIAN_FRONTEND=noninteractive xargs -a /tmp/ubuntu-packages.lock apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" install -y --no-install-recommends; \
+    DEBIAN_FRONTEND=noninteractive xargs -a /tmp/ubuntu-packages.lock apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" install -y --no-install-recommends; \
     rm -rf /var/lib/apt/lists/*
 ARG TASK_VERSION=3.54.0
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
