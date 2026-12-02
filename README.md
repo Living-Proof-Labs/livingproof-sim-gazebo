@@ -25,7 +25,7 @@ A push to `main` runs verification first. After the entire verification workflow
 
 The wheel and sdist cannot be taken from the earlier `verify` job: this package uses `hatch-vcs`, so the version (and the filenames) come from the git tag, which does not exist until the draft is created. Rebuilding at that tag, after proving it names the verified commit, is how the published assets stay tied to the verified run. `SHA256SUMS` is generated from those rebuilt assets, attached to the draft with the wheel and sdist, and only then is the draft published. Tags are not retargeted, and a published release is not altered.
 
-If `assemble` fails after the draft exists, the leftover draft stays **unpublished** and is not a public release. Re-run the failed `assemble` job in that same workflow run: uploads use `--clobber`, so partial assets are replaced and the job can finish without moving the tag. Do not retarget the tag or create a second release. A full re-run of the workflow will not recreate the draft, because the tag already exists; finish the existing draft instead.
+If `assemble` fails before publication, the draft remains **unpublished**. Re-run the failed `assemble` job in that same workflow run. The strict publisher reuses matching assets and uploads only missing files. It stops on different bytes or unexpected assets. If publication succeeded before a download check failed, the retry verifies the exact immutable release and its public downloads without replacing assets. Do not retarget the tag or create a second release. A full re-run of the workflow will not recreate the draft, because the tag already exists; finish the existing draft instead.
 
 ## Development and verification
 

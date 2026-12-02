@@ -126,20 +126,30 @@ def test_assemble_job_requires_draft_and_publishes_after_asset_upload():
     assert "task verify" in joined
     assert "task package" in joined
     assert "task smoke" in joined
-    assert "sha256sum *.whl *.tar.gz > SHA256SUMS" in joined
+    assert (
+        'sha256sum "livingproof_sim_gazebo-${VERSION}-py3-none-any.whl" "livingproof_sim_gazebo-${VERSION}.tar.gz" > SHA256SUMS'
+        in joined
+    )
+    assert "sha256sum -c SHA256SUMS" in joined
 
-    upload_idx = next(i for i, c in enumerate(commands) if "gh release upload" in c)
-    publish_idx = next(
-        i
-        for i, c in enumerate(commands)
-        if "gh release edit" in c and "--draft=false" in c
+    pin = workflow["jobs"]["release"]["uses"].rsplit("@", 1)[1]
+    publisher = steps[-1]
+    assert publisher["uses"] == (
+        "Living-Proof-Labs/collaboration-guidelines/.github/actions/"
+        f"publish-draft-release@{pin}"
     )
-    verify_idx = next(
-        i
-        for i, c in enumerate(commands)
-        if "sha256sum -c SHA256SUMS" in c and "curl" in c
-    )
-    assert upload_idx < publish_idx < verify_idx
+    inputs = publisher["with"]
+    assert inputs == {
+        "tag": "${{ needs.release.outputs.git-tag }}",
+        "asset-policy": "strict",
+        "assets": (
+            "dist/livingproof_sim_gazebo-${{ env.VERSION }}-py3-none-any.whl\n"
+            "dist/livingproof_sim_gazebo-${{ env.VERSION }}.tar.gz\n"
+            "dist/SHA256SUMS\n"
+        ),
+    }
+    assert "if" not in publisher and "continue-on-error" not in publisher
+    assert "gh release upload" not in joined and "gh release edit" not in joined
 
 
 def test_assemble_requires_the_tag_to_name_the_verified_commit():
@@ -214,15 +224,6 @@ def test_sha_guard_commands_accept_a_matching_tag_and_reject_mismatches(tmp_path
         != 0
     )
     assert run_guard(ref="v1.0.0", sha=tagged, tag="v9.9.9") != 0
-
-
-def test_every_release_upload_replaces_assets_so_a_rerun_can_finish_the_draft():
-    uploads = [
-        line
-        for line in _assemble_commands().splitlines()
-        if "gh release upload" in line
-    ]
-    assert uploads and all("--clobber" in line for line in uploads)
 
 
 def test_assemble_does_not_retarget_or_create_tags():
