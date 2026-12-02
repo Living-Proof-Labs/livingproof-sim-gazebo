@@ -160,6 +160,7 @@ def test_preparation_fails_closed(release, changes, error):
 def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     workflow = yaml.safe_load((ROOT / ".github/workflows/publish-pypi.yml").read_text())
     sender = yaml.safe_load((ROOT / ".github/workflows/dispatch-pypi.yml").read_text())
+    release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
     assert set(workflow[True]) == {"workflow_dispatch"}
     assert set(workflow[True]["workflow_dispatch"]["inputs"]) == {
         "release_tag",
@@ -168,16 +169,25 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     }
     assert sender[True] == {
         "workflow_run": {
-            "workflows": ["Gazebo verification"],
+            "workflows": ["Gazebo release"],
             "types": ["completed"],
             "branches": ["main"],
         }
     }
-    assert "workflow_run.run_attempt" in sender["run-name"]
-    assert "workflow_run.head_sha" in sender["run-name"]
+    for label, expected in ((sender, "Release"), (release, "Verify")):
+        assert f"({expected} " in label["run-name"]
+        assert "workflow_run.run_attempt" in label["run-name"]
+        assert "workflow_run.head_sha" in label["run-name"]
+    condition = sender["jobs"]["identify"]["if"]
     assert (
-        "github.event.workflow_run.conclusion == 'success'"
-        in sender["jobs"]["identify"]["if"]
+        "github.event.workflow_run.path == '.github/workflows/release.yml'" in condition
+    )
+    assert "github.event.workflow_run.event == 'workflow_run'" in condition
+    assert "github.event.workflow_run.conclusion == 'failure'" in condition
+    assert "github.event.workflow_run.conclusion == 'success'" in condition
+    assert (
+        "github.event.workflow_run.head_repository.id == github.event.repository.id"
+        in condition
     )
     assert sender["jobs"]["identify"]["permissions"] == {
         "actions": "read",
@@ -185,7 +195,7 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     }
     dispatch = sender["jobs"]["dispatch"]
     assert dispatch["permissions"] == {"actions": "write", "contents": "read"}
-    assert dispatch["steps"][0]["uses"].endswith("/dispatch-pypi@v9.14.0")
+    assert dispatch["steps"][0]["uses"].endswith("/dispatch-pypi@v9.14.1")
     assert workflow["permissions"] == {}
     prepare, publish = (workflow["jobs"][j] for j in ("prepare", "publish"))
     for job in (prepare, publish):
@@ -200,6 +210,10 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     assert "environment" not in prepare
     assert prepare["steps"][1]["run"] == "python3 tools/pypi_handoff.py receive"
     assert prepare["steps"][-1]["with"]["retention-days"] == 30
+    assert any(
+        "twine==7.0.0 --with packaging==26.2" in step.get("run", "")
+        for step in prepare["steps"]
+    )
     assert publish["needs"] == "prepare"
     assert publish["environment"] == "pypi"
     assert publish["permissions"] == {"id-token": "write"}

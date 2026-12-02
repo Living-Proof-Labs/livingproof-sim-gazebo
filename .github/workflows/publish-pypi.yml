@@ -67,7 +67,7 @@ jobs:
           version: '0.12.23'
       - name: Validate metadata and clean registry installs
         run: |
-          uvx --from twine==6.2.0 twine check --strict pypi-dist/*
+          uvx --from twine==7.0.0 --with packaging==26.2 twine check --strict pypi-dist/*
           for extension in whl tar.gz; do
             environment="$RUNNER_TEMP/gazebo-$extension"
             uv --no-config venv --python 3.12 --no-python-downloads "$environment"

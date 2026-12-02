@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Gazebo release
+run-name: >-
+  Gazebo release @ ${{ github.event.workflow_run.head_sha }}
+  (Verify ${{ github.event.workflow_run.id }} attempt ${{ github.event.workflow_run.run_attempt }})
 on:
   workflow_run:
     workflows: [Gazebo verification]
@@ -13,14 +16,18 @@ concurrency:
 jobs:
   release:
     if: >-
+      github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.event.workflow_run.path == '.github/workflows/verify.yml' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
       github.event.workflow_run.head_sha == github.sha
     permissions:
       contents: write
-    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release.yml@v9.10.3
+    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release.yml@v9.14.1
     with:
       draft-release: true
   assemble:

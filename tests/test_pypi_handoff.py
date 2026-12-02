@@ -14,10 +14,6 @@ ENV = {"GITHUB_REPOSITORY_ID": "1436676759"}
 VERIFY = "actions/runs/123/attempts/1"
 RELEASE = "actions/runs/456/attempts/1"
 RELAY = "actions/runs/789"
-LIST = (
-    f"actions/workflows/release.yml/runs?head_sha={SHA}"
-    "&event=workflow_run&branch=main&per_page=100"
-)
 JOBS = "/jobs?per_page=100"
 
 
@@ -42,7 +38,8 @@ class Proof:
         verify = run(123, handoff.VERIFY, "push")
         release = run(456, handoff.RELEASE, "workflow_run")
         relay = run(789, handoff.RELAY, "workflow_run")
-        relay["display_title"] = f"Gazebo PyPI handoff @ {SHA} (Verify 123 attempt 1)"
+        release["display_title"] = f"Gazebo release @ {SHA} (Verify 123 attempt 1)"
+        relay["display_title"] = f"Gazebo PyPI handoff @ {SHA} (Release 456 attempt 1)"
         verified_job = {
             "name": "Gazebo verification gate",
             "status": "completed",
@@ -58,7 +55,6 @@ class Proof:
         self.routes = {
             VERIFY: verify,
             f"{VERIFY}{JOBS}": {"total_count": 1, "jobs": [verified_job]},
-            LIST: {"total_count": 1, "workflow_runs": [release.copy()]},
             RELEASE: release,
             f"{RELEASE}{JOBS}": {"total_count": 1, "jobs": [publish_job]},
             RELAY: relay,
@@ -91,8 +87,8 @@ class Proof:
         assert args == ("rev-parse", "--verify", f"refs/tags/{TAG}^{{commit}}")
         return SHA
 
-    def discover(self, pause=lambda seconds: None):
-        return self.handoff.discover(ENV, "123", "1", SHA, self.api, self.git, pause)
+    def discover(self):
+        return self.handoff.discover(ENV, "456", "1", SHA, self.api, self.git)
 
     def receive(self):
         self.handoff.receive(ENV, "789", TAG, SHA, self.api, self.git)
@@ -122,7 +118,7 @@ def test_valid_terminal_source_and_release(proof):
 def test_sender_does_not_dispatch_ineligible_common(proof, requirement):
     proof.requirement = requirement
     assert proof.discover() == ""
-    assert LIST not in proof.calls
+    assert not proof.calls
     with pytest.raises(ValueError, match="ineligible Common"):
         proof.receive()
 
@@ -135,21 +131,25 @@ def test_sender_does_not_dispatch_ineligible_common(proof, requirement):
         (VERIFY, {"head_sha": "b" * 40}, "exact original Gazebo"),
         (
             RELAY,
-            {"display_title": f"Gazebo PyPI handoff @ {SHA} (Verify 123)"},
+            {"display_title": f"Gazebo PyPI handoff @ {SHA} (Release 456)"},
             "relay title",
         ),
+        (RELEASE, {"status": "in_progress"}, "exact terminal Gazebo Release"),
+        (RELEASE, {"conclusion": "cancelled"}, "exact terminal Gazebo Release"),
+        (RELEASE, {"run_attempt": 2}, "exact terminal Gazebo Release"),
         (
             RELEASE,
-            {"status": "in_progress", "conclusion": None},
-            "unique successful release",
+            {"display_title": "unsealed historical release"},
+            "Release title must seal",
         ),
-        (RELEASE, {"conclusion": "failure"}, "unique successful release"),
+        (RELEASE, {"path": ".github/workflows/other.yml"}, "exact original Gazebo"),
+        (RELEASE, {"head_sha": "b" * 40}, "exact original Gazebo"),
         (
             f"releases/tags/{TAG}",
             {"published_at": "2026-12-02T00:02:30Z"},
-            "unique successful release",
+            "sealed successful Release",
         ),
-        (f"releases/tags/{TAG}", {"immutable": False}, "unique successful release"),
+        (f"releases/tags/{TAG}", {"immutable": False}, "sealed successful Release"),
     ],
 )
 def test_receiver_refuses_wrong_or_unfinished_proof(proof, route, fields, error):
@@ -158,28 +158,35 @@ def test_receiver_refuses_wrong_or_unfinished_proof(proof, route, fields, error)
         proof.receive()
 
 
-def test_release_terminal_wait_is_separate_from_native_verify(proof):
-    proof.routes[RELEASE].update(status="in_progress", conclusion=None)
-    calls = []
+def test_optional_manual_failure_does_not_block_assembled_immutable_release(proof):
+    proof.routes[RELEASE]["conclusion"] = "failure"
+    assert proof.discover() == TAG
+    proof.receive()
 
-    def finish(seconds):
-        calls.append(seconds)
-        proof.routes[RELEASE].update(status="completed", conclusion="success")
 
-    assert proof.discover(finish) == TAG
-    assert calls == [30]
+def test_failed_assembly_does_not_allow_otherwise_terminal_release(proof):
+    proof.routes[RELEASE]["conclusion"] = "failure"
+    proof.routes[f"{RELEASE}{JOBS}"]["jobs"][0]["conclusion"] = "failure"
+    with pytest.raises(
+        ValueError, match="successful immutable Gazebo release assembly"
+    ):
+        proof.discover()
+    with pytest.raises(
+        ValueError, match="successful immutable Gazebo release assembly"
+    ):
+        proof.receive()
 
 
 def test_no_release_is_a_clean_noop(proof):
     proof.routes[f"{RELEASE}{JOBS}"]["jobs"][0]["conclusion"] = "skipped"
     assert proof.discover() == ""
-    with pytest.raises(ValueError, match="unique successful release"):
+    with pytest.raises(ValueError, match="sealed successful Release"):
         proof.receive()
 
 
 def test_retry_uses_original_verify_and_immutable_release_despite_later_failure(proof):
     later = {**proof.routes[RELEASE], "run_attempt": 2, "conclusion": "failure"}
-    proof.routes[LIST]["workflow_runs"] = [later]
+    proof.routes["actions/runs/456"] = later
     proof.routes["actions/runs/456/attempts/2"] = later
     proof.routes["actions/runs/123"] = {**proof.routes[VERIFY], "conclusion": "failure"}
     proof.receive()
@@ -192,3 +199,14 @@ def test_later_verify_success_cannot_rescue_the_sealed_failure(proof):
     with pytest.raises(ValueError, match="original Gazebo Verify attempt"):
         proof.receive()
     assert "actions/runs/123" not in proof.calls
+
+
+def test_later_release_success_cannot_rescue_the_sealed_attempt(proof):
+    proof.routes["actions/runs/456"] = {**proof.routes[RELEASE], "run_attempt": 2}
+    proof.routes[RELEASE]["conclusion"] = "failure"
+    proof.routes[f"{RELEASE}{JOBS}"]["jobs"][0]["conclusion"] = "failure"
+    with pytest.raises(
+        ValueError, match="successful immutable Gazebo release assembly"
+    ):
+        proof.receive()
+    assert "actions/runs/456" not in proof.calls

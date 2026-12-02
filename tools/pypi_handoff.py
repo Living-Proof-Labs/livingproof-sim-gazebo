@@ -6,7 +6,6 @@ import json
 import os
 import re
 import subprocess
-import time
 import tomllib
 
 from prepare_pypi import require_registry
@@ -107,58 +106,48 @@ def eligible(source, command):
     return True
 
 
-def release_attempts(env, source, request):
-    found = rows(
-        request(
-            f"actions/workflows/release.yml/runs?head_sha={source}"
-            "&event=workflow_run&branch=main&per_page=100"
-        ),
-        "workflow_runs",
+def release_evidence(env, run_id, attempt, source, request):
+    check(
+        re.fullmatch(ID, run_id)
+        and re.fullmatch(ID, attempt)
+        and re.fullmatch(SHA, source),
+        "Expected an exact Release run, attempt and source",
     )
-    evidence, waiting, failed = [], not found, False
-    for run in found:
-        run_id, last_attempt = str(run.get("id")), run.get("run_attempt")
-        check(
-            re.fullmatch(ID, run_id)
-            and type(last_attempt) is int
-            and 1 <= last_attempt <= 20,
-            "Unexpected Gazebo release run identity",
-        )
-        trusted(run, run_id, env, RELEASE, "workflow_run", source)
-        for number in range(1, last_attempt + 1):
-            path = f"actions/runs/{run_id}/attempts/{number}"
-            attempt = request(path)
-            trusted(attempt, run_id, env, RELEASE, "workflow_run", source)
-            check(attempt.get("run_attempt") == number, "Wrong Gazebo release attempt")
-            if attempt.get("status") != "completed":
-                waiting = True
-                continue
-            if attempt.get("conclusion") != "success":
-                failed = True
-                continue
-            jobs = rows(request(f"{path}/jobs?per_page=100"), "jobs")
-            assemble = [job for job in jobs if job.get("name") == "assemble"]
-            check(
-                len(assemble) == 1 and assemble[0].get("status") == "completed",
-                "Expected one completed Gazebo release assembly job",
-            )
-            if assemble[0].get("conclusion") == "skipped":
-                continue
-            start, end = (
-                assemble[0].get(k, "") for k in ("started_at", "completed_at")
-            )
-            check(
-                assemble[0].get("conclusion") == "success"
-                and re.fullmatch(STAMP, start)
-                and re.fullmatch(STAMP, end)
-                and start <= end,
-                "Missing successful immutable Gazebo release assembly evidence",
-            )
-            evidence.append((start, end))
-    return evidence, waiting, failed
+    path = f"actions/runs/{run_id}/attempts/{attempt}"
+    run = request(path)
+    trusted(run, run_id, env, RELEASE, "workflow_run", source)
+    check(
+        str(run.get("run_attempt")) == attempt
+        and run.get("status") == "completed"
+        and run.get("conclusion") in {"success", "failure"},
+        "Expected the exact terminal Gazebo Release attempt",
+    )
+    verify = re.fullmatch(
+        rf"Gazebo release @ {source} \(Verify ({ID}) attempt ({ID})\)",
+        run.get("display_title", ""),
+    )
+    check(verify, "Gazebo Release title must seal its Verify run, attempt and source")
+    require_verify(env, verify[1], verify[2], source, request)
+    jobs = rows(request(f"{path}/jobs?per_page=100"), "jobs")
+    assemble = [job for job in jobs if job.get("name") == "assemble"]
+    check(
+        len(assemble) == 1 and assemble[0].get("status") == "completed",
+        "Expected one completed Gazebo release assembly job",
+    )
+    if assemble[0].get("conclusion") == "skipped":
+        return None
+    start, end = (assemble[0].get(k, "") for k in ("started_at", "completed_at"))
+    check(
+        assemble[0].get("conclusion") == "success"
+        and re.fullmatch(STAMP, start)
+        and re.fullmatch(STAMP, end)
+        and start <= end,
+        "Missing successful immutable Gazebo release assembly evidence",
+    )
+    return start, end
 
 
-def authenticate_release(env, tag, source, evidence, request, command):
+def authenticate_release(tag, source, evidence, request, command):
     check(
         re.fullmatch(TAG, tag) and len(tag) <= 64 and tag != "v0.0.0",
         "Expected stable tag",
@@ -175,38 +164,31 @@ def authenticate_release(env, tag, source, evidence, request, command):
         and release.get("draft") is False
         and release.get("prerelease") is False
         and re.fullmatch(STAMP, published)
-        and sum(start <= published <= end for start, end in evidence) == 1,
-        "Immutable Gazebo publication does not match a unique successful release attempt",
+        and evidence is not None
+        and evidence[0] <= published <= evidence[1],
+        "Immutable Gazebo publication does not match the sealed successful Release attempt",
     )
 
 
-def discover(env, run_id, attempt, source, request=api, command=git, pause=time.sleep):
-    require_verify(env, run_id, attempt, source, request)
+def discover(env, run_id, attempt, source, request=api, command=git):
+    check(re.fullmatch(SHA, source), "Expected an exact Release source")
     if not eligible(source, command):
         return ""
-    # Gazebo releases in a sibling workflow. Wait only in this separate read-only
-    # relay; the native Verify and GitHub release runs are not blocked by PyPI.
-    for index in range(30):
-        evidence, waiting, failed = release_attempts(env, source, request)
-        if evidence:
-            command("fetch", "--tags", "origin")
-            tags = [
-                tag
-                for tag in command("tag", "--points-at", source).splitlines()
-                if re.fullmatch(TAG, tag) and len(tag) <= 64 and tag != "v0.0.0"
-            ]
-            check(
-                len(tags) == 1,
-                "Expected one stable Gazebo release tag at the exact source",
-            )
-            authenticate_release(env, tags[0], source, evidence, request, command)
-            return tags[0]
-        if not waiting:
-            check(not failed, "Gazebo GitHub release workflow failed")
-            return ""
-        if index < 29:
-            pause(30)
-    raise ValueError("Timed out waiting for the exact Gazebo GitHub release workflow")
+    evidence = release_evidence(env, run_id, attempt, source, request)
+    if evidence is None:
+        return ""
+    command("fetch", "--tags", "origin")
+    tags = [
+        tag
+        for tag in command("tag", "--points-at", source).splitlines()
+        if re.fullmatch(TAG, tag) and len(tag) <= 64 and tag != "v0.0.0"
+    ]
+    check(
+        len(tags) == 1,
+        "Expected one stable Gazebo release tag at the exact source",
+    )
+    authenticate_release(tags[0], source, evidence, request, command)
+    return tags[0]
 
 
 def receive(env, relay_id, tag, source, request=api, command=git):
@@ -217,20 +199,19 @@ def receive(env, relay_id, tag, source, request=api, command=git):
     relay = request(f"actions/runs/{relay_id}")
     trusted(relay, relay_id, env, RELAY, "workflow_run")
     match = re.fullmatch(
-        rf"Gazebo PyPI handoff @ {source} \(Verify ({ID}) attempt ({ID})\)",
+        rf"Gazebo PyPI handoff @ {source} \(Release ({ID}) attempt ({ID})\)",
         relay.get("display_title", ""),
     )
     check(
         match,
-        "Gazebo relay title must seal the original Verify run, attempt and source",
+        "Gazebo relay title must seal the original Release run, attempt and source",
     )
-    require_verify(env, match[1], match[2], source, request)
     check(
         eligible(source, command),
         "This Gazebo release still uses an ineligible Common source",
     )
-    evidence, _, _ = release_attempts(env, source, request)
-    authenticate_release(env, tag, source, evidence, request, command)
+    evidence = release_evidence(env, match[1], match[2], source, request)
+    authenticate_release(tag, source, evidence, request, command)
 
 
 if __name__ == "__main__":
@@ -242,7 +223,7 @@ if __name__ == "__main__":
     try:
         if args.operation == "discover":
             tag = discover(
-                env, env["VERIFY_ID"], env["VERIFY_ATTEMPT"], env["SOURCE_SHA"]
+                env, env["RELEASE_ID"], env["RELEASE_ATTEMPT"], env["SOURCE_SHA"]
             )
             if tag:
                 with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:

@@ -2,10 +2,10 @@
 name: Queue Gazebo PyPI publication
 run-name: >-
   Gazebo PyPI handoff @ ${{ github.event.workflow_run.head_sha }}
-  (Verify ${{ github.event.workflow_run.id }} attempt ${{ github.event.workflow_run.run_attempt }})
+  (Release ${{ github.event.workflow_run.id }} attempt ${{ github.event.workflow_run.run_attempt }})
 on:
   workflow_run:
-    workflows: [Gazebo verification]
+    workflows: [Gazebo release]
     types: [completed]
     branches: [main]
 permissions: {}
@@ -17,14 +17,15 @@ jobs:
     if: >-
       github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo' &&
       github.ref == 'refs/heads/main' && github.ref_protected &&
-      github.event.workflow_run.path == '.github/workflows/verify.yml' &&
-      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      github.event.workflow_run.event == 'workflow_run' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.head_repository.id == github.event.repository.id &&
-      github.event.workflow_run.conclusion == 'success'
+      (github.event.workflow_run.conclusion == 'success' ||
+       github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
     permissions:
       actions: read
       contents: read
@@ -35,12 +36,12 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Wait for an eligible, completed GitHub release at the verified source
+      - name: Authenticate the exact completed GitHub release and successful assembly
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERIFY_ID: ${{ github.event.workflow_run.id }}
-          VERIFY_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RELEASE_ID: ${{ github.event.workflow_run.id }}
+          RELEASE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
         run: python3 tools/pypi_handoff.py discover
 
@@ -53,7 +54,7 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/dispatch-pypi@v9.14.0
+      - uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/dispatch-pypi@v9.14.1
         with:
           tag: ${{ needs.identify.outputs.tag }}
           source-sha: ${{ github.event.workflow_run.head_sha }}

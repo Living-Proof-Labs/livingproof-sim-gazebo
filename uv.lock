@@ -88,10 +88,11 @@ wheels = [
 
 [[package]]
 name = "livingproof-common"
-version = "1.0.0"
-source = { url = "https://github.com/Living-Proof-Labs/livingproof-common/releases/download/v1.0.0/livingproof_common-1.0.0-py3-none-any.whl" }
+version = "1.0.51"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/db/fb/6757a0367fc3c057b8857105b0ba46cfd19c7829b123c6396add36899fdc/livingproof_common-1.0.51.tar.gz", hash = "sha256:365664906f1503e0a9504a2a394d9350b00c7ab64406c518efe0437a0193c6e2", size = 112949, upload-time = "2026-12-02T01:05:05.449Z" }
 wheels = [
-    { url = "https://github.com/Living-Proof-Labs/livingproof-common/releases/download/v1.0.0/livingproof_common-1.0.0-py3-none-any.whl", hash = "sha256:8b7795748b54eeb89610f3716245f45db48ac0474465a5abbf974e7075c1476c" },
+    { url = "https://files.pythonhosted.org/packages/36/6d/9e8cff565fbc247b59776391a350030e9679ecf8d99dbeea776a9b20c94f/livingproof_common-1.0.51-py3-none-any.whl", hash = "sha256:7730a8993eaef465c3c301e2f32411e9ebadfc2c31d9f74cec03d9722b51aed1", size = 10213, upload-time = "2026-12-02T01:05:04.414Z" },
 ]
 
 [[package]]
@@ -111,7 +112,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "livingproof-common", url = "https://github.com/Living-Proof-Labs/livingproof-common/releases/download/v1.0.0/livingproof_common-1.0.0-py3-none-any.whl" }]
+requires-dist = [{ name = "livingproof-common", specifier = "==1.0.51" }]
 
 [package.metadata.requires-dev]
 dev = [
