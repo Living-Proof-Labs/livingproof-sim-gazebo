@@ -212,8 +212,12 @@ def test_a_silently_dropped_archive_cannot_stall_the_fallback(tmp_path):
 
 def test_every_update_attempt_has_a_default_time_bound_and_is_killed():
     text = SCRIPT.read_text()
-    assert 'timeout -k 10 "${LPL_APT_UPDATE_TIMEOUT:-120}" apt-get' in text
-    assert 'timeout -k 10 "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get' in text
+    # Every command goes through bounded(), which applies timeout -k 10 and also
+    # caps the limit at what is left of the overall deadline (#107).
+    assert 'timeout -k 10 "$limit" "$@"' in text
+    assert 'bounded "${LPL_APT_UPDATE_TIMEOUT:-120}" apt-get' in text
+    assert 'bounded "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get' in text
+    assert "timeout -k 10 " not in text.replace('timeout -k 10 "$limit"', "")
 
 
 def test_https_updates_use_the_optional_build_ca(tmp_path):
@@ -748,3 +752,217 @@ def test_the_live_archive_bootstrap_still_makes_one_attempt_per_source(tmp_path)
     # backoff sleep (a 100 s sleep would hit the 60 s subprocess timeout).
     assert len(updates(calls)) == 3
     assert after == UBUNTU_AMD64_SOURCES
+
+
+# --- the script's own deadline must end before the workflow's step cap (issue #107) ---
+#
+# The 25-minute `task setup` step cap killed a recovering install with no message
+# because apt-install.sh's per-command limits add up to far more than the cap.
+# The script now owns a wall-clock deadline (LPL_APT_DEADLINE) and fails with its
+# exit-100 message when it is spent. These tests use scaled-down deadlines and
+# real clocks and sleeps; on the old script they run into the 60 s subprocess
+# timeout instead.
+
+ALWAYS_FAILING_UPDATE = {"STUB_UPDATE_FAILS": "999"}
+
+
+def hung_snapshot_stub():
+    return SNAPSHOT_STUB.replace(
+        'if [ "$n" -le "$fail_first" ]; then',
+        'if [ "$verb" = update ]; then exec /bin/sleep 600; fi\nif [ "$n" -le "$fail_first" ]; then',
+    )
+
+
+def test_a_snapshot_that_never_recovers_gives_up_at_the_deadline_not_the_attempt_count(
+    tmp_path,
+):
+    started = time.monotonic()
+    result, calls, after = run(
+        tmp_path,
+        os_release=UBUNTU_RELEASE,
+        sources=SNAPSHOT_SOURCES,
+        arch="amd64",
+        down=[],
+        args=("git",),
+        stub_text=SNAPSHOT_STUB,
+        extra={
+            **ALWAYS_FAILING_UPDATE,
+            "LPL_APT_DEADLINE": "4",
+            "LPL_APT_ATTEMPTS": "1000",
+            "LPL_APT_BACKOFF": "1",
+        },
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 100, result.stderr
+    assert "gave up after the 4s deadline" in result.stderr
+    assert "not switching mirrors" in result.stderr
+    # Backoff 1 s, 2 s, then 4 s would pass the deadline: stop instead of sleeping.
+    assert len(updates(calls)) == 3
+    assert installs(calls) == []
+    assert elapsed < 4 + 3
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_a_hung_snapshot_is_cut_off_at_the_deadline_even_with_longer_command_limits(
+    tmp_path,
+):
+    started = time.monotonic()
+    result, calls, after = run(
+        tmp_path,
+        os_release=UBUNTU_RELEASE,
+        sources=SNAPSHOT_SOURCES,
+        arch="amd64",
+        down=[],
+        args=("git",),
+        stub_text=hung_snapshot_stub(),
+        extra={
+            "LPL_APT_DEADLINE": "3",
+            "LPL_APT_UPDATE_TIMEOUT": "600",
+            "LPL_APT_INSTALL_TIMEOUT": "600",
+            "LPL_APT_BACKOFF": "0",
+        },
+    )
+    elapsed = time.monotonic() - started
+    assert result.returncode == 100, result.stderr
+    assert "gave up after the 3s deadline" in result.stderr
+    assert len(updates(calls)) == 1
+    assert elapsed < 3 + 10
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_the_live_archive_bootstrap_stops_at_the_deadline_instead_of_trying_more_mirrors(
+    tmp_path,
+):
+    started = time.monotonic()
+    result, calls, after = run(
+        tmp_path,
+        os_release=UBUNTU_RELEASE,
+        sources=UBUNTU_AMD64_SOURCES,
+        arch="amd64",
+        down=["archive.ubuntu.com", "security.ubuntu.com"],
+        stub_text=HANGING_STUB,
+        extra={
+            "LPL_APT_DEADLINE": "3",
+            "LPL_APT_UPDATE_TIMEOUT": "600",
+            "LPL_APT_BACKOFF": "0",
+        },
+    )
+    assert result.returncode == 100, result.stderr
+    assert "gave up after the 3s deadline" in result.stderr
+    assert "not switching mirrors" not in result.stderr
+    assert len(updates(calls)) == 1
+    assert time.monotonic() - started < 3 + 10
+    assert after == UBUNTU_AMD64_SOURCES
+
+
+def test_a_slow_install_that_finishes_inside_the_deadline_still_succeeds(tmp_path):
+    # The deadline only ends runs that are out of time: one failed update, a
+    # backoff, then a good attempt well inside it is unchanged.
+    result, calls, after = run(
+        tmp_path,
+        os_release=UBUNTU_RELEASE,
+        sources=SNAPSHOT_SOURCES,
+        arch="amd64",
+        down=[],
+        args=("git",),
+        stub_text=SNAPSHOT_STUB,
+        extra={
+            "STUB_UPDATE_FAILS": "1",
+            "LPL_APT_DEADLINE": "30",
+            "LPL_APT_BACKOFF": "1",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert kinds(calls) == [
+        "update",
+        "update",
+        "download",
+        "offline",
+        "clean",
+    ]
+
+
+def default_deadline_seconds(tmp_path):
+    """The deadline a run gets with no LPL_APT_DEADLINE, read from the script's
+    behaviour: a stand-in `timeout` records the limit of the first bounded
+    command (the update limit is set far above any deadline, so the limit is what
+    is left of the deadline) and fails it at once."""
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    log = tmp_path / "timeout.log"
+    fake = fake_bin / "timeout"
+    fake.write_text(f'#!/bin/sh\necho "$3" >> {log}\nexit 124\n')
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    work = tmp_path / "work"
+    work.mkdir()
+    result, _, _ = run(
+        work,
+        os_release=UBUNTU_RELEASE,
+        sources=SNAPSHOT_SOURCES,
+        arch="amd64",
+        down=[],
+        args=("git",),
+        stub_text=SNAPSHOT_STUB,
+        extra={
+            "PATH": f"{fake_bin}{os.pathsep}{work / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "LPL_APT_UPDATE_TIMEOUT": "1000000",
+            "LPL_APT_ATTEMPTS": "1",
+        },
+    )
+    assert result.returncode == 100, result.stderr
+    first_limit = int(log.read_text().split()[0])
+    # `date +%s` ticks may have used up a second before the first command.
+    return first_limit + 1
+
+
+def apt_install_calls_in_the_dockerfile(default_deadline):
+    """The deadline of every RUN in the Dockerfile that calls apt-install.sh."""
+    instructions, current = [], ""
+    for line in DOCKERFILE.read_text().splitlines():
+        current += line.rstrip("\\") + " "
+        if not line.rstrip().endswith("\\"):
+            instructions.append(current)
+            current = ""
+    deadlines = []
+    for instruction in instructions:
+        if (
+            not instruction.startswith("RUN ")
+            or "sh /tmp/apt-install.sh" not in instruction
+        ):
+            continue
+        found = re.findall(r"LPL_APT_DEADLINE=(\d+)", instruction)
+        deadlines.append(int(found[-1]) if found else default_deadline)
+    return deadlines
+
+
+def task_setup_step_caps_in_seconds():
+    caps = []
+    for workflow in (ROOT / ".github/workflows").glob("*.yml"):
+        for job in (yaml.safe_load(workflow.read_text()).get("jobs") or {}).values():
+            for step in job.get("steps", []):
+                if step.get("run") == "task setup":
+                    minutes = step.get("timeout-minutes")
+                    assert isinstance(minutes, int), (
+                        f"{workflow.name}: task setup needs timeout-minutes"
+                    )
+                    caps.append(minutes * 60)
+    return caps
+
+
+def test_the_apt_deadlines_of_one_task_setup_fit_inside_every_task_setup_step_cap(
+    tmp_path,
+):
+    # `task setup` builds the image, which runs apt-install.sh once per call below
+    # (live-archive ca-certificates, the locked packages, git). They run one after
+    # another inside one capped step, so their deadlines must add up to less than
+    # the cap, with room for the SIGKILL grace of `timeout -k 10` on each call and
+    # for everything else setup does (image pulls, the Task download, the compose
+    # start). Without this the cap kills a recovering install silently (#107).
+    rest_of_setup = 180
+    kill_grace = 10
+    deadlines = apt_install_calls_in_the_dockerfile(default_deadline_seconds(tmp_path))
+    assert len(deadlines) == 3, deadlines
+    caps = task_setup_step_caps_in_seconds()
+    assert len(caps) >= 3, caps
+    needed = sum(deadlines) + kill_grace * len(deadlines) + rest_of_setup
+    assert needed <= min(caps), (deadlines, needed, caps)
