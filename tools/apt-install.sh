@@ -80,7 +80,7 @@ if [ -n "$snapshot" ]; then
       exit 0
     fi
     if [ "$n" -ge "$attempts" ]; then
-      echo "apt-install: the apt snapshot stayed unavailable after $attempts attempts; not switching mirrors, since a different mirror would change what is installed" >&2
+      echo "apt-install: the snapshot update and install failed on all $attempts attempts (see the apt errors above); not switching mirrors, since a different mirror would change what is installed" >&2
       exit 100
     fi
     echo "apt-install: snapshot attempt $n of $attempts failed; retrying in ${delay}s" >&2

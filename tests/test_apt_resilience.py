@@ -334,7 +334,7 @@ def test_a_persistent_snapshot_outage_fails_clearly_after_bounded_retries(tmp_pa
     assert len(updates(calls)) == 5
     assert installs(calls) == []
     assert sleeps == ["15", "30", "60", "120"]
-    assert "snapshot stayed unavailable after 5 attempts" in result.stderr
+    assert "failed on all 5 attempts" in result.stderr
     assert "not switching mirrors" in result.stderr
     assert after == SNAPSHOT_SOURCES
 
