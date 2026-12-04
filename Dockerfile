@@ -44,6 +44,7 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 \
     echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' > /etc/apt/sources.list.d/gazebo-stable.list; \
     sed -i -e '/^#/d' -e 's/[[:space:]]sha256:[0-9a-f]*//' /tmp/ubuntu-packages.lock; \
     export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"; \
+    export LPL_APT_DEADLINE=900; \
     xargs -a /tmp/ubuntu-packages.lock sh /tmp/apt-install.sh --no-install-recommends; \
     rm -rf /var/lib/apt/lists/*
 ARG TASK_VERSION=3.54.0
