@@ -813,17 +813,17 @@
   },
   {
     "Package": "libogre-next-2.3-dev",
-    "Version": "2.3.1-9osrf~noble",
+    "Version": "2.3.1-11osrf~noble",
     "Architecture": "amd64",
-    "Depends": "libogre-next-2.3.0 (= 2.3.1-9osrf~noble), libboost-dev, libboost-thread-dev",
-    "SHA256": "ccace21350fa4666998e232f8e2f82888c1e5af8e49908a1c6dd513652e41e1c"
+    "Depends": "libogre-next-2.3.0 (= 2.3.1-11osrf~noble), libboost-dev, libboost-thread-dev",
+    "SHA256": "3070952feb2eddc84e90071ae3cee4ff2d19bcac450af2d570fd5ee5465da179"
   },
   {
     "Package": "libogre-next-2.3.0",
-    "Version": "2.3.1-9osrf~noble",
+    "Version": "2.3.1-11osrf~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.38), libegl1, libfreeimage3 (>= 3.18.0+ds2), libfreetype6 (>= 2.2.1), libgcc-s1 (>= 3.3.1), libgl1, libstdc++6 (>= 13.1), libx11-6, libxaw7 (>= 2:1.0.14), libxrandr2 (>= 2:1.2.0), libxt6, libzzip-0-13 (>= 0.13.56), zlib1g (>= 1:1.1.4)",
-    "SHA256": "a2c256379367695f27b1e144ae1c4689af7aa86bc4a4207b08a9f3b7e012c785"
+    "Depends": "libc6 (>= 2.38), libegl1, libfreeimage3 (>= 3.18.0+ds2), libfreetype6 (>= 2.2.1), libgcc-s1 (>= 3.3.1), libgl1, libstdc++6 (>= 13.1), libvulkan1 (>= 1.2.131.2), libx11-6, libx11-xcb1 (>= 2:1.8.7), libxaw7 (>= 2:1.0.14), libxcb-randr0 (>= 1.1), libxrandr2 (>= 2:1.2.0), libxt6t64, libzzip-0-13t64 (>= 0.13.56), zlib1g (>= 1:1.1.4)",
+    "SHA256": "6f81d0aa9d7ac5e3a6f2b808256b1679a463992fee8b49af3723bca8a2a030a6"
   },
   {
     "Package": "libsdformat14",
