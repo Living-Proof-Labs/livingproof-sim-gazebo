@@ -188,7 +188,9 @@ def test_live_bootstrap_cannot_replace_locked_development_packages():
     assert re.search(
         r"^FROM ubuntu:24\.04@sha256:[0-9a-f]{64} AS ubuntu-base$", bootstrap, re.M
     )
-    assert "install -y ca-certificates" in bootstrap
+    assert "COPY tools/apt-install.sh" in bootstrap
+    assert re.search(r"apt-install\.sh[^\n]*ca-certificates(?:\s|;|\\|$)", bootstrap)
+    assert "ca-certificates=" not in bootstrap
     assert "install -y ca-certificates" not in development
     assert "COPY --from=ca-bootstrap" not in development
     assert (

@@ -4,13 +4,16 @@ FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451
 
 # Get public trust roots without changing packages in the pinned development base.
 FROM ubuntu-base AS ca-bootstrap
+COPY tools/apt-install.sh /tmp/apt-install.sh
+# The live-archive bootstrap is the only unpinned apt step; apt-install.sh
+# retries, times out, and falls back off archive.ubuntu.com when that mirror
+# is down (issue #83). Snapshot installs and the later git layer stay as they are.
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
     if [ -f /run/secrets/ca ]; then sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources; export SSL_CERT_FILE=/run/secrets/ca; fi; \
-    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" update; \
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" install -y ca-certificates --no-install-recommends; \
+    sh /tmp/apt-install.sh --no-install-recommends ca-certificates; \
     test -s /etc/ssl/certs/ca-certificates.crt; \
     echo "unpinned live-archive ca-certificates (bootstrap only): $(dpkg-query -W -f='${Version}' ca-certificates)"; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /tmp/apt-install.sh
 
 FROM ubuntu-base AS development
 # UBUNTU_SNAPSHOT must match tools/ubuntu-snapshot.pin and the lock header.
