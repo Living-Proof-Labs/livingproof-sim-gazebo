@@ -220,10 +220,8 @@ def test_ca_bootstrap_installs_unpinned_ca_certificates_through_the_script():
     ), "bootstrap must install unpinned ca-certificates through apt-install.sh"
     assert not re.search(r"ca-certificates=", bootstrap)
     assert not re.search(r"apt-get\s+[^\n]*(update|install)", bootstrap)
-    assert "apt-install.sh" not in development
-    # The snapshot install and later git layer stay outside this issue.
+    # The snapshot stages use the same script (#99); see the snapshot tests below.
     assert "snapshot.ubuntu.com" not in bootstrap
-    assert "xargs -a /tmp/ubuntu-packages.lock apt-get" in development
 
 
 def test_verify_jobs_that_build_the_image_have_a_job_timeout():

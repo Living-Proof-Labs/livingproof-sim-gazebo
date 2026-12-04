@@ -15,8 +15,16 @@
 # (ports.ubuntu.com) and Debian keep their own sources and only gain the
 # retries and timeouts.
 #
+# A dated snapshot (snapshot.ubuntu.com in the sources, issue #99) is never
+# swapped for another mirror: the snapshot, its lock and the signed-by keyring
+# decide what is installed, so a different mirror would change the image. A
+# snapshot outage is waited out instead. Each attempt is the same bounded
+# update-then-install, repeated up to LPL_APT_ATTEMPTS times (default 5) with
+# exponential backoff (LPL_APT_BACKOFF seconds, default 15, doubling, capped at
+# 120). If the snapshot stays down the script fails with a clear message.
+#
 # LPL_APT_SOURCES_DIR, LPL_OS_RELEASE and LPL_APT_ARCH exist for
-# tests/test_apt_resilience.py. LPL_APT_UPDATE_TIMEOUT (seconds, default
+# tests/test_apt_resilience.py, which also sets LPL_APT_BACKOFF=0. LPL_APT_UPDATE_TIMEOUT (seconds, default
 # 120) bounds each update attempt. When SSL_CERT_FILE or LPL_APT_CA_INFO is
 # set, both update and install pass Acquire::https::CaInfo so an optional
 # build CA still works after the bootstrap sources are rewritten to HTTPS.
@@ -36,9 +44,15 @@ codename=$(sed -n 's/^VERSION_CODENAME=//p' "$os_release" | tr -d '"')
 # Fallback mirrors for Ubuntu amd64, tried in order after the image's sources.
 # azure.archive.ubuntu.com is the mirror GitHub-hosted runner images use.
 fallbacks=""
-if [ "$os_id" = ubuntu ] && [ "$arch" = amd64 ]; then
+snapshot=""
+if grep -qs 'snapshot\.ubuntu\.com' "$sources_dir"/*; then
+  snapshot=1
+elif [ "$os_id" = ubuntu ] && [ "$arch" = amd64 ]; then
   fallbacks="http://azure.archive.ubuntu.com/ubuntu/ http://mirrors.edge.kernel.org/ubuntu/"
 fi
+# Only a snapshot has no mirror to fall back to, so only it waits and retries.
+attempts=${LPL_APT_ATTEMPTS:-1}
+[ -z "$snapshot" ] || attempts=${LPL_APT_ATTEMPTS:-5}
 
 apt_options="-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
 ca_info=${LPL_APT_CA_INFO:-${SSL_CERT_FILE:-}}
@@ -56,6 +70,26 @@ attempt() {
   timeout -k 10 "${LPL_APT_UPDATE_TIMEOUT:-120}" apt-get $apt_options update --error-on=any &&
     DEBIAN_FRONTEND=noninteractive apt-get $apt_options install -y "$@"
 }
+
+if [ -n "$snapshot" ]; then
+  n=1
+  delay=${LPL_APT_BACKOFF:-15}
+  while :; do
+    if attempt "$@"; then
+      echo "apt-install: installed from the snapshot (attempt $n of $attempts)" >&2
+      exit 0
+    fi
+    if [ "$n" -ge "$attempts" ]; then
+      echo "apt-install: the apt snapshot stayed unavailable after $attempts attempts; not switching mirrors, since a different mirror would change what is installed" >&2
+      exit 100
+    fi
+    echo "apt-install: snapshot attempt $n of $attempts failed; retrying in ${delay}s" >&2
+    sleep "$delay"
+    n=$((n + 1))
+    delay=$((delay * 2))
+    [ "$delay" -le 120 ] || delay=120
+  done
+fi
 
 if attempt "$@"; then
   echo "apt-install: using the image's own apt sources" >&2
