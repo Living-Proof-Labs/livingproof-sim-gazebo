@@ -47,3 +47,14 @@ and `libgz-gui8-dev=8.4.0-1~noble`, which broke the image build from 2026-11-26.
 Compressed source SHA256 `cf4bdba0a35abbae6d9d52b628c0fd9a7fbd2614eb0ec9a4ca448782d187ab48`.
 Only those two records changed (now `8.5.0-1~noble`); the lock was regenerated with
 `tools/regenerate-ubuntu-lock.sh --refresh --write` at snapshot `20261127T000000Z`.
+
+Refreshed on 2026-12-04 after the OSRF index dropped 55 locked versions
+(`8.15.0-1~noble`, `13.7.0-1~noble` and `8.3.0-1~noble`) and published
+`8.16.0-1~noble`, `13.7.1-1~noble` and `8.4.0-1~noble`, which broke the image
+build and the live pin check (issue #94). Compressed source SHA256
+`4d65d47cfdf9fc10e4ffee008a3f0689590b4b053a3ae42d1fda3b6cf1601e4f`.
+The 55 records for those packages changed, and the two new exact dependencies
+`libgz-sensors8-cpu-lidar` and `libgz-sensors8-cpu-lidar-dev` (8.4.0-1~noble) were
+added (126 records). The lock was regenerated with
+`tools/regenerate-ubuntu-lock.sh 20261127T000000Z --refresh --write` at the same
+snapshot, so no Ubuntu pin moved.
