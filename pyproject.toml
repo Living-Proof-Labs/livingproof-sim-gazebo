@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling==1.33.0", "hatch-vcs==0.5.0", "livingproof-common==1.0.78"]
+requires = ["hatchling==1.33.0", "hatch-vcs==0.5.0", "livingproof-common==1.0.79"]
 build-backend = "hatchling.build"
 
 [project]
@@ -9,7 +9,7 @@ description = "Bounded native Gazebo physics evidence"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
-dependencies = ["livingproof-common==1.0.78"]
+dependencies = ["livingproof-common==1.0.79"]
 
 [project.scripts]
 livingproof-sim-gazebo = "livingproof_sim_gazebo.cli:main"
