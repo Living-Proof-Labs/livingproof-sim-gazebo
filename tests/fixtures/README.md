@@ -58,3 +58,12 @@ The 55 records for those packages changed, and the two new exact dependencies
 added (126 records). The lock was regenerated with
 `tools/regenerate-ubuntu-lock.sh 20261127T000000Z --refresh --write` at the same
 snapshot, so no Ubuntu pin moved.
+
+Refreshed on 2026-12-04 after the OSRF index dropped `libogre-next-2.3-dev` and
+`libogre-next-2.3.0` at `2.3.1-9osrf~noble` (the amd64 noble .debs also 404 from
+the pool) and published `2.3.1-11osrf~noble`, which broke `task setup` on every
+branch that builds the image (issue #101). Compressed source SHA256
+`7d426da7c0cda237ac895772344df31d0a7902b45c5a843c4735150ce47f210d`.
+Only those two records changed. The lock lines (527–528) and their recorded
+SHA256 values were updated by hand to the live index; this is not a
+`regenerate-ubuntu-lock.sh` run and no Ubuntu pin moved.
