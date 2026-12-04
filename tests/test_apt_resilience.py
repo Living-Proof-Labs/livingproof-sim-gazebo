@@ -240,3 +240,184 @@ def test_verify_jobs_that_build_the_image_have_a_job_timeout():
         timeout = job.get("timeout-minutes")
         assert isinstance(timeout, int), f"{name} {job_name} needs timeout-minutes"
         assert timeout >= 60, (name, job_name, timeout)
+
+
+# --- the dated snapshot must survive a snapshot.ubuntu.com outage (issue #99) ---
+
+SNAPSHOT_SOURCES = """Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/
+Suites: noble noble-updates noble-backports noble-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+"""
+
+# Like real apt: a failed index is only an exit-100 failure under --error-on=any.
+# Plain `apt-get update` prints the Err lines and exits 0, which is how run
+# 47339360602 got as far as an install with no package lists.
+SNAPSHOT_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+verb=install
+case " $* " in *" update "*) verb=update;; esac
+n=$(grep -c " $verb " "$STUB_LOG" || true)
+case "$verb" in
+  update) fail_first=${STUB_UPDATE_FAILS:-0};;
+  install) fail_first=${STUB_INSTALL_FAILS:-0};;
+esac
+if [ "$n" -le "$fail_first" ]; then
+  echo "Err:7 https://snapshot.ubuntu.com/ubuntu/20261127T000000Z noble/main amd64 Packages" >&2
+  echo "  503  Service Unavailable [IP: 91.189.91.81 443]" >&2
+  case " $* " in
+    *" --error-on=any "*) exit 100;;
+  esac
+  [ "$verb" = update ] && exit 0
+  exit 100
+fi
+exit 0
+"""
+
+SLEEP_STUB = """#!/bin/sh
+echo "$1" >> "$SLEEP_LOG"
+exit 0
+"""
+
+
+def run_snapshot(tmp_path, *, extra=None, stub_text=SNAPSHOT_STUB, args=None):
+    """Run apt-install.sh on an amd64 Ubuntu image whose sources are the snapshot."""
+    sleeps = tmp_path / "sleeps.log"
+    sleeps.touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleep = bin_dir / "sleep"
+    sleep.write_text(SLEEP_STUB)
+    sleep.chmod(sleep.stat().st_mode | stat.S_IEXEC)
+    result, calls, after = run(
+        tmp_path / "work",
+        os_release=UBUNTU_RELEASE,
+        sources=SNAPSHOT_SOURCES,
+        arch="amd64",
+        down=[],
+        args=args or ("--no-install-recommends", "git=1:2.43.0-1ubuntu7.4"),
+        stub_text=stub_text,
+        extra={
+            "PATH": f"{bin_dir}{os.pathsep}{tmp_path / 'work' / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "SLEEP_LOG": str(sleeps),
+            **(extra or {}),
+        },
+    )
+    return result, calls, after, sleeps.read_text().split()
+
+
+def snapshot_run(tmp_path, **kwargs):
+    (tmp_path / "work").mkdir()
+    return run_snapshot(tmp_path, **kwargs)
+
+
+def test_a_transient_snapshot_503_recovers_and_installs_after_a_good_update(tmp_path):
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path, extra={"STUB_UPDATE_FAILS": "2"}
+    )
+    assert result.returncode == 0, result.stderr
+    kinds = [" update" if " update" in f" {c}" else "install" for c, _ in calls]
+    assert kinds == [" update", " update", " update", "install"]
+    [(install, _)] = installs(calls)
+    assert install.endswith(
+        "install -y --no-install-recommends git=1:2.43.0-1ubuntu7.4"
+    )
+    assert sleeps == ["15", "30"]
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_a_persistent_snapshot_outage_fails_clearly_after_bounded_retries(tmp_path):
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path, extra={"STUB_UPDATE_FAILS": "999"}
+    )
+    assert result.returncode != 0
+    assert len(updates(calls)) == 5
+    assert installs(calls) == []
+    assert sleeps == ["15", "30", "60", "120"]
+    assert "snapshot stayed unavailable after 5 attempts" in result.stderr
+    assert "not switching mirrors" in result.stderr
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_a_snapshot_outage_never_switches_to_another_mirror(tmp_path):
+    result, calls, after, _ = snapshot_run(tmp_path, extra={"STUB_UPDATE_FAILS": "999"})
+    assert result.returncode != 0
+    assert calls
+    for _, uris in calls:
+        assert "snapshot.ubuntu.com/ubuntu/20261127T000000Z/" in uris
+        assert "archive.ubuntu.com" not in uris
+        assert "kernel.org" not in uris
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_a_snapshot_install_that_fails_once_is_retried_from_a_fresh_update(tmp_path):
+    result, calls, _, sleeps = snapshot_run(tmp_path, extra={"STUB_INSTALL_FAILS": "1"})
+    assert result.returncode == 0, result.stderr
+    assert len(updates(calls)) == 2
+    assert len(installs(calls)) == 2
+    assert sleeps == ["15"]
+
+
+def test_the_snapshot_retry_count_and_backoff_are_configurable_and_bounded(tmp_path):
+    result, calls, _, sleeps = snapshot_run(
+        tmp_path,
+        extra={
+            "STUB_UPDATE_FAILS": "999",
+            "LPL_APT_ATTEMPTS": "3",
+            "LPL_APT_BACKOFF": "100",
+        },
+    )
+    assert result.returncode != 0
+    assert len(updates(calls)) == 3
+    assert sleeps == ["100", "120"]
+
+
+def test_a_silently_dropped_snapshot_cannot_stall_the_build(tmp_path):
+    hanging = SNAPSHOT_STUB.replace(
+        'if [ "$n" -le "$fail_first" ]; then',
+        'if [ "$verb" = update ]; then exec /bin/sleep 600; fi\nif [ "$n" -le "$fail_first" ]; then',
+    )
+    started = time.monotonic()
+    result, calls, _, _ = snapshot_run(
+        tmp_path,
+        stub_text=hanging,
+        extra={"LPL_APT_UPDATE_TIMEOUT": "1", "LPL_APT_ATTEMPTS": "2"},
+    )
+    assert result.returncode != 0
+    assert time.monotonic() - started < 30
+    assert len(updates(calls)) == 2
+    assert installs(calls) == []
+
+
+def test_snapshot_attempts_keep_the_retry_timeout_and_build_ca_options(tmp_path):
+    result, calls, _, _ = snapshot_run(
+        tmp_path,
+        extra={"STUB_UPDATE_FAILS": "1", "LPL_APT_CA_INFO": "/tmp/bootstrap-ca.pem"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 3
+    for call, uris in calls:
+        assert "snapshot.ubuntu.com" in uris, uris
+        assert re.search(r"-o Acquire::Retries=[1-9]", call), call
+        assert re.search(r"-o Acquire::https::Timeout=[1-9][0-9]*", call), call
+        assert "Acquire::https::CaInfo=/tmp/bootstrap-ca.pem" in call, call
+        if " update" in f" {call}":
+            assert "--error-on=any" in call, call
+
+
+def test_the_live_archive_bootstrap_still_makes_one_attempt_per_source(tmp_path):
+    result, calls, after = run(
+        tmp_path,
+        os_release=UBUNTU_RELEASE,
+        sources=UBUNTU_AMD64_SOURCES,
+        arch="amd64",
+        down=["archive.ubuntu.com", "security.ubuntu.com"],
+        extra={"LPL_APT_BACKOFF": "100"},
+    )
+    assert result.returncode == 0, result.stderr
+    # The image's sources, then each fallback mirror, once each and with no
+    # backoff sleep (a 100 s sleep would hit the 60 s subprocess timeout).
+    assert len(updates(calls)) == 3
+    assert after == UBUNTU_AMD64_SOURCES
