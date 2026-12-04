@@ -146,7 +146,7 @@ def test_dockerfile_installs_ubuntu_packages_from_the_snapshot():
 def test_lock_install_uses_no_install_recommends_and_omits_unused_extras():
     text = _dockerfile()
     assert re.search(
-        r"xargs -a /tmp/ubuntu-packages.lock apt-get\b[^\n]*"
+        r"xargs -a /tmp/ubuntu-packages.lock sh /tmp/apt-install\.sh\b[^\n]*"
         r"--no-install-recommends",
         text,
     ), "locked install must pass --no-install-recommends"
@@ -199,20 +199,21 @@ def test_live_bootstrap_cannot_replace_locked_development_packages():
     )
     assert "snapshot.ubuntu.com" not in bootstrap
     assert "--allow-downgrades" not in text
-    assert "xargs -a /tmp/ubuntu-packages.lock apt-get" in development
+    assert "xargs -a /tmp/ubuntu-packages.lock sh /tmp/apt-install.sh" in development
 
 
 def test_the_ca_secret_path_still_works_with_and_without_the_secret():
     text = _dockerfile()
     assert "if [ -f /run/secrets/ca ]; then" in text
     assert "SSL_CERT_FILE=/run/secrets/ca" in text
+    # apt-install.sh turns LPL_APT_CA_INFO into Acquire::https::CaInfo for both
+    # update and install (see tests/test_apt_resilience.py).
     assert (
-        'Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"'
-        in text
+        'LPL_APT_CA_INFO="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"' in text
     )
     # The snapshot stays HTTPS. Its CA is a mounted public bootstrap bundle
     # when the optional host CA secret is absent.
-    assert 'Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"' in text
+    assert 'LPL_APT_CA_INFO="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"' in text
     assert "snapshot.ubuntu.com" in text
     compose = (ROOT / "compose.yaml").read_text()
     runner = (ROOT / "tools/run-task.sh").read_text()

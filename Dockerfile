@@ -7,7 +7,8 @@ FROM ubuntu-base AS ca-bootstrap
 COPY tools/apt-install.sh /tmp/apt-install.sh
 # The live-archive bootstrap is the only unpinned apt step; apt-install.sh
 # retries, times out, and falls back off archive.ubuntu.com when that mirror
-# is down (issue #83). Snapshot installs and the later git layer stay as they are.
+# is down (issue #83). The dated-snapshot installs in the development stage use
+# the same script, which retries an outage with backoff and never switches mirrors (issue #99).
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
     if [ -f /run/secrets/ca ]; then sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources; export SSL_CERT_FILE=/run/secrets/ca; fi; \
     sh /tmp/apt-install.sh --no-install-recommends ca-certificates; \
@@ -25,6 +26,7 @@ COPY --from=uv-tools /uv /uvx /usr/local/bin/
 COPY tools/gazebo.gpg /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
 COPY tools/ubuntu-packages.lock /tmp/ubuntu-packages.lock
 COPY tools/check-snapshot-id.sh /tmp/check-snapshot-id.sh
+COPY tools/apt-install.sh /tmp/apt-install.sh
 RUN --mount=type=secret,id=ca,required=false,mode=0444 \
     --mount=type=bind,from=ca-bootstrap,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/bootstrap-ca.pem \
     set -eu; \
@@ -40,9 +42,9 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 \
       'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
       > /etc/apt/sources.list.d/ubuntu.sources; \
     echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' > /etc/apt/sources.list.d/gazebo-stable.list; \
-    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" update; \
     sed -i -e '/^#/d' -e 's/[[:space:]]sha256:[0-9a-f]*//' /tmp/ubuntu-packages.lock; \
-    DEBIAN_FRONTEND=noninteractive xargs -a /tmp/ubuntu-packages.lock apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" install -y --no-install-recommends; \
+    export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"; \
+    xargs -a /tmp/ubuntu-packages.lock sh /tmp/apt-install.sh --no-install-recommends; \
     rm -rf /var/lib/apt/lists/*
 ARG TASK_VERSION=3.54.0
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
@@ -58,6 +60,6 @@ CMD ["sleep", "infinity"]
 # Git is required for build provenance and development tasks.
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
     if [ -f /run/secrets/ca ]; then export SSL_CERT_FILE=/run/secrets/ca; fi; \
-    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" update; \
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" install -y --no-install-recommends git=1:2.43.0-1ubuntu7.4 git-man=1:2.43.0-1ubuntu7.4 liberror-perl=0.17029-2; \
-    rm -rf /var/lib/apt/lists/*
+    export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"; \
+    sh /tmp/apt-install.sh --no-install-recommends git=1:2.43.0-1ubuntu7.4 git-man=1:2.43.0-1ubuntu7.4 liberror-perl=0.17029-2; \
+    rm -rf /var/lib/apt/lists/* /tmp/apt-install.sh
