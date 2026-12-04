@@ -405,6 +405,60 @@ def test_snapshot_attempts_keep_the_retry_timeout_and_build_ca_options(tmp_path)
             assert "--error-on=any" in call, call
 
 
+# The warnings from apt-get update on a partial snapshot outage (PR 102
+# attempt 2 of run 47347151374, and PR 105 run 47357485864). A plain update
+# prints these and exits 0; --error-on=any is what turns that into a failed
+# attempt so install never sees empty package lists.
+INDEX_WARN_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+verb=install
+case " $* " in *" update "*) verb=update;; esac
+n=$(grep -c " $verb " "$STUB_LOG" || true)
+case "$verb" in
+  update) fail_first=${STUB_UPDATE_FAILS:-0};;
+  install) fail_first=${STUB_INSTALL_FAILS:-0};;
+esac
+if [ "$n" -le "$fail_first" ]; then
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble/InRelease  502  Bad Gateway [IP: 185.125.189.37 443]" >&2
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble-updates/InRelease  502  Bad Gateway [IP: 185.125.189.36 443]" >&2
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble-security/InRelease  503  Service Unavailable [IP: 185.125.189.36 443]" >&2
+  echo "W: Some index files failed to download. They have been ignored, or old ones used instead." >&2
+  case " $* " in
+    *" --error-on=any "*) exit 100;;
+  esac
+  [ "$verb" = update ] && exit 0
+  exit 100
+fi
+exit 0
+"""
+
+
+def test_a_plain_update_that_exits_0_on_failed_indexes_never_reaches_install(tmp_path):
+    """apt-get update can print W: Failed to fetch and 'Some index files failed
+    to download' and still exit 0. The wrapper must pass --error-on=any so that
+    is a failed attempt, retry on the same snapshot, and never install.
+    """
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path,
+        stub_text=INDEX_WARN_STUB,
+        extra={"STUB_UPDATE_FAILS": "2"},
+    )
+    assert result.returncode == 0, result.stderr
+    kinds = [" update" if " update" in f" {c}" else "install" for c, _ in calls]
+    assert kinds == [" update", " update", " update", "install"]
+    for call, uris in calls:
+        if " update" in f" {call}":
+            assert "--error-on=any" in call, call
+        assert "snapshot.ubuntu.com/ubuntu/20261127T000000Z/" in uris
+        assert "archive.ubuntu.com" not in uris.replace("azure.archive.ubuntu.com", "")
+    assert after == SNAPSHOT_SOURCES
+    assert sleeps == ["15", "30"]
+    # A stub that logs the warnings still reached install only after two
+    # failed updates, never after an exit-0 update without --error-on=any.
+    assert result.stderr.count("Some index files failed to download") == 2
+
+
 def test_the_live_archive_bootstrap_still_makes_one_attempt_per_source(tmp_path):
     result, calls, after = run(
         tmp_path,
