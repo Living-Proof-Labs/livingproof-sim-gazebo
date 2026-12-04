@@ -22,7 +22,7 @@ tasks:
     cmds: [bash tools/run-task.sh hallway]
   package:
     desc: Build Python distributions
-    cmds: [bash tools/run-task.sh package]
+    cmds: [bash tools/package.sh]
   docs:reference:
     desc: Refresh generated command reference
     cmds: [bash tools/run-task.sh docs:reference]

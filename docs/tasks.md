@@ -62,7 +62,7 @@ task: package
 Build Python distributions
 
 commands:
- - bash tools/run-task.sh package
+ - bash tools/package.sh
 ```
 
 ### `task setup`

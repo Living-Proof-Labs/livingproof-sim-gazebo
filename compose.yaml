@@ -21,6 +21,28 @@ services:
       - .:/workspace/gazebo
       - gazebo-venv:/opt/gazebo-venv
       - gazebo-cache:/opt/gazebo-cache
+  # The released shared Living Proof development image builds the distributions and installs the
+  # original archives (tools/package.sh, tools/check-archives.sh). It is Debian, so it cannot host
+  # the pinned Ubuntu/Gazebo engine, which stays in the "tooling" image above (tools/image-compat.py
+  # reports why). Renovate keeps this pin on the latest released image.
+  packaging:
+    image: ghcr.io/living-proof-labs/livingproof:2.5.1-development@sha256:be6209bfe87914d3b5c7a76ddda71e86c2982d9a1713d2e3738f58de591259e9
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    working_dir: /workspace/gazebo
+    environment:
+      HOME: /tmp/home
+      UV_CACHE_DIR: /tmp/gazebo-packaging-uv-cache
+      UV_PYTHON_DOWNLOADS: never
+      UV_PROJECT_ENVIRONMENT: /tmp/gazebo-packaging-venv
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-}"
+      http_proxy: "${http_proxy:-}"
+      https_proxy: "${https_proxy:-}"
+      no_proxy: "${no_proxy:-}"
+    volumes:
+      - .:/workspace/gazebo
+    init: true
 volumes:
   gazebo-venv:
   gazebo-cache:
