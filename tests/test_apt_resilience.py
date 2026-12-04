@@ -104,6 +104,25 @@ def installs(calls):
     return [(call, uris) for call, uris in calls if " install " in f" {call} "]
 
 
+def kinds(calls):
+    """update / download (install --download-only) / offline (install
+    --no-download) / install (anything else) / clean, in call order."""
+    out = []
+    for call, _ in calls:
+        padded = f" {call} "
+        if " update " in padded:
+            out.append("update")
+        elif " clean " in padded:
+            out.append("clean")
+        elif " --download-only " in padded:
+            out.append("download")
+        elif " --no-download " in padded:
+            out.append("offline")
+        else:
+            out.append("install")
+    return out
+
+
 def test_amd64_falls_back_to_another_mirror_when_archive_is_down(tmp_path):
     result, calls, after = run(
         tmp_path,
@@ -316,11 +335,13 @@ def test_a_transient_snapshot_503_recovers_and_installs_after_a_good_update(tmp_
         tmp_path, extra={"STUB_UPDATE_FAILS": "2"}
     )
     assert result.returncode == 0, result.stderr
-    kinds = [" update" if " update" in f" {c}" else "install" for c, _ in calls]
-    assert kinds == [" update", " update", " update", "install"]
-    [(install, _)] = installs(calls)
-    assert install.endswith(
-        "install -y --no-install-recommends git=1:2.43.0-1ubuntu7.4"
+    assert kinds(calls) == ["update"] * 3 + ["download", "offline", "clean"]
+    download, offline = [call for call, _ in installs(calls)]
+    assert download.endswith(
+        "install -y --download-only --no-install-recommends git=1:2.43.0-1ubuntu7.4"
+    )
+    assert offline.endswith(
+        "install -y --no-download --no-install-recommends git=1:2.43.0-1ubuntu7.4"
     )
     assert sleeps == ["15", "30"]
     assert after == SNAPSHOT_SOURCES
@@ -354,7 +375,15 @@ def test_a_snapshot_install_that_fails_once_is_retried_from_a_fresh_update(tmp_p
     result, calls, _, sleeps = snapshot_run(tmp_path, extra={"STUB_INSTALL_FAILS": "1"})
     assert result.returncode == 0, result.stderr
     assert len(updates(calls)) == 2
-    assert len(installs(calls)) == 2
+    # The first download fails; the second attempt downloads and installs.
+    assert kinds(calls) == [
+        "update",
+        "download",
+        "update",
+        "download",
+        "offline",
+        "clean",
+    ]
     assert sleeps == ["15"]
 
 
@@ -395,7 +424,7 @@ def test_snapshot_attempts_keep_the_retry_timeout_and_build_ca_options(tmp_path)
         extra={"STUB_UPDATE_FAILS": "1", "LPL_APT_CA_INFO": "/tmp/bootstrap-ca.pem"},
     )
     assert result.returncode == 0, result.stderr
-    assert len(calls) == 3
+    assert kinds(calls) == ["update", "update", "download", "offline", "clean"]
     for call, uris in calls:
         assert "snapshot.ubuntu.com" in uris, uris
         assert re.search(r"-o Acquire::Retries=[1-9]", call), call
@@ -445,8 +474,7 @@ def test_a_plain_update_that_exits_0_on_failed_indexes_never_reaches_install(tmp
         extra={"STUB_UPDATE_FAILS": "2"},
     )
     assert result.returncode == 0, result.stderr
-    kinds = [" update" if " update" in f" {c}" else "install" for c, _ in calls]
-    assert kinds == [" update", " update", " update", "install"]
+    assert kinds(calls) == ["update"] * 3 + ["download", "offline", "clean"]
     for call, uris in calls:
         if " update" in f" {call}":
             assert "--error-on=any" in call, call
@@ -541,6 +569,169 @@ def test_a_hung_snapshot_install_is_cut_off_within_the_install_timeout(tmp_path)
     assert time.monotonic() - started < 20
     assert installs(calls)
     assert after == SNAPSHOT_SOURCES
+
+
+# --- a partial download must carry over, and the install must be offline ---
+#
+# A stub apt-get with a package cache. `install --download-only` fetches each
+# package in STUB_PKGS into $LPL_APT_ARCHIVES; STUB_BREAK_AT makes the first
+# STUB_BREAK_ATTEMPTS downloads die part-way through that package, leaving it in
+# partial/ the way a dropped connection does. A package already in the cache is
+# not fetched again, and a partial one is resumed. A plain `install` has no
+# network (the snapshot is down by then): it only works from the cache, and
+# `--no-download` is what makes apt fail instead of fetching. STUB_DOCKER_CLEAN
+# emulates the base image's docker-clean hooks, which empty the cache after
+# every update unless the config passed with -c switches them off.
+CACHE_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+arch=$LPL_APT_ARCHIVES
+mkdir -p "$arch/partial"
+keep=
+prev=
+for a in "$@"; do
+  [ "$prev" = -c ] && keep=$a
+  prev=$a
+done
+keeps_cache=
+[ -n "$keep" ] && grep -q '^#clear APT::Update::Post-Invoke' "$keep" && keeps_cache=1
+verb=install
+case " $* " in
+  *" update "*) verb=update;;
+  *" clean "*) verb=clean;;
+esac
+case "$verb" in
+  update)
+    if [ -n "${STUB_DOCKER_CLEAN:-}" ] && [ -z "$keeps_cache" ]; then
+      rm -f "$arch"/*.deb "$arch"/partial/*
+    fi
+    exit 0;;
+  clean)
+    rm -f "$arch"/*.deb "$arch"/partial/*
+    echo clean >> "$STUB_EVENTS"
+    exit 0;;
+esac
+case " $* " in
+  *" --download-only "*)
+    n=$(cat "$STUB_STATE" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "$STUB_STATE"
+    echo "download $n starts with cache=[$(cd "$arch" && ls *.deb 2>/dev/null | tr '\\n' ' ')] partial=[$(ls "$arch/partial" | tr '\\n' ' ')]" >> "$STUB_EVENTS"
+    for p in $STUB_PKGS; do
+      [ -f "$arch/$p.deb" ] && continue
+      if [ "$n" -le "${STUB_BREAK_ATTEMPTS:-0}" ] && [ "$p" = "${STUB_BREAK_AT:-}" ]; then
+        echo "fetch $p (cut off)" >> "$STUB_EVENTS"
+        echo half > "$arch/partial/$p.deb"
+        echo "E: Failed to fetch https://snapshot.ubuntu.com/pool/$p.deb  502  Bad Gateway" >&2
+        exit 100
+      fi
+      if [ -f "$arch/partial/$p.deb" ]; then
+        echo "fetch $p (resumed)" >> "$STUB_EVENTS"
+      else
+        echo "fetch $p" >> "$STUB_EVENTS"
+      fi
+      rm -f "$arch/partial/$p.deb"
+      echo deb > "$arch/$p.deb"
+    done
+    exit 0;;
+esac
+for p in $STUB_PKGS; do
+  if [ ! -f "$arch/$p.deb" ]; then
+    case " $* " in
+      *" --no-download "*)
+        echo "E: Can't download $p: --no-download is set" >&2
+        exit 100;;
+    esac
+    echo "fetch-during-install $p" >> "$STUB_EVENTS"
+    echo "Err:1 https://snapshot.ubuntu.com/pool/$p.deb Temporary failure resolving 'snapshot.ubuntu.com'" >&2
+    exit 100
+  fi
+done
+echo "install from cache" >> "$STUB_EVENTS"
+exit 0
+"""
+
+
+def cache_run(tmp_path, *, extra=None):
+    archives = tmp_path / "archives"
+    events = tmp_path / "events.log"
+    events.touch()
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path,
+        stub_text=CACHE_STUB,
+        extra={
+            "LPL_APT_ARCHIVES": str(archives),
+            "LPL_APT_BACKOFF": "1",
+            "STUB_EVENTS": str(events),
+            "STUB_STATE": str(tmp_path / "state"),
+            "STUB_PKGS": "alpha beta gamma",
+            "STUB_DOCKER_CLEAN": "1",
+            **(extra or {}),
+        },
+    )
+    return result, calls, events.read_text().splitlines(), archives, sleeps
+
+
+def test_a_partial_download_is_kept_and_reused_by_the_next_attempt(tmp_path):
+    result, calls, events, archives, _ = cache_run(
+        tmp_path, extra={"STUB_BREAK_AT": "beta", "STUB_BREAK_ATTEMPTS": "1"}
+    )
+    assert result.returncode == 0, result.stderr
+    # Attempt 1 got alpha and was cut off inside beta. Attempt 2 starts with
+    # alpha in the cache and half of beta in partial/ (the update between the
+    # attempts, and docker-clean, must not have emptied them), fetches only
+    # what is missing, and then installs from the cache.
+    assert events == [
+        "download 1 starts with cache=[] partial=[]",
+        "fetch alpha",
+        "fetch beta (cut off)",
+        "download 2 starts with cache=[alpha.deb ] partial=[beta.deb ]",
+        "fetch beta (resumed)",
+        "fetch gamma",
+        "install from cache",
+        "clean",
+    ]
+    assert kinds(calls) == [
+        "update",
+        "download",
+        "update",
+        "download",
+        "offline",
+        "clean",
+    ]
+    # Cleaned only after the install: the image keeps no archives.
+    assert not list(archives.glob("*.deb")) and not list(archives.glob("partial/*"))
+
+
+def test_the_install_step_runs_offline_and_fails_rather_than_fetching(tmp_path):
+    result, calls, events, _, _ = cache_run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "fetch-during-install" not in " ".join(events)
+    [install] = [c for c, _ in calls if " --no-download " in f" {c} "]
+    assert " --download-only " not in f" {install} "
+    # apt has to fail, not fetch, when a package is missing at install time.
+    assert events[-2:] == ["install from cache", "clean"]
+
+
+def test_a_failed_install_step_never_fetches_and_keeps_the_cache(tmp_path):
+    # Every download is cut off, so nothing ever reaches the install step.
+    result, calls, events, archives, sleeps = cache_run(
+        tmp_path,
+        extra={
+            "STUB_BREAK_AT": "gamma",
+            "STUB_BREAK_ATTEMPTS": "999",
+            "LPL_APT_ATTEMPTS": "3",
+        },
+    )
+    assert result.returncode != 0
+    assert "failed on all 3 attempts" in result.stderr
+    assert kinds(calls) == ["update", "download"] * 3
+    assert "fetch-during-install" not in " ".join(events)
+    assert "clean" not in events
+    # alpha and beta from attempt 1 are still there for the next run.
+    assert sorted(p.name for p in archives.glob("*.deb")) == ["alpha.deb", "beta.deb"]
+    assert [p.name for p in archives.glob("partial/*")] == ["gamma.deb"]
+    assert sleeps == ["1", "2"]
 
 
 def test_the_live_archive_bootstrap_still_makes_one_attempt_per_source(tmp_path):

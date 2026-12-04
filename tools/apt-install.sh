@@ -19,9 +19,21 @@
 # swapped for another mirror: the snapshot, its lock and the signed-by keyring
 # decide what is installed, so a different mirror would change the image. A
 # snapshot outage is waited out instead. Each attempt is the same bounded
-# update-then-install, repeated up to LPL_APT_ATTEMPTS times (default 5) with
-# exponential backoff (LPL_APT_BACKOFF seconds, default 15, doubling, capped at
-# 120). If the snapshot stays down the script fails with a clear message.
+# update, download, install, repeated up to LPL_APT_ATTEMPTS times (default 5)
+# with exponential backoff (LPL_APT_BACKOFF seconds, default 15, doubling,
+# capped at 120). If the snapshot stays down the script fails with a clear
+# message.
+#
+# A snapshot attempt downloads before it installs. `apt-get install
+# --download-only` fills apt's archive cache (LPL_APT_ARCHIVES, default
+# /var/cache/apt/archives, including partial/), and the cache is kept between
+# attempts, so a partial download carries over instead of starting again from
+# zero on a flapping snapshot. Only when every package is downloaded does the
+# attempt install, offline: `--no-download` makes apt fail rather than fetch.
+# The base image's docker-clean hooks would empty the cache after every update
+# and dpkg run, so a small apt config (-c) switches them off for this script
+# only. The cache is emptied after a successful install, so the image size does
+# not change; a failed run keeps it.
 #
 # LPL_APT_SOURCES_DIR, LPL_OS_RELEASE and LPL_APT_ARCH exist for
 # tests/test_apt_resilience.py, which also sets LPL_APT_BACKOFF=0. LPL_APT_UPDATE_TIMEOUT (seconds, default
@@ -72,11 +84,36 @@ attempt() {
     DEBIAN_FRONTEND=noninteractive timeout -k 10 "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get $apt_options install -y "$@"
 }
 
+# Snapshot attempt: update, download everything into the kept cache, then
+# install from the cache with no network.
+snapshot_attempt() {
+  # shellcheck disable=SC2086 # snapshot_options is deliberately split into words.
+  timeout -k 10 "${LPL_APT_UPDATE_TIMEOUT:-120}" apt-get $snapshot_options update --error-on=any &&
+    DEBIAN_FRONTEND=noninteractive timeout -k 10 "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get $snapshot_options install -y --download-only "$@" &&
+    DEBIAN_FRONTEND=noninteractive timeout -k 10 "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get $snapshot_options install -y --no-download "$@"
+}
+
 if [ -n "$snapshot" ]; then
+  archives=${LPL_APT_ARCHIVES:-/var/cache/apt/archives}
+  keep_conf=$(mktemp)
+  trap 'rm -f "$keep_conf"' EXIT
+  # Keep every downloaded .deb (and partial/) until the install has succeeded:
+  # the base image's docker-clean runs `rm -f archives/*.deb archives/partial/*.deb`
+  # after every update and dpkg run.
+  cat > "$keep_conf" <<'CONF'
+#clear APT::Update::Post-Invoke;
+#clear DPkg::Post-Invoke;
+APT::Keep-Downloaded-Packages "true";
+CONF
+  snapshot_options="$apt_options -o Dir::Cache::Archives=$archives -c $keep_conf"
   n=1
   delay=${LPL_APT_BACKOFF:-15}
   while :; do
-    if attempt "$@"; then
+    if snapshot_attempt "$@"; then
+      # Success: empty the cache now (what docker-clean did after every install).
+      # shellcheck disable=SC2086
+      apt-get $apt_options -o Dir::Cache::Archives="$archives" clean ||
+        echo "apt-install: could not empty $archives" >&2
       echo "apt-install: installed from the snapshot (attempt $n of $attempts)" >&2
       exit 0
     fi
