@@ -63,12 +63,13 @@ fi
 # A silently dropped connection can keep one `apt-get update` waiting for hours,
 # because apt's per-connection timeout applies to every address, retry and index
 # file. Bound each update attempt so a hung source fails and the fallback moves
-# on; -k 10 sends SIGKILL if apt-get ignores the SIGTERM. Install stays
-# unbounded: the job timeout-minutes covers it.
+# on; -k 10 sends SIGKILL if apt-get ignores the SIGTERM. Install is also
+# bounded (LPL_APT_INSTALL_TIMEOUT, default 900s): a hung .deb fetch from a
+# flapping snapshot must not stall the image build until the job timeout.
 attempt() {
   # shellcheck disable=SC2086 # apt_options is deliberately split into words.
   timeout -k 10 "${LPL_APT_UPDATE_TIMEOUT:-120}" apt-get $apt_options update --error-on=any &&
-    DEBIAN_FRONTEND=noninteractive apt-get $apt_options install -y "$@"
+    DEBIAN_FRONTEND=noninteractive timeout -k 10 "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get $apt_options install -y "$@"
 }
 
 if [ -n "$snapshot" ]; then

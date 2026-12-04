@@ -194,7 +194,7 @@ def test_a_silently_dropped_archive_cannot_stall_the_fallback(tmp_path):
 def test_every_update_attempt_has_a_default_time_bound_and_is_killed():
     text = SCRIPT.read_text()
     assert 'timeout -k 10 "${LPL_APT_UPDATE_TIMEOUT:-120}" apt-get' in text
-    assert not re.search(r"timeout[^\n]*apt-get \$apt_options install", text)
+    assert 'timeout -k 10 "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get' in text
 
 
 def test_https_updates_use_the_optional_build_ca(tmp_path):
@@ -457,6 +457,90 @@ def test_a_plain_update_that_exits_0_on_failed_indexes_never_reaches_install(tmp
     # A stub that logs the warnings still reached install only after two
     # failed updates, never after an exit-0 update without --error-on=any.
     assert result.stderr.count("Some index files failed to download") == 2
+
+
+INRELEASE_502_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+verb=install
+case " $* " in *" update "*) verb=update;; esac
+n=$(grep -c " $verb " "$STUB_LOG" || true)
+case "$verb" in
+  update) fail_first=${STUB_UPDATE_FAILS:-0};;
+  install) fail_first=${STUB_INSTALL_FAILS:-0};;
+esac
+if [ "$n" -le "$fail_first" ]; then
+  echo "Err:3 https://snapshot.ubuntu.com/ubuntu/20261127T000000Z noble InRelease" >&2
+  echo "  502  Bad Gateway [IP: 185.125.189.37 443]" >&2
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble/InRelease  502  Bad Gateway [IP: 185.125.189.37 443]" >&2
+  echo "W: Some index files failed to download. They have been ignored, or old ones used instead." >&2
+  case " $* " in
+    *" --error-on=any "*) exit 100;;
+  esac
+  [ "$verb" = update ] && exit 0
+  exit 100
+fi
+exit 0
+"""
+
+HANGING_INSTALL_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+case " $* " in
+  *" update "*) exit 0;;
+  *" install "*) exec /bin/sleep 600;;
+esac
+exit 0
+"""
+
+
+def test_an_inrelease_502_fails_clearly_after_bounded_retries_and_never_installs(
+    tmp_path,
+):
+    """A 502 on the snapshot InRelease must fail the attempt, retry on the same
+    snapshot, and never run install against an empty index.
+    """
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path,
+        stub_text=INRELEASE_502_STUB,
+        extra={
+            "STUB_UPDATE_FAILS": "999",
+            "LPL_APT_ATTEMPTS": "3",
+            "LPL_APT_BACKOFF": "1",
+        },
+    )
+    assert result.returncode != 0
+    assert len(updates(calls)) == 3
+    assert installs(calls) == []
+    assert "failed on all 3 attempts" in result.stderr
+    assert "not switching mirrors" in result.stderr
+    assert after == SNAPSHOT_SOURCES
+    for call, uris in calls:
+        if " update" in f" {call}":
+            assert "--error-on=any" in call, call
+        assert "snapshot.ubuntu.com/ubuntu/20261127T000000Z/" in uris
+
+
+def test_a_hung_snapshot_install_is_cut_off_within_the_install_timeout(tmp_path):
+    started = time.monotonic()
+    try:
+        result, calls, after, _ = snapshot_run(
+            tmp_path,
+            stub_text=HANGING_INSTALL_STUB,
+            extra={
+                "LPL_APT_INSTALL_TIMEOUT": "2",
+                "LPL_APT_ATTEMPTS": "2",
+                "LPL_APT_BACKOFF": "0",
+            },
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            "wrapper did not cut off the hanging install within 30s"
+        ) from exc
+    assert result.returncode != 0
+    assert time.monotonic() - started < 20
+    assert installs(calls)
+    assert after == SNAPSHOT_SOURCES
 
 
 def test_the_live_archive_bootstrap_still_makes_one_attempt_per_source(tmp_path):
