@@ -31,3 +31,20 @@ def test_common_is_one_pinned_pypi_package_for_runtime_and_build():
         for item in (common["sdist"], *common["wheels"])
     )
     assert common["wheels"]
+
+
+def test_common_can_be_installed_beside_sim_mujoco():
+    """Every published sim-mujoco pins Common 1.0.56 or newer (#111).
+
+    sim-gazebo 1.0.25 to 1.0.32 pinned 1.0.51, so the two simulators could not share
+    one environment and livingproof#176 could not add sim-gazebo to the image. Only a
+    floor is checked, so a Renovate bump of Common still merges on green CI (#92).
+    """
+    manifest = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    (runtime,) = [
+        spec
+        for spec in manifest["project"]["dependencies"]
+        if spec.startswith("livingproof-common")
+    ]
+    version = tuple(int(part) for part in runtime.split("==", 1)[1].split("."))
+    assert version >= (1, 0, 56)
