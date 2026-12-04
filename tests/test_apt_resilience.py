@@ -104,6 +104,25 @@ def installs(calls):
     return [(call, uris) for call, uris in calls if " install " in f" {call} "]
 
 
+def kinds(calls):
+    """update / download (install --download-only) / offline (install
+    --no-download) / install (anything else) / clean, in call order."""
+    out = []
+    for call, _ in calls:
+        padded = f" {call} "
+        if " update " in padded:
+            out.append("update")
+        elif " clean " in padded:
+            out.append("clean")
+        elif " --download-only " in padded:
+            out.append("download")
+        elif " --no-download " in padded:
+            out.append("offline")
+        else:
+            out.append("install")
+    return out
+
+
 def test_amd64_falls_back_to_another_mirror_when_archive_is_down(tmp_path):
     result, calls, after = run(
         tmp_path,
@@ -194,7 +213,7 @@ def test_a_silently_dropped_archive_cannot_stall_the_fallback(tmp_path):
 def test_every_update_attempt_has_a_default_time_bound_and_is_killed():
     text = SCRIPT.read_text()
     assert 'timeout -k 10 "${LPL_APT_UPDATE_TIMEOUT:-120}" apt-get' in text
-    assert not re.search(r"timeout[^\n]*apt-get \$apt_options install", text)
+    assert 'timeout -k 10 "${LPL_APT_INSTALL_TIMEOUT:-900}" apt-get' in text
 
 
 def test_https_updates_use_the_optional_build_ca(tmp_path):
@@ -220,10 +239,8 @@ def test_ca_bootstrap_installs_unpinned_ca_certificates_through_the_script():
     ), "bootstrap must install unpinned ca-certificates through apt-install.sh"
     assert not re.search(r"ca-certificates=", bootstrap)
     assert not re.search(r"apt-get\s+[^\n]*(update|install)", bootstrap)
-    assert "apt-install.sh" not in development
-    # The snapshot install and later git layer stay outside this issue.
+    # The snapshot stages use the same script (#99); see the snapshot tests below.
     assert "snapshot.ubuntu.com" not in bootstrap
-    assert "xargs -a /tmp/ubuntu-packages.lock apt-get" in development
 
 
 def test_verify_jobs_that_build_the_image_have_a_job_timeout():
@@ -240,3 +257,494 @@ def test_verify_jobs_that_build_the_image_have_a_job_timeout():
         timeout = job.get("timeout-minutes")
         assert isinstance(timeout, int), f"{name} {job_name} needs timeout-minutes"
         assert timeout >= 60, (name, job_name, timeout)
+
+
+# --- the dated snapshot must survive a snapshot.ubuntu.com outage (issue #99) ---
+
+SNAPSHOT_SOURCES = """Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/
+Suites: noble noble-updates noble-backports noble-security
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+"""
+
+# Like real apt: a failed index is only an exit-100 failure under --error-on=any.
+# Plain `apt-get update` prints the Err lines and exits 0, which is how run
+# 47339360602 got as far as an install with no package lists.
+SNAPSHOT_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+verb=install
+case " $* " in *" update "*) verb=update;; esac
+n=$(grep -c " $verb " "$STUB_LOG" || true)
+case "$verb" in
+  update) fail_first=${STUB_UPDATE_FAILS:-0};;
+  install) fail_first=${STUB_INSTALL_FAILS:-0};;
+esac
+if [ "$n" -le "$fail_first" ]; then
+  echo "Err:7 https://snapshot.ubuntu.com/ubuntu/20261127T000000Z noble/main amd64 Packages" >&2
+  echo "  503  Service Unavailable [IP: 91.189.91.81 443]" >&2
+  case " $* " in
+    *" --error-on=any "*) exit 100;;
+  esac
+  [ "$verb" = update ] && exit 0
+  exit 100
+fi
+exit 0
+"""
+
+SLEEP_STUB = """#!/bin/sh
+echo "$1" >> "$SLEEP_LOG"
+exit 0
+"""
+
+
+def run_snapshot(tmp_path, *, extra=None, stub_text=SNAPSHOT_STUB, args=None):
+    """Run apt-install.sh on an amd64 Ubuntu image whose sources are the snapshot."""
+    sleeps = tmp_path / "sleeps.log"
+    sleeps.touch()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    sleep = bin_dir / "sleep"
+    sleep.write_text(SLEEP_STUB)
+    sleep.chmod(sleep.stat().st_mode | stat.S_IEXEC)
+    result, calls, after = run(
+        tmp_path / "work",
+        os_release=UBUNTU_RELEASE,
+        sources=SNAPSHOT_SOURCES,
+        arch="amd64",
+        down=[],
+        args=args or ("--no-install-recommends", "git=1:2.43.0-1ubuntu7.4"),
+        stub_text=stub_text,
+        extra={
+            "PATH": f"{bin_dir}{os.pathsep}{tmp_path / 'work' / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "SLEEP_LOG": str(sleeps),
+            **(extra or {}),
+        },
+    )
+    return result, calls, after, sleeps.read_text().split()
+
+
+def snapshot_run(tmp_path, **kwargs):
+    (tmp_path / "work").mkdir()
+    return run_snapshot(tmp_path, **kwargs)
+
+
+def test_a_transient_snapshot_503_recovers_and_installs_after_a_good_update(tmp_path):
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path, extra={"STUB_UPDATE_FAILS": "2"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert kinds(calls) == ["update"] * 3 + ["download", "offline", "clean"]
+    download, offline = [call for call, _ in installs(calls)]
+    assert download.endswith(
+        "install -y --download-only --no-install-recommends git=1:2.43.0-1ubuntu7.4"
+    )
+    assert offline.endswith(
+        "install -y --no-download --no-install-recommends git=1:2.43.0-1ubuntu7.4"
+    )
+    assert sleeps == ["15", "30"]
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_a_persistent_snapshot_outage_fails_clearly_after_bounded_retries(tmp_path):
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path, extra={"STUB_UPDATE_FAILS": "999"}
+    )
+    assert result.returncode != 0
+    assert len(updates(calls)) == 5
+    assert installs(calls) == []
+    assert sleeps == ["15", "30", "60", "120"]
+    assert "failed on all 5 attempts" in result.stderr
+    assert "not switching mirrors" in result.stderr
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_a_snapshot_outage_never_switches_to_another_mirror(tmp_path):
+    result, calls, after, _ = snapshot_run(tmp_path, extra={"STUB_UPDATE_FAILS": "999"})
+    assert result.returncode != 0
+    assert calls
+    for _, uris in calls:
+        assert "snapshot.ubuntu.com/ubuntu/20261127T000000Z/" in uris
+        assert "archive.ubuntu.com" not in uris
+        assert "kernel.org" not in uris
+    assert after == SNAPSHOT_SOURCES
+
+
+def test_a_snapshot_install_that_fails_once_is_retried_from_a_fresh_update(tmp_path):
+    result, calls, _, sleeps = snapshot_run(tmp_path, extra={"STUB_INSTALL_FAILS": "1"})
+    assert result.returncode == 0, result.stderr
+    assert len(updates(calls)) == 2
+    # The first download fails; the second attempt downloads and installs.
+    assert kinds(calls) == [
+        "update",
+        "download",
+        "update",
+        "download",
+        "offline",
+        "clean",
+    ]
+    assert sleeps == ["15"]
+
+
+def test_the_snapshot_retry_count_and_backoff_are_configurable_and_bounded(tmp_path):
+    result, calls, _, sleeps = snapshot_run(
+        tmp_path,
+        extra={
+            "STUB_UPDATE_FAILS": "999",
+            "LPL_APT_ATTEMPTS": "3",
+            "LPL_APT_BACKOFF": "100",
+        },
+    )
+    assert result.returncode != 0
+    assert len(updates(calls)) == 3
+    assert sleeps == ["100", "120"]
+
+
+def test_a_silently_dropped_snapshot_cannot_stall_the_build(tmp_path):
+    hanging = SNAPSHOT_STUB.replace(
+        'if [ "$n" -le "$fail_first" ]; then',
+        'if [ "$verb" = update ]; then exec /bin/sleep 600; fi\nif [ "$n" -le "$fail_first" ]; then',
+    )
+    started = time.monotonic()
+    result, calls, _, _ = snapshot_run(
+        tmp_path,
+        stub_text=hanging,
+        extra={"LPL_APT_UPDATE_TIMEOUT": "1", "LPL_APT_ATTEMPTS": "2"},
+    )
+    assert result.returncode != 0
+    assert time.monotonic() - started < 30
+    assert len(updates(calls)) == 2
+    assert installs(calls) == []
+
+
+def test_snapshot_attempts_keep_the_retry_timeout_and_build_ca_options(tmp_path):
+    result, calls, _, _ = snapshot_run(
+        tmp_path,
+        extra={"STUB_UPDATE_FAILS": "1", "LPL_APT_CA_INFO": "/tmp/bootstrap-ca.pem"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert kinds(calls) == ["update", "update", "download", "offline", "clean"]
+    for call, uris in calls:
+        assert "snapshot.ubuntu.com" in uris, uris
+        assert re.search(r"-o Acquire::Retries=[1-9]", call), call
+        assert re.search(r"-o Acquire::https::Timeout=[1-9][0-9]*", call), call
+        assert "Acquire::https::CaInfo=/tmp/bootstrap-ca.pem" in call, call
+        if " update" in f" {call}":
+            assert "--error-on=any" in call, call
+
+
+# The warnings from apt-get update on a partial snapshot outage (PR 102
+# attempt 2 of run 47347151374, and PR 105 run 47357485864). A plain update
+# prints these and exits 0; --error-on=any is what turns that into a failed
+# attempt so install never sees empty package lists.
+INDEX_WARN_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+verb=install
+case " $* " in *" update "*) verb=update;; esac
+n=$(grep -c " $verb " "$STUB_LOG" || true)
+case "$verb" in
+  update) fail_first=${STUB_UPDATE_FAILS:-0};;
+  install) fail_first=${STUB_INSTALL_FAILS:-0};;
+esac
+if [ "$n" -le "$fail_first" ]; then
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble/InRelease  502  Bad Gateway [IP: 185.125.189.37 443]" >&2
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble-updates/InRelease  502  Bad Gateway [IP: 185.125.189.36 443]" >&2
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble-security/InRelease  503  Service Unavailable [IP: 185.125.189.36 443]" >&2
+  echo "W: Some index files failed to download. They have been ignored, or old ones used instead." >&2
+  case " $* " in
+    *" --error-on=any "*) exit 100;;
+  esac
+  [ "$verb" = update ] && exit 0
+  exit 100
+fi
+exit 0
+"""
+
+
+def test_a_plain_update_that_exits_0_on_failed_indexes_never_reaches_install(tmp_path):
+    """apt-get update can print W: Failed to fetch and 'Some index files failed
+    to download' and still exit 0. The wrapper must pass --error-on=any so that
+    is a failed attempt, retry on the same snapshot, and never install.
+    """
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path,
+        stub_text=INDEX_WARN_STUB,
+        extra={"STUB_UPDATE_FAILS": "2"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert kinds(calls) == ["update"] * 3 + ["download", "offline", "clean"]
+    for call, uris in calls:
+        if " update" in f" {call}":
+            assert "--error-on=any" in call, call
+        assert "snapshot.ubuntu.com/ubuntu/20261127T000000Z/" in uris
+        assert "archive.ubuntu.com" not in uris.replace("azure.archive.ubuntu.com", "")
+    assert after == SNAPSHOT_SOURCES
+    assert sleeps == ["15", "30"]
+    # A stub that logs the warnings still reached install only after two
+    # failed updates, never after an exit-0 update without --error-on=any.
+    assert result.stderr.count("Some index files failed to download") == 2
+
+
+INRELEASE_502_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+verb=install
+case " $* " in *" update "*) verb=update;; esac
+n=$(grep -c " $verb " "$STUB_LOG" || true)
+case "$verb" in
+  update) fail_first=${STUB_UPDATE_FAILS:-0};;
+  install) fail_first=${STUB_INSTALL_FAILS:-0};;
+esac
+if [ "$n" -le "$fail_first" ]; then
+  echo "Err:3 https://snapshot.ubuntu.com/ubuntu/20261127T000000Z noble InRelease" >&2
+  echo "  502  Bad Gateway [IP: 185.125.189.37 443]" >&2
+  echo "W: Failed to fetch https://snapshot.ubuntu.com/ubuntu/20261127T000000Z/dists/noble/InRelease  502  Bad Gateway [IP: 185.125.189.37 443]" >&2
+  echo "W: Some index files failed to download. They have been ignored, or old ones used instead." >&2
+  case " $* " in
+    *" --error-on=any "*) exit 100;;
+  esac
+  [ "$verb" = update ] && exit 0
+  exit 100
+fi
+exit 0
+"""
+
+HANGING_INSTALL_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+case " $* " in
+  *" update "*) exit 0;;
+  *" install "*) exec /bin/sleep 600;;
+esac
+exit 0
+"""
+
+
+def test_an_inrelease_502_fails_clearly_after_bounded_retries_and_never_installs(
+    tmp_path,
+):
+    """A 502 on the snapshot InRelease must fail the attempt, retry on the same
+    snapshot, and never run install against an empty index.
+    """
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path,
+        stub_text=INRELEASE_502_STUB,
+        extra={
+            "STUB_UPDATE_FAILS": "999",
+            "LPL_APT_ATTEMPTS": "3",
+            "LPL_APT_BACKOFF": "1",
+        },
+    )
+    assert result.returncode != 0
+    assert len(updates(calls)) == 3
+    assert installs(calls) == []
+    assert "failed on all 3 attempts" in result.stderr
+    assert "not switching mirrors" in result.stderr
+    assert after == SNAPSHOT_SOURCES
+    for call, uris in calls:
+        if " update" in f" {call}":
+            assert "--error-on=any" in call, call
+        assert "snapshot.ubuntu.com/ubuntu/20261127T000000Z/" in uris
+
+
+def test_a_hung_snapshot_install_is_cut_off_within_the_install_timeout(tmp_path):
+    started = time.monotonic()
+    try:
+        result, calls, after, _ = snapshot_run(
+            tmp_path,
+            stub_text=HANGING_INSTALL_STUB,
+            extra={
+                "LPL_APT_INSTALL_TIMEOUT": "2",
+                "LPL_APT_ATTEMPTS": "2",
+                "LPL_APT_BACKOFF": "0",
+            },
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            "wrapper did not cut off the hanging install within 30s"
+        ) from exc
+    assert result.returncode != 0
+    assert time.monotonic() - started < 20
+    assert installs(calls)
+    assert after == SNAPSHOT_SOURCES
+
+
+# --- a partial download must carry over, and the install must be offline ---
+#
+# A stub apt-get with a package cache. `install --download-only` fetches each
+# package in STUB_PKGS into $LPL_APT_ARCHIVES; STUB_BREAK_AT makes the first
+# STUB_BREAK_ATTEMPTS downloads die part-way through that package, leaving it in
+# partial/ the way a dropped connection does. A package already in the cache is
+# not fetched again, and a partial one is resumed. A plain `install` has no
+# network (the snapshot is down by then): it only works from the cache, and
+# `--no-download` is what makes apt fail instead of fetching. STUB_DOCKER_CLEAN
+# emulates the base image's docker-clean hooks, which empty the cache after
+# every update unless the config passed with -c switches them off.
+CACHE_STUB = """#!/bin/sh
+uris=$(grep -h '^URIs:' "$LPL_APT_SOURCES_DIR"/* | tr '\\n' ' ')
+printf '%s | %s\\n' "$*" "$uris" >> "$STUB_LOG"
+arch=$LPL_APT_ARCHIVES
+mkdir -p "$arch/partial"
+keep=
+prev=
+for a in "$@"; do
+  [ "$prev" = -c ] && keep=$a
+  prev=$a
+done
+keeps_cache=
+[ -n "$keep" ] && grep -q '^#clear APT::Update::Post-Invoke' "$keep" && keeps_cache=1
+verb=install
+case " $* " in
+  *" update "*) verb=update;;
+  *" clean "*) verb=clean;;
+esac
+case "$verb" in
+  update)
+    if [ -n "${STUB_DOCKER_CLEAN:-}" ] && [ -z "$keeps_cache" ]; then
+      rm -f "$arch"/*.deb "$arch"/partial/*
+    fi
+    exit 0;;
+  clean)
+    rm -f "$arch"/*.deb "$arch"/partial/*
+    echo clean >> "$STUB_EVENTS"
+    exit 0;;
+esac
+case " $* " in
+  *" --download-only "*)
+    n=$(cat "$STUB_STATE" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "$STUB_STATE"
+    echo "download $n starts with cache=[$(cd "$arch" && ls *.deb 2>/dev/null | tr '\\n' ' ')] partial=[$(ls "$arch/partial" | tr '\\n' ' ')]" >> "$STUB_EVENTS"
+    for p in $STUB_PKGS; do
+      [ -f "$arch/$p.deb" ] && continue
+      if [ "$n" -le "${STUB_BREAK_ATTEMPTS:-0}" ] && [ "$p" = "${STUB_BREAK_AT:-}" ]; then
+        echo "fetch $p (cut off)" >> "$STUB_EVENTS"
+        echo half > "$arch/partial/$p.deb"
+        echo "E: Failed to fetch https://snapshot.ubuntu.com/pool/$p.deb  502  Bad Gateway" >&2
+        exit 100
+      fi
+      if [ -f "$arch/partial/$p.deb" ]; then
+        echo "fetch $p (resumed)" >> "$STUB_EVENTS"
+      else
+        echo "fetch $p" >> "$STUB_EVENTS"
+      fi
+      rm -f "$arch/partial/$p.deb"
+      echo deb > "$arch/$p.deb"
+    done
+    exit 0;;
+esac
+for p in $STUB_PKGS; do
+  if [ ! -f "$arch/$p.deb" ]; then
+    case " $* " in
+      *" --no-download "*)
+        echo "E: Can't download $p: --no-download is set" >&2
+        exit 100;;
+    esac
+    echo "fetch-during-install $p" >> "$STUB_EVENTS"
+    echo "Err:1 https://snapshot.ubuntu.com/pool/$p.deb Temporary failure resolving 'snapshot.ubuntu.com'" >&2
+    exit 100
+  fi
+done
+echo "install from cache" >> "$STUB_EVENTS"
+exit 0
+"""
+
+
+def cache_run(tmp_path, *, extra=None):
+    archives = tmp_path / "archives"
+    events = tmp_path / "events.log"
+    events.touch()
+    result, calls, after, sleeps = snapshot_run(
+        tmp_path,
+        stub_text=CACHE_STUB,
+        extra={
+            "LPL_APT_ARCHIVES": str(archives),
+            "LPL_APT_BACKOFF": "1",
+            "STUB_EVENTS": str(events),
+            "STUB_STATE": str(tmp_path / "state"),
+            "STUB_PKGS": "alpha beta gamma",
+            "STUB_DOCKER_CLEAN": "1",
+            **(extra or {}),
+        },
+    )
+    return result, calls, events.read_text().splitlines(), archives, sleeps
+
+
+def test_a_partial_download_is_kept_and_reused_by_the_next_attempt(tmp_path):
+    result, calls, events, archives, _ = cache_run(
+        tmp_path, extra={"STUB_BREAK_AT": "beta", "STUB_BREAK_ATTEMPTS": "1"}
+    )
+    assert result.returncode == 0, result.stderr
+    # Attempt 1 got alpha and was cut off inside beta. Attempt 2 starts with
+    # alpha in the cache and half of beta in partial/ (the update between the
+    # attempts, and docker-clean, must not have emptied them), fetches only
+    # what is missing, and then installs from the cache.
+    assert events == [
+        "download 1 starts with cache=[] partial=[]",
+        "fetch alpha",
+        "fetch beta (cut off)",
+        "download 2 starts with cache=[alpha.deb ] partial=[beta.deb ]",
+        "fetch beta (resumed)",
+        "fetch gamma",
+        "install from cache",
+        "clean",
+    ]
+    assert kinds(calls) == [
+        "update",
+        "download",
+        "update",
+        "download",
+        "offline",
+        "clean",
+    ]
+    # Cleaned only after the install: the image keeps no archives.
+    assert not list(archives.glob("*.deb")) and not list(archives.glob("partial/*"))
+
+
+def test_the_install_step_runs_offline_and_fails_rather_than_fetching(tmp_path):
+    result, calls, events, _, _ = cache_run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "fetch-during-install" not in " ".join(events)
+    [install] = [c for c, _ in calls if " --no-download " in f" {c} "]
+    assert " --download-only " not in f" {install} "
+    # apt has to fail, not fetch, when a package is missing at install time.
+    assert events[-2:] == ["install from cache", "clean"]
+
+
+def test_a_failed_install_step_never_fetches_and_keeps_the_cache(tmp_path):
+    # Every download is cut off, so nothing ever reaches the install step.
+    result, calls, events, archives, sleeps = cache_run(
+        tmp_path,
+        extra={
+            "STUB_BREAK_AT": "gamma",
+            "STUB_BREAK_ATTEMPTS": "999",
+            "LPL_APT_ATTEMPTS": "3",
+        },
+    )
+    assert result.returncode != 0
+    assert "failed on all 3 attempts" in result.stderr
+    assert kinds(calls) == ["update", "download"] * 3
+    assert "fetch-during-install" not in " ".join(events)
+    assert "clean" not in events
+    # alpha and beta from attempt 1 are still there for the next run.
+    assert sorted(p.name for p in archives.glob("*.deb")) == ["alpha.deb", "beta.deb"]
+    assert [p.name for p in archives.glob("partial/*")] == ["gamma.deb"]
+    assert sleeps == ["1", "2"]
+
+
+def test_the_live_archive_bootstrap_still_makes_one_attempt_per_source(tmp_path):
+    result, calls, after = run(
+        tmp_path,
+        os_release=UBUNTU_RELEASE,
+        sources=UBUNTU_AMD64_SOURCES,
+        arch="amd64",
+        down=["archive.ubuntu.com", "security.ubuntu.com"],
+        extra={"LPL_APT_BACKOFF": "100"},
+    )
+    assert result.returncode == 0, result.stderr
+    # The image's sources, then each fallback mirror, once each and with no
+    # backoff sleep (a 100 s sleep would hit the 60 s subprocess timeout).
+    assert len(updates(calls)) == 3
+    assert after == UBUNTU_AMD64_SOURCES
