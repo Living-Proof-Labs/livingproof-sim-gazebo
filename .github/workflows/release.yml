@@ -61,6 +61,7 @@ jobs:
           echo "LOCAL_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "LOCAL_GID=$(id -g)" >> "$GITHUB_ENV"
       - run: task setup
+        timeout-minutes: 25
       - run: task verify
       - run: task package
       - run: task smoke
@@ -125,6 +126,7 @@ jobs:
           echo "LOCAL_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "LOCAL_GID=$(id -g)" >> "$GITHUB_ENV"
       - run: task setup
+        timeout-minutes: 25
       - run: task docs -- --release artifacts/manual-release.json
       - name: Accept only the tested release bytes
         run: python3 tools/manual_release.py accept --release artifacts/manual-release.json --tag "$RELEASE_TAG" --version "$VERSION" --sha "$GITHUB_SHA"

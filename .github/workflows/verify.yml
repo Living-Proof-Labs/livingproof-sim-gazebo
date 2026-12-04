@@ -27,6 +27,7 @@ jobs:
           echo "LOCAL_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "LOCAL_GID=$(id -g)" >> "$GITHUB_ENV"
       - run: task setup
+        timeout-minutes: 25
       - name: Verify development container without Docker inside
         run: |
           npm install --prefix "$RUNNER_TEMP/devcontainer-cli" @devcontainers/cli@0.89.0

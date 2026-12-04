@@ -25,6 +25,7 @@ COPY --from=uv-tools /uv /uvx /usr/local/bin/
 COPY tools/gazebo.gpg /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
 COPY tools/ubuntu-packages.lock /tmp/ubuntu-packages.lock
 COPY tools/check-snapshot-id.sh /tmp/check-snapshot-id.sh
+COPY tools/apt-timeout.sh /tmp/apt-timeout.sh
 RUN --mount=type=secret,id=ca,required=false,mode=0444 \
     --mount=type=bind,from=ca-bootstrap,source=/etc/ssl/certs/ca-certificates.crt,target=/tmp/bootstrap-ca.pem \
     set -eu; \
@@ -40,9 +41,10 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 \
       'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
       > /etc/apt/sources.list.d/ubuntu.sources; \
     echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' > /etc/apt/sources.list.d/gazebo-stable.list; \
-    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" update; \
+    chmod 755 /tmp/apt-timeout.sh; \
+    LPL_APT_CMD_TIMEOUT=180 sh /tmp/apt-timeout.sh apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" update; \
     sed -i -e '/^#/d' -e 's/[[:space:]]sha256:[0-9a-f]*//' /tmp/ubuntu-packages.lock; \
-    DEBIAN_FRONTEND=noninteractive xargs -a /tmp/ubuntu-packages.lock apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" install -y --no-install-recommends; \
+    LPL_APT_CMD_TIMEOUT=900 DEBIAN_FRONTEND=noninteractive sh /tmp/apt-timeout.sh xargs -a /tmp/ubuntu-packages.lock apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}" install -y --no-install-recommends; \
     rm -rf /var/lib/apt/lists/*
 ARG TASK_VERSION=3.54.0
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
@@ -58,6 +60,6 @@ CMD ["sleep", "infinity"]
 # Git is required for build provenance and development tasks.
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
     if [ -f /run/secrets/ca ]; then export SSL_CERT_FILE=/run/secrets/ca; fi; \
-    apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" update; \
-    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" install -y --no-install-recommends git=1:2.43.0-1ubuntu7.4 git-man=1:2.43.0-1ubuntu7.4 liberror-perl=0.17029-2; \
-    rm -rf /var/lib/apt/lists/*
+    LPL_APT_CMD_TIMEOUT=180 sh /tmp/apt-timeout.sh apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" update; \
+    LPL_APT_CMD_TIMEOUT=900 DEBIAN_FRONTEND=noninteractive sh /tmp/apt-timeout.sh apt-get -o Acquire::https::CaInfo="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}" install -y --no-install-recommends git=1:2.43.0-1ubuntu7.4 git-man=1:2.43.0-1ubuntu7.4 liberror-perl=0.17029-2; \
+    rm -rf /var/lib/apt/lists/* /tmp/apt-timeout.sh
