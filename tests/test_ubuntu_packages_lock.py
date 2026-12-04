@@ -126,11 +126,11 @@ def test_dockerfile_apt_pins_are_listed_or_are_the_git_layer_and_lock_packages()
     assert "curl" in lock
     # The bootstrap install of ca-certificates must not carry a version pin.
     assert re.search(
-        r"apt-get\b[^\n]*install -y ca-certificates(?:\s|;|\\|$)",
+        r"(?:apt-install\.sh|apt-get\b)[^\n]*ca-certificates(?:\s|;|\\|$)",
         text,
     ), "bootstrap ca-certificates must be unpinned"
     assert not re.search(
-        r"apt-get\b[^\n]*install -y ca-certificates=",
+        r"(?:apt-install\.sh|apt-get\b)[^\n]*ca-certificates=",
         text,
     )
 

@@ -34,6 +34,7 @@ jobs:
     needs: release
     if: needs.release.outputs.draft-created == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
