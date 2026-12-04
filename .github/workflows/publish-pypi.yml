@@ -68,14 +68,8 @@ jobs:
       - name: Validate metadata and clean registry installs
         run: |
           uvx --from twine==7.0.0 --with packaging==26.2 twine check --strict pypi-dist/*
-          for extension in whl tar.gz; do
-            environment="$RUNNER_TEMP/gazebo-$extension"
-            uv --no-config venv --python 3.12 --no-python-downloads "$environment"
-            uv --no-config --no-cache pip install --python "$environment/bin/python" \
-              --index-url https://pypi.org/simple "pypi-dist/"*."$extension"
-            uv --no-config pip check --python "$environment/bin/python"
-            (cd "$RUNNER_TEMP"; "$environment/bin/livingproof-sim-gazebo" --help)
-          done
+          # Each original distribution, in a fresh environment in the released shared image.
+          bash tools/run-packaging.sh bash tools/check-archives.sh pypi-dist
       - name: Retain only passing original distributions
         id: retain
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

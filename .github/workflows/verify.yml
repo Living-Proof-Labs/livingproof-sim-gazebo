@@ -35,6 +35,12 @@ jobs:
       - run: task verify
       - run: task docs
       - run: task package
+      # The released shared Living Proof image builds the distributions above; it also installs
+      # them from the index and reports why the Ubuntu/Gazebo engine stays in its own image.
+      - name: Install each archive in a fresh environment and report engine compatibility
+        run: |
+          bash tools/run-packaging.sh bash tools/check-archives.sh dist
+          bash tools/run-packaging.sh python tools/image-compat.py | tee -a "$GITHUB_STEP_SUMMARY"
       - run: task smoke
       - uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a
         if: ${{ !cancelled() }}
