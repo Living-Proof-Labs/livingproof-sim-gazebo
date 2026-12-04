@@ -158,7 +158,7 @@ compare them, and (c) a snapshot dated at the last good lock would have prevente
 ## Q4 OSRF
 
 124 of the 933 pins (13%, 32.5 MB) come from `packages.osrfoundation.org/gazebo/ubuntu-stable`
-(gz-sensors 41, gz-common 17, gz-physics 14, gz-transport 9, gz-rendering 7, and others).
+(gz-sensors 43, gz-common 17, gz-physics 14, gz-transport 9, gz-rendering 7, and others).
 
 - There is no snapshot service. The index lists **one version per package** (0 of 579
   packages have more than one), and superseded files leave the pool: the 7.8.0 `.deb` of

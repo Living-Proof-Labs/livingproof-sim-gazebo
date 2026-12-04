@@ -170,7 +170,7 @@ def test_q4_osrf_group_counts_match_the_lock(text):
         if line and not line.startswith("#"):
             pins.append(line.split("=", 1)[0])
     groups = {
-        "gz-sensors": 41,
+        "gz-sensors": 43,
         "gz-common": 17,
         "gz-physics": 14,
         "gz-transport": 9,

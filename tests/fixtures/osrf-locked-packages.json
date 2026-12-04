@@ -22,10 +22,10 @@
   },
   {
     "Package": "gz-sim8-cli",
-    "Version": "8.15.0-1~noble",
+    "Version": "8.16.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-sim8 (= 8.15.0-1~noble)",
-    "SHA256": "401c3a0eef606fb83954c82e8da06e3cc040d302867cda9df8fa5da9e9da1f04"
+    "Depends": "libgz-sim8 (= 8.16.0-1~noble)",
+    "SHA256": "1589ec9d8119cf5e2f117d314d22d8cff8d00cfde4a1a50c90e02299bc49f4ea"
   },
   {
     "Package": "gz-tools2",
@@ -36,10 +36,10 @@
   },
   {
     "Package": "gz-transport13-cli",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-transport13 (= 13.7.0-1~noble), libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-msgs10 (>= 10.4.0), libprotobuf32t64 (>= 3.21.12), libstdc++6 (>= 13.1)",
-    "SHA256": "146b0d3178b1005bd73a93c54b1967ff8c4fda50641ecb646c393eb6e50d957b"
+    "Depends": "libgz-transport13 (= 13.7.1-1~noble), libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-msgs10 (>= 10.4.0), libprotobuf32t64 (>= 3.21.12), libstdc++6 (>= 13.1)",
+    "SHA256": "a98e44885eb9a713a12305b4accb6bf1631ea053fcf1a93320926d9f1d3a00a3"
   },
   {
     "Package": "libdart-core+collisions+odelcpsolver6.13",
@@ -414,311 +414,325 @@
   },
   {
     "Package": "libgz-sensors8",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "b21988fe5f9526d911406dced2391e8d61ce5fb0e78b47d8def27283f6cf8f4d"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "d809ca1d8f827c9d8bdf01bc8b354c0ccf4ce4558f1216077abc157e551c5f23"
   },
   {
     "Package": "libgz-sensors8-air-pressure",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "35fa01e3714ae9581e9b484bf88b7aca617ee9d34a0947f121d2c283b0707732"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "a17f0b9cfb2cd8c4e460a8478cb461ec79b8bcb8aebd3a7c1b597b7040189944"
   },
   {
     "Package": "libgz-sensors8-air-pressure-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-air-pressure (= 8.3.0-1~noble)",
-    "SHA256": "b5f68cf8ad1422f0ee175f80cec3692bbdadc9ed7ddc77f19080c75e33f1a80d"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-air-pressure (= 8.4.0-1~noble)",
+    "SHA256": "89e6ef7fd62363115dcd88e9157f99148a1ec38e65bbec9feee5ebc0fbc2c398"
   },
   {
     "Package": "libgz-sensors8-air-speed",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "ab46888453fc7b0c75606680a5958429748ee86424cc62bc6e162f00bb96ad81"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "abad0211cdba945f2a2909a116a94a53a0760f6a8908418b47b37f0dc9519a11"
   },
   {
     "Package": "libgz-sensors8-air-speed-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-air-speed (= 8.3.0-1~noble)",
-    "SHA256": "adeb8b7c76f1c69bff1732df6eabd29722f25da37dd2339c552e5c8f40bc2cb9"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-air-speed (= 8.4.0-1~noble)",
+    "SHA256": "005dd652ddb6cab30ba351c28ef8de699c917f27d8b5b4929f9ac230bf8bb540"
   },
   {
     "Package": "libgz-sensors8-altimeter",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "0cdde087f26c03a596617c3432e1a2a3050bc3cec07755caa09fa2e2fbab3b77"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "537e0e3a8f2c9f89d89bd31e79dddc0697d3c808faf5879002d5318c264d22eb"
   },
   {
     "Package": "libgz-sensors8-altimeter-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-altimeter (= 8.3.0-1~noble)",
-    "SHA256": "3c13aca38fb47f776d67281f82440a60ca484435c5ff0009a4cfa774dd37531f"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-altimeter (= 8.4.0-1~noble)",
+    "SHA256": "9fb3e8f7a8cb9fa85552637536d03ce62defa4b26ef350ac0f9fc1ca53d10b67"
   },
   {
     "Package": "libgz-sensors8-boundingbox-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-camera (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "e9ab90a1d7d9ac730b4d74487983c403960bb2f2eb50ed1c90c98561eb4e0f7f"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "f0adf4111494c5eea818c782a55219f88c52e14bb8dea52f5ad5c9af99eca3d9"
   },
   {
     "Package": "libgz-sensors8-boundingbox-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-boundingbox-camera (= 8.3.0-1~noble)",
-    "SHA256": "a462204414cfde58d90ec127fe8980134df6ec355b67fdaa254579c20b8e3cc8"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-boundingbox-camera (= 8.4.0-1~noble)",
+    "SHA256": "3e0fc302696b9b2907dd12ef95862fc2782e6186fe5919e2523f6338633f6828"
   },
   {
     "Package": "libgz-sensors8-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "d9d744a9d26b6ac532d53d9d680dbd873999ae11e12a5b82ddf14cd8c10ed09c"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "807ab34d304032c7c3339b95a3bb37fb0ae23afcdf2627f81c0d85ec09887396"
   },
   {
     "Package": "libgz-sensors8-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-camera (= 8.3.0-1~noble)",
-    "SHA256": "fc0ff19cc87caa321f6527d87fe8e5b21cac4abfb932397bb9def40c82dd04ab"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-camera (= 8.4.0-1~noble)",
+    "SHA256": "ce114f60167859dd8c47a65e8f33355a123b9e858e840f6e52b53759b33a9fa8"
   },
   {
     "Package": "libgz-sensors8-core-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-rendering8-ogre1-dev, libgz-rendering8-ogre2-dev, libgz-transport13-core-dev, libgz-tools2-dev, libsdformat14-dev, libgz-sensors8 (= 8.3.0-1~noble)",
-    "SHA256": "e2c2df748ce31b50dc5b4ad09d2f862f9ea2a4cf59db561f8be2be4146bec82b"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-rendering8-ogre1-dev, libgz-rendering8-ogre2-dev, libgz-transport13-core-dev, libgz-tools2-dev, libsdformat14-dev, libgz-sensors8 (= 8.4.0-1~noble)",
+    "SHA256": "340eec1bb270354ddb91de48726a0832aabd08795b02c132907f7a8ae9df27d2"
+  },
+  {
+    "Package": "libgz-sensors8-cpu-lidar",
+    "Version": "8.4.0-1~noble",
+    "Architecture": "amd64",
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "71ab3283a745a0f6bd919830ffe1fd974f831d9c0e52c1906997a92fe6a5dfaa"
+  },
+  {
+    "Package": "libgz-sensors8-cpu-lidar-dev",
+    "Version": "8.4.0-1~noble",
+    "Architecture": "amd64",
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-cpu-lidar (= 8.4.0-1~noble)",
+    "SHA256": "ec50bb05a555b154138d6d6d094cdbe34056c49db3e61e54f4ad8c06009eca09"
   },
   {
     "Package": "libgz-sensors8-depth-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-camera (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "662db2134daf52df03d38b93ade5bbe44a313832cce640c5dd3b8f6c1224657a"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "15a44b462f42dbc4bf768b224b665b5f27fbbc10484335c3fbf1e38c24a4ba97"
   },
   {
     "Package": "libgz-sensors8-depth-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libgz-sensors8-camera-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-depth-camera (= 8.3.0-1~noble)",
-    "SHA256": "f66f9eb9c1a539e03f8c12fd7d80d69d7d35c2607b4809671b9d17393053bf27"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libgz-sensors8-camera-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-depth-camera (= 8.4.0-1~noble)",
+    "SHA256": "7873905be477d395f8c7f75faf2f738fc0ba64c804088f9cabb3c897e505e22d"
   },
   {
     "Package": "libgz-sensors8-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-sensors8-core-dev (= 8.3.0-1~noble), libgz-sensors8-air-pressure-dev (= 8.3.0-1~noble), libgz-sensors8-air-speed-dev (= 8.3.0-1~noble), libgz-sensors8-altimeter-dev (= 8.3.0-1~noble), libgz-sensors8-boundingbox-camera-dev (= 8.3.0-1~noble), libgz-sensors8-camera-dev (= 8.3.0-1~noble), libgz-sensors8-depth-camera-dev (= 8.3.0-1~noble), libgz-sensors8-dvl-dev (= 8.3.0-1~noble), libgz-sensors8-force-torque-dev (= 8.3.0-1~noble), libgz-sensors8-imu-dev (= 8.3.0-1~noble), libgz-sensors8-lidar-dev (= 8.3.0-1~noble), libgz-sensors8-gpu-lidar-dev (= 8.3.0-1~noble), libgz-sensors8-logical-camera-dev (= 8.3.0-1~noble), libgz-sensors8-magnetometer-dev (= 8.3.0-1~noble), libgz-sensors8-navsat-dev (= 8.3.0-1~noble), libgz-sensors8-rendering-dev (= 8.3.0-1~noble), libgz-sensors8-rgbd-camera-dev (= 8.3.0-1~noble), libgz-sensors8-segmentation-camera-dev (= 8.3.0-1~noble), libgz-sensors8-thermal-camera-dev (= 8.3.0-1~noble), libgz-sensors8-wide-angle-camera-dev (= 8.3.0-1~noble)",
-    "SHA256": "fced337c4dd612ee294d3cb9172f104f5dd7d03891799a1549181aa64561cd69"
+    "Depends": "libgz-sensors8-core-dev (= 8.4.0-1~noble), libgz-sensors8-air-pressure-dev (= 8.4.0-1~noble), libgz-sensors8-air-speed-dev (= 8.4.0-1~noble), libgz-sensors8-altimeter-dev (= 8.4.0-1~noble), libgz-sensors8-boundingbox-camera-dev (= 8.4.0-1~noble), libgz-sensors8-camera-dev (= 8.4.0-1~noble), libgz-sensors8-cpu-lidar-dev (= 8.4.0-1~noble), libgz-sensors8-depth-camera-dev (= 8.4.0-1~noble), libgz-sensors8-dvl-dev (= 8.4.0-1~noble), libgz-sensors8-force-torque-dev (= 8.4.0-1~noble), libgz-sensors8-imu-dev (= 8.4.0-1~noble), libgz-sensors8-lidar-dev (= 8.4.0-1~noble), libgz-sensors8-gpu-lidar-dev (= 8.4.0-1~noble), libgz-sensors8-logical-camera-dev (= 8.4.0-1~noble), libgz-sensors8-magnetometer-dev (= 8.4.0-1~noble), libgz-sensors8-navsat-dev (= 8.4.0-1~noble), libgz-sensors8-rendering-dev (= 8.4.0-1~noble), libgz-sensors8-rgbd-camera-dev (= 8.4.0-1~noble), libgz-sensors8-segmentation-camera-dev (= 8.4.0-1~noble), libgz-sensors8-thermal-camera-dev (= 8.4.0-1~noble), libgz-sensors8-wide-angle-camera-dev (= 8.4.0-1~noble)",
+    "SHA256": "3656f1962bf747978854281db70fda6c5221c326c625f2da1e20c72918102b78"
   },
   {
     "Package": "libgz-sensors8-dvl",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.34), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "54eeb73653be11f73262b50923b80e3b2e0a9f55bf7fa663c628d09836b65c59"
+    "Depends": "libc6 (>= 2.34), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "32d94523432483fe04030d4c74a0242ce70d2ccf3967f649752a878c48ba86bd"
   },
   {
     "Package": "libgz-sensors8-dvl-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-dvl (= 8.3.0-1~noble)",
-    "SHA256": "df3e31014e41ed810562a59e76d7f242a83997acf69436a5defa14d95c0968a4"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-dvl (= 8.4.0-1~noble)",
+    "SHA256": "f1a1632cb98fd369469cdfc4e2b9f41ac82cfffd79729afaa455a31fe42e5e2b"
   },
   {
     "Package": "libgz-sensors8-force-torque",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "9e5108fa447e7c5cf0466cb05f6a3e67115cd2b5ab15edccde06a73d399dbf4e"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "5deceb96522d8cca43acd6c112fffe60d37720cf63024b6e35bc67d41ed35a15"
   },
   {
     "Package": "libgz-sensors8-force-torque-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-force-torque (= 8.3.0-1~noble)",
-    "SHA256": "b411e962650e796d7fcb103b871bbe7eb12b6942bb59bd4dfb69fdf30fd40c5a"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-force-torque (= 8.4.0-1~noble)",
+    "SHA256": "53f1ea736a0289ccc366e830ef81ecab9aa71c0d34637d8be36998b3a88eb503"
   },
   {
     "Package": "libgz-sensors8-gpu-lidar",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-lidar (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "9558fe30aad310c7fc1385ea83d06056fd5962802d6be636cf61a88a97ba4e34"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-lidar (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "2b7acbb7c21561b4c3a060ce9f21eca3044fa4c3b58304da8b554eb799b462b6"
   },
   {
     "Package": "libgz-sensors8-gpu-lidar-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libgz-sensors8-lidar-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-gpu-lidar (= 8.3.0-1~noble)",
-    "SHA256": "4c03d17b406e64e117795f5b8caa199deb8b8aa60d7d16576a78b949b5968a29"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libgz-sensors8-lidar-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-gpu-lidar (= 8.4.0-1~noble)",
+    "SHA256": "48e2d18d77e4f82af9f824ec97fa9bf2deea7fe48809fcccfcc7e32d3b0d0f5b"
   },
   {
     "Package": "libgz-sensors8-imu",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "947865016326ed619b03ac98bfcb427d3bcf3f0daa4ef4bc6b7757bb2f615711"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "f6a9beb0670de783d8ba123fb01225eb29f2312c248d0470e8de7d387cac91c1"
   },
   {
     "Package": "libgz-sensors8-imu-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-imu (= 8.3.0-1~noble)",
-    "SHA256": "339ecfe525003aec739cc275f1e63f69482faa94725454a72793c593a4995cac"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-imu (= 8.4.0-1~noble)",
+    "SHA256": "4216968f2db807e384c1c95892b2c31af3c445652a75a430841898147d62fdfd"
   },
   {
     "Package": "libgz-sensors8-lidar",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "2d7ce9eea9b5fba59cfda74ae71f9ec5e0f09604b409fc6e68ea7125fae43f01"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "9abb2e31548d4b922eb652a8ab6301994827313b068d05b8c7ce990bae437044"
   },
   {
     "Package": "libgz-sensors8-lidar-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-lidar (= 8.3.0-1~noble)",
-    "SHA256": "26bb78e8852b25e59f637e22df3fbe3b9ef3bc7c962110b57db8d343cd7a28c6"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-lidar (= 8.4.0-1~noble)",
+    "SHA256": "00a5efe251b62d31979d98a71b13705ee62ca95e66413a57aa63c1d50c64cf8b"
   },
   {
     "Package": "libgz-sensors8-logical-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "037c8e42431c98620978fe61da87498e3f7d7c498ddc071f10af8cd212d1678f"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "550334f813b294fd5e8a2c8e7672dc130498622018b30977c9e18a98bb409196"
   },
   {
     "Package": "libgz-sensors8-logical-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-logical-camera (= 8.3.0-1~noble)",
-    "SHA256": "33b1ff13a89b3248e5523d4ab3f34a0cd1e3aeaab2702058ed490401e1912b7f"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-logical-camera (= 8.4.0-1~noble)",
+    "SHA256": "0aeb9f663725e11e18b38275e12c585a111bce5008da6900ace30a11db861e18"
   },
   {
     "Package": "libgz-sensors8-magnetometer",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "530046735bf6aac82e88e2aee4360dc6bcef6115497e98ca713c3b44ff0dea82"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "f89bdb8405e278930567972868fd165b59014e57b03cf56fd6b654feb84faac2"
   },
   {
     "Package": "libgz-sensors8-magnetometer-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-magnetometer (= 8.3.0-1~noble)",
-    "SHA256": "1369f38efb1b2788cb958c464a66dca7c7fb4d988d67fe38a3d8103c57274c7d"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-magnetometer (= 8.4.0-1~noble)",
+    "SHA256": "e5a2e74b943455f5d4c6abd6a90447daa9e41230b68a9c49676651d1aba91e8b"
   },
   {
     "Package": "libgz-sensors8-navsat",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "7dce65e5de3de26f0f4223d9d7e117abb82035c1cc61d998a43e0d4511e70fcf"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-sensors8 (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "1ea27c4240e6207dc9e2d5eeaa4085a011ad565c03b00e3ed69bf44b06248ebe"
   },
   {
     "Package": "libgz-sensors8-navsat-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-navsat (= 8.3.0-1~noble)",
-    "SHA256": "b8529abca173a5d222a23eddc97b9068fd640eddec66f75e4dc65a5b49abbc31"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-navsat (= 8.4.0-1~noble)",
+    "SHA256": "7348740d77e21ec202c6f187b499a48d78d014952c291fa975dfc973412f07a2"
   },
   {
     "Package": "libgz-sensors8-rendering",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "b6bde99d197c5da8871da31de17e27832c37c85bf7a335c0dd3561892602360e"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "214e0ea6a618fd9a07ab736f6b8bb60b169d634f71e1a2cc4ec69a6432fbb11a"
   },
   {
     "Package": "libgz-sensors8-rendering-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-rendering (= 8.3.0-1~noble)",
-    "SHA256": "56020ff590614fe2bbf24035c923d65a211e59bb6694e4084627ea24f06eed55"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-rendering (= 8.4.0-1~noble)",
+    "SHA256": "38f6089fa857d159436724cca1e5c76d2d035049a6b59863ad790a4f977c1df7"
   },
   {
     "Package": "libgz-sensors8-rgbd-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-camera (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "703b9acc9b77797b820b1d5ecf053a9f62e65330981fb07ca85aa65b9cd91778"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "3fabbc0bbb9e2101eb7a80f94dd5136cdb96c79e0e8cbfea9d7e6f581c268fcd"
   },
   {
     "Package": "libgz-sensors8-rgbd-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-msgs10-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-rgbd-camera (= 8.3.0-1~noble)",
-    "SHA256": "f80ebe590568b418a2fb93cf72f77bc0569ca8cd7dafcf4f0874e5b3d83e70dd"
+    "Depends": "libgz-cmake3-dev, libgz-msgs10-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-rgbd-camera (= 8.4.0-1~noble)",
+    "SHA256": "c3128e3c478b070b08a4ce76fdc8b03aaac920fb5d4dc03cbc15183f518152ed"
   },
   {
     "Package": "libgz-sensors8-segmentation-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-camera (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "63b5c135521bd505a85ee738782b9b8a10202e5cae93d9d2631a3f7d1cf45944"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "3e27e6088964c9ad6c0d2c6bf9522b5968a780d9d39f10854bb07cf0367b5d3d"
   },
   {
     "Package": "libgz-sensors8-segmentation-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-segmentation-camera (= 8.3.0-1~noble)",
-    "SHA256": "33b01ffe64a17b82a16a1ce1a8a0f6c593cec037cbe600e275f5852da46dea08"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-segmentation-camera (= 8.4.0-1~noble)",
+    "SHA256": "34fd3330ea5f9753e7173ea73642940d9fb975071f0817a0d6be320e459ceb33"
   },
   {
     "Package": "libgz-sensors8-thermal-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-camera (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "c3109b33b909f3c9dcd88dd3ad67ee96f5a0165cd6cb8cd9eea254172cbdee4f"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "ac5d5d93bc437430067afc54ce55cf5d1c79199953ba6ffd2dfbc30768774ba1"
   },
   {
     "Package": "libgz-sensors8-thermal-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-thermal-camera (= 8.3.0-1~noble)",
-    "SHA256": "3e42220ccdd1ce33a8b6680d443665f414c833137941327424b95ce3735fac1f"
+    "Depends": "libgz-cmake3-dev, libgz-common5-events-dev, libgz-math7-dev, libgz-msgs10-dev, libgz-transport13-core-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-thermal-camera (= 8.4.0-1~noble)",
+    "SHA256": "ffdb5df96ed957a9a8fb1e21bd6dbca6f5965c8aa2846de829120590e5b21489"
   },
   {
     "Package": "libgz-sensors8-wide-angle-camera",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.3.0), libgz-sensors8-camera (>= 8.3.0), libgz-sensors8-rendering (>= 8.3.0), libgz-transport13 (>= 13.6.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "c3023124a2951db8a1cee447f64b577b085e7d9cf1e70a1123d8b1e1228d0c4b"
+    "Depends": "libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "5d243880f40948c665b6b26e442f11eb8557d32497abcd74d9368682982f72d3"
   },
   {
     "Package": "libgz-sensors8-wide-angle-camera-dev",
-    "Version": "8.3.0-1~noble",
+    "Version": "8.4.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-msgs10-dev, libgz-sensors8-core-dev (= 8.3.0-1~noble), libsdformat14-dev, libgz-sensors8-wide-angle-camera (= 8.3.0-1~noble)",
-    "SHA256": "5bcac8f084c5c8b58792d06864199326dfb75ae37406947ab59b252856b9e904"
+    "Depends": "libgz-cmake3-dev, libgz-msgs10-dev, libgz-sensors8-core-dev (= 8.4.0-1~noble), libsdformat14-dev, libgz-sensors8-wide-angle-camera (= 8.4.0-1~noble)",
+    "SHA256": "dd241429ba7e7acd92cd06a068ecf00400e3e6d84e6432098650d0b4419b3ac7"
   },
   {
     "Package": "libgz-sim8",
-    "Version": "8.15.0-1~noble",
+    "Version": "8.16.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.8.0), libgz-common5-av (>= 5.8.0), libgz-common5-events (>= 5.8.0), libgz-common5-geospatial (>= 5.8.0), libgz-common5-graphics (>= 5.8.0), libgz-common5-io (>= 5.8.0), libgz-fuel-tools9 (>= 9.1.1), libgz-gui8 (>= 8.4.0), libgz-math7 (>= 7.6.0), libgz-msgs10 (>= 10.4.0), libgz-physics7 (>= 7.8.0), libgz-plugin2 (>= 2.0.4), libgz-rendering8 (>= 8.2.3), libgz-sensors8 (>= 8.2.2), libgz-sensors8-air-pressure (>= 8.2.2), libgz-sensors8-air-speed (>= 8.2.2), libgz-sensors8-altimeter (>= 8.2.2), libgz-sensors8-boundingbox-camera (>= 8.2.2), libgz-sensors8-camera (>= 8.2.2), libgz-sensors8-depth-camera (>= 8.2.2), libgz-sensors8-dvl (>= 8.2.2), libgz-sensors8-force-torque (>= 8.2.2), libgz-sensors8-gpu-lidar (>= 8.2.2), libgz-sensors8-imu (>= 8.2.2), libgz-sensors8-logical-camera (>= 8.2.2), libgz-sensors8-magnetometer (>= 8.2.2), libgz-sensors8-navsat (>= 8.2.2), libgz-sensors8-rendering (>= 8.2.2), libgz-sensors8-rgbd-camera (>= 8.2.2), libgz-sensors8-segmentation-camera (>= 8.2.2), libgz-sensors8-thermal-camera (>= 8.2.2), libgz-sensors8-wide-angle-camera (>= 8.2.2), libgz-transport13 (>= 13.5.0), libgz-transport13-log (>= 13.5.0), libgz-transport13-parameters (>= 13.5.0), libprotobuf32t64 (>= 3.21.12), libpython3.12t64 (>= 3.12.1), libqt5core5t64 (>= 5.15.1), libqt5gui5t64 (>= 5.2.0) | libqt5gui5-gles (>= 5.2.0), libqt5qml5 (>= 5.0.2), libqt5quick5 (>= 5.0.2) | libqt5quick5-gles (>= 5.0.2), libqt5widgets5t64 (>= 5.0.2), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1), libtinyxml2-10 (>= 10.0.0), qml-module-qtqml-models2",
-    "SHA256": "d6081a74c80de3ad2f3a46d65e745a70b0664ace449aa6edcebba55bfa94a8f9"
+    "Depends": "libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-av (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-geospatial (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-common5-io (>= 5.9.0), libgz-fuel-tools9 (>= 9.1.1), libgz-gui8 (>= 8.5.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-physics7 (>= 7.9.0), libgz-plugin2 (>= 2.0.4), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-air-pressure (>= 8.4.0), libgz-sensors8-air-speed (>= 8.4.0), libgz-sensors8-altimeter (>= 8.4.0), libgz-sensors8-boundingbox-camera (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-cpu-lidar (>= 8.4.0), libgz-sensors8-depth-camera (>= 8.4.0), libgz-sensors8-dvl (>= 8.4.0), libgz-sensors8-force-torque (>= 8.4.0), libgz-sensors8-gpu-lidar (>= 8.4.0), libgz-sensors8-imu (>= 8.4.0), libgz-sensors8-logical-camera (>= 8.4.0), libgz-sensors8-magnetometer (>= 8.4.0), libgz-sensors8-navsat (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-sensors8-rgbd-camera (>= 8.4.0), libgz-sensors8-segmentation-camera (>= 8.4.0), libgz-sensors8-thermal-camera (>= 8.4.0), libgz-sensors8-wide-angle-camera (>= 8.4.0), libgz-transport13 (>= 13.7.1), libgz-transport13-log (>= 13.7.1), libgz-transport13-parameters (>= 13.7.1), libprotobuf32t64 (>= 3.21.12), libpython3.12t64 (>= 3.12.1), libqt5core5t64 (>= 5.15.1), libqt5gui5t64 (>= 5.2.0) | libqt5gui5-gles (>= 5.2.0), libqt5qml5 (>= 5.0.2), libqt5quick5 (>= 5.0.2) | libqt5quick5-gles (>= 5.0.2), libqt5widgets5t64 (>= 5.0.2), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1), libtinyxml2-10 (>= 10.0.0), qml-module-qtqml-models2",
+    "SHA256": "3adbd333a28aa299eb3b70f5abf2053b26eea0891af83b5f3876cf61dcc6ffcf"
   },
   {
     "Package": "libgz-sim8-dev",
-    "Version": "8.15.0-1~noble",
+    "Version": "8.16.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libtinyxml2-dev, libgz-tools2-dev, libgz-cmake3-dev, libgz-common5-av-dev, libgz-common5-graphics-dev, libgz-common5-profiler-dev, libgz-common5-events-dev, libgz-fuel-tools9-dev, libgz-gui8-dev, libgz-math7-dev, libgz-math7-eigen3-dev, libgz-msgs10-dev, libgz-plugin2-dev, libgz-physics7-dev, libgz-sensors8-dev (>= 8.2.0), libgz-rendering8-dev, libgz-transport13-log-dev, libgz-utils2-cli-dev, libgz-utils2-dev, libsdformat14-dev, libgz-sim8 (= 8.15.0-1~noble), libgz-sim8-plugins (= 8.15.0-1~noble)",
-    "SHA256": "94c7fabee7f03e7442d59eb649dceae6ec3649856c911b0829e38d79fc9e1eee"
+    "Depends": "libtinyxml2-dev, libgz-tools2-dev, libgz-cmake3-dev, libgz-common5-av-dev, libgz-common5-graphics-dev, libgz-common5-profiler-dev, libgz-common5-events-dev, libgz-fuel-tools9-dev, libgz-gui8-dev, libgz-math7-dev, libgz-math7-eigen3-dev, libgz-msgs10-dev, libgz-plugin2-dev, libgz-physics7-dev, libgz-sensors8-dev (>= 8.2.0), libgz-rendering8-dev, libgz-transport13-log-dev, libgz-utils2-cli-dev, libgz-utils2-dev, libsdformat14-dev, libgz-sim8 (= 8.16.0-1~noble), libgz-sim8-plugins (= 8.16.0-1~noble)",
+    "SHA256": "d87199cc1f103dddba7fc81f65227b770ce5d1d7d9c3d68a91b514c01e1dfd05"
   },
   {
     "Package": "libgz-sim8-plugins",
-    "Version": "8.15.0-1~noble",
+    "Version": "8.16.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.8.0), libgz-common5-av (>= 5.8.0), libgz-common5-events (>= 5.8.0), libgz-common5-geospatial (>= 5.8.0), libgz-common5-graphics (>= 5.8.0), libgz-common5-io (>= 5.8.0), libgz-fuel-tools9 (>= 9.1.1), libgz-gui8 (>= 8.4.0), libgz-math7 (>= 7.6.0), libgz-msgs10 (>= 10.4.0), libgz-physics7 (>= 7.8.0), libgz-plugin2 (>= 2.0.4), libgz-rendering8 (>= 8.2.3), libgz-sensors8 (>= 8.2.2), libgz-sensors8-air-pressure (>= 8.2.2), libgz-sensors8-air-speed (>= 8.2.2), libgz-sensors8-altimeter (>= 8.2.2), libgz-sensors8-boundingbox-camera (>= 8.2.2), libgz-sensors8-camera (>= 8.2.2), libgz-sensors8-depth-camera (>= 8.2.2), libgz-sensors8-dvl (>= 8.2.2), libgz-sensors8-force-torque (>= 8.2.2), libgz-sensors8-gpu-lidar (>= 8.2.2), libgz-sensors8-imu (>= 8.2.2), libgz-sensors8-logical-camera (>= 8.2.2), libgz-sensors8-magnetometer (>= 8.2.2), libgz-sensors8-navsat (>= 8.2.2), libgz-sensors8-rendering (>= 8.2.2), libgz-sensors8-rgbd-camera (>= 8.2.2), libgz-sensors8-segmentation-camera (>= 8.2.2), libgz-sensors8-thermal-camera (>= 8.2.2), libgz-sensors8-wide-angle-camera (>= 8.2.2), libgz-sim8 (>= 8.15.0), libgz-transport13 (>= 13.5.0), libgz-transport13-log (>= 13.5.0), libprotobuf32t64 (>= 3.21.12), libpython3.12t64 (>= 3.12.1), libqt5core5t64 (>= 5.15.1), libqt5gui5t64 (>= 5.0.2) | libqt5gui5-gles (>= 5.0.2), libqt5qml5 (>= 5.0.2), libqt5quick5 (>= 5.0.2) | libqt5quick5-gles (>= 5.0.2), libqt5widgets5t64 (>= 5.0.2), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1), libtinyxml2-10 (>= 10.0.0)",
-    "SHA256": "756792a64629f1b2c382608c17bba35d21f0720547d9f97649a7e09411e34d2a"
+    "Depends": "libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-common5-av (>= 5.9.0), libgz-common5-events (>= 5.9.0), libgz-common5-geospatial (>= 5.9.0), libgz-common5-graphics (>= 5.9.0), libgz-common5-io (>= 5.9.0), libgz-fuel-tools9 (>= 9.1.1), libgz-gui8 (>= 8.5.0), libgz-math7 (>= 7.7.0), libgz-msgs10 (>= 10.4.0), libgz-physics7 (>= 7.9.0), libgz-plugin2 (>= 2.0.4), libgz-rendering8 (>= 8.3.0), libgz-sensors8 (>= 8.4.0), libgz-sensors8-air-pressure (>= 8.4.0), libgz-sensors8-air-speed (>= 8.4.0), libgz-sensors8-altimeter (>= 8.4.0), libgz-sensors8-boundingbox-camera (>= 8.4.0), libgz-sensors8-camera (>= 8.4.0), libgz-sensors8-cpu-lidar (>= 8.4.0), libgz-sensors8-depth-camera (>= 8.4.0), libgz-sensors8-dvl (>= 8.4.0), libgz-sensors8-force-torque (>= 8.4.0), libgz-sensors8-gpu-lidar (>= 8.4.0), libgz-sensors8-imu (>= 8.4.0), libgz-sensors8-logical-camera (>= 8.4.0), libgz-sensors8-magnetometer (>= 8.4.0), libgz-sensors8-navsat (>= 8.4.0), libgz-sensors8-rendering (>= 8.4.0), libgz-sensors8-rgbd-camera (>= 8.4.0), libgz-sensors8-segmentation-camera (>= 8.4.0), libgz-sensors8-thermal-camera (>= 8.4.0), libgz-sensors8-wide-angle-camera (>= 8.4.0), libgz-sim8 (>= 8.16.0), libgz-transport13 (>= 13.7.1), libgz-transport13-log (>= 13.7.1), libprotobuf32t64 (>= 3.21.12), libpython3.12t64 (>= 3.12.1), libqt5core5t64 (>= 5.15.1), libqt5gui5t64 (>= 5.0.2) | libqt5gui5-gles (>= 5.0.2), libqt5qml5 (>= 5.0.2), libqt5quick5 (>= 5.0.2) | libqt5quick5-gles (>= 5.0.2), libqt5widgets5t64 (>= 5.0.2), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1), libtinyxml2-10 (>= 10.0.0)",
+    "SHA256": "0ef720a52ee159580a1260d6cb42371e9fc5702e700f3d66b12b57892fa0c02e"
   },
   {
     "Package": "libgz-tools2-dev",
@@ -729,52 +743,52 @@
   },
   {
     "Package": "libgz-transport13",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
     "Depends": "libc6 (>= 2.38), libgcc-s1 (>= 3.3.1), libgz-msgs10 (>= 10.4.0), libprotobuf32t64 (>= 3.21.12), libstdc++6 (>= 13.1), libuuid1 (>= 2.16), libzmq5 (>= 4.0.1+dfsg)",
-    "SHA256": "46ed70c354f4664bfe1723fb2639ceee6fc9a431b8ebf0388424e0b1442f10a6"
+    "SHA256": "9e8aa1ee69073595b9018e7a341c1e6b4523b01a7ce69133a1355d1eb4b9ed73"
   },
   {
     "Package": "libgz-transport13-core-dev",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-transport13 (= 13.7.0-1~noble), uuid-dev, libzmq3-dev (>= 3.0.0), libgz-msgs10-dev, libgz-cmake3-dev, libgz-tools2-dev, libgz-utils2-cli-dev, libgz-utils2-dev",
-    "SHA256": "4bb84770428d27a2e74aaa842a37ad46a0c1cb81f56c7c91fc2664bb11dc098b"
+    "Depends": "libgz-transport13 (= 13.7.1-1~noble), uuid-dev, libzmq3-dev (>= 3.0.0), libgz-msgs10-dev, libgz-cmake3-dev, libgz-tools2-dev, libgz-utils2-cli-dev, libgz-utils2-dev",
+    "SHA256": "98991bb5fc65d543106d9b6308af08bb649ef57f3306fb257ee8f283762d38f3"
   },
   {
     "Package": "libgz-transport13-dev",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-transport13-core-dev (= 13.7.0-1~noble), libgz-transport13-log-dev (= 13.7.0-1~noble), libgz-transport13-parameters-dev (= 13.7.0-1~noble)",
-    "SHA256": "fdc838bfc20c2bdb6310fc7395a530b4d0e314cc6c2205478464c3e37c4a7946"
+    "Depends": "libgz-transport13-core-dev (= 13.7.1-1~noble), libgz-transport13-log-dev (= 13.7.1-1~noble), libgz-transport13-parameters-dev (= 13.7.1-1~noble)",
+    "SHA256": "a030c1fbe15d05d9e6790edc39bc8d1baf42f1141139ba0b1a742aade91eec4b"
   },
   {
     "Package": "libgz-transport13-log",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.34), libgcc-s1 (>= 3.3.1), libgz-msgs10 (>= 10.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libsqlite3-0 (>= 3.5.9), libstdc++6 (>= 13.1)",
-    "SHA256": "e578f977acba2444d5bbbd41780d49c46a5d8d9c18213fc96279ed70d4322191"
+    "Depends": "libc6 (>= 2.34), libgcc-s1 (>= 3.3.1), libgz-msgs10 (>= 10.4.0), libgz-transport13 (>= 13.7.1), libprotobuf32t64 (>= 3.21.12), libsqlite3-0 (>= 3.5.9), libstdc++6 (>= 13.1)",
+    "SHA256": "d5870a8446f852fb22beb48064067c496f5d7ba6500852431a50950e59f5d4ce"
   },
   {
     "Package": "libgz-transport13-log-dev",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libsqlite3-dev, libgz-cmake3-dev, libgz-transport13-core-dev (= 13.7.0-1~noble), libgz-transport13-log (= 13.7.0-1~noble)",
-    "SHA256": "2741df6e01a42215fd2bf2dc480386c877ad45c4ea52306a0d0afc30d5db577f"
+    "Depends": "libsqlite3-dev, libgz-cmake3-dev, libgz-transport13-core-dev (= 13.7.1-1~noble), libgz-transport13-log (= 13.7.1-1~noble)",
+    "SHA256": "87a1b91bf2a6c429422d33a0fbca0661f7c6eb70507912260188273ae6321602"
   },
   {
     "Package": "libgz-transport13-parameters",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libc6 (>= 2.34), libgcc-s1 (>= 3.3.1), libgz-msgs10 (>= 10.4.0), libgz-transport13 (>= 13.7.0), libprotobuf32t64 (>= 3.21.12), libstdc++6 (>= 13.1)",
-    "SHA256": "35285d3887d22781876fa8337108e6cec40a14b98cb4bcc6f2b3c2af9ab50004"
+    "Depends": "libc6 (>= 2.34), libgcc-s1 (>= 3.3.1), libgz-msgs10 (>= 10.4.0), libgz-transport13 (>= 13.7.1), libprotobuf32t64 (>= 3.21.12), libstdc++6 (>= 13.1)",
+    "SHA256": "a2880282936d8703f601037c931bc2517160d4c5ece85f1240c3f87181b749ef"
   },
   {
     "Package": "libgz-transport13-parameters-dev",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-cmake3-dev, libgz-transport13-core-dev (= 13.7.0-1~noble), libgz-transport13-parameters (= 13.7.0-1~noble)",
-    "SHA256": "b25e2bee236ced0f9dbbe37aca809cdb74510a99f44ce27c15cc7c3b4001b392"
+    "Depends": "libgz-cmake3-dev, libgz-transport13-core-dev (= 13.7.1-1~noble), libgz-transport13-parameters (= 13.7.1-1~noble)",
+    "SHA256": "f5cebfff4dc72aa3895835c8cfc25d24fb97aa4e97a6de8ce2ce2447ad81b9fe"
   },
   {
     "Package": "libgz-utils2",
@@ -841,17 +855,17 @@
   },
   {
     "Package": "python3-gz-sim8",
-    "Version": "8.15.0-1~noble",
+    "Version": "8.16.0-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-sim8 (= 8.15.0-1~noble), python3-gz-math7, python3-gz-msgs10, python3-gz-transport13, python3-pybind11, python3-sdformat14, python3 (<< 3.13), python3 (>= 3.12~), libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.8.0), libgz-msgs10 (>= 10.4.0), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
-    "SHA256": "4774c7feb1420b99a5a438f95bf563e769c842b191485f7c67e570cd80b5b6fd"
+    "Depends": "libgz-sim8 (= 8.16.0-1~noble), python3-gz-math7, python3-gz-msgs10, python3-gz-transport13, python3-pybind11, python3-sdformat14, python3 (<< 3.13), python3 (>= 3.12~), libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libgz-common5 (>= 5.9.0), libgz-msgs10 (>= 10.4.0), libsdformat14 (>= 14.9.0), libstdc++6 (>= 13.1)",
+    "SHA256": "8c9f8c9c0a4d5978ceb721428995aad08d4f7160bd0031ff2e6be574aa0fd44b"
   },
   {
     "Package": "python3-gz-transport13",
-    "Version": "13.7.0-1~noble",
+    "Version": "13.7.1-1~noble",
     "Architecture": "amd64",
-    "Depends": "libgz-transport13 (= 13.7.0-1~noble), python3-pybind11, python3-gz-msgs10, libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libstdc++6 (>= 13.1), python3 (<< 3.13), python3 (>= 3.12~), python3:any",
-    "SHA256": "6f6c358f8dfa550a7fb19e542d18caf166cb869e087c707b71c0b71c53fd0b74"
+    "Depends": "libgz-transport13 (= 13.7.1-1~noble), python3-pybind11, python3-gz-msgs10, libc6 (>= 2.32), libgcc-s1 (>= 3.3.1), libstdc++6 (>= 13.1), python3 (<< 3.13), python3 (>= 3.12~), python3:any",
+    "SHA256": "4a93e4892c766375ef94d27677276dc5ed67e5174275412d38f23f4103625813"
   },
   {
     "Package": "python3-sdformat14",
