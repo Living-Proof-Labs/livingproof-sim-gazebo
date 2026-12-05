@@ -415,7 +415,7 @@ def _assert_engine_pin(workflow, renovate):
         uses,
     )
     assert engine, uses
-    prefix = "github>Living-Proof-Labs/collaboration-guidelines:renovate-preset#"
+    prefix = "github>Living-Proof-Labs/collaboration-guidelines:renovate-batching/consumers#"
     presets = [item for item in renovate["extends"] if item.startswith(prefix)]
     assert presets == [f"{prefix}{engine.group(1)}"]
 
@@ -428,7 +428,7 @@ def _pin_inputs(ref, preset):
     )
     return workflow, {
         "extends": [
-            f"github>Living-Proof-Labs/collaboration-guidelines:renovate-preset#{preset}"
+            f"github>Living-Proof-Labs/collaboration-guidelines:renovate-batching/consumers#{preset}"
         ]
     }
 
