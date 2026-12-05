@@ -27,7 +27,7 @@ jobs:
       github.event.workflow_run.head_sha == github.sha
     permissions:
       contents: write
-    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release.yml@v9.15.0
+    uses: Living-Proof-Labs/collaboration-guidelines/.github/workflows/semantic-release.yml@v9.20.0
     with:
       draft-release: true
   assemble:
@@ -84,7 +84,7 @@ jobs:
           path: dist/
           retention-days: 14
       - name: Publish and verify the tested release assets
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@v9.15.0
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@v9.20.0
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           asset-policy: strict

@@ -17,7 +17,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "check-apt-pins.yml"
 VERIFY = ROOT / ".github" / "workflows" / "verify.yml"
-PYPROJECT = ROOT / "pyproject.toml"
 
 WRITE_TOKENS = (
     "contents: write",
@@ -64,13 +63,6 @@ def _verify_pin(action: str) -> str:
     return sha
 
 
-def _pytest_pin() -> str:
-    text = PYPROJECT.read_text(encoding="utf-8")
-    match = re.search(r"pytest==(\d+\.\d+\.\d+)", text)
-    assert match, "expected a pytest== pin in pyproject.toml"
-    return match.group(1)
-
-
 def assert_workflow_is_safe(text: str) -> None:
     code = _code(text) + "\n"
     on = re.search(r"^on:\n((?:[ \t]+.+\n)+)", code, re.M)
@@ -109,8 +101,6 @@ def assert_workflow_is_safe(text: str) -> None:
 
     assert re.search(r"^\s+LIVINGPROOF_NETWORK:\s+'1'\s*$", code, re.M)
     assert "tests/test_ubuntu_packages_lock.py" in code
-    pytest_ver = _pytest_pin()
-    assert f"pytest=={pytest_ver}" in code
 
     lowered = code.lower()
     for token in FORBIDDEN_ACTIONS:
