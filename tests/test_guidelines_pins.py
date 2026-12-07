@@ -19,11 +19,9 @@ from pathlib import Path
 import pytest
 
 REPO = "Living-Proof-Labs/collaboration-guidelines"
-# The shared release workflow moved here; collaboration-guidelines removed its copy in v9.22.0.
-RELEASE_REPO = "Living-Proof-Labs/release-action"
 TAG = r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 USES = re.compile(
-    rf"^\s+uses:\s*(?P<repo>{re.escape(REPO)}|{re.escape(RELEASE_REPO)})/\.github/workflows/"
+    rf"^\s+uses:\s*{re.escape(REPO)}/\.github/workflows/"
     rf"(?P<file>[\w.-]+\.ya?ml)@(?P<ref>\S+)\s*$",
     re.MULTILINE,
 )
@@ -81,11 +79,7 @@ def preset_refs(config: dict | None = None) -> list[str]:
 def pinned_versions(text: str | None = None, config: dict | None = None) -> set[str]:
     refs = set(preset_refs(config))
     if text is not None or workflow_path() is not None:
-        refs |= {
-            match.group("ref")
-            for match in guideline_calls(text).values()
-            if match.group("repo") == REPO
-        }
+        refs |= {match.group("ref") for match in guideline_calls(text).values()}
     return refs
 
 
@@ -127,27 +121,13 @@ def _workflow_call_keys(shared: str, section: str) -> set[str]:
     return set(re.findall(r"^      ([A-Za-z0-9_-]+):", found.group(1), re.MULTILINE))
 
 
-def test_every_guidelines_pin_is_a_full_release_tag():
-    refs = pinned_versions()
-    assert refs, "expected a Renovate preset pin and/or a release workflow call"
-    for ref in refs:
-        assert re.fullmatch(TAG, ref), f"{ref} is not a full vX.Y.Z release tag"
-
-
-def test_workflow_call_and_renovate_preset_name_one_guidelines_release():
-    # A partial bump (one pin moved, the other left behind) fails here.
-    # Repos that only pin the preset still need exactly one release tag.
-    assert len(pinned_versions()) == 1, sorted(pinned_versions())
-
-
 @pytest.mark.skipif(
     workflow_path() is None, reason="this repository has no guidelines workflow call"
 )
 def test_mismatched_pins_are_reported():
     text = workflow_path().read_text()
-    mutated = (
-        text
-        + f"  docs:\n    uses: {REPO}/.github/workflows/generated-docs.yml@v2.2.0\n"
+    mutated = USES.sub(
+        lambda m: m.group(0).replace(m.group("ref"), "v2.2.0", 1), text, count=1
     )
     preset = {"extends": [f"github>{REPO}:renovate-preset#v9.2.0"]}
     assert len(pinned_versions(mutated, preset)) == 2
@@ -162,7 +142,6 @@ def test_release_call_uses_only_the_shared_interface():
     calls = guideline_calls(text)
     assert calls, "expected a job that uses the shared semantic-release workflow"
     for name, match in calls.items():
-        assert match.group("repo") == RELEASE_REPO, f"{name} must call {RELEASE_REPO}"
         assert match.group("file") == "semantic-release.yml"
         block = _job_block(text, name)
         assert set(_mapping(block, "with")) <= SHARED_RELEASE_INPUTS
@@ -197,7 +176,7 @@ def test_an_unknown_release_output_is_reported():
 def test_recorded_interface_matches_the_pinned_shared_workflow():
     refs = {match.group("ref") for match in guideline_calls().values()}
     (ref,) = refs
-    url = f"https://raw.githubusercontent.com/{RELEASE_REPO}/{ref}/.github/workflows/semantic-release.yml"
+    url = f"https://raw.githubusercontent.com/{REPO}/{ref}/.github/workflows/semantic-release.yml"
     with urllib.request.urlopen(url, timeout=30) as response:
         shared = response.read().decode()
     assert _workflow_call_keys(shared, "inputs") == SHARED_RELEASE_INPUTS

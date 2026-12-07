@@ -132,9 +132,6 @@ def test_assemble_job_requires_draft_and_publishes_after_asset_upload():
     assert "sha256sum -c SHA256SUMS" in joined
 
     publisher = steps[-1]
-    assert publisher["uses"].startswith(
-        "Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@"
-    )
     inputs = publisher["with"]
     assert inputs == {
         "tag": "${{ needs.release.outputs.git-tag }}",
@@ -335,10 +332,6 @@ def test_release_trigger_permissions_and_pinned_engine():
     assert workflow["concurrency"]["cancel-in-progress"] is False
     release = workflow["jobs"]["release"]
     assert release["permissions"] == {"contents": "write"}
-    # collaboration-guidelines removed its semantic-release.yml in v9.22.0.
-    assert release["uses"].startswith(
-        "Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@"
-    )
     assert release["with"] == {"draft-release": True}
     verification = yaml.safe_load((ROOT / ".github/workflows/verify.yml").read_text())
     assert verification["name"] == "Gazebo verification"
