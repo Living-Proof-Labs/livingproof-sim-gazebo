@@ -131,12 +131,7 @@ def test_assemble_job_requires_draft_and_publishes_after_asset_upload():
     )
     assert "sha256sum -c SHA256SUMS" in joined
 
-    pin = workflow["jobs"]["release"]["uses"].rsplit("@", 1)[1]
     publisher = steps[-1]
-    assert publisher["uses"] == (
-        "Living-Proof-Labs/collaboration-guidelines/.github/actions/"
-        f"publish-draft-release@{pin}"
-    )
     inputs = publisher["with"]
     assert inputs == {
         "tag": "${{ needs.release.outputs.git-tag }}",
@@ -324,7 +319,7 @@ def test_main_moving_requires_verification_of_the_new_revision():
     # Assembly independently rejects any tag naming a newer/unverified revision.
 
 
-def test_release_trigger_and_permissions():
+def test_release_trigger_permissions_and_pinned_engine():
     workflow = _load_workflow()
     assert workflow[True] == {
         "workflow_run": {
