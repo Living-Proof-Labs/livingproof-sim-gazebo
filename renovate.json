@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "github>Living-Proof-Labs/collaboration-guidelines:renovate-preset#v10.0.1"
+    "github>Living-Proof-Labs/collaboration-guidelines:renovate-batching/consumers#v10.0.1"
   ],
   "enabledManagers": [
     "renovate-config",
@@ -12,16 +12,5 @@
     "pip-compile",
     "custom.regex",
     "pep621"
-  ],
-  "packageRules": [
-    {
-      "description": "Living Proof PyPI packages are internal releases (#111, as sim-mujoco #294). The preset opens internal releases at any time with no pull request limit, but only recognises a Living-Proof-Labs name or source URL, and livingproof-common's PyPI page has neither. It was treated as external (Monday schedule, hourly and concurrent limits), so its bump never opened. This rule gives the PyPI packages the same settings; it sits after the preset so the later value wins.",
-      "matchManagers": ["pep621"],
-      "matchDatasources": ["pypi"],
-      "matchPackageNames": ["/^livingproof-/"],
-      "schedule": ["at any time"],
-      "prHourlyLimit": 0,
-      "prConcurrentLimit": 0
-    }
   ]
 }
