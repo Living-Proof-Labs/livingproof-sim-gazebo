@@ -231,6 +231,87 @@ def test_osrf_pins_record_sha256_and_are_not_on_the_ubuntu_snapshot():
     assert set(digests) <= {name for name, _ in pins}
 
 
+_OSRF_SHA_LINE = re.compile(r" sha256:[0-9a-f]{64}$")
+_EXACT_PIN = re.compile(r"^\S+=\S+$")
+_OSRF_ISSUE = "https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103"
+
+
+def _dockerfile_lock_sed(text: str) -> list[str]:
+    """Return the sed expressions that rewrite the lock before apt-install."""
+    install_at = text.find("xargs -a /tmp/ubuntu-packages.lock")
+    match = re.search(
+        r"^\s*sed\s+-E\s+-i\s+(.*?)\s+/tmp/ubuntu-packages\.lock\s*;",
+        text,
+        re.M,
+    )
+    assert match, "Dockerfile must sed the copied lock before apt-install"
+    assert match.start() < install_at, "lock sed must run before apt-install"
+    expressions = re.findall(r"-e\s+'([^']*)'", match.group(1))
+    assert expressions, match.group(1)
+    return expressions
+
+
+def _apply_lock_sed(lock_text: str, expressions: list[str]) -> list[str]:
+    command = ["sed", "-E"]
+    for expression in expressions:
+        command.extend(["-e", expression])
+    result = subprocess.run(
+        command,
+        input=lock_text,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+def test_dockerfile_install_keeps_exact_versions_for_non_osrf_packages():
+    """Apply the Dockerfile sed and require exact versions except OSRF lines.
+
+    A sha256 field marks an OSRF line, which the image installs by name
+    (issue #103). Every other line must still reach apt as name=version.
+    Stripping the version from a non-OSRF package fails this test.
+    """
+    expressions = _dockerfile_lock_sed(_dockerfile())
+    installed = _apply_lock_sed(LOCK.read_text(), expressions)
+    expected = []
+    osrf_names = []
+    ubuntu_pins = []
+    for line in LOCK.read_text().splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if _OSRF_SHA_LINE.search(entry):
+            name = entry.split("=", 1)[0]
+            osrf_names.append(name)
+            expected.append(name)
+        else:
+            assert _EXACT_PIN.fullmatch(entry), entry
+            ubuntu_pins.append(entry)
+            expected.append(entry)
+    assert osrf_names, "the lock has no sha256 lines for the OSRF exception"
+    assert ubuntu_pins, "the lock has no exact Ubuntu pins to protect"
+    assert installed == expected
+    assert any(pin.startswith("gzip=") for pin in ubuntu_pins)
+    assert "gz-harmonic" in osrf_names
+
+
+def test_lock_header_records_the_osrf_name_exception():
+    header = []
+    for line in LOCK.read_text().splitlines():
+        if not line.startswith("#"):
+            break
+        header.append(line)
+    matches = [line for line in header if _OSRF_ISSUE in line]
+    assert len(matches) == 1
+    explanation = matches[0]
+    assert "resolve by package name" in explanation
+    assert "Ubuntu snapshot pins stay exact" in explanation
+    assert "sha256" in explanation
+    assert explanation in REGENERATE.read_text()
+
+
 def test_drift_check_still_uses_the_live_archive_and_osrf():
     source = (ROOT / "tests/test_ubuntu_packages_lock.py").read_text()
     assert "https://archive.ubuntu.com/ubuntu/dists" in source

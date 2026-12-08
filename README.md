@@ -5,7 +5,7 @@ A bounded, native Gazebo Harmonic physics and camera evidence slice for Living P
 ## Supported platform and native prerequisites
 
 - **Supported platform:** Ubuntu 24.04 (`amd64`) only.
-- **Native prerequisites:** Python 3.12 (`>=3.12,<3.13`), **Gazebo Harmonic / Gazebo Sim 8** (`gz-harmonic`, `gz-sim8-cli`, and the Gazebo Python bindings from the OSRF `gazebo-stable` `noble main` apt repository), and **OGRE2 and EGL** software rendering libraries (`libegl1`, `libegl-mesa0`) for camera evidence. Physics-only runs do not require a graphics context. Exact tested apt package pins are in [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) and [`Dockerfile`](Dockerfile).
+- **Native prerequisites:** Python 3.12 (`>=3.12,<3.13`), **Gazebo Harmonic / Gazebo Sim 8** (`gz-harmonic`, `gz-sim8-cli`, and the Gazebo Python bindings from the OSRF `gazebo-stable` `noble main` apt repository), and **OGRE2 and EGL** software rendering libraries (`libegl1`, `libegl-mesa0`) for camera evidence. Physics-only runs do not require a graphics context. Ubuntu snapshot pins stay exact in [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) and [`Dockerfile`](Dockerfile). OSRF packages resolve by name ([#103](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103)).
 - **Package scope:** The Python wheel and source distribution contain only the Python CLI, world, and package code (plus `livingproof-common`). **The wheel does not bundle native Gazebo libraries**, and **engine evidence does not establish robot capability or safety certification** (it is not a robot capability PASS). No browser preview, robot stack, or common simulator layer is included.
 
 ## Installing a released wheel

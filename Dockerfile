@@ -5,7 +5,7 @@ FROM ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451
 # Get public trust roots without changing packages in the pinned development base.
 FROM ubuntu-base AS ca-bootstrap
 COPY tools/apt-install.sh /tmp/apt-install.sh
-# The live-archive bootstrap is the only unpinned apt step; apt-install.sh
+# The live-archive bootstrap installs trust roots; apt-install.sh
 # retries, times out, and falls back off archive.ubuntu.com when that mirror
 # is down (issue #83). The dated-snapshot installs in the development stage use
 # the same script, which retries an outage with backoff and never switches mirrors (issue #99).
@@ -42,7 +42,11 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 \
       'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
       > /etc/apt/sources.list.d/ubuntu.sources; \
     echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' > /etc/apt/sources.list.d/gazebo-stable.list; \
-    sed -i -e '/^#/d' -e 's/[[:space:]]sha256:[0-9a-f]*//' /tmp/ubuntu-packages.lock; \
+    # Exception for Gazebo's live OSRF repository (issue #103): OSRF removes old\
+    # package versions, so exact pins make setup fail after an upstream refresh.\
+    # Keep Ubuntu snapshot entries exact; resolve OSRF entries by package name and\
+    # retain the archive signature check. See os-packages.tsv for resolved versions.\
+    sed -E -i -e '/^#/d' -e '/ sha256:[0-9a-f]{64}$/ s/=[^[:space:]]+ sha256:[0-9a-f]{64}$//' /tmp/ubuntu-packages.lock; \
     export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"; \
     export LPL_APT_DEADLINE=900; \
     xargs -a /tmp/ubuntu-packages.lock sh /tmp/apt-install.sh --no-install-recommends; \
@@ -63,4 +67,5 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
     if [ -f /run/secrets/ca ]; then export SSL_CERT_FILE=/run/secrets/ca; fi; \
     export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"; \
     sh /tmp/apt-install.sh --no-install-recommends git=1:2.43.0-1ubuntu7.4 git-man=1:2.43.0-1ubuntu7.4 liberror-perl=0.17029-2; \
+    dpkg-query -W -f='${binary:Package}\t${Version}\n' > /usr/local/share/os-packages.tsv; \
     rm -rf /var/lib/apt/lists/* /tmp/apt-install.sh
