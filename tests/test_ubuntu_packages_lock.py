@@ -180,13 +180,12 @@ def test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index():
                 missing.append(f"{name}={version}")
     text = DOCKERFILE.read_text()
     for name, version in DOCKERFILE_PINS.findall(text):
-        have = versions.get(f"{name}:amd64", set()) | versions.get(
-            f"{name}:all", set()
-        )
+        have = versions.get(f"{name}:amd64", set()) | versions.get(f"{name}:all", set())
         if version not in have:
             missing.append(f"Dockerfile {name}={version}")
     assert missing == [], (
-        f"{len(missing)} requirement(s) missing from the live indexes: " + ", ".join(missing)
+        f"{len(missing)} requirement(s) missing from the live indexes: "
+        + ", ".join(missing)
     )
 
 

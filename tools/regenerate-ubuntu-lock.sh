@@ -355,6 +355,7 @@ header = (
     f"# Base image: ubuntu:24.04@{image}\n"
     f"# amd64 layer: {layer}\n"
     f"# Image created: {created}\n"
+    "# OSRF exception: Gazebo packages from the live OSRF repository resolve by package name because that repository removes old versions. Ubuntu snapshot pins stay exact. A sha256 field marks an OSRF line. https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103\n"
 )
 body = []
 for name in sorted(lines, key=str.lower):
