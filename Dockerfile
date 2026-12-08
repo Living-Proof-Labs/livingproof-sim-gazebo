@@ -46,7 +46,6 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 \
     # package versions, so exact pins make setup fail after an upstream refresh.\
     # Keep Ubuntu snapshot entries exact; resolve OSRF entries by package name and\
     # retain the archive signature check. The resulting image is pinned by digest.\
-    sed -E -e '/^#/d' -e '/ sha256:[0-9a-f]{64}$/ s/=[^[:space:]]+ sha256:[0-9a-f]{64}$//' /tmp/ubuntu-packages.lock; \
     sed -E -i -e '/^#/d' -e '/ sha256:[0-9a-f]{64}$/ s/=[^[:space:]]+ sha256:[0-9a-f]{64}$//' /tmp/ubuntu-packages.lock; \
     export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"; \
     export LPL_APT_DEADLINE=900; \
