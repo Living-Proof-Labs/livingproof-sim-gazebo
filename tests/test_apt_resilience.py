@@ -797,9 +797,11 @@ def test_a_snapshot_that_never_recovers_gives_up_at_the_deadline_not_the_attempt
     assert "gave up after the 5s deadline" in result.stderr
     assert "not switching mirrors" in result.stderr
     # Backoff 1 s, 2 s, then 4 s would pass the deadline: stop instead of sleeping.
+    # The run must finish inside the deadline. Sleeping that 4 s backoff
+    # (the pre-sleep check removed) takes about 7 s and fails this bound.
     assert len(updates(calls)) == 3
     assert installs(calls) == []
-    assert elapsed < 5 + 3
+    assert elapsed < 5
     assert after == SNAPSHOT_SOURCES
 
 
