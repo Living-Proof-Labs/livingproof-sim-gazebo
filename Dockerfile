@@ -20,7 +20,7 @@ FROM ubuntu-base AS development
 # UBUNTU_SNAPSHOT must match tools/ubuntu-snapshot.pin and the lock header.
 # Snapshot HTTPS uses a temporary bootstrap trust bundle; the installed
 # development CA package, like the other Ubuntu packages, comes from the snapshot.
-ARG UBUNTU_SNAPSHOT=20261127T000000Z
+ARG UBUNTU_SNAPSHOT=20261208T000000Z
 ARG UBUNTU_IMAGE_CREATED=2026-11-10T18:35:18Z
 COPY --from=uv-tools /uv /uvx /usr/local/bin/
 COPY tools/gazebo.gpg /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
@@ -66,6 +66,6 @@ CMD ["sleep", "infinity"]
 RUN --mount=type=secret,id=ca,required=false,mode=0444 set -eu; \
     if [ -f /run/secrets/ca ]; then export SSL_CERT_FILE=/run/secrets/ca; fi; \
     export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"; \
-    sh /tmp/apt-install.sh --no-install-recommends git=1:2.43.0-1ubuntu7.4 git-man=1:2.43.0-1ubuntu7.4 liberror-perl=0.17029-2; \
+    sh /tmp/apt-install.sh --no-install-recommends git=1:2.43.0-1ubuntu7.5 git-man=1:2.43.0-1ubuntu7.5 liberror-perl=0.17029-2; \
     dpkg-query -W -f='${binary:Package}\t${Version}\n' > /usr/local/share/os-packages.tsv; \
     rm -rf /var/lib/apt/lists/* /tmp/apt-install.sh
