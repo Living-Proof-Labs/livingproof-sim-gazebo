@@ -156,11 +156,13 @@ for line in (root / "tools/ubuntu-packages.lock").read_text().splitlines():
     line = line.strip()
     if line and not line.startswith("#"):
         name, rest = line.split("=", 1)
-        version = rest.split()[0]
+        version, *metadata = rest.split()
         base = name.split(":", 1)[0]
         if base in extras:
             continue
-        seen[name] = name if refresh else f"{name}={version}"
+        # Match the image build: do not request retired OSRF versions (#103).
+        is_osrf = any(re.fullmatch(r"sha256:[0-9a-f]{64}", field) for field in metadata)
+        seen[name] = name if refresh or is_osrf else f"{name}={version}"
 # curl is needed after the snapshot switch to fetch Task; it was a Dockerfile
 # bootstrap pin and must live in the lock so it comes from the snapshot.
 if "curl" not in seen and "curl:amd64" not in seen:

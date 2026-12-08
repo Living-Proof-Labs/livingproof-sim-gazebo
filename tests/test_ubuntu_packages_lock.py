@@ -1,16 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Every apt pin in the Ubuntu package lock is still in the live Noble indexes.
+"""Check Ubuntu pin drift and the presence of rolling OSRF packages.
 
-Ubuntu drops superseded versions from -updates and -security, which broke the
-clean development image in #23. After #37 the daily check is an early warning
-of how far the pinned snapshot lags the live archive, and still the monitor
-for OSRF pins. Offline: the lock is well-formed and the Mesa set shares one
-version; recorded OSRF metadata guards dependencies and digest coverage.
-LIVINGPROOF_NETWORK=1: each lock pin, and the Dockerfile git-layer
-apt pins, is present in noble, noble-updates, noble-security or the OSRF
-gazebo-stable noble index (amd64, https only). Recorded OSRF SHA256 values
-must also match the live index for the same package version. This monitors
-hashes daily; it does not enforce the recorded hashes at install time.
+The dated Ubuntu snapshot stays exact; the live archive check warns when Ubuntu
+supersedes those pins. OSRF removes superseded versions, so #103 requires only
+that the live signed repository still lists the intended package names.
+Offline tests check the recorded lock and its historical OSRF metadata.
 """
 
 from __future__ import annotations
@@ -162,33 +156,6 @@ def _index_versions(text: str) -> dict[str, set[str]]:
     return versions
 
 
-def _check_osrf_sha256s(text: str, lock: Path) -> None:
-    hashes: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for stanza in text.split("\n\n"):
-        fields = dict(
-            line.split(": ", 1) for line in stanza.splitlines() if ": " in line
-        )
-        name, version = fields.get("Package"), fields.get("Version")
-        if not name or not version:
-            continue
-        digest = fields.get("SHA256", "<missing>")
-        hashes[name, version].add(digest)
-        if arch := fields.get("Architecture"):
-            hashes[f"{name}:{arch}", version].add(digest)
-    expected = _osrf_sha256s(lock)
-    mismatches = []
-    for name, version in _pins(lock):
-        if name not in expected:
-            continue
-        found = hashes.get((name, version), set())
-        if found != {expected[name]}:
-            mismatches.append(
-                f"{name}={version}: expected {expected[name]}, "
-                f"found {', '.join(sorted(found)) or '<missing package/version>'}"
-            )
-    assert not mismatches, "OSRF SHA256 mismatch: " + "; ".join(mismatches)
-
-
 @network
 def test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index():
     versions: dict[str, set[str]] = defaultdict(set)
@@ -197,24 +164,29 @@ def test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index():
             url = f"{ARCHIVE}/{suite}/{component}/binary-amd64/Packages.gz"
             for key, found in _index_versions(_fetch_packages(url)).items():
                 versions[key].update(found)
-    osrf = _fetch_packages(OSRF)
-    _check_digest_coverage(osrf, versions, LOCK)
-    _check_osrf_sha256s(osrf, LOCK)
-    _check_exact_dependencies(osrf, LOCK)
-    for key, found in _index_versions(osrf).items():
-        versions[key].update(found)
+    osrf = _index_versions(_fetch_packages(OSRF))
+    osrf_names = _osrf_sha256s(LOCK)
     missing = []
     for name, version in _pins(LOCK):
-        have = versions.get(name) or versions.get(_base(name), set())
-        if version not in have:
-            missing.append(f"{name}={version}")
+        base = _base(name)
+        if name in osrf_names:
+            if not (osrf.get(f"{base}:amd64") or osrf.get(f"{base}:all")):
+                missing.append(f"OSRF package {name}")
+        else:
+            have = versions.get(f"{base}:amd64", set()) | versions.get(
+                f"{base}:all", set()
+            )
+            if version not in have:
+                missing.append(f"{name}={version}")
     text = DOCKERFILE.read_text()
     for name, version in DOCKERFILE_PINS.findall(text):
-        have = versions.get(name) or versions.get(f"{name}:amd64", set())
+        have = versions.get(f"{name}:amd64", set()) | versions.get(
+            f"{name}:all", set()
+        )
         if version not in have:
             missing.append(f"Dockerfile {name}={version}")
     assert missing == [], (
-        f"{len(missing)} pin(s) missing from the live indexes: " + ", ".join(missing)
+        f"{len(missing)} requirement(s) missing from the live indexes: " + ", ".join(missing)
     )
 
 
@@ -316,5 +288,4 @@ def test_locked_osrf_exact_dependencies_match_recorded_index():
 
 def test_recorded_osrf_only_pins_have_digests():
     # Conservatively require hashes for every recorded OSRF package name.
-    # The live monitor additionally allows an exact version available in Ubuntu.
     _check_digest_coverage(_recorded_osrf_index(), {}, LOCK)

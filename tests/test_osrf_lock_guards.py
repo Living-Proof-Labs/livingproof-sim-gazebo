@@ -73,63 +73,50 @@ def test_offline_digest_guard_rejects_removed_or_malformed_digest(
         monitor.test_recorded_osrf_only_pins_have_digests()
 
 
-@pytest.mark.parametrize("dep_field", ["Depends", "Pre-Depends"])
-@pytest.mark.parametrize("version", ["1.0", "2.0", None])
-def test_daily_monitor_checks_exact_dependencies(
-    tmp_path, monkeypatch, dep_field, version
+@pytest.mark.parametrize(
+    "osrf_arch, ubuntu_version, failure",
+    [
+        ("amd64", "1.0", None),
+        ("all", "1.0", None),
+        ("arm64", "1.0", "OSRF package gz-example:amd64"),
+        (None, "1.0", "OSRF package gz-example:amd64"),
+        ("amd64", "2.0", "lib-example:amd64=1.0"),
+    ],
+)
+def test_daily_monitor_allows_osrf_rollover_but_keeps_ubuntu_exact(
+    tmp_path, monkeypatch, osrf_arch, ubuntu_version, failure
 ):
     lock = tmp_path / "packages.lock"
-    lock.write_text("gz-example=1.0 sha256:" + "a" * 64 + "\n")
-    if version:
-        with lock.open("a") as stream:
-            stream.write(f"lib-example:amd64={version}\n")
+    lock.write_text(
+        "gz-example:amd64=1.0 sha256:" + "a" * 64 + "\nlib-example:amd64=1.0\n"
+    )
     dockerfile = tmp_path / "Dockerfile"
     dockerfile.write_text("")
     monkeypatch.setattr(monitor, "LOCK", lock)
     monkeypatch.setattr(monitor, "DOCKERFILE", dockerfile)
+    # Version 1.0 and its hash disappeared from OSRF. An Ubuntu package with
+    # the same name must not mask a missing or wrong-architecture OSRF package.
     osrf = (
-        "Package: gz-example\nVersion: 1.0\nArchitecture: amd64\n"
-        f"SHA256: {'a' * 64}\n{dep_field}: unrelated (>= 2),\n lib-example (= 1.0)"
+        f"Package: gz-example\nVersion: 2.0\nArchitecture: {osrf_arch}\n\n"
+        "Package: lib-example\nVersion: 1.0\nArchitecture: amd64"
+        if osrf_arch
+        else ""
     )
-    ubuntu = f"Package: lib-example\nVersion: {version}\nArchitecture: amd64"
+    ubuntu = (
+        "Package: gz-example\nVersion: 1.0\nArchitecture: amd64\n\n"
+        f"Package: lib-example\nVersion: {ubuntu_version}\nArchitecture: amd64"
+    )
     monkeypatch.setattr(
         monitor, "_fetch_packages", lambda url: osrf if url == monitor.OSRF else ubuntu
     )
     check = (
         monitor.test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index
     )
-    if version == "1.0":
-        check()
-    else:
-        with pytest.raises(AssertionError, match=r"requires lib-example \(= 1.0\)"):
+    if failure:
+        with pytest.raises(AssertionError, match=re.escape(failure)):
             check()
-
-
-@pytest.mark.parametrize("ubuntu_version", ["1.0", "2.0", None])
-def test_daily_monitor_requires_digest_only_for_osrf_only_version(
-    tmp_path, monkeypatch, ubuntu_version
-):
-    lock = tmp_path / "packages.lock"
-    lock.write_text("gz-example:amd64=1.0\n")
-    dockerfile = tmp_path / "Dockerfile"
-    dockerfile.write_text("")
-    monkeypatch.setattr(monitor, "LOCK", lock)
-    monkeypatch.setattr(monitor, "DOCKERFILE", dockerfile)
-    osrf = "Package: gz-example\nVersion: 1.0\nArchitecture: amd64"
-    ubuntu = osrf.replace("1.0", ubuntu_version) if ubuntu_version else ""
-    monkeypatch.setattr(
-        monitor, "_fetch_packages", lambda url: osrf if url == monitor.OSRF else ubuntu
-    )
-    check = (
-        monitor.test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index
-    )
-    if ubuntu_version == "1.0":
-        check()
     else:
-        with pytest.raises(
-            AssertionError, match="OSRF-only pins without a recorded sha256"
-        ):
-            check()
+        check()
 
 
 @pytest.mark.parametrize("architecture", ["amd64", "all", "arm64"])
