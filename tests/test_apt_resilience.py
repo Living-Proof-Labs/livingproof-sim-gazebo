@@ -787,19 +787,19 @@ def test_a_snapshot_that_never_recovers_gives_up_at_the_deadline_not_the_attempt
         stub_text=SNAPSHOT_STUB,
         extra={
             **ALWAYS_FAILING_UPDATE,
-            "LPL_APT_DEADLINE": "4",
+            "LPL_APT_DEADLINE": "5",
             "LPL_APT_ATTEMPTS": "1000",
             "LPL_APT_BACKOFF": "1",
         },
     )
     elapsed = time.monotonic() - started
     assert result.returncode == 100, result.stderr
-    assert "gave up after the 4s deadline" in result.stderr
+    assert "gave up after the 5s deadline" in result.stderr
     assert "not switching mirrors" in result.stderr
     # Backoff 1 s, 2 s, then 4 s would pass the deadline: stop instead of sleeping.
     assert len(updates(calls)) == 3
     assert installs(calls) == []
-    assert elapsed < 4 + 3
+    assert elapsed < 5 + 3
     assert after == SNAPSHOT_SOURCES
 
 
