@@ -42,7 +42,12 @@ RUN --mount=type=secret,id=ca,required=false,mode=0444 \
       'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
       > /etc/apt/sources.list.d/ubuntu.sources; \
     echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' > /etc/apt/sources.list.d/gazebo-stable.list; \
-    sed -i -e '/^#/d' -e 's/[[:space:]]sha256:[0-9a-f]*//' /tmp/ubuntu-packages.lock; \
+    # Exception for Gazebo's live OSRF repository (issue #103): OSRF removes old\
+    # package versions, so exact pins make setup fail after an upstream refresh.\
+    # Keep Ubuntu snapshot entries exact; resolve OSRF entries by package name and\
+    # retain the archive signature check. The resulting image is pinned by digest.\
+    sed -E -e '/^#/d' -e '/ sha256:[0-9a-f]{64}$/ s/=[^[:space:]]+ sha256:[0-9a-f]{64}$//' /tmp/ubuntu-packages.lock; \
+    sed -E -i -e '/^#/d' -e '/ sha256:[0-9a-f]{64}$/ s/=[^[:space:]]+ sha256:[0-9a-f]{64}$//' /tmp/ubuntu-packages.lock; \
     export LPL_APT_CA_INFO="${SSL_CERT_FILE:-/tmp/bootstrap-ca.pem}"; \
     export LPL_APT_DEADLINE=900; \
     xargs -a /tmp/ubuntu-packages.lock sh /tmp/apt-install.sh --no-install-recommends; \
