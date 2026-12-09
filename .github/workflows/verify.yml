@@ -34,6 +34,10 @@ jobs:
           export PATH="$RUNNER_TEMP/devcontainer-cli/node_modules/.bin:$PATH"
           bash tools/test-devcontainer.sh
       - run: task verify
+      - name: Stage shared docs theme
+        uses: Living-Proof-Labs/living-proof-labs.github.io@67d26fa686d69dc5b726962b364dcdfc776836ed # v1.1.0
+        with:
+          destination: artifacts/docs-brand.css
       - run: task docs
       - run: task package
       # The released shared Living Proof image builds the distributions above; it also installs
