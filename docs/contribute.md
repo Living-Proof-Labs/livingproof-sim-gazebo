@@ -48,7 +48,8 @@ Review artifacts last 14 days; the Pages transfer artifact lasts one day.
 
 Existing authored pages, headings, command and Task generators are preserved.
 There is no separately supported public library API documented here.
-Hallway contract and scenario semantics remain in the existing hallway guide;
-this change does not introduce a parallel scenario inventory or claim current results.
+World realization, including how a caller passes a world spec, is described in
+the world realization guide. This repository does not grade a run or write a
+result document.
 Measured line coverage and browsable scenario-result integration are not available.
 Independent review and live deployment verification remain required adoption evidence.

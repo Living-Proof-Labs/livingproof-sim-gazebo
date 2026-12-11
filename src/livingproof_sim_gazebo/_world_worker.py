@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run one hallway scenario in a fresh Gazebo server and print JSON (internal)."""
+"""Run one world probe in a fresh Gazebo server and print JSON (internal)."""
 
 import json
 import math
@@ -46,7 +46,15 @@ def read_back(world, ecm, names, markers):
     for marker in markers:
         pose = Link(model.link_by_name(ecm, marker.replace("/", "--"))).world_pose(ecm)
         places[marker] = {"xyz": vec(pose.pos()), "yaw_deg": yaw_deg(pose)}
-    read = {"boxes": boxes, "rotation_deg": rot, "places": places}
+    gravity = world.gravity(ecm)
+    if gravity is None:
+        return None
+    read = {
+        "boxes": boxes,
+        "rotation_deg": rot,
+        "places": places,
+        "gravity": vec(gravity),
+    }
     probe = world.model_by_name(ecm, "probe")
     if probe:
         pose = Link(Model(probe).link_by_name(ecm, "ball")).world_pose(ecm)
@@ -57,8 +65,8 @@ def read_back(world, ecm, names, markers):
 
 
 def reset_main(path, scenario):
-    """Read the world back, then drive the probe (the reset is a reload; see hallway.py)."""
-    names = ["floor", "wall-left", "wall-right"]
+    """Read the world back, then drive the probe (the reset is a reload; see realization.py)."""
+    names = scenario["models"]
     drive, markers = scenario["reset"], scenario["markers"]
     fixture = TestFixture(str(path))
     state = {"phase": "before", "enabled": False}
@@ -113,9 +121,14 @@ def reset_main(path, scenario):
 
 def main():
     path, scenario = Path(sys.argv[1]), json.loads(sys.argv[2])
+    if "models" not in scenario or "markers" not in scenario:
+        raise SystemExit(
+            "expected scenario.models (geometry names from the world spec) and "
+            "scenario.markers (place marker names)"
+        )
     if "reset" in scenario:
         return reset_main(path, scenario)
-    names = [m for m in ("floor", "wall-left", "wall-right")]
+    names = scenario["models"]
     fixture = TestFixture(str(path))
     state = {"enabled": False, "samples": [], "read": None, "step": 0}
     contacts, lock = set(), threading.Lock()
@@ -185,7 +198,15 @@ def main():
                     model.link_by_name(ecm, marker.replace("/", "--"))
                 ).world_pose(ecm)
                 places[marker] = {"xyz": vec(pose.pos()), "yaw_deg": yaw_deg(pose)}
-            state["read"] = {"boxes": boxes, "rotation_deg": rot, "places": places}
+            gravity = world.gravity(ecm)
+            if gravity is None:
+                return
+            state["read"] = {
+                "boxes": boxes,
+                "rotation_deg": rot,
+                "places": places,
+                "gravity": vec(gravity),
+            }
             return
         ball = Link(Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball"))
         pose, vel = ball.world_pose(ecm), ball.world_linear_velocity(ecm)
