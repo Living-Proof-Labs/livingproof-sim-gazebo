@@ -1,7 +1,8 @@
 {
-  "fixture": "hallway-open",
-  "content_version": "0.1.0",
-  "note": "Gazebo-only settings. Geometry and named places come from world.json and are never overridden here.",
+  "world_id": "hallway-open",
+  "world_version": "0.1.0",
+  "world_format": "livingproof-world/0.1",
+  "note": "Gazebo-only settings. Geometry and named places come from the caller's world spec and are never overridden here.",
   "physics": {"engine": "dartsim", "max_step_size": 0.001, "gravity": [0.0, 0.0, -9.81]},
   "surface": {"mu": 1.0, "mu2": 1.0, "kp": 1000000000000.0, "kd": 1.0, "max_vel": 0.01, "min_depth": 0.0, "soft_cfm": 0.0},
   "probe": {

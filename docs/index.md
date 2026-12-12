@@ -8,7 +8,7 @@ On Ubuntu 24.04 amd64 with Gazebo Harmonic and this package installed:
 livingproof-sim-gazebo --steps 1000 --timeout 180 --output artifacts/trajectory.json --render-output artifacts/frame.png
 ```
 
-The camera path uses OGRE2, EGL, and software rendering. Physics alone does not require a graphics context. See the [command reference](command.md), [distribution and verification](verification.md), and [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/).
+The camera path uses OGRE2, EGL, and software rendering. Physics alone does not require a graphics context. A caller can pass a world spec for this engine to build; see [World realization](world-realization.md). See the [command reference](command.md), [distribution and verification](verification.md), and [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/).
 
 ## First run from source
 
