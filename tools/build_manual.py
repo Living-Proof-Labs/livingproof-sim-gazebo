@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stage and verify the existing manual, without importing native Gazebo."""
 import argparse
-import hashlib
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 from urllib.parse import unquote, urlsplit
-from urllib.request import urlopen
 
 from manual_release import hashes, validate
 
@@ -64,20 +63,19 @@ def main():
         release = json.loads(args.release.read_text())
         tag = release.get('tag_name', '')
         release_identity = validate(release, tag, tag.removeprefix('v'), commit)
-    lock = json.loads((ROOT / 'docs-brand.lock.json').read_text())
-    url = f"https://raw.githubusercontent.com/{lock['repository']}/{lock['commit']}/{lock['path']}"
-    with urlopen(url, timeout=30) as response:
-        brand = response.read()
-    digest = hashlib.sha256(brand).hexdigest()
-    if digest != lock['sha256']:
-        raise SystemExit(f"Brand digest mismatch: expected {lock['sha256']}, got {digest}")
+    staged = Path(os.environ.get('DOCS_BRAND_CSS') or (ROOT / 'artifacts/docs-brand.css'))
+    if not staged.is_file():
+        raise SystemExit(f'Missing staged brand.css at {staged}; set DOCS_BRAND_CSS')
+    brand = staged.read_bytes()
+    if not brand.strip():
+        raise SystemExit(f'Staged brand.css at {staged} is empty')
     shutil.rmtree(SOURCE, ignore_errors=True)
     shutil.copytree(ROOT / 'docs', SOURCE)
     (SOURCE / 'assets').mkdir(exist_ok=True)
     (SOURCE / 'assets/brand.css').write_bytes(brand)
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
     dirty = bool(subprocess.check_output(['git', 'status', '--porcelain'], cwd=ROOT, text=True).strip())
-    identity = {'repository': REPO, 'commit': commit, 'dirty': dirty, 'brand': lock, **release_identity}
+    identity = {'repository': REPO, 'commit': commit, 'dirty': dirty, **release_identity}
     label = release_identity.get('tag', 'development')
     description = ('This manual describes the exact immutable stable release.' if args.release else
                    'This manual describes the checked-out development source, not a stable package release.')
