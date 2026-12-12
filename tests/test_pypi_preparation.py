@@ -199,7 +199,7 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
         {
             "uses": (
                 "Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@"
-                "2e11004b7e79467652280d9f513fed8a787d906a"
+                "308f1e5f4990069a4646dcc663a07b7f84f59241"
             ),
             "with": {
                 "source-event": "split-release",
@@ -236,7 +236,7 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     assert publish["steps"][0]["with"]["path"] == "pypi-dist/"
     assert publish["steps"][1]["uses"] == (
         "Living-Proof-Labs/pypi-action/.github/actions/verify-pypi@"
-        "2e11004b7e79467652280d9f513fed8a787d906a"
+        "308f1e5f4990069a4646dcc663a07b7f84f59241"
     )
     assert (
         publish["steps"][1]["with"]["checksums"]
