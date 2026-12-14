@@ -3,8 +3,8 @@
 
 import hashlib
 import os
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -101,6 +101,7 @@ def test_downloaded_tar_bytes_must_both_match(tmp_path, kind):
     step = jobs()["deploy-docs"]["steps"][-3]
     result = subprocess.run(
         ["bash", "-e", "-c", step["run"]],
+        check=False,
         env={
             **os.environ,
             "EXPECTED_TAR": ""
@@ -127,7 +128,9 @@ def test_missing_upload_id_cannot_select_unrelated_artifacts(identifier, valid):
         if s.get("name") == "Require a valid Pages artifact ID"
     )
     result = subprocess.run(
-        ["bash", "-e", "-c", step["run"]], env={**os.environ, "UPLOADED_ID": identifier}
+        ["bash", "-e", "-c", step["run"]],
+        check=False,
+        env={**os.environ, "UPLOADED_ID": identifier},
     )
     assert (result.returncode == 0) == valid
 

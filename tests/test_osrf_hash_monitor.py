@@ -8,7 +8,6 @@ the recorded version is not a failure when the signed index still lists it.
 import re
 
 import pytest
-
 import test_ubuntu_packages_lock as monitor
 
 

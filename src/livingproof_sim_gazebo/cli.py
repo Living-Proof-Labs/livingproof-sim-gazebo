@@ -6,11 +6,11 @@ import json
 import math
 import os
 import signal
-import time
-from pathlib import Path
 import subprocess
 import sys
+import time
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 from livingproof_common.versioning import Consumer, current_version
 

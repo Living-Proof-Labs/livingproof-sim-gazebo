@@ -1,13 +1,13 @@
 """Capture one Gazebo camera frame through a finite headless OGRE2 run."""
 
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
 import uuid
+from pathlib import Path
 from xml.sax.saxutils import escape
 
 

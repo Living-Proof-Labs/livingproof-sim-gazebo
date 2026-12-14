@@ -200,6 +200,7 @@ def test_sha_guard_commands_accept_a_matching_tag_and_reject_mismatches(tmp_path
         env = {**os.environ, "GITHUB_SHA": sha, "RELEASE_TAG": tag}
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", commands],
+            check=False,
             cwd=repo,
             env=env,
             capture_output=True,

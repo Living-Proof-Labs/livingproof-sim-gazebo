@@ -4,10 +4,10 @@
 import hashlib
 import io
 import json
-from pathlib import Path
 import subprocess
 import sys
 import tarfile
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest

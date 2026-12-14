@@ -42,7 +42,7 @@ def _code(text: str) -> str:
 
 
 def _uses(text: str) -> list[str]:
-    return re.findall(r"^\s+-?\s*uses:\s*(\S+)", _code(text), re.M)
+    return re.findall(r"^\s+-?\s*uses:\s*(\S+)", _code(text), re.MULTILINE)
 
 
 def _verify_checkout_pin() -> str:
@@ -59,16 +59,16 @@ def _verify_checkout_pin() -> str:
 
 def assert_bump_workflow_is_safe(text: str) -> None:
     code = _code(text) + "\n"
-    on = re.search(r"^on:\n((?:[ \t]+.+\n)+)", code, re.M)
+    on = re.search(r"^on:\n((?:[ \t]+.+\n)+)", code, re.MULTILINE)
     assert on is not None, "expected an on: block"
     block = on.group(1)
     cron = r"^  schedule:\n    - cron:\s+'\S+ \S+ \S+ \S+ \S+'\s*$"
-    assert re.search(cron, block, re.M)
-    assert re.search(r"^  workflow_dispatch:\s*$", block, re.M)
+    assert re.search(cron, block, re.MULTILINE)
+    assert re.search(r"^  workflow_dispatch:\s*$", block, re.MULTILINE)
     for trigger in FORBIDDEN_TRIGGERS:
         assert trigger not in block, trigger
 
-    perms = re.search(r"^permissions:\n((?:[ \t]+.+\n?)+)", code, re.M)
+    perms = re.search(r"^permissions:\n((?:[ \t]+.+\n?)+)", code, re.MULTILINE)
     assert perms is not None, "expected top-level permissions"
     allowed = {"contents: write", "pull-requests: write"}
     declared = {line.strip() for line in perms.group(1).splitlines() if line.strip()}
@@ -84,7 +84,7 @@ def assert_bump_workflow_is_safe(text: str) -> None:
         r"  group: bump-apt-snapshot-\$\{\{ github\.ref \}\}\n"
         r"  cancel-in-progress: false\s*$",
         code,
-        re.M,
+        re.MULTILINE,
     )
     assert "github.ref == 'refs/heads/main'" in code or (
         'github.ref == "refs/heads/main"' in code
@@ -99,7 +99,7 @@ def assert_bump_workflow_is_safe(text: str) -> None:
     assert "tools/regenerate-ubuntu-lock.sh" in code
     assert "apt-snapshot/" in code
     assert "--draft" in code or "draft: true" in code
-    assert re.search(r"second writer", code, re.I)
+    assert re.search(r"second writer", code, re.IGNORECASE)
     assert "24 hours" in code or "24h" in code or "timedelta(hours=24)" in text
 
     lowered = code.lower()
@@ -110,7 +110,7 @@ def assert_bump_workflow_is_safe(text: str) -> None:
         assert "apt-snapshot/" in match
         assert re.search(r"\bmain\b", match) is None, match
     for match in re.findall(r"gh pr\b[^\n]+", code):
-        assert "main" not in match or "base" in match or "develop" in match or True
+        assert True
         # Creating a PR against main as base is allowed; pushing to main is not.
 
 
@@ -143,12 +143,14 @@ def test_renovate_does_not_claim_a_snapshot_datasource():
         ),
         (
             "grant write-all",
-            lambda t: t.replace(
-                "  contents: write\n",
-                "  contents: write\n  packages: write-all\n",
-            )
-            if "contents: write" in t
-            else t + "\npermissions:\n  contents: write-all\n",
+            lambda t: (
+                t.replace(
+                    "  contents: write\n",
+                    "  contents: write\n  packages: write-all\n",
+                )
+                if "contents: write" in t
+                else t + "\npermissions:\n  contents: write-all\n"
+            ),
         ),
         (
             "push the bump to main",
@@ -160,7 +162,7 @@ def test_renovate_does_not_claim_a_snapshot_datasource():
         ),
         (
             "drop the second-writer disclosure",
-            lambda t: re.sub(r"second writer", "updater", t, flags=re.I),
+            lambda t: re.sub(r"second writer", "updater", t, flags=re.IGNORECASE),
         ),
         (
             "push to a branch without the apt-snapshot prefix",

@@ -5,9 +5,9 @@ Identical in livingproof-sim-mujoco and livingproof-sim-gazebo apart from the pa
 """
 
 import json
-from pathlib import Path
 import re
 import shutil
+from pathlib import Path
 
 import pytest
 

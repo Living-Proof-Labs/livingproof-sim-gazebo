@@ -4,7 +4,6 @@
 import re
 
 import pytest
-
 import test_ubuntu_packages_lock as monitor
 
 
@@ -39,12 +38,12 @@ def test_offline_dependency_guard_rejects_mutations(recorded_lock, mutation):
     text = recorded_lock.read_text()
     # Mutate whatever transport13 version the recorded lock currently has, so
     # an OSRF version bump does not silently turn these into no-op mutations.
-    locked = re.search(r"^libgz-transport13:amd64=(\S+)", text, re.M).group(1)
+    locked = re.search(r"^libgz-transport13:amd64=(\S+)", text, re.MULTILINE).group(1)
     assert locked != "13.6.0-1~noble"
     if mutation == "uniform":
         text = text.replace(locked, "13.6.0-1~noble")
     elif mutation == "missing":
-        text = re.sub(r"^libgz-transport13:amd64=.*\n", "", text, flags=re.M)
+        text = re.sub(r"^libgz-transport13:amd64=.*\n", "", text, flags=re.MULTILINE)
     else:
         text = text.replace(
             f"libgz-transport13:amd64={locked}",
@@ -66,7 +65,7 @@ def test_offline_digest_guard_rejects_removed_or_malformed_digest(
         rf"^({re.escape(package)}=\S+) sha256:\S+",
         rf"\g<1>{digest}",
         recorded_lock.read_text(),
-        flags=re.M,
+        flags=re.MULTILINE,
     )
     recorded_lock.write_text(text)
     with pytest.raises(AssertionError, match=re.escape(package)):

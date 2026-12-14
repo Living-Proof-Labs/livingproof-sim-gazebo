@@ -9,6 +9,7 @@ import sys
 def command(*args):
     return subprocess.run(
         [sys.executable, "-m", "livingproof_sim_gazebo.cli", *args],
+        check=False,
         text=True,
         capture_output=True,
         timeout=100,
@@ -66,6 +67,7 @@ def test_headless_camera(tmp_path):
             "--render-output",
             str(output),
         ],
+        check=False,
         text=True,
         capture_output=True,
         timeout=190,
@@ -105,6 +107,7 @@ def test_sigterm_stops_worker():
 def test_missing_engine_is_actionable():
     result = subprocess.run(
         [sys.executable, "-m", "livingproof_sim_gazebo.cli", "--steps", "1"],
+        check=False,
         env={**os.environ, "PATH": "/nonexistent"},
         text=True,
         capture_output=True,
@@ -148,6 +151,7 @@ def test_colliding_output_paths_fail_before_engine_or_writes(tmp_path):
                 "--render-output",
                 str(image),
             ],
+            check=False,
             env={**os.environ, "PATH": "/nonexistent"},
             text=True,
             capture_output=True,
