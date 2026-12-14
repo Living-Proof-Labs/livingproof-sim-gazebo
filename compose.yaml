@@ -26,7 +26,7 @@ services:
   # the pinned Ubuntu/Gazebo engine, which stays in the "tooling" image above (tools/image-compat.py
   # reports why). Renovate keeps this pin on the latest released image.
   packaging:
-    image: ghcr.io/living-proof-labs/livingproof:16.1.0-development@sha256:7e28c1fcbc02a82b419bf75a19481a6657532425a2c7f2949e1d7492d8838221
+    image: ghcr.io/living-proof-labs/livingproof:16.1.1-development@sha256:4a143e2fcf323b439d441a91c7d50645a0f0b38f02497f3cad517023305a1575
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     working_dir: /workspace/gazebo
     environment:
