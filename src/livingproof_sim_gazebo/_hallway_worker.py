@@ -3,9 +3,9 @@
 
 import json
 import math
-from pathlib import Path
 import sys
 import threading
+from pathlib import Path
 
 import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
 from gz.msgs10.contacts_pb2 import Contacts
@@ -100,7 +100,7 @@ def reset_main(path, scenario):
     server = fixture.server()
     server.run(True, 5, False)
     state["phase"], state["drive_left"] = "drive", 10**9
-    drive_steps = int(round(drive["seconds"] / scenario["dt"]))
+    drive_steps = round(drive["seconds"] / scenario["dt"])
     if (
         drive_steps
     ):  # run(..., 0, ...) would run forever; a readback-only reload skips it
@@ -213,7 +213,7 @@ def main():
     steps = (
         5
         if not run
-        else int(round((run["settle"] + run.get("seconds", 0.0)) / scenario["dt"]))
+        else round((run["settle"] + run.get("seconds", 0.0)) / scenario["dt"])
     )
     fixture.server().run(True, steps, False)
     if not run:

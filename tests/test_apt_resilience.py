@@ -166,7 +166,9 @@ def test_amd64_fallback_serves_every_pocket_with_the_archive_keyring(tmp_path):
     assert result.returncode == 0, result.stderr
     final = max(seen.iterdir(), key=lambda p: int(p.name)).read_text()
     assert re.search(
-        r"^Suites: noble noble-updates noble-backports noble-security$", final, re.M
+        r"^Suites: noble noble-updates noble-backports noble-security$",
+        final,
+        re.MULTILINE,
     )
     assert "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" in final
     assert "Trusted" not in final and "allow-insecure" not in final.lower()
@@ -236,7 +238,7 @@ def test_https_updates_use_the_optional_build_ca(tmp_path):
 
 def test_ca_bootstrap_installs_unpinned_ca_certificates_through_the_script():
     text = DOCKERFILE.read_text()
-    bootstrap, development = text.split("FROM ubuntu-base AS development\n", 1)
+    bootstrap, _development = text.split("FROM ubuntu-base AS development\n", 1)
     assert "COPY tools/apt-install.sh" in bootstrap
     assert re.search(
         r"apt-install\.sh(?:[^\n]*\s)ca-certificates(?:\s|;|\\|$)", bootstrap
@@ -532,7 +534,7 @@ def test_an_inrelease_502_fails_clearly_after_bounded_retries_and_never_installs
     """A 502 on the snapshot InRelease must fail the attempt, retry on the same
     snapshot, and never run install against an empty index.
     """
-    result, calls, after, sleeps = snapshot_run(
+    result, calls, after, _sleeps = snapshot_run(
         tmp_path,
         stub_text=INRELEASE_502_STUB,
         extra={
@@ -660,7 +662,7 @@ def cache_run(tmp_path, *, extra=None):
     archives = tmp_path / "archives"
     events = tmp_path / "events.log"
     events.touch()
-    result, calls, after, sleeps = snapshot_run(
+    result, calls, _after, sleeps = snapshot_run(
         tmp_path,
         stub_text=CACHE_STUB,
         extra={
@@ -860,7 +862,7 @@ def test_the_live_archive_bootstrap_stops_at_the_deadline_instead_of_trying_more
 def test_a_slow_install_that_finishes_inside_the_deadline_still_succeeds(tmp_path):
     # The deadline only ends runs that are out of time: one failed update, a
     # backoff, then a good attempt well inside it is unchanged.
-    result, calls, after = run(
+    result, calls, _after = run(
         tmp_path,
         os_release=UBUNTU_RELEASE,
         sources=SNAPSHOT_SOURCES,

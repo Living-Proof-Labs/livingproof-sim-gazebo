@@ -15,11 +15,10 @@ import os
 import re
 import subprocess
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-
 from test_ubuntu_packages_lock import _osrf_sha256s, _pins
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,7 +79,7 @@ def _dockerfile() -> str:
 
 
 def _snapshot_from_dockerfile(text: str) -> str:
-    match = re.search(r"^ARG UBUNTU_SNAPSHOT=([0-9A-TZ]+)\s*$", text, re.M)
+    match = re.search(r"^ARG UBUNTU_SNAPSHOT=([0-9A-TZ]+)\s*$", text, re.MULTILINE)
     assert match, "Dockerfile must declare ARG UBUNTU_SNAPSHOT"
     return match.group(1)
 
@@ -96,13 +95,13 @@ def test_the_pin_file_names_a_past_snapshot_and_the_ubuntu_layer():
     }
     assert SNAPSHOT_RE.fullmatch(values["UBUNTU_SNAPSHOT"])
     when = datetime.strptime(values["UBUNTU_SNAPSHOT"], "%Y%m%dT%H%M%SZ").replace(
-        tzinfo=timezone.utc
+        tzinfo=UTC
     )
-    assert when < datetime.now(timezone.utc), values["UBUNTU_SNAPSHOT"]
+    assert when < datetime.now(UTC), values["UBUNTU_SNAPSHOT"]
     created = values["UBUNTU_IMAGE_CREATED"]
     assert CREATED_RE.fullmatch(created)
     assert when >= datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=timezone.utc
+        tzinfo=UTC
     ), "snapshot ID is older than the base image"
     assert values["UBUNTU_IMAGE_DIGEST"].startswith("sha256:")
     assert DIGEST_RE.fullmatch(values["UBUNTU_IMAGE_DIGEST"])
@@ -114,7 +113,9 @@ def test_dockerfile_and_lock_agree_with_the_pin_file():
     values = _pin_file()
     text = _dockerfile()
     assert _snapshot_from_dockerfile(text) == values["UBUNTU_SNAPSHOT"]
-    from_line = re.search(r"^FROM ubuntu:24\.04@(sha256:[0-9a-f]{64})", text, re.M)
+    from_line = re.search(
+        r"^FROM ubuntu:24\.04@(sha256:[0-9a-f]{64})", text, re.MULTILINE
+    )
     assert from_line, "Dockerfile must pin ubuntu:24.04 by digest"
     assert from_line.group(1) == values["UBUNTU_IMAGE_DIGEST"]
     header = _lock_header()
@@ -178,7 +179,7 @@ def test_live_archive_ca_certificates_bootstrap_is_logged_and_documented():
     assert "ISRG" not in text
     certs = list(ROOT.glob("**/*ISRG*")) + list(ROOT.glob("**/*isrg*"))
     assert certs == [], f"ISRG root must not be vendored: {certs}"
-    assert re.search(r"not a robot capability result", docs, re.I)
+    assert re.search(r"not a robot capability result", docs, re.IGNORECASE)
 
 
 def test_live_bootstrap_cannot_replace_locked_development_packages():
@@ -186,7 +187,9 @@ def test_live_bootstrap_cannot_replace_locked_development_packages():
     bootstrap, development = text.split("FROM ubuntu-base AS development\n", 1)
     assert "FROM ubuntu-base AS ca-bootstrap" in bootstrap
     assert re.search(
-        r"^FROM ubuntu:24\.04@sha256:[0-9a-f]{64} AS ubuntu-base$", bootstrap, re.M
+        r"^FROM ubuntu:24\.04@sha256:[0-9a-f]{64} AS ubuntu-base$",
+        bootstrap,
+        re.MULTILINE,
     )
     assert "COPY tools/apt-install.sh" in bootstrap
     assert re.search(r"apt-install\.sh[^\n]*ca-certificates(?:\s|;|\\|$)", bootstrap)
@@ -242,7 +245,7 @@ def _dockerfile_lock_sed(text: str) -> list[str]:
     match = re.search(
         r"^\s*sed\s+-E\s+-i\s+(.*?)\s+/tmp/ubuntu-packages\.lock\s*;",
         text,
-        re.M,
+        re.MULTILINE,
     )
     assert match, "Dockerfile must sed the copied lock before apt-install"
     assert match.start() < install_at, "lock sed must run before apt-install"
@@ -325,6 +328,7 @@ def test_check_snapshot_id_rejects_a_future_id_and_an_id_before_the_image(tmp_pa
     assert CHECK_ID.is_file(), "tools/check-snapshot-id.sh is missing"
     result = subprocess.run(
         ["bash", str(CHECK_ID), "20990101T000000Z", "2026-11-10T08:36:35Z"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
@@ -333,6 +337,7 @@ def test_check_snapshot_id_rejects_a_future_id_and_an_id_before_the_image(tmp_pa
     assert "not in the past" in result.stderr
     result = subprocess.run(
         ["bash", str(CHECK_ID), "20261101T000000Z", "2026-11-10T08:36:35Z"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
@@ -341,6 +346,7 @@ def test_check_snapshot_id_rejects_a_future_id_and_an_id_before_the_image(tmp_pa
     assert "older than the base image" in result.stderr
     result = subprocess.run(
         ["bash", str(CHECK_ID), "20261118T000000Z", "2026-11-10T08:36:35Z"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
@@ -374,6 +380,7 @@ def test_check_snapshot_id_rejects_malformed_and_boundary_ids():
     for snapshot, image_created, expected, needle in cases:
         result = subprocess.run(
             ["bash", str(CHECK_ID), snapshot, image_created],
+            check=False,
             capture_output=True,
             text=True,
             timeout=10,
@@ -388,13 +395,14 @@ def test_regenerate_script_fails_closed_and_uses_no_install_recommends():
     text = REGENERATE.read_text()
     assert text.startswith("#!/usr/bin/env bash")
     parsed = subprocess.run(
-        ["bash", "-n", str(REGENERATE)], capture_output=True, text=True
+        ["bash", "-n", str(REGENERATE)], check=False, capture_output=True, text=True
     )
     assert parsed.returncode == 0, parsed.stderr
     assert "--no-install-recommends" in text
     assert "sha256sum" in text or "hashlib" in text
     result = subprocess.run(
         ["bash", str(REGENERATE), "20990101T000000Z"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
@@ -406,6 +414,7 @@ def test_regenerate_script_fails_closed_and_uses_no_install_recommends():
 def test_regenerate_script_treats_download_as_a_flag_not_a_workdir(tmp_path):
     result = subprocess.run(
         ["bash", str(REGENERATE), "20990101T000000Z", "--download"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,

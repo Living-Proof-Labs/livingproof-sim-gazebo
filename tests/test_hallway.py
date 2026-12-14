@@ -2,10 +2,11 @@
 """Pinned hallway-open fixture: checksums, SDF translation, UNSUPPORTED and hallways.md checks."""
 
 import copy
-from pathlib import Path
+import itertools
 import json
 import shutil
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -207,13 +208,17 @@ def test_unmapped_world_feature_is_unsupported(loaded, edit, feature):
         ),
         (
             lambda e: e["physics"].update(gravity=[0.0, 0.0, -9.8]),
-            "extension physics.gravity = [0.0, 0.0, -9.8] contradicts hallway-probe.json "
-            "([0.0, 0.0, -9.81])",
+            (
+                "extension physics.gravity = [0.0, 0.0, -9.8] contradicts hallway-probe.json "
+                "([0.0, 0.0, -9.81])"
+            ),
         ),
         (
             lambda e: e["physics"].update(max_step_size=0.003),
-            "extension physics.max_step_size: physics step 0.003 s does not divide the "
-            "500 Hz sample period",
+            (
+                "extension physics.max_step_size: physics step 0.003 s does not divide the "
+                "500 Hz sample period"
+            ),
         ),
         (
             lambda e: e.update(content_version="0.2.0"),
@@ -297,7 +302,7 @@ def test_worker_records_every_second_step_at_500_hz(loaded):
     out = hallway._worker(sdf, {"run": run, "dt": 0.001, "stride": 2})
     t = [s["t"] for s in out["samples"]]
     assert out["steps"] == 100 and len(t) == 50
-    assert all(abs(b - a - 0.002) < 1e-9 for a, b in zip(t, t[1:]))
+    assert all(abs(b - a - 0.002) < 1e-9 for a, b in itertools.pairwise(t))
 
 
 def test_only_world_notes_release_are_vendored_and_generated_docs_skipped_on_purpose(

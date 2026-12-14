@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -68,11 +68,9 @@ def test_exactly_one_allowed_recommendation_is_stated(text):
 def test_the_tested_snapshot_is_a_past_id_not_a_moving_one(text):
     ids = set(re.findall(r"\b(20\d{6}T\d{6}Z)\b", text))
     assert ids, "no snapshot ID was recorded"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for snapshot in ids:
-        when = datetime.strptime(snapshot, "%Y%m%dT%H%M%SZ").replace(
-            tzinfo=timezone.utc
-        )
+        when = datetime.strptime(snapshot, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
         assert when < now, f"{snapshot} is not in the past"
     assert "future" in text.lower(), "the moving-latest behaviour must be stated"
 
@@ -92,7 +90,9 @@ def test_an_adopt_verdict_carries_a_drafted_implementation_issue(text):
 def test_the_reproduction_script_exists_and_parses():
     assert SCRIPT.is_file(), "evaluations/apt-snapshot/resolve-lock.sh is missing"
     assert SCRIPT.read_text().startswith("#!/usr/bin/env bash")
-    result = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True)
+    result = subprocess.run(
+        ["bash", "-n", str(SCRIPT)], check=False, capture_output=True, text=True
+    )
     assert result.returncode == 0, result.stderr
 
 
@@ -115,6 +115,7 @@ def test_the_reproduction_script_rejects_a_future_snapshot_id(tmp_path):
     """
     result = subprocess.run(
         ["bash", str(SCRIPT), "20990101T000000Z", str(tmp_path), "--download"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
@@ -127,6 +128,7 @@ def test_the_reproduction_script_rejects_a_future_snapshot_id(tmp_path):
 def test_the_reproduction_script_treats_download_as_a_flag_not_a_workdir(tmp_path):
     result = subprocess.run(
         ["bash", str(SCRIPT), "20990101T000000Z", "--download"],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,
@@ -206,6 +208,7 @@ def test_the_reproduction_script_fails_closed_when_apt_update_exits_without_an_e
     env["PATH"] = f"{stub_dir}{os.pathsep}{env['PATH']}"
     result = subprocess.run(
         ["bash", str(SCRIPT), "20261101T000000Z", str(tmp_path)],
+        check=False,
         capture_output=True,
         text=True,
         timeout=10,

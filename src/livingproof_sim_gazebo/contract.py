@@ -8,12 +8,12 @@ is identical in livingproof-sim-mujoco and livingproof-sim-gazebo apart from PAC
 
 from __future__ import annotations
 
-from functools import cache
 import hashlib
 import json
-from pathlib import Path
 import re
 import subprocess
+from functools import cache
+from pathlib import Path
 
 PACKAGE = "livingproof_sim_gazebo"
 CONTRACT = Path(__file__).parent / "contract"
@@ -131,6 +131,7 @@ def _git_head(root: Path) -> str | None:
     try:
         out = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "HEAD"],
+            check=False,
             capture_output=True,
             text=True,
             timeout=10,

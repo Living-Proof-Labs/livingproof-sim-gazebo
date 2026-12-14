@@ -2,8 +2,8 @@
 
 import hashlib
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import gz.math7  # noqa: F401 -- registers Pose3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
