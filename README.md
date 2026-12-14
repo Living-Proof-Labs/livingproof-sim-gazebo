@@ -33,6 +33,20 @@ On a Docker host, run `task setup` then `task verify`. Inside the development co
 
 The [published manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/) is served through GitHub Pages. See [publication details](docs/contribute.md#publication).
 
+### Updating the Ubuntu base image
+
+Renovate lists updates to the root Dockerfile's Ubuntu base under **Coordinated
+Ubuntu snapshot updates**. Open a coordinated pull request instead of approving
+a digest-only branch. Update the Dockerfile's base digest and creation time
+alongside the image digest, creation time, and `linux/amd64` manifest and layer
+in [the snapshot pin](tools/ubuntu-snapshot.pin). Choose a signed Ubuntu snapshot
+at least as recent as the new image.
+
+Run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --write` to regenerate
+the apt lock for that image and snapshot. Commit the Dockerfile, pin, and lock
+together, then run `task setup` and `task verify` on a Docker host. Other
+dependency updates still use the regular Renovate policy.
+
 ### Released manual delivery
 
 Verification builds an explicitly development manual, retaining the ordinary native
