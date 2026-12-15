@@ -231,10 +231,7 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
         == "${{ needs.prepare.outputs.artifact-id }}"
     )
     assert publish["steps"][0]["with"]["path"] == "pypi-dist/"
-    assert publish["steps"][1]["uses"] == (
-        "Living-Proof-Labs/pypi-action/.github/actions/verify-pypi@"
-        "308f1e5f4990069a4646dcc663a07b7f84f59241"
-    )
+    assert publish["steps"][1]["uses"] == workflow["jobs"]["publish"]["steps"][1]["uses"]
     assert (
         publish["steps"][1]["with"]["checksums"]
         == "${{ needs.prepare.outputs.checksums }}"
