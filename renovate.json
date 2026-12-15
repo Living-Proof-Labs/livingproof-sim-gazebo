@@ -3,6 +3,7 @@
   "extends": [
     "github>Living-Proof-Labs/collaboration-guidelines:renovate-batching/consumers#v10.0.15"
   ],
+  "dependencyDashboard": true,
   "enabledManagers": [
     "renovate-config",
     "github-actions",
