@@ -20,7 +20,7 @@ FROM ubuntu-base AS development
 # UBUNTU_SNAPSHOT must match tools/ubuntu-snapshot.pin and the lock header.
 # Snapshot HTTPS uses a temporary bootstrap trust bundle; the installed
 # development CA package, like the other Ubuntu packages, comes from the snapshot.
-ARG UBUNTU_SNAPSHOT=20261208T000000Z
+ARG UBUNTU_SNAPSHOT=20261214T000000Z
 ARG UBUNTU_IMAGE_CREATED=2026-11-23T10:52:29Z
 COPY --from=uv-tools /uv /uvx /usr/local/bin/
 COPY tools/gazebo.gpg /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg
