@@ -58,11 +58,15 @@ def main():
     parser.add_argument('--release', type=Path, help='Exact published immutable release metadata')
     args = parser.parse_args()
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    release_identity = {'channel': 'development'}
+    release_identity = {'channel': 'development', 'edition': 'development'}
     if args.release:
         release = json.loads(args.release.read_text())
         tag = release.get('tag_name', '')
-        release_identity = validate(release, tag, tag.removeprefix('v'), commit)
+        release_identity = {
+            'edition': 'release',
+            'source_commit': commit,
+            **validate(release, tag, tag.removeprefix('v'), commit),
+        }
     staged = Path(os.environ.get('DOCS_BRAND_CSS') or (ROOT / 'artifacts/docs-brand.css'))
     if not staged.is_file():
         raise SystemExit(f'Missing staged brand.css at {staged}; set DOCS_BRAND_CSS')

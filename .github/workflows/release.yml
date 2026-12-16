@@ -156,7 +156,7 @@ jobs:
         with:
           name: ${{ steps.pages-name.outputs.name }}
           path: ${{ runner.temp }}/artifact.tar
-          retention-days: 1
+          retention-days: 90
           if-no-files-found: error
   deploy-docs:
     needs: [release, build-manual]
@@ -239,10 +239,11 @@ jobs:
           tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
           test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@66e94a1c7d6c0baef0d7e52b4ec2034412286531 # v2.4.0
+        id: assemble
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@e242d29088af7929955361d6ac57ba33aa2de589 # v2.4.1
         with:
           main-dir: ${{ runner.temp }}/release-manual
-          preview-workflow: release.yml
+          preview-workflow: verify.yml
           output-dir: ${{ runner.temp }}/combined-site
       - name: Check deployment freshness
         id: freshness

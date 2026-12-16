@@ -160,3 +160,137 @@ def test_workflow_keeps_preview_native_tests_and_package_publication_separate():
         "task docs" not in s.get("run", "")
         for s in release["jobs"]["assemble"]["steps"]
     )
+
+    upload_preview = next(
+        s for s in preview["steps"] if s.get("name") == "Upload PR preview artifact"
+    )
+    assert upload_preview["if"] == "github.event_name == 'pull_request'"
+    assert upload_preview["with"]["name"] == "pr-preview-site"
+    assert upload_preview["with"]["path"] == "${{ runner.temp }}/pr-preview.tar"
+    pack_preview = next(
+        s for s in preview["steps"] if s.get("name") == "Package PR preview artifact"
+    )
+    assert "tar -C artifacts/manual -cf" in pack_preview["run"]
+    assert "pr-preview.tar" in pack_preview["run"]
+
+    assert upload["with"]["retention-days"] == 90
+    deploy_assemble = next(
+        s for s in deploy["steps"] if s.get("name") == "Assemble open PR previews"
+    )
+    assert (
+        deploy_assemble["uses"]
+        == "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@e242d29088af7929955361d6ac57ba33aa2de589"
+    )
+    assert deploy_assemble["with"]["preview-workflow"] == "verify.yml"
+
+
+def test_manual_previews_rebuilds_verified_release_tag_with_v2_4_1():
+    text = (ROOT / ".github/workflows/manual-previews.yml").read_text()
+    assert "# v2.4.1" in text
+    previews = yaml.safe_load(text)
+    assert set(previews[True]["workflow_run"]["workflows"]) == {
+        "Gazebo verification",
+        "Repository manual",
+    }
+    job = previews["jobs"]["publish-previews"]
+    steps = job["steps"]
+    resolve = next(s for s in steps if s.get("id") == "release")
+    assert (
+        resolve["uses"]
+        == "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@e242d29088af7929955361d6ac57ba33aa2de589"
+    )
+    checkout = next(s for s in steps if "checkout@" in s.get("uses", ""))
+    assert checkout["with"]["ref"] == "refs/tags/${{ steps.release.outputs.tag }}"
+    assert checkout["if"] == "steps.release.outputs.has-release == 'true'"
+    commands = "\n".join(s.get("run", "") for s in steps)
+    assert 'test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"' in commands
+    assert 'git rev-parse "refs/tags/${RELEASE_TAG}^{commit}"' in commands
+    assert "manual_release.py validate" in commands
+    assert "tools/build_manual.py --release artifacts/manual-release.json" in commands
+    assert "manual_release.py accept" in commands
+
+    assemble = next(s for s in steps if s.get("id") == "assemble")
+    assert (
+        assemble["uses"]
+        == "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@e242d29088af7929955361d6ac57ba33aa2de589"
+    )
+    assert assemble["with"] == {
+        "main-dir": "artifacts/manual",
+        "preview-workflow": "verify.yml",
+        "output-dir": "${{ runner.temp }}/combined-site",
+    }
+    deploy = next(s for s in steps if s.get("id") == "deployment")
+    assert deploy["if"] == "steps.assemble.outputs.published == 'true'"
+
+
+def test_build_manual_emits_release_and_development_editions(released, tmp_path):
+    root, _git, release, _sha = released
+    for name in ("docs", "tools"):
+        (root / name).mkdir(exist_ok=True)
+    for rel in ("tools/manual_release.py", "tools/build_manual.py"):
+        (root / rel).write_text((ROOT / rel).read_text())
+    (root / "docs/index.md").write_text("# Docs\n")
+    (root / "docs/verification.md").write_text("# Scope\n")
+    (root / "docs/contribute.md").write_text("# Contribute\n")
+    (root / "artifacts").mkdir(exist_ok=True)
+    (root / "artifacts/docs-brand.css").write_text("body{}\n")
+    (root / "artifacts/release.json").write_text(json.dumps(release))
+    fake_bin = tmp_path / "artifacts/bin"
+    fake_bin.mkdir(parents=True)
+    zensical = fake_bin / "zensical"
+    zensical.write_text(
+        "#!/usr/bin/env python3\n"
+        "from pathlib import Path\n"
+        "import shutil\n"
+        "src = Path('artifacts/docs-source')\n"
+        "dst = Path('artifacts/manual')\n"
+        "shutil.rmtree(dst, ignore_errors=True)\n"
+        "(dst / 'assets').mkdir(parents=True)\n"
+        "(dst / 'assets/brand.css').write_text('body{}\\n')\n"
+        "(dst / 'index.html').write_text('<link href=\"assets/brand.css\">')\n"
+        "(dst / 'version.html').write_text('<link href=\"assets/brand.css\">')\n"
+        "(dst / 'build.json').write_text((src / 'build.json').read_text())\n"
+    )
+    zensical.chmod(0o755)
+    subprocess.run(["git", "-C", str(root), "add", "docs", "tools"], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-qm", "test: add docs and tools"],
+        check=True,
+    )
+    release_sha = subprocess.check_output(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    subprocess.run(
+        ["git", "-C", str(root), "tag", "-f", "-a", "v1.2.3", "-m", "release"],
+        check=True,
+    )
+    env = {
+        **__import__("os").environ,
+        "PATH": f"{fake_bin}:{__import__('os').environ['PATH']}",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    subprocess.run(
+        ["python3", "tools/build_manual.py"],
+        cwd=root,
+        env=env,
+        check=True,
+    )
+    dev_build = json.loads((root / "artifacts/manual/build.json").read_text())
+    assert dev_build["edition"] == "development"
+    assert dev_build["channel"] == "development"
+    subprocess.run(
+        [
+            "python3",
+            "tools/build_manual.py",
+            "--release",
+            "artifacts/release.json",
+        ],
+        cwd=root,
+        env=env,
+        check=True,
+    )
+    rel_build = json.loads((root / "artifacts/manual/build.json").read_text())
+    assert rel_build["edition"] == "release"
+    assert rel_build["source_commit"] == release_sha
+    assert rel_build["channel"] == "stable"
+    assert rel_build["tag"] == "v1.2.3"
