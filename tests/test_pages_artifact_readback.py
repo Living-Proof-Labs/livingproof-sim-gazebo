@@ -37,7 +37,10 @@ def test_native_routes_use_actual_upload_identity_and_one_retry_each():
         steps[-6]["env"]["EXPECTED_TAR"]
         == "${{ needs.build-manual.outputs.tar-sha256 }}"
     )
-    assert steps[-6]["env"]["EXPECTED_NAME"] == "${{ needs.build-manual.outputs.artifact-name }}"
+    assert (
+        steps[-6]["env"]["EXPECTED_NAME"]
+        == "${{ needs.build-manual.outputs.artifact-name }}"
+    )
     assert len([s for s in steps if "download-artifact@" in s.get("uses", "")]) == 4
     for route, selector in [("id", "artifact-ids"), ("name", "name")]:
         first = next(s for s in steps if s.get("id") == f"pages-{route}-first")
@@ -100,7 +103,8 @@ def test_downloaded_tar_bytes_must_both_match(tmp_path, kind):
             b"wrong" if kind == "wrong-name" else b"sealed"
         )
     step = next(
-        s for s in jobs()["deploy-docs"]["steps"]
+        s
+        for s in jobs()["deploy-docs"]["steps"]
         if s.get("name") == "Require matching ID and name readback of the exact tar"
     )
     result = subprocess.run(
