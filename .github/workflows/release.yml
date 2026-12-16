@@ -234,19 +234,16 @@ jobs:
           done
       - name: Extract release manual
         run: |
-          mkdir -p "${{ runner.temp }}/merged-site"
-          tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/merged-site"
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/release-manual"
+          tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
+          test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@c7b79cc828e2a4745c448ab765589e02f8d8a821 # v2.1.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@66e94a1c7d6c0baef0d7e52b4ec2034412286531 # v2.4.0
         with:
-          workflows: '["Gazebo verification"]'
-          preview-workflow: verify.yml
-          release-dir: ${{ runner.temp }}/merged-site
-          output-dir: ${{ runner.temp }}/merged-site
-      - name: Upload merged Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: ${{ runner.temp }}/merged-site
+          main-dir: ${{ runner.temp }}/release-manual
+          preview-workflow: release.yml
+          output-dir: ${{ runner.temp }}/combined-site
       - name: Check deployment freshness
         id: freshness
         env:

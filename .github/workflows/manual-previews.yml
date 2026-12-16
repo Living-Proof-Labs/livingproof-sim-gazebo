@@ -30,24 +30,17 @@ jobs:
     steps:
       - name: Resolve latest released manual
         id: release
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@c7b79cc828e2a4745c448ab765589e02f8d8a821 # v2.1.1
-        with:
-          release-workflow: release.yml
-          artifact-prefix: github-pages-
-          output-dir: ${{ runner.temp }}/release-site
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@66e94a1c7d6c0baef0d7e52b4ec2034412286531 # v2.4.0
 
       - name: Assemble open PR previews over latest release
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@c7b79cc828e2a4745c448ab765589e02f8d8a821 # v2.1.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@66e94a1c7d6c0baef0d7e52b4ec2034412286531 # v2.4.0
         with:
-          workflows: '["Gazebo verification"]'
-          preview-workflow: verify.yml
-          release-dir: ${{ steps.release.outputs.release-dir }}
-          output-dir: ${{ runner.temp }}/merged-site
+          preview-workflow: release.yml
+          release-workflow: release.yml
+          release-tag: ${{ steps.release.outputs.tag }}
+          release-commit: ${{ steps.release.outputs.commit }}
+          output-dir: ${{ runner.temp }}/combined-site
 
-      - name: Upload merged Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
-        with:
-          path: ${{ runner.temp }}/merged-site
 
       - name: Deploy Pages
         id: deployment
