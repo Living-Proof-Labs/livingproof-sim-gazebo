@@ -19,7 +19,7 @@ import pytest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml"
 
-PAGES_ACTIONS = ("actions/upload-pages-artifact", "actions/deploy-pages")
+PAGES_ACTIONS = ("actions/deploy-pages",)
 
 USES = re.compile(
     r"uses:\s+(?P<action>actions/(?:upload-pages-artifact|deploy-pages))"

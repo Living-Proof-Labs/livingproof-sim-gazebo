@@ -25,7 +25,7 @@ def test_native_routes_use_actual_upload_identity_and_one_retry_each():
         "id-token": "write",
     }
     steps = deploy["steps"]
-    assert steps[-6]["name"] == "Require matching ID and name readback of the exact tar"
+    assert steps[-5]["name"] == "Require matching ID and name readback of the exact tar"
     assert steps[-2]["id"] == "freshness"
     assert steps[-1]["id"] == "deployment"
     assert steps[-1]["if"] == "steps.freshness.outputs.current == 'true'"
@@ -34,11 +34,11 @@ def test_native_routes_use_actual_upload_identity_and_one_retry_each():
         build["outputs"]["tar-sha256"] == "${{ steps.pages-name.outputs.tar-sha256 }}"
     )
     assert (
-        steps[-6]["env"]["EXPECTED_TAR"]
+        steps[-5]["env"]["EXPECTED_TAR"]
         == "${{ needs.build-manual.outputs.tar-sha256 }}"
     )
     assert (
-        steps[-6]["env"]["EXPECTED_NAME"]
+        steps[-5]["env"]["EXPECTED_NAME"]
         == "${{ needs.build-manual.outputs.artifact-name }}"
     )
     assert len([s for s in steps if "download-artifact@" in s.get("uses", "")]) == 4
