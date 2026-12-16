@@ -63,7 +63,7 @@ def test_native_routes_use_actual_upload_identity_and_one_retry_each():
         assert first["with"]["path"] != retry["with"]["path"]
         assert steps[steps.index(retry) - 1]["run"] == "sleep 4"
         assert steps[steps.index(retry) - 1]["if"] == retry["if"]
-        source = steps[-6]["env"][route.upper() + "_READBACK"]
+        source = steps[-5]["env"][route.upper() + "_READBACK"]
         assert f"steps.pages-{route}-first.outcome == 'success'" in source
         assert f"steps.pages-{route}-retry.outputs.download-path" in source
     text = (ROOT / ".github/workflows/release.yml").read_text()
