@@ -27,7 +27,7 @@ jobs:
       github.event.workflow_run.head_sha == github.sha
     permissions:
       contents: write
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.4.2
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.0
     with:
       draft-release: true
   assemble:
@@ -84,7 +84,7 @@ jobs:
           path: dist/
           retention-days: 14
       - name: Publish and verify the tested release assets
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@v10.0.1
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@v10.0.15
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           asset-policy: strict
@@ -127,6 +127,10 @@ jobs:
           echo "LOCAL_GID=$(id -g)" >> "$GITHUB_ENV"
       - run: task setup
         timeout-minutes: 25
+      - name: Stage shared docs theme
+        uses: Living-Proof-Labs/living-proof-labs.github.io@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+        with:
+          destination: artifacts/docs-brand.css
       - run: task docs -- --release artifacts/manual-release.json
       - name: Accept only the tested release bytes
         run: python3 tools/manual_release.py accept --release artifacts/manual-release.json --tag "$RELEASE_TAG" --version "$VERSION" --sha "$GITHUB_SHA"
@@ -160,8 +164,12 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
       pages: write
       id-token: write
+    concurrency:
+      group: repository-manual-pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -224,6 +232,19 @@ jobs:
             digest=$(sha256sum "$path/artifact.tar")
             test "${digest%% *}" = "$EXPECTED_TAR"
           done
+      - name: Extract release manual
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/release-manual"
+          tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
+          test -f "${{ runner.temp }}/release-manual/index.html"
+      - name: Assemble open PR previews
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+        with:
+          main-dir: ${{ runner.temp }}/release-manual
+          preview-workflow: release.yml
+          output-dir: ${{ runner.temp }}/combined-site
+          artifact-name: github-pages-${{ github.run_attempt }}
       - name: Check deployment freshness
         id: freshness
         env:
@@ -265,6 +286,6 @@ jobs:
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
         with:
-          artifact_name: ${{ needs.build-manual.outputs.artifact-name }}
+          artifact_name: github-pages-${{ github.run_attempt }}

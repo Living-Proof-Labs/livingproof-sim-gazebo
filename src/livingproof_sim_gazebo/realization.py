@@ -12,11 +12,11 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
 REALIZATIONS = Path(__file__).parent / "realizations"
@@ -360,19 +360,29 @@ def to_sdf(
         '<sdf version="1.9">',
         f"  <world name={quoteattr(world['id'])}>",
         f"    <gravity>{_v(physics['gravity'])}</gravity>",
-        '    <physics name="fixed" type="ignored">'
-        f"<max_step_size>{physics['max_step_size']}</max_step_size>"
-        "<real_time_factor>0</real_time_factor></physics>",
-        '    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics">'
-        f"<engine><filename>gz-physics-{physics['engine']}-plugin</filename></engine>"
-        "</plugin>",
+        (
+            '    <physics name="fixed" type="ignored">'
+            f"<max_step_size>{physics['max_step_size']}</max_step_size>"
+            "<real_time_factor>0</real_time_factor></physics>"
+        ),
+        (
+            '    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics">'
+            f"<engine><filename>gz-physics-{physics['engine']}-plugin</filename></engine>"
+            "</plugin>"
+        ),
         '    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>',
-        '    <plugin filename="gz-sim-scene-broadcaster-system" '
-        'name="gz::sim::systems::SceneBroadcaster"/>',
-        "    <scene><ambient>0.6 0.6 0.6 1</ambient><background>0.12 0.14 0.18 1"
-        "</background><shadows>false</shadows></scene>",
-        '    <light name="sun" type="directional"><pose>0 0 8 0 0 0</pose>'
-        "<direction>-0.3 0.2 -1</direction><diffuse>0.9 0.9 0.9 1</diffuse></light>",
+        (
+            '    <plugin filename="gz-sim-scene-broadcaster-system" '
+            'name="gz::sim::systems::SceneBroadcaster"/>'
+        ),
+        (
+            "    <scene><ambient>0.6 0.6 0.6 1</ambient><background>0.12 0.14 0.18 1"
+            "</background><shadows>false</shadows></scene>"
+        ),
+        (
+            '    <light name="sun" type="directional"><pose>0 0 8 0 0 0</pose>'
+            "<direction>-0.3 0.2 -1</direction><diffuse>0.9 0.9 0.9 1</diffuse></light>"
+        ),
     ]
     for geometry in world["geometry"]:
         box = f"<geometry><box><size>{_v(geometry['size'])}</size></box></geometry>"
@@ -431,28 +441,36 @@ def to_sdf(
         out += [
             f'    <model name="probe"><pose>{_v(probe)} 0 0 0</pose>',
             f'      <link name="slide-x">{small}</link><link name="slide-y">{small}</link>',
-            f'      <link name="ball"><inertial><mass>{mass!r}</mass><inertia>'
-            f"<ixx>{inertia!r}</ixx><iyy>{inertia!r}</iyy><izz>{inertia!r}</izz>"
-            "</inertia></inertial>"
-            f'<collision name="collision"><geometry><sphere><radius>{radius}</radius>'
-            "</sphere></geometry>"
-            f"<surface><friction><ode><mu>{probe_values['mu']}</mu>"
-            f"<mu2>{probe_values['mu']}</mu2></ode></friction>"
-            f"<contact><ode><kp>{surface_values['kp']}</kp><kd>{surface_values['kd']}</kd>"
-            f"<max_vel>{surface_values['max_vel']}</max_vel>"
-            "<min_depth>0</min_depth></ode></contact></surface></collision>"
-            f'<visual name="visual"><geometry><sphere><radius>{radius}</radius></sphere>'
-            "</geometry><material><diffuse>0.95 0.45 0.1 1</diffuse></material></visual>"
-            '<sensor name="contact" type="contact"><always_on>true</always_on>'
-            "<update_rate>0</update_rate><contact><collision>collision</collision>"
-            "<topic>/probe/contact</topic></contact></sensor></link>",
-            f'      <joint name="probe-x" type="prismatic"><parent>world</parent>'
-            f"<child>slide-x</child><axis><xyz>1 0 0</xyz>{limit}</axis></joint>",
-            f'      <joint name="probe-y" type="prismatic"><parent>slide-x</parent>'
-            f"<child>slide-y</child><axis><xyz>0 1 0</xyz>{limit}</axis></joint>",
-            '      <joint name="probe-z" type="prismatic"><parent>slide-y</parent>'
-            "<child>ball</child><axis><xyz>0 0 1</xyz>"
-            "<limit><lower>-1e6</lower><upper>1e6</upper></limit></axis></joint>",
+            (
+                f'      <link name="ball"><inertial><mass>{mass!r}</mass><inertia>'
+                f"<ixx>{inertia!r}</ixx><iyy>{inertia!r}</iyy><izz>{inertia!r}</izz>"
+                "</inertia></inertial>"
+                f'<collision name="collision"><geometry><sphere><radius>{radius}</radius>'
+                "</sphere></geometry>"
+                f"<surface><friction><ode><mu>{probe_values['mu']}</mu>"
+                f"<mu2>{probe_values['mu']}</mu2></ode></friction>"
+                f"<contact><ode><kp>{surface_values['kp']}</kp><kd>{surface_values['kd']}</kd>"
+                f"<max_vel>{surface_values['max_vel']}</max_vel>"
+                "<min_depth>0</min_depth></ode></contact></surface></collision>"
+                f'<visual name="visual"><geometry><sphere><radius>{radius}</radius></sphere>'
+                "</geometry><material><diffuse>0.95 0.45 0.1 1</diffuse></material></visual>"
+                '<sensor name="contact" type="contact"><always_on>true</always_on>'
+                "<update_rate>0</update_rate><contact><collision>collision</collision>"
+                "<topic>/probe/contact</topic></contact></sensor></link>"
+            ),
+            (
+                f'      <joint name="probe-x" type="prismatic"><parent>world</parent>'
+                f"<child>slide-x</child><axis><xyz>1 0 0</xyz>{limit}</axis></joint>"
+            ),
+            (
+                f'      <joint name="probe-y" type="prismatic"><parent>slide-x</parent>'
+                f"<child>slide-y</child><axis><xyz>0 1 0</xyz>{limit}</axis></joint>"
+            ),
+            (
+                '      <joint name="probe-z" type="prismatic"><parent>slide-y</parent>'
+                "<child>ball</child><axis><xyz>0 0 1</xyz>"
+                "<limit><lower>-1e6</lower><upper>1e6</upper></limit></axis></joint>"
+            ),
             "    </model>",
         ]
     if cameras:
@@ -469,7 +487,11 @@ def to_sdf(
 def sdf_check(path: Path) -> dict:
     """Native SDFormat validation with `gz sdf -k`."""
     done = subprocess.run(
-        ["gz", "sdf", "-k", str(path)], capture_output=True, text=True, timeout=60
+        ["gz", "sdf", "-k", str(path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     text = (done.stdout + done.stderr).strip()
     return {
@@ -491,6 +513,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 str(path),
                 json.dumps(scenario),
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=timeout,

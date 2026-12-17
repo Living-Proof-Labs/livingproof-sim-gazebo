@@ -48,7 +48,7 @@ def _code(text: str) -> str:
 
 
 def _uses(text: str) -> list[str]:
-    return re.findall(r"^\s+-?\s*uses:\s*(\S+)", _code(text), re.M)
+    return re.findall(r"^\s+-?\s*uses:\s*(\S+)", _code(text), re.MULTILINE)
 
 
 def _verify_pin(action: str) -> str:
@@ -65,18 +65,18 @@ def _verify_pin(action: str) -> str:
 
 def assert_workflow_is_safe(text: str) -> None:
     code = _code(text) + "\n"
-    on = re.search(r"^on:\n((?:[ \t]+.+\n)+)", code, re.M)
+    on = re.search(r"^on:\n((?:[ \t]+.+\n)+)", code, re.MULTILINE)
     assert on is not None, "expected an on: block"
     block = on.group(1)
     cron = r"^  schedule:\n    - cron:\s+'\S+ \S+ \S+ \S+ \S+'\s*$"
-    assert re.search(cron, block, re.M)
-    assert re.search(r"^  workflow_dispatch:\s*$", block, re.M)
+    assert re.search(cron, block, re.MULTILINE)
+    assert re.search(r"^  workflow_dispatch:\s*$", block, re.MULTILINE)
     for trigger in FORBIDDEN_TRIGGERS:
         assert trigger not in block, trigger
 
-    perms = re.search(r"^permissions:\n((?:[ \t]+.+\n?)+)", code, re.M)
+    perms = re.search(r"^permissions:\n((?:[ \t]+.+\n?)+)", code, re.MULTILINE)
     assert perms is not None and perms.group(1).strip() == "contents: read"
-    assert len(re.findall(r"^\s*permissions\s*:", code, re.M)) == 1
+    assert len(re.findall(r"^\s*permissions\s*:", code, re.MULTILINE)) == 1
     for token in WRITE_TOKENS:
         assert token not in code, token
 
@@ -85,7 +85,7 @@ def assert_workflow_is_safe(text: str) -> None:
         r"  group: check-apt-pins-\$\{\{ github\.ref \}\}\n"
         r"  cancel-in-progress: false\s*$",
         code,
-        re.M,
+        re.MULTILINE,
     )
     assert "persist-credentials: false" in code
     assert "runs-on: ubuntu-24.04" in code
@@ -99,7 +99,7 @@ def assert_workflow_is_safe(text: str) -> None:
     assert f"actions/checkout@{checkout_sha}" in uses
     assert f"actions/upload-artifact@{upload_sha}" in uses
 
-    assert re.search(r"^\s+LIVINGPROOF_NETWORK:\s+'1'\s*$", code, re.M)
+    assert re.search(r"^\s+LIVINGPROOF_NETWORK:\s+'1'\s*$", code, re.MULTILINE)
     assert "tests/test_ubuntu_packages_lock.py" in code
 
     lowered = code.lower()

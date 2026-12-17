@@ -33,7 +33,12 @@ def _run(needs, event="merge_group", fork="false"):
 
 
 def _evidence(publisher="success"):
-    return {"verify": {"result": "success"}, "publish-tests": {"result": publisher}}
+    return {
+        "verify": {"result": "success"},
+        "packaging": {"result": "success"},
+        "devcontainer": {"result": "success"},
+        "publish-tests": {"result": publisher},
+    }
 
 
 def test_gate_always_runs_for_pr_and_queue_without_path_filters():

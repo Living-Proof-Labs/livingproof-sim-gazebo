@@ -166,6 +166,7 @@ def test_built_wheel_contains_no_world_json(tmp_path):
     done = subprocess.run(
         ["uv", "build", "--wheel", "--out-dir", str(out)],
         cwd=ROOT,
+        check=False,
         capture_output=True,
         text=True,
         timeout=180,

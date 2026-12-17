@@ -166,7 +166,9 @@ def test_amd64_fallback_serves_every_pocket_with_the_archive_keyring(tmp_path):
     assert result.returncode == 0, result.stderr
     final = max(seen.iterdir(), key=lambda p: int(p.name)).read_text()
     assert re.search(
-        r"^Suites: noble noble-updates noble-backports noble-security$", final, re.M
+        r"^Suites: noble noble-updates noble-backports noble-security$",
+        final,
+        re.MULTILINE,
     )
     assert "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" in final
     assert "Trusted" not in final and "allow-insecure" not in final.lower()
@@ -234,22 +236,7 @@ def test_https_updates_use_the_optional_build_ca(tmp_path):
         assert "Acquire::https::CaInfo=/run/secrets/ca" in call, call
 
 
-def test_ca_bootstrap_installs_unpinned_ca_certificates_through_the_script():
-    text = DOCKERFILE.read_text()
-    bootstrap, development = text.split("FROM ubuntu-base AS development\n", 1)
-    assert "COPY tools/apt-install.sh" in bootstrap
-    assert re.search(
-        r"apt-install\.sh(?:[^\n]*\s)ca-certificates(?:\s|;|\\|$)", bootstrap
-    ), "bootstrap must install unpinned ca-certificates through apt-install.sh"
-    assert not re.search(r"ca-certificates=", bootstrap)
-    assert not re.search(r"apt-get\s+[^\n]*(update|install)", bootstrap)
-    # The snapshot stages use the same script (#99); see the snapshot tests below.
-    assert "snapshot.ubuntu.com" not in bootstrap
-
-
-def test_verify_jobs_that_build_the_image_have_a_job_timeout():
-    # Recent verify jobs have taken 32-48 minutes; leave room for a hung
-    # archive plus fallback. Install stays unbounded.
+def test_verify_jobs_that_install_gazebo_have_a_job_timeout():
     workflows = {
         "verify.yml": "verify",
         "release.yml": "assemble",
@@ -260,7 +247,7 @@ def test_verify_jobs_that_build_the_image_have_a_job_timeout():
         ]
         timeout = job.get("timeout-minutes")
         assert isinstance(timeout, int), f"{name} {job_name} needs timeout-minutes"
-        assert timeout >= 60, (name, job_name, timeout)
+        assert timeout >= 45, (name, job_name, timeout)
 
 
 # --- the dated snapshot must survive a snapshot.ubuntu.com outage (issue #99) ---
@@ -532,7 +519,7 @@ def test_an_inrelease_502_fails_clearly_after_bounded_retries_and_never_installs
     """A 502 on the snapshot InRelease must fail the attempt, retry on the same
     snapshot, and never run install against an empty index.
     """
-    result, calls, after, sleeps = snapshot_run(
+    result, calls, after, _sleeps = snapshot_run(
         tmp_path,
         stub_text=INRELEASE_502_STUB,
         extra={
@@ -660,7 +647,7 @@ def cache_run(tmp_path, *, extra=None):
     archives = tmp_path / "archives"
     events = tmp_path / "events.log"
     events.touch()
-    result, calls, after, sleeps = snapshot_run(
+    result, calls, _after, sleeps = snapshot_run(
         tmp_path,
         stub_text=CACHE_STUB,
         extra={
@@ -860,7 +847,7 @@ def test_the_live_archive_bootstrap_stops_at_the_deadline_instead_of_trying_more
 def test_a_slow_install_that_finishes_inside_the_deadline_still_succeeds(tmp_path):
     # The deadline only ends runs that are out of time: one failed update, a
     # backoff, then a good attempt well inside it is unchanged.
-    result, calls, after = run(
+    result, calls, _after = run(
         tmp_path,
         os_release=UBUNTU_RELEASE,
         sources=SNAPSHOT_SOURCES,
@@ -917,54 +904,23 @@ def default_deadline_seconds(tmp_path):
     return first_limit + 1
 
 
-def apt_install_calls_in_the_dockerfile(default_deadline):
-    """The deadline of every RUN in the Dockerfile that calls apt-install.sh."""
-    instructions, current = [], ""
-    for line in DOCKERFILE.read_text().splitlines():
-        current += line.rstrip("\\") + " "
-        if not line.rstrip().endswith("\\"):
-            instructions.append(current)
-            current = ""
-    deadlines = []
-    for instruction in instructions:
-        if (
-            not instruction.startswith("RUN ")
-            or "sh /tmp/apt-install.sh" not in instruction
-        ):
-            continue
-        found = re.findall(r"LPL_APT_DEADLINE=(\d+)", instruction)
-        deadlines.append(int(found[-1]) if found else default_deadline)
-    return deadlines
+def apt_install_deadline_in_installer(default_deadline):
+    """The deadline of the locked install in tools/install-gazebo-apt.sh."""
+    text = (ROOT / "tools/install-gazebo-apt.sh").read_text()
+    match = re.search(r"LPL_APT_DEADLINE=\$\{LPL_APT_DEADLINE:-(\d+)\}", text)
+    return int(match.group(1)) if match else default_deadline
 
 
-def task_setup_step_caps_in_seconds():
-    caps = []
-    for workflow in (ROOT / ".github/workflows").glob("*.yml"):
-        for job in (yaml.safe_load(workflow.read_text()).get("jobs") or {}).values():
-            for step in job.get("steps", []):
-                if step.get("run") == "task setup":
-                    minutes = step.get("timeout-minutes")
-                    assert isinstance(minutes, int), (
-                        f"{workflow.name}: task setup needs timeout-minutes"
-                    )
-                    caps.append(minutes * 60)
-    return caps
-
-
-def test_the_apt_deadlines_of_one_task_setup_fit_inside_every_task_setup_step_cap(
-    tmp_path,
-):
-    # `task setup` builds the image, which runs apt-install.sh once per call below
-    # (live-archive ca-certificates, the locked packages, git). They run one after
-    # another inside one capped step, so their deadlines must add up to less than
-    # the cap, with room for the SIGKILL grace of `timeout -k 10` on each call and
-    # for everything else setup does (image pulls, the Task download, the compose
-    # start). Without this the cap kills a recovering install silently (#107).
-    rest_of_setup = 180
+def test_the_apt_deadline_fits_inside_the_ci_install_step_cap(tmp_path):
     kill_grace = 10
-    deadlines = apt_install_calls_in_the_dockerfile(default_deadline_seconds(tmp_path))
-    assert len(deadlines) == 3, deadlines
-    caps = task_setup_step_caps_in_seconds()
-    assert len(caps) >= 3, caps
-    needed = sum(deadlines) + kill_grace * len(deadlines) + rest_of_setup
-    assert needed <= min(caps), (deadlines, needed, caps)
+    deadline = apt_install_deadline_in_installer(default_deadline_seconds(tmp_path))
+    job = yaml.safe_load((ROOT / ".github/workflows/verify.yml").read_text())["jobs"][
+        "verify"
+    ]
+    caps = [
+        step["timeout-minutes"] * 60
+        for step in job.get("steps", [])
+        if "tools/install-gazebo-apt.sh" in step.get("run", "")
+    ]
+    assert len(caps) == 1, caps
+    assert deadline + kill_grace <= caps[0], (deadline, caps)

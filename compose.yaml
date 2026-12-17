@@ -1,32 +1,35 @@
 services:
   tooling:
-    build:
-      context: .
-      target: development
-      secrets:
-        - ca
-    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
+    user: "0:0"
+    command:
+      - bash
+      - -c
+      - mkdir -p /opt/gazebo-venv /opt/gazebo-cache && chmod 1777 /opt/gazebo-venv /opt/gazebo-cache && exec sleep infinity
+    init: true
     working_dir: /workspace/gazebo
     environment:
-      SSL_CERT_FILE: /run/secrets/ca
+      LIVINGPROOF_TOOLING: "1"
+      UV_PROJECT_ENVIRONMENT: /opt/gazebo-venv
+      UV_CACHE_DIR: /opt/gazebo-cache
+      UV_PYTHON_DOWNLOADS: never
+      UV_SYSTEM_CERTS: "true"
+      PATH: "/opt/gazebo-venv/bin:/opt/livingproof/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
       HTTP_PROXY: "${HTTP_PROXY:-}"
       HTTPS_PROXY: "${HTTPS_PROXY:-}"
       NO_PROXY: "${NO_PROXY:-}"
       http_proxy: "${http_proxy:-}"
       https_proxy: "${https_proxy:-}"
       no_proxy: "${no_proxy:-}"
-    secrets:
-      - ca
     volumes:
       - .:/workspace/gazebo
       - gazebo-venv:/opt/gazebo-venv
       - gazebo-cache:/opt/gazebo-cache
   # The released shared Living Proof development image builds the distributions and installs the
-  # original archives (tools/package.sh, tools/check-archives.sh). It is Debian, so it cannot host
-  # the pinned Ubuntu/Gazebo engine, which stays in the "tooling" image above (tools/image-compat.py
-  # reports why). Renovate keeps this pin on the latest released image.
+  # original archives (tools/package.sh, tools/check-archives.sh). Renovate keeps this pin on the
+  # latest released image.
   packaging:
-    image: ghcr.io/living-proof-labs/livingproof:4.0.3-development@sha256:0869d7bd5511dac1f543eaee141f2525b457563d39df6a1421f10be1a0f7ae53
+    image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     working_dir: /workspace/gazebo
     environment:
@@ -46,6 +49,3 @@ services:
 volumes:
   gazebo-venv:
   gazebo-cache:
-secrets:
-  ca:
-    file: ./.build-secrets/ca.pem

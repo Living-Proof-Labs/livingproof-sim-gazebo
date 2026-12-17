@@ -3,10 +3,11 @@
 
 import copy
 import hashlib
+import itertools
 import json
-from pathlib import Path
 import shutil
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 
@@ -339,7 +340,7 @@ def test_worker_records_every_second_step(document, extension):
     )
     times = [sample["t"] for sample in out["samples"]]
     assert out["steps"] == 100 and len(times) == 50
-    assert all(abs(b - a - 0.002) < 1e-9 for a, b in zip(times, times[1:]))
+    assert all(abs(b - a - 0.002) < 1e-9 for a, b in itertools.pairwise(times))
 
 
 WALLS = {

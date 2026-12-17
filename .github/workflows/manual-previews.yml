@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Repository manual PR previews
+
+on:
+  workflow_run:
+    workflows:
+      - Gazebo verification
+      - Repository manual
+    types:
+      - completed
+
+permissions:
+  contents: read
+
+jobs:
+  publish-previews:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: repository-manual-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Resolve latest released manual
+        id: release
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+
+      - name: Assemble open PR previews over latest release
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+        with:
+          preview-workflow: release.yml
+          release-workflow: release.yml
+          release-tag: ${{ steps.release.outputs.tag }}
+          release-commit: ${{ steps.release.outputs.commit }}
+          output-dir: ${{ runner.temp }}/combined-site
+          artifact-name: github-pages-${{ github.run_attempt }}
+
+      - name: Deploy Pages
+        id: deployment
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
