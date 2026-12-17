@@ -28,8 +28,8 @@ with tempfile.TemporaryDirectory(prefix="gazebo-product-") as temporary:
         ],
         check=True,
     )
-    # The runtime dependencies come from uv.lock (exact versions and hashes), so the offline
-    # install uses the wheels task setup already cached instead of resolving an index.
+    # The runtime dependencies come from uv.lock, pinned by version and hash. Then the wheel
+    # itself installs offline, so it can't pull anything the lock doesn't name.
     requirements = root / "requirements.txt"
     subprocess.run(
         [
@@ -51,9 +51,19 @@ with tempfile.TemporaryDirectory(prefix="gazebo-product-") as temporary:
             "install",
             "--python",
             str(venv / "bin/python"),
-            "--offline",
             "--requirements",
             str(requirements),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(venv / "bin/python"),
+            "--offline",
             str(wheel),
         ],
         check=True,
