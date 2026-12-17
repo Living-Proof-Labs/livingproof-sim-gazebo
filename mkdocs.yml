@@ -10,6 +10,7 @@ nav:
   - Documentation home: https://docs.livingprooflabs.com/
   - Start here: index.md
   - Guides:
+      - Use as a simulator: simulator.md
       - World realization: world-realization.md
   - Reference:
       - Commands: command.md
