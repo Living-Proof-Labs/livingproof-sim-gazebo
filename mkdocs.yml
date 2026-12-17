@@ -10,7 +10,7 @@ nav:
   - Documentation home: https://docs.livingprooflabs.com/
   - Start here: index.md
   - Guides:
-      - Hallway fixture: hallway.md
+      - World realization: world-realization.md
   - Reference:
       - Commands: command.md
       - Tasks: tasks.md
