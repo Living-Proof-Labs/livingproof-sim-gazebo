@@ -301,7 +301,9 @@ def test_repository_workflows_authenticate_every_main_freshness_read():
     assert STALE_MESSAGE in guard["run"]
     assert OUTSIDE_MAIN in guard["run"]
     assert "continue-on-error" not in guard
-    shared_deploy = "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@"
+    shared_deploy = (
+        "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@"
+    )
     assert steps[-1]["uses"].startswith(shared_deploy)
     assert not steps[-1]["uses"].startswith("actions/deploy-pages@")
     assert steps[-1]["if"] == "steps.freshness.outputs.current == 'true'"

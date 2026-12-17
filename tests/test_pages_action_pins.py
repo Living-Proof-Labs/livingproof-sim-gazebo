@@ -19,7 +19,9 @@ import pytest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml"
 
-PAGES_ACTIONS = ("Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages",)
+PAGES_ACTIONS = (
+    "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages",
+)
 
 USES = re.compile(
     r"uses:\s+(?P<action>Living-Proof-Labs/living-proof-labs\.github\.io/\.github/actions/deploy-pages)"
@@ -29,7 +31,9 @@ USES = re.compile(
 
 def _pins() -> list[tuple[str, str, str]]:
     text = WORKFLOW.read_text()
-    assert not re.search(r"uses:\s+actions/(?:upload-pages-artifact|deploy-pages)@", text)
+    assert not re.search(
+        r"uses:\s+actions/(?:upload-pages-artifact|deploy-pages)@", text
+    )
     found = [
         (match.group("action"), match.group("sha"), match.group("tag"))
         for match in USES.finditer(text)
