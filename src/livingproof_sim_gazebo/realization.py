@@ -44,7 +44,12 @@ WORLD_KEYS = {
     "tolerances",
     "provenance",
     "license",
+    # livingproof-worlds 0.5 contract: the region a runner ends a trial at. The simulator
+    # never ends a trial, so it is checked for shape and builds nothing; the walls and floor
+    # edges it names are the geometry built from "geometry".
+    "boundaries",
 }
+BOUNDARY_KINDS = ("wall", "floor-edge")
 # Allowlist for *.gazebo.json. ZERO_ONLY keys would move the collision boundary.
 EXTENSION_KEYS = {
     "": {
@@ -139,15 +144,29 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
 
 
 def _declared_expected(
-    declared: list[dict], world_id: str, content_version: str
+    declared: list[dict],
+    world_id: str,
+    content_version: str,
+    received: dict | None = None,
 ) -> dict:
-    """Identity the refusal should name as expected."""
+    """Identity the refusal should name as expected.
+
+    The realization declared for the requested id and version, else the one declared for
+    the document that arrived, else the only one declared.
+    """
     chosen = [
         item
         for item in declared
         if item.get("world_id") == world_id
         and item.get("world_version") == content_version
     ]
+    if not chosen and received is not None:
+        chosen = [
+            item
+            for item in declared
+            if item.get("world_id") == received["id"]
+            and item.get("world_version") == received["version"]
+        ]
     if len(chosen) == 1:
         item = chosen[0]
     elif len(declared) == 1:
@@ -187,7 +206,7 @@ def accept(
     ]
     if len(matches) == 1:
         return matches[0]
-    expected = _declared_expected(declared, world_id, content_version)
+    expected = _declared_expected(declared, world_id, content_version, received)
     # When the request names a spec the document itself does not, report the
     # request. Otherwise report the document, which is the spec that arrived.
     if (world_id, content_version) != (received["id"], received["version"]) and not any(
@@ -231,6 +250,10 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(fid, ver, f"world format {world.get('format')!r}")
     for key in sorted(set(world) - WORLD_KEYS):
         raise Unsupported(fid, ver, f"top-level field {key!r}")
+    if "boundaries" in world:
+        problem = _boundaries_problem(world["boundaries"])
+        if problem:
+            raise Unsupported(fid, ver, problem)
     if world.get("units") != "m":
         raise Unsupported(fid, ver, f"units {world.get('units')!r}")
     for geometry in world["geometry"]:
@@ -303,6 +326,36 @@ def supported(world: dict, extension: dict) -> None:
         value = extension["probe"].get(key)
         if not _number(value) or value < 0:
             raise Unsupported(fid, ver, f"extension probe.{key} {value!r}")
+
+
+def _boundaries_problem(value) -> str | None:
+    """Why ``boundaries`` is malformed, or None: 3+ floor-plane vertices, one named edge each."""
+    if not isinstance(value, dict):
+        return "boundaries must be an object"
+    for key in sorted(set(value) - {"vertices", "edges"}):
+        return f"boundaries has an unknown field {key!r}"
+    vertices, edges = value.get("vertices"), value.get("edges")
+    if not isinstance(vertices, list) or not isinstance(edges, list):
+        return "boundaries vertices and edges must be lists"
+    if len(vertices) < 3:
+        return "boundaries vertices must have at least 3 points"
+    for index, vertex in enumerate(vertices):
+        if not (
+            isinstance(vertex, list)
+            and len(vertex) == 2
+            and all(_number(n) for n in vertex)
+        ):
+            return f"boundaries vertices[{index}] must be a list of 2 numbers"
+    if len(edges) != len(vertices):
+        return "boundaries must have one edge per vertex"
+    for index, edge in enumerate(edges):
+        if not isinstance(edge, dict) or set(edge) != {"name", "kind"}:
+            return f"boundaries edges[{index}] must have exactly name and kind"
+        if not isinstance(edge["name"], str) or not edge["name"]:
+            return f"boundaries edges[{index}] name must be a non-empty string"
+        if edge["kind"] not in BOUNDARY_KINDS:
+            return f"boundaries edges[{index}] kind must be one of {BOUNDARY_KINDS}"
+    return None
 
 
 def _v(values) -> str:

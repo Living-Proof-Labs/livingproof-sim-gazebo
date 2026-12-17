@@ -26,6 +26,20 @@ sdf = translate(
 `hashlib.sha256(raw_bytes).hexdigest()`. `world_id` and `content_version` must
 be the document's `id` and `content_version`.
 
+## Supported worlds
+
+| World | Realization |
+|---|---|
+| hallway-open 0.1.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.1.0.gazebo.json` |
+| hallway-open 0.2.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.2.0.gazebo.json` |
+
+hallway-open 0.2.0 adds `boundaries`, the region a runner ends a trial at. The
+simulator never ends a trial, so `boundaries` is checked for shape (at least 3
+floor-plane vertices, one edge per vertex, each with a non-empty `name` and a
+`kind` of `wall` or `floor-edge`) and builds nothing. A malformed `boundaries` is
+`UNSUPPORTED`. Geometry and places are unchanged, so both versions build the
+same SDF.
+
 ## Refusal before Gazebo starts
 
 If the document's id, content version, or format does not match the realization,
@@ -65,7 +79,7 @@ with the same shape of example. Gazebo is not started in that case either.
 
 ## Gazebo-only settings
 
-`realizations/hallway-open-0.1.0.gazebo.json` allows only these keys:
+Each `realizations/*.gazebo.json` file allows only these keys:
 
 | Section | Keys |
 |---|---|
