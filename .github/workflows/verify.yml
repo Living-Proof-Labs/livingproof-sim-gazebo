@@ -39,6 +39,14 @@ jobs:
           bash tools/test-devcontainer.sh
       - run: task verify
       - run: task docs
+      - name: Upload PR preview artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: repository-manual-preview-${{ github.event.pull_request.number }}
+          path: artifacts/manual/
+          retention-days: 14
+          if-no-files-found: error
       - run: task package
       # The released shared Living Proof image builds the distributions above; it also installs
       # them from the index and reports why the Ubuntu/Gazebo engine stays in its own image.

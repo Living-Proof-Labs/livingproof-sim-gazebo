@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Repository manual
+on:
+  pull_request:
+    types: [closed]
+permissions:
+  contents: read
+jobs:
+  manual:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: "true"

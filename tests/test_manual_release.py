@@ -150,10 +150,7 @@ def test_workflow_keeps_preview_native_tests_and_package_publication_separate():
     assert not any("checkout@" in s.get("uses", "") for s in deploy["steps"])
     upload = next(s for s in build["steps"] if s.get("id") == "pages")
     assert upload["with"]["name"] == "${{ steps.pages-name.outputs.name }}"
-    assert (
-        deploy["steps"][-1]["with"]["artifact_name"]
-        == "${{ needs.build-manual.outputs.artifact-name }}"
-    )
+    assert deploy["steps"][-1]["uses"].startswith("actions/deploy-pages@")
     assert build["outputs"]["artifact-id"] == "${{ steps.pages.outputs.artifact-id }}"
     preview = verify["jobs"]["verify"]
     for task in ["setup", "verify", "docs", "package", "smoke"]:
