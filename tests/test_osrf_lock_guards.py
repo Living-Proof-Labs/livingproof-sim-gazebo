@@ -38,16 +38,18 @@ def test_offline_dependency_guard_rejects_mutations(recorded_lock, mutation):
     text = recorded_lock.read_text()
     # Mutate whatever transport13 version the recorded lock currently has, so
     # an OSRF version bump does not silently turn these into no-op mutations.
-    locked = re.search(r"^libgz-transport13:amd64=(\S+)", text, re.MULTILINE).group(1)
+    match = re.search(r"^(libgz-transport13(?::amd64)?)=(\S+)", text, re.MULTILINE)
+    assert match is not None
+    pkg, locked = match.groups()
     assert locked != "13.6.0-1~noble"
     if mutation == "uniform":
         text = text.replace(locked, "13.6.0-1~noble")
     elif mutation == "missing":
-        text = re.sub(r"^libgz-transport13:amd64=.*\n", "", text, flags=re.MULTILINE)
+        text = re.sub(rf"^{re.escape(pkg)}=.*\n", "", text, flags=re.MULTILINE)
     else:
         text = text.replace(
-            f"libgz-transport13:amd64={locked}",
-            "libgz-transport13:amd64=13.6.0-1~noble",
+            f"{pkg}={locked}",
+            f"{pkg}=13.6.0-1~noble",
         )
         if mutation == "no-source-digest":
             text = re.sub(r" sha256:[0-9a-f]+", "", text)
@@ -56,13 +58,13 @@ def test_offline_dependency_guard_rejects_mutations(recorded_lock, mutation):
         monitor.test_locked_osrf_exact_dependencies_match_recorded_index()
 
 
-@pytest.mark.parametrize("package", ["gz-tools2:amd64", "libgz-cmake3-dev:amd64"])
+@pytest.mark.parametrize("package", ["gz-tools2", "libgz-cmake3-dev"])
 @pytest.mark.parametrize("digest", ["", " sha256:invalid"])
 def test_offline_digest_guard_rejects_removed_or_malformed_digest(
     recorded_lock, package, digest
 ):
     text = re.sub(
-        rf"^({re.escape(package)}=\S+) sha256:\S+",
+        rf"^({re.escape(package)}(?::amd64)?=\S+) sha256:\S+",
         rf"\g<1>{digest}",
         recorded_lock.read_text(),
         flags=re.MULTILINE,
@@ -89,10 +91,7 @@ def test_daily_monitor_allows_osrf_rollover_but_keeps_ubuntu_exact(
     lock.write_text(
         "gz-example:amd64=1.0 sha256:" + "a" * 64 + "\nlib-example:amd64=1.0\n"
     )
-    dockerfile = tmp_path / "Dockerfile"
-    dockerfile.write_text("")
     monkeypatch.setattr(monitor, "LOCK", lock)
-    monkeypatch.setattr(monitor, "DOCKERFILE", dockerfile)
     # Version 1.0 and its hash disappeared from OSRF. An Ubuntu package with
     # the same name must not mask a missing or wrong-architecture OSRF package.
     osrf = (
@@ -108,9 +107,7 @@ def test_daily_monitor_allows_osrf_rollover_but_keeps_ubuntu_exact(
     monkeypatch.setattr(
         monitor, "_fetch_packages", lambda url: osrf if url == monitor.OSRF else ubuntu
     )
-    check = (
-        monitor.test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index
-    )
+    check = monitor.test_every_lock_pin_is_in_the_live_noble_or_osrf_index
     if failure:
         with pytest.raises(AssertionError, match=re.escape(failure)):
             check()

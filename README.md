@@ -5,7 +5,7 @@ A bounded, native Gazebo Harmonic physics and camera evidence slice for Living P
 ## Supported platform and native prerequisites
 
 - **Supported platform:** Ubuntu 24.04 (`amd64`) only.
-- **Native prerequisites:** Python 3.12 (`>=3.12,<3.13`), **Gazebo Harmonic / Gazebo Sim 8** (`gz-harmonic`, `gz-sim8-cli`, and the Gazebo Python bindings from the OSRF `gazebo-stable` `noble main` apt repository), and **OGRE2 and EGL** software rendering libraries (`libegl1`, `libegl-mesa0`) for camera evidence. Physics-only runs do not require a graphics context. Ubuntu snapshot pins stay exact in [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) and [`Dockerfile`](Dockerfile). OSRF packages resolve by name ([#103](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103)).
+- **Native prerequisites:** Python 3.12 (`>=3.12,<3.13`), **Gazebo Harmonic / Gazebo Sim 8** (`gz-harmonic`, `gz-sim8-cli`, and the Gazebo Python bindings from the OSRF `gazebo-stable` `noble main` apt repository), and **OGRE2 and EGL** software rendering libraries (`libegl1`, `libegl-mesa0`) for camera evidence. Physics-only runs do not require a graphics context. Ubuntu snapshot pins stay exact in [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) and [`tools/ubuntu-snapshot.pin`](tools/ubuntu-snapshot.pin). OSRF packages resolve by name ([#103](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103)).
 - **Package scope:** The Python wheel and source distribution contain only the Python CLI, world, and package code (plus `livingproof-common`). **The wheel does not bundle native Gazebo libraries**, and **engine evidence does not establish robot capability or safety certification** (it is not a robot capability PASS). No browser preview, robot stack, or common simulator layer is included.
 
 ## Installing a released wheel
@@ -33,19 +33,15 @@ On a Docker host, run `task setup` then `task verify`. Inside the development co
 
 The [published manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/) is served through GitHub Pages. See [publication details](docs/contribute.md#publication).
 
-### Updating the Ubuntu base image
+### Updating the Ubuntu snapshot and development image
 
-Renovate lists updates to the root Dockerfile's Ubuntu base under **Coordinated
-Ubuntu snapshot updates**. Open a coordinated pull request instead of approving
-a digest-only branch. Update the Dockerfile's base digest and creation time
-alongside the image digest, creation time, and `linux/amd64` manifest and layer
-in [the snapshot pin](tools/ubuntu-snapshot.pin). Choose a signed Ubuntu snapshot
-at least as recent as the new image.
-
-Run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --write` to regenerate
-the apt lock for that image and snapshot. Commit the Dockerfile, pin, and lock
-together, then run `task setup` and `task verify` on a Docker host. Other
-dependency updates still use the regular Renovate policy.
+When updating the shared `-development` image in [`compose.yaml`](compose.yaml),
+update `DEVELOPMENT_IMAGE` in [the snapshot pin](tools/ubuntu-snapshot.pin) to
+match, and run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --write --refresh`
+to regenerate [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) against
+a signed Ubuntu snapshot. Commit `compose.yaml`, the pin, and the lock together,
+then run `task setup` and `task verify` on a Docker host. Other dependency updates
+use the regular Renovate policy.
 
 ### Released manual delivery
 

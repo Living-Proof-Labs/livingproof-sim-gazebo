@@ -7,33 +7,10 @@
   "enabledManagers": [
     "renovate-config",
     "github-actions",
-    "dockerfile",
     "docker-compose",
     "npm",
     "pip-compile",
     "custom.regex",
     "pep621"
-  ],
-  "packageRules": [
-    {
-      "description": [
-        "Keep Ubuntu base updates visible, but update the Dockerfile, snapshot pin and apt lock together."
-      ],
-      "matchManagers": [
-        "dockerfile"
-      ],
-      "matchDatasources": [
-        "docker"
-      ],
-      "matchPackageNames": [
-        "ubuntu"
-      ],
-      "matchFileNames": [
-        "Dockerfile"
-      ],
-      "dependencyDashboardApproval": true,
-      "dependencyDashboardCategory": "Coordinated Ubuntu snapshot updates",
-      "automerge": false
-    }
   ]
 }

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# Recorded ubuntu:24.04 layer and the apt snapshot ID the image must use.
-# The Dockerfile FROM digest, ARG UBUNTU_SNAPSHOT and this file must agree.
-UBUNTU_SNAPSHOT=20261208T000000Z
-UBUNTU_IMAGE_DIGEST=sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
-UBUNTU_IMAGE_CREATED=2026-11-23T10:52:29Z
-UBUNTU_AMD64_MANIFEST=sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
-UBUNTU_AMD64_LAYER=sha256:245c91b0e5fdf53496508e0512203aedfb2d8e88a84e17c78745832cfec9fa71
+# Recorded -development image and the apt snapshot ID the Gazebo install must use.
+# compose.yaml, tools/ubuntu-packages.lock, and this file must agree.
+UBUNTU_SNAPSHOT=20261216T000000Z
+DEVELOPMENT_IMAGE=ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
+UBUNTU_RELEASE=24.04
