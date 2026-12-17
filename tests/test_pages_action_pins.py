@@ -19,29 +19,36 @@ import pytest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml"
 
-PAGES_ACTIONS = ("actions/deploy-pages",)
+PAGES_ACTIONS = (
+    "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages",
+)
 
 USES = re.compile(
-    r"uses:\s+(?P<action>actions/(?:upload-pages-artifact|deploy-pages))"
+    r"uses:\s+(?P<action>Living-Proof-Labs/living-proof-labs\.github\.io/\.github/actions/deploy-pages)"
     r"@(?P<sha>[0-9a-f]{40})\s+#\s+(?P<tag>v\d+\.\d+\.\d+)"
 )
 
 
 def _pins() -> list[tuple[str, str, str]]:
+    text = WORKFLOW.read_text()
+    assert not re.search(
+        r"uses:\s+actions/(?:upload-pages-artifact|deploy-pages)@", text
+    )
     found = [
         (match.group("action"), match.group("sha"), match.group("tag"))
-        for match in USES.finditer(WORKFLOW.read_text())
+        for match in USES.finditer(text)
     ]
     return found
 
 
 def _peeled_tag_commit(action: str, tag: str) -> str:
+    repo = "/".join(action.split("/")[:2])
     listing = subprocess.check_output(
         [
             "git",
             "ls-remote",
             "--tags",
-            f"https://github.com/{action}.git",
+            f"https://github.com/{repo}.git",
             f"refs/tags/{tag}",
         ],
         text=True,

@@ -29,7 +29,7 @@ jobs:
       - run: task setup
         timeout-minutes: 25
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@bbfcca6a52dc90ec06253f831a5a8f9e91bfba40 # v1.2.3
+        uses: Living-Proof-Labs/living-proof-labs.github.io@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
         with:
           destination: artifacts/docs-brand.css
       - name: Verify development container without Docker inside
