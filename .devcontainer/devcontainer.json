@@ -4,6 +4,7 @@
   "service": "tooling",
   "workspaceFolder": "/workspace/gazebo",
   "remoteUser": "vscode",
+  "updateRemoteUserUID": true,
   "overrideCommand": false,
   "initializeCommand": "docker compose up -d tooling && docker compose exec -T -u 0 tooling bash tools/install-gazebo-apt.sh",
   "postCreateCommand": "task setup"
