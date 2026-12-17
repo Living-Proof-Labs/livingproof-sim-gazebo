@@ -105,6 +105,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Stage shared docs theme
+        uses: Living-Proof-Labs/living-proof-labs.github.io@bbfcca6a52dc90ec06253f831a5a8f9e91bfba40 # v1.2.3
+        with:
+          destination: artifacts/docs-brand.css
       - name: Verify development container without Docker inside
         run: |
           npm install --prefix "$RUNNER_TEMP/devcontainer-cli" @devcontainers/cli@0.89.0
