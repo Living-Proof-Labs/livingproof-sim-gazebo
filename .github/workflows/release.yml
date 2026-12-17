@@ -27,7 +27,7 @@ jobs:
       github.event.workflow_run.head_sha == github.sha
     permissions:
       contents: write
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.0
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@v1.5.3
     with:
       draft-release: true
   assemble:
@@ -84,7 +84,7 @@ jobs:
           path: dist/
           retention-days: 14
       - name: Publish and verify the tested release assets
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@v10.0.15
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@v10.0.25
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           asset-policy: strict
@@ -128,7 +128,7 @@ jobs:
       - run: task setup
         timeout-minutes: 25
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@bbfcca6a52dc90ec06253f831a5a8f9e91bfba40 # v1.2.3
+        uses: Living-Proof-Labs/living-proof-labs.github.io@acda39833d340edaecb564a704fdf7883b043924 # v2.1.0
         with:
           destination: artifacts/docs-brand.css
       - run: task docs -- --release artifacts/manual-release.json

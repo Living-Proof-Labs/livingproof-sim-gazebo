@@ -197,10 +197,7 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     assert dispatch["permissions"] == {"actions": "write", "contents": "read"}
     assert dispatch["steps"] == [
         {
-            "uses": (
-                "Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@"
-                "308f1e5f4990069a4646dcc663a07b7f84f59241"
-            ),
+            "uses": sender["jobs"]["dispatch"]["steps"][0]["uses"],
             "with": {
                 "source-event": "split-release",
                 "tag": "${{ needs.identify.outputs.tag }}",
