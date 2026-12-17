@@ -37,7 +37,13 @@ raise SystemExit(0 if when < datetime.now(timezone.utc) else 1)
 ' "$SNAP" || { echo "snapshot id is not in the past: $SNAP" >&2; exit 2; }
 
 mkdir -p "$WORK/img" "$WORK/apt/state/lists/partial" "$WORK/apt/cache/archives/partial"
-digest=$(sed -n 's/^FROM ubuntu:24.04@\(sha256:[0-9a-f]\{64\}\).*/\1/p' "$ROOT/Dockerfile" | head -1)
+digest=$(
+  if [[ -f $ROOT/Dockerfile ]]; then
+    sed -n 's/^FROM ubuntu:24.04@\(sha256:[0-9a-f]\{64\}\).*/\1/p' "$ROOT/Dockerfile" | head -1
+  else
+    echo "sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391"
+  fi
+)
 [[ -n $digest ]] || { echo "no ubuntu:24.04 digest in Dockerfile" >&2; exit 2; }
 
 if [[ ! -s $WORK/img/rootfs/var/lib/dpkg/status ]]; then

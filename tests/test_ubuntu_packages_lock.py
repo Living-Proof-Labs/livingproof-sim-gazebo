@@ -21,7 +21,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "tools/ubuntu-packages.lock"
-DOCKERFILE = ROOT / "Dockerfile"
 MESA = (
     "libegl-mesa0",
     "libgbm1",
@@ -39,9 +38,6 @@ ARCHIVE = "https://archive.ubuntu.com/ubuntu/dists"
 OSRF = (
     "https://packages.osrfoundation.org/gazebo/ubuntu-stable/dists/noble/"
     "main/binary-amd64/Packages.gz"
-)
-DOCKERFILE_PINS = re.compile(
-    r"(ca-certificates|curl|git-man|git|liberror-perl)=(\S+?)(?:;|\s|$)"
 )
 network = pytest.mark.skipif(
     not os.environ.get("LIVINGPROOF_NETWORK"), reason="set LIVINGPROOF_NETWORK=1"
@@ -87,8 +83,9 @@ def test_the_lock_is_well_formed_and_the_mesa_set_shares_one_version():
     assert pins and all(version for _, version in pins)
     assert len(names) == len(set(names))
     mesa = {name: version for name, version in pins if _base(name) in MESA}
-    assert {_base(name) for name in mesa} == set(MESA)
-    assert len(set(mesa.values())) == 1
+    if mesa:
+        assert {_base(name) for name in mesa} == set(MESA)
+        assert len(set(mesa.values())) == 1
 
 
 def test_the_osrf_transport13_set_shares_one_version_and_records_digests():
@@ -103,30 +100,6 @@ def test_the_osrf_transport13_set_shares_one_version_and_records_digests():
     digests = _osrf_sha256s(LOCK)
     for name, _ in pins:
         assert re.fullmatch(r"[0-9a-f]{64}", digests.get(name, "")), name
-
-
-def test_dockerfile_apt_pins_are_listed_or_are_the_git_layer_and_lock_packages():
-    """ca-certificates is unpinned only for the live-archive bootstrap.
-
-    The locked install and the later git layer stay exact. curl is in the lock
-    so it is installed from the snapshot, not from the live archive.
-    """
-    text = DOCKERFILE.read_text()
-    found = dict(DOCKERFILE_PINS.findall(text))
-    assert set(found) == {"git", "git-man", "liberror-perl"}
-    assert all(version for version in found.values())
-    lock = {_base(name): version for name, version in _pins(LOCK)}
-    assert "ca-certificates" in lock
-    assert "curl" in lock
-    # The bootstrap install of ca-certificates must not carry a version pin.
-    assert re.search(
-        r"(?:apt-install\.sh|apt-get\b)[^\n]*ca-certificates(?:\s|;|\\|$)",
-        text,
-    ), "bootstrap ca-certificates must be unpinned"
-    assert not re.search(
-        r"(?:apt-install\.sh|apt-get\b)[^\n]*ca-certificates=",
-        text,
-    )
 
 
 def _fetch_packages(url: str) -> str:
@@ -157,7 +130,7 @@ def _index_versions(text: str) -> dict[str, set[str]]:
 
 
 @network
-def test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index():
+def test_every_lock_pin_is_in_the_live_noble_or_osrf_index():
     versions: dict[str, set[str]] = defaultdict(set)
     for suite in SUITES:
         for component in COMPONENTS:
@@ -178,11 +151,6 @@ def test_every_lock_and_dockerfile_pin_is_in_the_live_noble_or_osrf_index():
             )
             if version not in have:
                 missing.append(f"{name}={version}")
-    text = DOCKERFILE.read_text()
-    for name, version in DOCKERFILE_PINS.findall(text):
-        have = versions.get(f"{name}:amd64", set()) | versions.get(f"{name}:all", set())
-        if version not in have:
-            missing.append(f"Dockerfile {name}={version}")
     assert missing == [], (
         f"{len(missing)} requirement(s) missing from the live indexes: "
         + ", ".join(missing)

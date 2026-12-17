@@ -13,30 +13,34 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
+      options: --user 0
+      env:
+        LIVINGPROOF_TOOLING: '1'
+        UV_PROJECT_ENVIRONMENT: /opt/gazebo-venv
+        UV_CACHE_DIR: /opt/gazebo-cache
+        UV_PYTHON_DOWNLOADS: 'never'
+        UV_SYSTEM_CERTS: 'true'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e
-        with:
-          version: '3.54.0'
-      - name: Match checkout ownership
-        run: |
-          echo "LOCAL_UID=$(id -u)" >> "$GITHUB_ENV"
-          echo "LOCAL_GID=$(id -g)" >> "$GITHUB_ENV"
+      - name: Trust workspace checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install locked Gazebo apt packages
+        run: bash tools/install-gazebo-apt.sh
+        timeout-minutes: 20
+      - name: Report engine compatibility
+        run: /usr/bin/python3 tools/image-compat.py | tee -a "$GITHUB_STEP_SUMMARY"
       - run: task setup
-        timeout-minutes: 25
+        timeout-minutes: 10
       - name: Stage shared docs theme
         uses: Living-Proof-Labs/living-proof-labs.github.io@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
         with:
           destination: artifacts/docs-brand.css
-      - name: Verify development container without Docker inside
-        run: |
-          npm install --prefix "$RUNNER_TEMP/devcontainer-cli" @devcontainers/cli@0.89.0
-          export PATH="$RUNNER_TEMP/devcontainer-cli/node_modules/.bin:$PATH"
-          bash tools/test-devcontainer.sh
       - run: task verify
       - run: task docs
       - name: Upload PR preview artifact
@@ -48,12 +52,6 @@ jobs:
           retention-days: 14
           if-no-files-found: error
       - run: task package
-      # The released shared Living Proof image builds the distributions above; it also installs
-      # them from the index and reports why the Ubuntu/Gazebo engine stays in its own image.
-      - name: Install each archive in a fresh environment and report engine compatibility
-        run: |
-          bash tools/run-packaging.sh bash tools/check-archives.sh dist
-          bash tools/run-packaging.sh python tools/image-compat.py | tee -a "$GITHUB_STEP_SUMMARY"
       - run: task smoke
       - uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a
         if: ${{ !cancelled() }}
@@ -78,6 +76,44 @@ jobs:
           name: gazebo-python-distributions
           path: dist/
           retention-days: 14
+  packaging:
+    needs: verify
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
+      options: --user 0
+      env:
+        HOME: /tmp/home
+        UV_CACHE_DIR: /tmp/gazebo-packaging-uv-cache
+        UV_PYTHON_DOWNLOADS: 'never'
+        UV_PROJECT_ENVIRONMENT: /tmp/gazebo-packaging-venv
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: gazebo-python-distributions
+          path: dist/
+      - name: Install each archive in a fresh environment
+        run: bash tools/check-archives.sh dist
+  devcontainer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stage shared docs theme
+        uses: Living-Proof-Labs/living-proof-labs.github.io@bbfcca6a52dc90ec06253f831a5a8f9e91bfba40 # v1.2.3
+        with:
+          destination: artifacts/docs-brand.css
+      - name: Verify development container without Docker inside
+        run: |
+          npm install --prefix "$RUNNER_TEMP/devcontainer-cli" @devcontainers/cli@0.89.0
+          export PATH="$RUNNER_TEMP/devcontainer-cli/node_modules/.bin:$PATH"
+          bash tools/test-devcontainer.sh
   publish-tests:
     needs: verify
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
@@ -98,7 +134,7 @@ jobs:
   verification-gate:
     name: Gazebo verification gate
     if: always()
-    needs: [verify, publish-tests]
+    needs: [verify, packaging, devcontainer, publish-tests]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
@@ -115,7 +151,12 @@ jobs:
           event = os.environ["GITHUB_EVENT_NAME"]
           if event not in {"pull_request", "merge_group", "push"}:
               raise SystemExit("Unsupported verification event")
-          expected = {"verify": "success", "publish-tests": "success"}
+          expected = {
+              "verify": "success",
+              "packaging": "success",
+              "devcontainer": "success",
+              "publish-tests": "success",
+          }
           if event == "pull_request" and os.environ["IS_FORK"] == "true":
               expected["publish-tests"] = "skipped"
           if set(needs) != set(expected):

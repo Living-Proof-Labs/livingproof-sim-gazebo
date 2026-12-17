@@ -25,7 +25,7 @@ def parse_os_release(text):
 
 def required_release(lock_text):
     """The Ubuntu release the lock was generated on, from its base-image line."""
-    match = re.search(r"^# Base image: ubuntu:(\d+\.\d+)@", lock_text, re.MULTILINE)
+    match = re.search(r"^# Base image: ubuntu:(\d+\.\d+)(?:@|\s|$)", lock_text, re.MULTILINE)
     if not match:
         raise ValueError("lock has no Ubuntu base image line")
     return match.group(1)
