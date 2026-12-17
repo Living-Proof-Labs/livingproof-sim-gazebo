@@ -28,6 +28,22 @@ with tempfile.TemporaryDirectory(prefix="gazebo-product-") as temporary:
         ],
         check=True,
     )
+    # The runtime dependencies come from uv.lock (exact versions and hashes), so the offline
+    # install uses the wheels task setup already cached instead of resolving an index.
+    requirements = root / "requirements.txt"
+    subprocess.run(
+        [
+            "uv",
+            "export",
+            "--frozen",
+            "--no-dev",
+            "--no-emit-project",
+            "--output-file",
+            str(requirements),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
     subprocess.run(
         [
             "uv",
@@ -36,8 +52,21 @@ with tempfile.TemporaryDirectory(prefix="gazebo-product-") as temporary:
             "--python",
             str(venv / "bin/python"),
             "--offline",
+            "--requirements",
+            str(requirements),
             str(wheel),
         ],
+        check=True,
+    )
+    # The installed wheel registers the simulator by name.
+    subprocess.run(
+        [
+            str(venv / "bin/python"),
+            "-c",
+            "from livingproof_sim import load_sim; "
+            "assert type(load_sim('gazebo')).__name__ == 'GazeboSimulator'",
+        ],
+        cwd=root,
         check=True,
     )
     command = str(venv / "bin/livingproof-sim-gazebo")
