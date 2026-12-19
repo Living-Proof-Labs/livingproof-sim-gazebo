@@ -1,0 +1,751 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Translate a caller-supplied MJCF robot model into SDF 1.9 for Gazebo.
+
+This module knows only the generic MJCF XML structure (defaults, includes,
+bodies, inertial blocks, joints, geoms, sites, actuators, sensors, keyframes)
+and the livingproof-sim robot_model schema. It never imports livingproof_robot
+or any robot package.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import quoteattr
+
+from livingproof_sim import ContractValidationError
+
+ROBOT_MODEL_NAME = "robot"
+_EPS = 1e-12
+
+
+@dataclass(frozen=True)
+class TranslatedRobot:
+    """SDF XML fragment and runtime metadata for one translated MJCF robot."""
+
+    sdf: str
+    base_body: str
+    model_name: str
+    base_pose: tuple[float, float, float, float, float, float, float]
+    joints: tuple[dict[str, Any], ...]
+    actuators: tuple[dict[str, Any], ...]
+    sensors: tuple[dict[str, Any], ...]
+    colliders: tuple[dict[str, Any], ...]
+    initial_joint_positions: dict[str, float]
+
+
+def _floats(text: str | None, expected: int | None = None) -> list[float]:
+    if not text:
+        return []
+    values = [float(tok) for tok in text.split()]
+    if expected is not None and len(values) != expected:
+        raise ValueError(f"expected {expected} numbers, got {len(values)}: {text!r}")
+    return values
+
+
+def quat_normalize(
+    q: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    w, x, y, z = q
+    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    if norm < _EPS:
+        return (1.0, 0.0, 0.0, 0.0)
+    return (w / norm, x / norm, y / norm, z / norm)
+
+
+def quat_mul(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> tuple[float, float, float, float]:
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    return (
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    )
+
+
+def quat_conj(
+    q: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    return (q[0], -q[1], -q[2], -q[3])
+
+
+def quat_rotate(
+    q: tuple[float, float, float, float], v: tuple[float, float, float]
+) -> tuple[float, float, float]:
+    w, x, y, z = quat_normalize(q)
+    vx, vy, vz = v
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return (
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    )
+
+
+def quat_from_yaw(yaw_rad: float) -> tuple[float, float, float, float]:
+    half = 0.5 * yaw_rad
+    return (math.cos(half), 0.0, 0.0, math.sin(half))
+
+
+def quat_to_rpy(q: tuple[float, float, float, float]) -> tuple[float, float, float]:
+    w, x, y, z = quat_normalize(q)
+    sinr_cosp = 2.0 * (w * x + y * z)
+    cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
+    roll = math.atan2(sinr_cosp, cosr_cosp)
+
+    sinp = max(-1.0, min(1.0, 2.0 * (w * y - z * x)))
+    pitch = math.asin(sinp)
+
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    yaw = math.atan2(siny_cosp, cosy_cosp)
+    return (roll, pitch, yaw)
+
+
+def _quat_from_z_to(
+    direction: tuple[float, float, float],
+) -> tuple[float, float, float, float]:
+    dx, dy, dz = direction
+    norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if norm < _EPS:
+        return (1.0, 0.0, 0.0, 0.0)
+    dx, dy, dz = dx / norm, dy / norm, dz / norm
+    if dz > 1.0 - 1e-9:
+        return (1.0, 0.0, 0.0, 0.0)
+    if dz < -1.0 + 1e-9:
+        return (0.0, 1.0, 0.0, 0.0)
+    return quat_normalize((1.0 + dz, -dy, dx, 0.0))
+
+
+def _quat_from_attrs(
+    attrs: dict[str, str], angle_deg: bool
+) -> tuple[float, float, float, float]:
+    if "quat" in attrs:
+        w, x, y, z = _floats(attrs["quat"], 4)
+        return quat_normalize((w, x, y, z))
+    if "euler" in attrs:
+        ex, ey, ez = _floats(attrs["euler"], 3)
+        if angle_deg:
+            ex, ey, ez = math.radians(ex), math.radians(ey), math.radians(ez)
+        cx, sx = math.cos(ex / 2.0), math.sin(ex / 2.0)
+        cy, sy = math.cos(ey / 2.0), math.sin(ey / 2.0)
+        cz, sz = math.cos(ez / 2.0), math.sin(ez / 2.0)
+        qx = (cx, sx, 0.0, 0.0)
+        qy = (cy, 0.0, sy, 0.0)
+        qz = (cz, 0.0, 0.0, sz)
+        return quat_normalize(quat_mul(quat_mul(qx, qy), qz))
+    if "axisangle" in attrs:
+        ax, ay, az, ang = _floats(attrs["axisangle"], 4)
+        if angle_deg:
+            ang = math.radians(ang)
+        norm = math.sqrt(ax * ax + ay * ay + az * az)
+        if norm < _EPS:
+            return (1.0, 0.0, 0.0, 0.0)
+        half = 0.5 * ang
+        s = math.sin(half) / norm
+        return quat_normalize((math.cos(half), ax * s, ay * s, az * s))
+    if "zaxis" in attrs:
+        zx, zy, zz = _floats(attrs["zaxis"], 3)
+        return _quat_from_z_to((zx, zy, zz))
+    return (1.0, 0.0, 0.0, 0.0)
+
+
+def _pose_str(
+    pos: tuple[float, float, float], quat: tuple[float, float, float, float]
+) -> str:
+    r, p, y = quat_to_rpy(quat)
+    return " ".join(repr(float(v)) for v in (pos[0], pos[1], pos[2], r, p, y))
+
+
+def _expand_includes(element: ET.Element, base_dir: Path) -> None:
+    """Replace <include file="..."/> children in-place with included children."""
+    i = 0
+    while i < len(element):
+        child = element[i]
+        if child.tag == "include":
+            rel = child.get("file")
+            if not rel:
+                raise ValueError("<include> element missing file attribute.")
+            inc_path = (base_dir / rel).resolve()
+            if not inc_path.is_file():
+                raise FileNotFoundError(f"MJCF include file not found: {inc_path}")
+            inc_root = ET.parse(inc_path).getroot()
+            _expand_includes(inc_root, inc_path.parent)
+            element.remove(child)
+            for offset, inc_child in enumerate(list(inc_root)):
+                element.insert(i + offset, inc_child)
+            i += len(inc_root)
+        else:
+            _expand_includes(child, base_dir)
+            i += 1
+
+
+def _collect_defaults(
+    root: ET.Element,
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Build class_name -> tag -> merged attributes from all <default> trees."""
+    defaults: dict[str, dict[str, dict[str, str]]] = {"": {}}
+
+    def walk(node: ET.Element, inherited: dict[str, dict[str, str]]) -> None:
+        current = {tag: dict(attrs) for tag, attrs in inherited.items()}
+        for child in node:
+            if child.tag == "default":
+                continue
+            merged = dict(current.get(child.tag, {}))
+            merged.update(child.attrib)
+            current[child.tag] = merged
+        cls = node.get("class", "")
+        if cls in defaults:
+            for tag, attrs in current.items():
+                defaults[cls].setdefault(tag, {}).update(attrs)
+        else:
+            defaults[cls] = current
+        for child in node:
+            if child.tag == "default":
+                walk(child, current)
+
+    for node in root.findall("default"):
+        walk(node, defaults[""])
+    return defaults
+
+
+def _merged_attrs(
+    element: ET.Element,
+    tag: str,
+    defaults: dict[str, dict[str, dict[str, str]]],
+    active_class: str,
+) -> dict[str, str]:
+    cls = element.get("class") or active_class
+    base = dict(defaults.get("", {}).get(tag, {}))
+    if cls and cls in defaults:
+        base.update(defaults[cls].get(tag, {}))
+    base.update(element.attrib)
+    return base
+
+
+def _inertial_sdf(body_el: ET.Element, angle_deg: bool) -> str:
+    inertial = body_el.find("inertial")
+    if inertial is None:
+        return (
+            "<inertial><mass>0.001</mass><inertia>"
+            "<ixx>1e-6</ixx><iyy>1e-6</iyy><izz>1e-6</izz>"
+            "<ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>"
+        )
+    attrs = inertial.attrib
+    mass = float(attrs.get("mass", "0.001"))
+    if mass <= 0.0:
+        mass = 1e-4
+    pos_list = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
+    pos = (pos_list[0], pos_list[1], pos_list[2])
+    quat = _quat_from_attrs(attrs, angle_deg)
+    if "diaginertia" in attrs:
+        ixx, iyy, izz = _floats(attrs["diaginertia"], 3)
+        ixy = ixz = iyz = 0.0
+    elif "fullinertia" in attrs:
+        ixx, iyy, izz, ixy, ixz, iyz = _floats(attrs["fullinertia"], 6)
+    else:
+        ixx = iyy = izz = max(1e-6, mass * 1e-3)
+        ixy = ixz = iyz = 0.0
+    return (
+        f"<inertial><pose>{_pose_str(pos, quat)}</pose>"
+        f"<mass>{mass!r}</mass><inertia>"
+        f"<ixx>{ixx!r}</ixx><iyy>{iyy!r}</iyy><izz>{izz!r}</izz>"
+        f"<ixy>{ixy!r}</ixy><ixz>{ixz!r}</ixz><iyz>{iyz!r}</iyz>"
+        "</inertia></inertial>"
+    )
+
+
+def _geom_spec(
+    geom_el: ET.Element,
+    defaults: dict[str, dict[str, dict[str, str]]],
+    active_class: str,
+    angle_deg: bool,
+    fallback_name: str,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Return (is_collidable, sdf_collision_xml, collider_metadata) for one MJCF geom."""
+    attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
+    gtype = attrs.get("type", "sphere")
+    if gtype == "mesh":
+        return False, "", None
+    contype = int(attrs.get("contype", "1"))
+    conaffinity = int(attrs.get("conaffinity", "1"))
+    collidable = (contype != 0) or (conaffinity != 0)
+    name = attrs.get("name") or fallback_name
+
+    if "fromto" in attrs:
+        x1, y1, z1, x2, y2, z2 = _floats(attrs["fromto"], 6)
+        pos = ((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5)
+        dx, dy, dz = x2 - x1, y2 - y1, z2 - z1
+        length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        quat = _quat_from_z_to((dx, dy, dz))
+        sizes = _floats(attrs.get("size"))
+        radius = sizes[0] if sizes else 0.01
+        if gtype not in ("capsule", "cylinder"):
+            gtype = "capsule"
+    else:
+        pos_l = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
+        pos = (pos_l[0], pos_l[1], pos_l[2])
+        quat = _quat_from_attrs(attrs, angle_deg)
+        sizes = _floats(attrs.get("size"))
+        radius = sizes[0] if sizes else 0.01
+        length = (2.0 * sizes[1]) if len(sizes) >= 2 else 0.02
+
+    if gtype == "sphere":
+        geom_xml = f"<geometry><sphere><radius>{radius!r}</radius></sphere></geometry>"
+        params: dict[str, Any] = {"radius": radius}
+    elif gtype == "box":
+        if len(sizes) < 3:
+            raise ValueError(f"MJCF box geom {name!r} requires 3 size values.")
+        sx, sy, sz = 2.0 * sizes[0], 2.0 * sizes[1], 2.0 * sizes[2]
+        geom_xml = f"<geometry><box><size>{sx!r} {sy!r} {sz!r}</size></box></geometry>"
+        params = {"size": [sx, sy, sz]}
+    elif gtype == "cylinder":
+        geom_xml = (
+            f"<geometry><cylinder><radius>{radius!r}</radius>"
+            f"<length>{length!r}</length></cylinder></geometry>"
+        )
+        params = {"radius": radius, "length": length}
+    elif gtype == "capsule":
+        geom_xml = (
+            f"<geometry><capsule><radius>{radius!r}</radius>"
+            f"<length>{length!r}</length></capsule></geometry>"
+        )
+        params = {"radius": radius, "length": length}
+    else:
+        return False, "", None
+
+    friction = _floats(attrs.get("friction"))
+    mu = friction[0] if friction else 1.0
+    mu2 = friction[0] if friction else 1.0
+    pose_xml = f"<pose>{_pose_str(pos, quat)}</pose>"
+    surface_xml = (
+        f"<surface><friction><ode><mu>{mu!r}</mu><mu2>{mu2!r}</mu2></ode></friction>"
+        "<contact><ode><kp>1e6</kp><kd>100.0</kd><max_vel>0.01</max_vel>"
+        "<min_depth>0.0005</min_depth></ode></contact></surface>"
+    )
+    collision_xml = f"<collision name={quoteattr(name)}>{pose_xml}{geom_xml}{surface_xml}</collision>"
+    meta = {
+        "name": name,
+        "shape": gtype,
+        "local_pos": list(pos),
+        "local_quat": list(quat),
+        "params": params,
+    }
+    return collidable, collision_xml, meta
+
+
+def _find_body(root: ET.Element, name: str) -> ET.Element | None:
+    worldbody = root.find("worldbody")
+    if worldbody is None:
+        return None
+    for body in worldbody.iter("body"):
+        if body.get("name") == name:
+            return body
+    return None
+
+
+def translate_robot(
+    robot_model: dict[str, Any],
+    *,
+    start_pose: tuple[float, float, float] | None = None,
+) -> TranslatedRobot:
+    """Validate and translate robot_model (MJCF) into SDF 1.9 XML + metadata."""
+    fmt = robot_model.get("format")
+    if fmt != "mjcf":
+        raise ContractValidationError(
+            f"Gazebo supports only 'mjcf' robot models, got {fmt!r}.", key="robot_model"
+        )
+    model_path = Path(robot_model["path"])
+    if not model_path.is_file():
+        raise ContractValidationError(
+            f"robot model file not found: {model_path}", key="robot_model"
+        )
+    actual_sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
+    if actual_sha != robot_model["sha256"]:
+        raise ContractValidationError(
+            f"robot model sha256 mismatch for {model_path}: expected "
+            f"{robot_model['sha256']}, got {actual_sha}.",
+            key="robot_model",
+        )
+
+    root = ET.parse(model_path).getroot()
+    _expand_includes(root, model_path.parent)
+
+    compiler = root.find("compiler")
+    angle_deg = (
+        (compiler.get("angle", "degree") == "degree") if compiler is not None else True
+    )
+
+    defaults = _collect_defaults(root)
+    base_name = robot_model["base_body"]
+    base_el = _find_body(root, base_name)
+    if base_el is None:
+        raise ContractValidationError(
+            f"base_body {base_name!r} not found in MJCF {model_path}.",
+            key="robot_model",
+        )
+
+    links_xml: list[str] = []
+    joints_xml: list[str] = []
+    joints_meta: list[dict[str, Any]] = []
+    sites_by_name: dict[str, dict[str, Any]] = {}
+    bodies_by_name: dict[str, dict[str, Any]] = {}
+    colliders: list[dict[str, Any]] = []
+    qpos_joint_order: list[tuple[str, str]] = []
+
+    actuator_elements: list[ET.Element] = []
+    for act_block in root.findall("actuator"):
+        actuator_elements.extend(list(act_block))
+
+    joint_effort_by_joint: dict[str, float] = {}
+    for act_el in actuator_elements:
+        attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
+        jname = attrs.get("joint")
+        if jname and "forcerange" in attrs:
+            lo, hi = _floats(attrs["forcerange"], 2)
+            joint_effort_by_joint[jname] = max(abs(lo), abs(hi))
+
+    def walk_body(
+        body_el: ET.Element,
+        parent_name: str | None,
+        parent_pos: tuple[float, float, float],
+        parent_quat: tuple[float, float, float, float],
+        inherited_class: str,
+        is_base: bool,
+    ) -> None:
+        name = body_el.get("name")
+        if not name:
+            raise ValueError("MJCF <body> missing name attribute.")
+        active_class = body_el.get("childclass") or inherited_class
+        if is_base:
+            body_pos = (0.0, 0.0, 0.0)
+            body_quat = (1.0, 0.0, 0.0, 0.0)
+        else:
+            rel_pos_l = (
+                _floats(body_el.get("pos"), 3)
+                if body_el.get("pos")
+                else [0.0, 0.0, 0.0]
+            )
+            rel_pos = (rel_pos_l[0], rel_pos_l[1], rel_pos_l[2])
+            rel_quat = _quat_from_attrs(body_el.attrib, angle_deg)
+            rotated = quat_rotate(parent_quat, rel_pos)
+            body_pos = (
+                parent_pos[0] + rotated[0],
+                parent_pos[1] + rotated[1],
+                parent_pos[2] + rotated[2],
+            )
+            body_quat = quat_normalize(quat_mul(parent_quat, rel_quat))
+
+        bodies_by_name[name] = {
+            "link": name,
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+
+        for site_el in body_el.findall("site"):
+            sname = site_el.get("name")
+            if not sname:
+                continue
+            s_attrs = _merged_attrs(site_el, "site", defaults, active_class)
+            s_pos = (
+                _floats(s_attrs.get("pos"), 3) if "pos" in s_attrs else [0.0, 0.0, 0.0]
+            )
+            s_quat = list(_quat_from_attrs(s_attrs, angle_deg))
+            sites_by_name[sname] = {
+                "link": name,
+                "local_pos": s_pos,
+                "local_quat": s_quat,
+            }
+
+        collision_parts: list[str] = []
+        visual_parts: list[str] = []
+        for idx, geom_el in enumerate(body_el.findall("geom")):
+            fallback = f"{name}_geom_{idx}"
+            collidable, col_xml, meta = _geom_spec(
+                geom_el, defaults, active_class, angle_deg, fallback
+            )
+            if collidable and col_xml and meta is not None:
+                collision_parts.append(col_xml)
+                colliders.append({"link": name, **meta})
+                vis_xml = col_xml.replace("<collision ", "<visual ", 1).replace(
+                    "</collision>", "</visual>"
+                )
+                if "<surface>" in vis_xml:
+                    s_start = vis_xml.index("<surface>")
+                    s_end = vis_xml.index("</surface>") + len("</surface>")
+                    vis_xml = vis_xml[:s_start] + vis_xml[s_end:]
+                visual_parts.append(vis_xml)
+
+        link_xml = (
+            f"      <link name={quoteattr(name)}>"
+            f"<pose>{_pose_str(body_pos, body_quat)}</pose>"
+            f"{_inertial_sdf(body_el, angle_deg)}"
+            f"{''.join(collision_parts)}{''.join(visual_parts)}"
+            "</link>"
+        )
+        links_xml.append(link_xml)
+
+        child_joints = [c for c in body_el if c.tag in ("freejoint", "joint")]
+        if not child_joints and parent_name is not None:
+            joints_xml.append(
+                f'      <joint name={quoteattr(f"fixed_{parent_name}_{name}")} type="fixed">'
+                f"<parent>{parent_name}</parent><child>{name}</child></joint>"
+            )
+
+        for j_el in child_joints:
+            if j_el.tag == "freejoint":
+                qpos_joint_order.append((j_el.get("name") or "", "free"))
+                continue
+            j_attrs = _merged_attrs(j_el, "joint", defaults, active_class)
+            jtype = j_attrs.get("type", "hinge")
+            jname = j_attrs.get("name") or f"{name}_joint"
+            if jtype == "free":
+                qpos_joint_order.append((jname, "free"))
+                continue
+            if jtype not in ("hinge", "slide"):
+                raise ContractValidationError(
+                    f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
+                    key="robot_model",
+                )
+            if parent_name is None:
+                raise ContractValidationError(
+                    f"Joint {jname!r} on base body {name!r} cannot be {jtype!r}.",
+                    key="robot_model",
+                )
+            qpos_joint_order.append((jname, jtype))
+            axis = (
+                _floats(j_attrs.get("axis"), 3)
+                if "axis" in j_attrs
+                else [0.0, 0.0, 1.0]
+            )
+            jpos = (
+                _floats(j_attrs.get("pos"), 3) if "pos" in j_attrs else [0.0, 0.0, 0.0]
+            )
+            damping = float(j_attrs.get("damping", "0.0"))
+            friction = float(j_attrs.get("frictionloss", "0.0"))
+            if "range" in j_attrs:
+                lo, hi = _floats(j_attrs["range"], 2)
+                if angle_deg and jtype == "hinge":
+                    lo, hi = math.radians(lo), math.radians(hi)
+            else:
+                lo, hi = -1e6, 1e6
+            effort = joint_effort_by_joint.get(jname, 1e6)
+            sdf_jtype = "revolute" if jtype == "hinge" else "prismatic"
+            joints_xml.append(
+                f"      <joint name={quoteattr(jname)} type={quoteattr(sdf_jtype)}>"
+                f"<parent>{parent_name}</parent><child>{name}</child>"
+                f"<pose relative_to={quoteattr(name)}>"
+                f"{jpos[0]!r} {jpos[1]!r} {jpos[2]!r} 0 0 0</pose>"
+                f"<axis><xyz expressed_in={quoteattr(name)}>"
+                f"{axis[0]!r} {axis[1]!r} {axis[2]!r}</xyz>"
+                f"<limit><lower>{lo!r}</lower><upper>{hi!r}</upper>"
+                f"<effort>{effort!r}</effort></limit>"
+                f"<dynamics><damping>{damping!r}</damping>"
+                f"<friction>{friction!r}</friction></dynamics>"
+                "</axis></joint>"
+            )
+            joints_meta.append(
+                {
+                    "name": jname,
+                    "type": jtype,
+                    "range": [lo, hi],
+                    "damping": damping,
+                    "friction": friction,
+                }
+            )
+
+        for sub_body in body_el.findall("body"):
+            walk_body(sub_body, name, body_pos, body_quat, active_class, False)
+
+    walk_body(base_el, None, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), "", True)
+
+    joints_by_name = {j["name"]: j for j in joints_meta}
+    actuators_by_name: dict[str, dict[str, Any]] = {}
+    for act_el in actuator_elements:
+        attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
+        aname = attrs.get("name")
+        jname = attrs.get("joint")
+        if not aname or not jname or jname not in joints_by_name:
+            continue
+        kind = act_el.tag
+        kp = float(attrs.get("kp", "1.0" if kind == "position" else "0.0"))
+        kv = float(attrs.get("kv", "0.0"))
+        if "ctrlrange" in attrs:
+            c_lo, c_hi = _floats(attrs["ctrlrange"], 2)
+        elif attrs.get("inheritrange") in ("1", "true") or kind == "position":
+            c_lo, c_hi = joints_by_name[jname]["range"]
+        else:
+            c_lo, c_hi = -1e6, 1e6
+        if "forcerange" in attrs:
+            f_lo, f_hi = _floats(attrs["forcerange"], 2)
+        else:
+            f_lo, f_hi = -1e6, 1e6
+        actuators_by_name[aname] = {
+            "name": aname,
+            "joint": jname,
+            "kind": kind,
+            "kp": kp,
+            "kv": kv,
+            "ctrlrange": [c_lo, c_hi],
+            "forcerange": [f_lo, f_hi],
+        }
+
+    requested_actuators: list[dict[str, Any]] = []
+    for aname in robot_model["actuators"]:
+        if aname not in actuators_by_name:
+            raise ContractValidationError(
+                f"actuator {aname!r} not found in MJCF {model_path}.", key="robot_model"
+            )
+        requested_actuators.append(actuators_by_name[aname])
+
+    sensors_by_name: dict[str, dict[str, Any]] = {}
+    for sensor_block in root.findall("sensor"):
+        for s_el in sensor_block:
+            sname = s_el.get("name")
+            if not sname:
+                continue
+            stype = s_el.tag
+            if stype in ("velocimeter", "gyro", "accelerometer"):
+                site_name = s_el.get("site")
+                if site_name and site_name in sites_by_name:
+                    sensors_by_name[sname] = {
+                        "name": sname,
+                        "type": stype,
+                        **sites_by_name[site_name],
+                    }
+            elif stype in (
+                "framequat",
+                "framepos",
+                "framezaxis",
+                "framexaxis",
+                "frameyaxis",
+                "framelinvel",
+                "frameangvel",
+            ):
+                objtype = s_el.get("objtype", "site")
+                objname = s_el.get("objname") or s_el.get("site") or s_el.get("body")
+                target = (
+                    sites_by_name.get(objname or "")
+                    if objtype == "site"
+                    else bodies_by_name.get(objname or "")
+                )
+                if target is not None:
+                    entry: dict[str, Any] = {"name": sname, "type": stype, **target}
+                    reftype = s_el.get("reftype")
+                    refname = s_el.get("refname")
+                    if reftype and refname:
+                        ref_target = (
+                            sites_by_name.get(refname)
+                            if reftype == "site"
+                            else bodies_by_name.get(refname)
+                        )
+                        if ref_target is not None:
+                            entry["ref"] = ref_target
+                    sensors_by_name[sname] = entry
+
+    requested_sensors: list[dict[str, Any]] = []
+    for sname in robot_model["sensors"]:
+        if sname not in sensors_by_name:
+            raise ContractValidationError(
+                f"sensor {sname!r} not found or unsupported in MJCF {model_path}.",
+                key="robot_model",
+            )
+        requested_sensors.append(sensors_by_name[sname])
+
+    base_pos_l = (
+        _floats(base_el.get("pos"), 3) if base_el.get("pos") else [0.0, 0.0, 0.0]
+    )
+    base_pos = (base_pos_l[0], base_pos_l[1], base_pos_l[2])
+    base_quat = _quat_from_attrs(base_el.attrib, angle_deg)
+    initial_joint_positions: dict[str, float] = {j["name"]: 0.0 for j in joints_meta}
+
+    keyframe_name = robot_model.get("keyframe")
+    if keyframe_name is not None:
+        key_el = None
+        for kf_block in root.findall("keyframe"):
+            for k in kf_block.findall("key"):
+                if k.get("name") == keyframe_name:
+                    key_el = k
+                    break
+        if key_el is None:
+            raise ContractValidationError(
+                f"keyframe {keyframe_name!r} not found in MJCF {model_path}.",
+                key="robot_model",
+            )
+        qpos_vals = _floats(key_el.get("qpos"))
+        cursor = 0
+        for jname, jkind in qpos_joint_order:
+            if jkind == "free":
+                if cursor + 7 > len(qpos_vals):
+                    raise ContractValidationError(
+                        f"keyframe {keyframe_name!r} qpos too short for free joint.",
+                        key="robot_model",
+                    )
+                base_pos = (
+                    qpos_vals[cursor],
+                    qpos_vals[cursor + 1],
+                    qpos_vals[cursor + 2],
+                )
+                base_quat = quat_normalize(
+                    (
+                        qpos_vals[cursor + 3],
+                        qpos_vals[cursor + 4],
+                        qpos_vals[cursor + 5],
+                        qpos_vals[cursor + 6],
+                    )
+                )
+                cursor += 7
+            else:
+                if cursor >= len(qpos_vals):
+                    raise ContractValidationError(
+                        f"keyframe {keyframe_name!r} qpos too short for joint {jname!r}.",
+                        key="robot_model",
+                    )
+                initial_joint_positions[jname] = qpos_vals[cursor]
+                cursor += 1
+
+    if start_pose is not None:
+        sx, sy, syaw_deg = start_pose
+        base_pos = (float(sx), float(sy), base_pos[2])
+        base_quat = quat_normalize(
+            quat_mul(quat_from_yaw(math.radians(float(syaw_deg))), base_quat)
+        )
+
+    model_sdf = (
+        f"    <model name={quoteattr(ROBOT_MODEL_NAME)}>\n"
+        f"      <pose>{_pose_str(base_pos, base_quat)}</pose>\n"
+        "      <self_collide>false</self_collide>\n"
+        + "\n".join(links_xml)
+        + "\n"
+        + "\n".join(joints_xml)
+        + "\n    </model>"
+    )
+
+    return TranslatedRobot(
+        sdf=model_sdf,
+        base_body=base_name,
+        model_name=ROBOT_MODEL_NAME,
+        base_pose=(
+            base_pos[0],
+            base_pos[1],
+            base_pos[2],
+            base_quat[0],
+            base_quat[1],
+            base_quat[2],
+            base_quat[3],
+        ),
+        joints=tuple(joints_meta),
+        actuators=tuple(requested_actuators),
+        sensors=tuple(requested_sensors),
+        colliders=tuple(colliders),
+        initial_joint_positions=initial_joint_positions,
+    )

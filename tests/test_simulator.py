@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GazeboSimulator against the livingproof-sim simulator contract."""
+"""GazeboSimulator against the livingproof-sim Simulator and ControlledSimulator contracts."""
 
 import copy
 import hashlib
@@ -7,21 +7,67 @@ import json
 import subprocess
 import sys
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from livingproof_sim import ContractValidationError, Simulator, load_sim
+from livingproof_sim import (
+    ContractValidationError,
+    ControlledSimulator,
+    EndRequest,
+    EndTrial,
+    Simulator,
+    load_sim,
+)
 from livingproof_sim.contract import DEFAULT_CONTROL_DT_S, SimulationObservation
 
 from livingproof_sim_gazebo import realization
-from livingproof_sim_gazebo.simulator import GazeboSimulator, UnsupportedSetup
+from livingproof_sim_gazebo.simulator import GazeboSimulator
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = (
     ROOT / "tests" / "fixtures" / "worlds" / "hallway-open" / "0.1.0" / "world.json"
 )
-# The observation keys a run may report. None of them is a scenario or grading term.
+SPEC_0_2_PATH = (
+    ROOT / "tests" / "fixtures" / "worlds" / "hallway-open" / "0.2.0" / "world.json"
+)
+# The observation keys a probe-only run may report. None of them is a scenario or grading term.
 ALLOWED_VALUE_KEYS = {"base_pose", "contacts"}
+
+MINIMAL_MJCF = """<mujoco model="mini-bot">
+  <compiler angle="radian"/>
+  <default>
+    <default class="bot">
+      <joint damping="0.5" range="-1.5 1.5"/>
+      <position kp="20" forcerange="-10 10" inheritrange="1"/>
+    </default>
+  </default>
+  <worldbody>
+    <body name="trunk" pos="0 0 0.3" childclass="bot">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="trunk_box" type="box" size="0.1 0.05 0.05" contype="0" conaffinity="0"/>
+      <site name="imu" pos="0 0 0"/>
+      <body name="leg" pos="0 0 -0.1">
+        <inertial pos="0 0 -0.05" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip_joint" type="hinge" axis="0 1 0"/>
+        <geom name="foot" type="sphere" size="0.02" pos="0 0 -0.1" contype="0" conaffinity="1"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="hip_act" joint="hip_joint" class="bot"/>
+  </actuator>
+  <sensor>
+    <velocimeter site="imu" name="local_linvel"/>
+    <gyro site="imu" name="gyro"/>
+    <framequat objtype="site" objname="imu" name="orientation"/>
+  </sensor>
+  <keyframe>
+    <key name="home" qpos="0 0 0.25 1 0 0 0 0.2"/>
+  </keyframe>
+</mujoco>
+"""
 
 gazebo = pytest.mark.usefixtures("gz_bindings")
 
@@ -34,6 +80,12 @@ def gz_bindings():
 @pytest.fixture(scope="module")
 def world():
     raw = SPEC_PATH.read_bytes()
+    return {"spec": json.loads(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+@pytest.fixture(scope="module")
+def world_0_2():
+    raw = SPEC_0_2_PATH.read_bytes()
     return {"spec": json.loads(raw), "sha256": hashlib.sha256(raw).hexdigest()}
 
 
@@ -50,10 +102,68 @@ def sim(config):
     simulator.stop()
 
 
+@pytest.fixture
+def minimal_robot_model(tmp_path):
+    xml_path = tmp_path / "mini.xml"
+    xml_path.write_text(MINIMAL_MJCF, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    return {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": digest,
+        "base_body": "trunk",
+        "keyframe": "home",
+        "actuators": ["hip_act"],
+        "sensors": ["local_linvel", "gyro", "orientation"],
+        "control_dt_s": 0.02,
+    }
+
+
+class _FakeModelRef:
+    def __init__(self, cfg):
+        self._cfg = cfg
+
+    def to_config(self):
+        return copy.deepcopy(self._cfg)
+
+
+class _FakeRobot:
+    def __init__(self, model_cfg, *, stop_at=None, targets=None):
+        self._model_cfg = model_cfg
+        self._stop_at = stop_at
+        self._targets = targets
+        self.calls = []
+
+    def model(self):
+        return _FakeModelRef(self._model_cfg)
+
+    def control(self, sensors, command):
+        self.calls.append((copy.deepcopy(sensors), copy.deepcopy(command)))
+        if self._stop_at is not None and len(self.calls) == self._stop_at:
+            raise EndTrial(EndRequest(reason="stopped", tick=len(self.calls)))
+        if self._targets is not None:
+            return dict(self._targets)
+        return {"hip_act": 0.25}
+
+
+def _fake_obs(x=0.0):
+    return {
+        "sensors": {
+            "local_linvel": [0.0, 0.0, 0.0],
+            "gyro": [0.0, 0.0, 0.0],
+            "orientation": [1.0, 0.0, 0.0, 0.0],
+        },
+        "joints": {"hip_joint": {"position": 0.2, "velocity": 0.0}},
+        "base_pose": {"position": [x, 0.0, 0.25], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+        "contacts": [{"geom_a": "floor", "geom_b": "foot", "depth": 0.0}],
+    }
+
+
 def test_registered_as_gazebo_and_satisfies_the_contract():
     loaded = load_sim("gazebo")
     assert isinstance(loaded, GazeboSimulator)
     assert isinstance(loaded, Simulator)
+    assert isinstance(loaded, ControlledSimulator)
 
 
 def test_built_wheel_registers_gazebo_under_livingproof_sims(tmp_path):
@@ -92,8 +202,11 @@ def test_built_wheel_registers_gazebo_under_livingproof_sims(tmp_path):
     )
     assert done.stdout.strip() == "['livingproof_sim_gazebo.simulator:GazeboSimulator']"
     with zipfile.ZipFile(wheel) as archive:
-        assert "livingproof_sim_gazebo/simulator.py" in archive.namelist()
-        assert "livingproof_sim_gazebo/_trial_worker.py" in archive.namelist()
+        names = set(archive.namelist())
+        assert "livingproof_sim_gazebo/simulator.py" in names
+        assert "livingproof_sim_gazebo/_trial_worker.py" in names
+        assert "livingproof_sim_gazebo/_robot_worker.py" in names
+        assert "livingproof_sim_gazebo/mjcf_to_sdf.py" in names
 
 
 def test_setup_rejects_an_unknown_key(config):
@@ -112,6 +225,8 @@ def test_run_rejects_an_unknown_trial_key(sim):
 def test_run_before_setup_and_after_stop_raise(sim):
     with pytest.raises(RuntimeError):
         GazeboSimulator().run({"steps": 0})
+    with pytest.raises(RuntimeError):
+        GazeboSimulator().run_with_robot({"steps": 0}, _FakeRobot({}))
     sim.stop()
     sim.stop()  # idempotent
     with pytest.raises(RuntimeError):
@@ -125,21 +240,111 @@ def test_world_named_only_by_id_and_version_is_refused(config):
         )
 
 
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [
-        ("robot", "g1"),
-        (
-            "robot_model",
-            {"path": "/robot.xml", "actuators": [], "sensors": [], "base_body": "b"},
-        ),
-        ("start", "spawn-centre"),
-    ],
-)
-def test_robot_spawning_is_refused_not_faked(config, key, value):
-    with pytest.raises((UnsupportedSetup, ContractValidationError)) as raised:
-        GazeboSimulator().setup({**config, key: value})
-    assert raised.value.key.split(".")[0] == key
+def test_invalid_start_and_non_mjcf_model_are_refused(sim, config, minimal_robot_model):
+    with pytest.raises(ContractValidationError) as raised:
+        sim.setup({**config, "start": "no-such-place"})
+    assert raised.value.key == "start"
+
+    with pytest.raises(ContractValidationError) as raised_kind:
+        sim.setup({**config, "start": "entrance"})
+    assert raised_kind.value.key == "start"
+
+    mock_model = {**minimal_robot_model, "format": "mock", "path": ""}
+    with pytest.raises(ContractValidationError) as raised_fmt:
+        sim.setup({**config, "robot": "mini", "robot_model": mock_model})
+    assert raised_fmt.value.key == "robot_model"
+
+    # Prior setup must remain intact after refused setups.
+    (only,) = sim.run({"steps": 0})
+    assert only.step == 0
+
+
+def test_run_with_robot_drives_session_and_handles_end_trial(
+    world_0_2, minimal_robot_model, monkeypatch
+):
+    sent_targets = []
+    captured_meta = {}
+
+    class _DummySession:
+        def __init__(self):
+            self._tick = 0
+
+        def read_observation(self):
+            return _fake_obs(x=-2.5)
+
+        def step(self, targets):
+            sent_targets.append(dict(targets))
+            self._tick += 1
+            return _fake_obs(x=-2.5 + 0.01 * self._tick)
+
+    @contextmanager
+    def _fake_open(sdf, meta):
+        assert '<model name="robot">' in sdf
+        captured_meta.update(meta)
+        yield _DummySession()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", _fake_open
+    )
+
+    simulator = GazeboSimulator()
+    simulator.setup(
+        {
+            "trial": "walk",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "mini",
+            "robot_model": minimal_robot_model,
+            "start": "spawn-entrance",
+        }
+    )
+    robot = _FakeRobot(minimal_robot_model)
+    observations = simulator.run_with_robot(
+        {"name": "walk", "steps": 3, "command": {"velocity_command": [0.5, 0.0, 0.0]}},
+        robot,
+    )
+    assert len(observations) == 4
+    assert [o.step for o in observations] == [0, 1, 2, 3]
+    assert len(robot.calls) == 3
+    assert sent_targets == [{"hip_act": 0.25}] * 3
+    assert captured_meta["base_body"] == "trunk"
+    assert captured_meta["initial_joint_positions"] == {"hip_joint": 0.2}
+
+    # EndTrial stops cleanly and preserves recorded observations up to that tick.
+    stopping_robot = _FakeRobot(minimal_robot_model, stop_at=2)
+    partial = simulator.run_with_robot({"name": "walk", "steps": 5}, stopping_robot)
+    assert [o.step for o in partial] == [0, 1]
+    simulator.stop()
+
+
+def test_run_with_robot_uses_robots_own_model_when_setup_omits_robot_model(
+    world_0_2, minimal_robot_model, monkeypatch
+):
+    class _DummySession:
+        def read_observation(self):
+            return _fake_obs()
+
+        def step(self, targets):
+            return _fake_obs()
+
+    @contextmanager
+    def _fake_open(_sdf, _meta):
+        yield _DummySession()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", _fake_open
+    )
+
+    simulator = GazeboSimulator()
+    simulator.setup({"trial": "walk", "world": copy.deepcopy(world_0_2), "robot": None})
+    robot = _FakeRobot(minimal_robot_model)
+    observations = simulator.run_with_robot({"name": "walk", "steps": 2}, robot)
+    assert len(observations) == 3
+    assert len(robot.calls) == 2
+
+    bad_robot = _FakeRobot(minimal_robot_model, targets={"unknown_act": 0.1})
+    with pytest.raises(ContractValidationError):
+        simulator.run_with_robot({"name": "walk", "steps": 1}, bad_robot)
+    simulator.stop()
 
 
 def test_mismatched_world_is_refused_and_earlier_setup_kept(sim, config, world):
@@ -177,7 +382,6 @@ def test_probe_steps_in_gazebo_and_reports_only_ground_truth(sim):
     assert observations[-1].time_s == pytest.approx(10 * DEFAULT_CONTROL_DT_S)
     for item in observations:
         assert set(item.values) <= ALLOWED_VALUE_KEYS
-        # The probe rests on the floor: it stays within a centimetre of its start height.
         z = item.values["base_pose"]["position"][2]
         assert z == pytest.approx(
             observations[0].values["base_pose"]["position"][2], abs=0.01
@@ -185,6 +389,36 @@ def test_probe_steps_in_gazebo_and_reports_only_ground_truth(sim):
         assert any(
             "floor" in (c["geom_a"], c["geom_b"]) for c in item.values["contacts"]
         )
+
+
+@gazebo
+def test_robot_trial_steps_in_gazebo_and_reports_joints_sensors_contacts(
+    world_0_2, minimal_robot_model
+):
+    simulator = GazeboSimulator()
+    simulator.setup(
+        {
+            "trial": "mini-gazebo",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "mini",
+            "robot_model": minimal_robot_model,
+            "start": "spawn-entrance",
+        }
+    )
+    robot = _FakeRobot(minimal_robot_model, targets={"hip_act": 0.2})
+    observations = simulator.run_with_robot({"name": "mini-gazebo", "steps": 5}, robot)
+    simulator.stop()
+    assert len(observations) == 6
+    assert len(robot.calls) == 5
+    assert observations[0].values["base_pose"]["position"][0] == pytest.approx(
+        -2.5, abs=0.02
+    )
+    assert "hip_joint" in observations[-1].values["joints"]
+    assert set(observations[-1].values["sensors"]) == {
+        "local_linvel",
+        "gyro",
+        "orientation",
+    }
 
 
 @gazebo

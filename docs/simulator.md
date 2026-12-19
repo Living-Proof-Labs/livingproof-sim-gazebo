@@ -1,6 +1,6 @@
 # Use as a simulator
 
-`livingproof-sim-gazebo` implements the [livingproof-sim](https://docs.livingprooflabs.com/livingproof-sim/) simulator contract. It registers as `gazebo` under the `livingproof.sims` entry-point group, so a runner loads it by name:
+`livingproof-sim-gazebo` implements the [livingproof-sim](https://docs.livingprooflabs.com/livingproof-sim/) `Simulator` and `ControlledSimulator` contracts. It registers as `gazebo` under the `livingproof.sims` entry-point group, so a runner loads it by name:
 
 ```python
 from livingproof_sim import load_sim
@@ -16,22 +16,21 @@ sim.stop()
 `setup(config)` checks the config with livingproof-sim's `validate_setup` first, so an unknown key raises `ContractValidationError` naming that key.
 
 - `world` must carry the parsed world document as `spec` and the SHA-256 of the bytes the caller parsed as `sha256`. A world named only by `id` and `version` is refused: this package never opens, downloads or substitutes a world. The spec goes through the declared [world realization](world-realization.md), which refuses a spec it does not build before Gazebo starts.
-- `robot` must be `null`. Spawning a robot model is not supported yet, so a `robot`, `robot_model` or `start` raises `UnsupportedSetup` with `key` set to that key, rather than running something else.
+- `robot` and `robot_model`: when `robot_model` is supplied (or provided by `robot.model().to_config()` on `run_with_robot`), its `format` must be `"mjcf"`, its file SHA-256 must match, and its base body, actuators, sensors, and optional keyframe are validated and translated to SDF 1.9 before Gazebo starts. When no `robot_model` is supplied, `run` steps the realization's probe sphere.
+- `start`: optional name of a `pose` place in the world spec. Moves the robot base's `x`, `y` and yaw to that place while keeping the keyframe base height `z`. An unknown or non-pose place raises `ContractValidationError` with `key="start"`.
 - `media_dir` is accepted. This simulator writes no media.
 
 A refused config leaves the earlier setup in place. Gazebo is not started by `setup`.
 
-## Run
+## Run and closed-loop robot trials
 
-`run(trial)` checks the trial with `validate_trial`, then steps the translated world in a fresh Gazebo server process for `trial["steps"]` control periods of 0.02 s (default 3). The world includes the realization's probe sphere, and each observation reports:
+- `run(trial)` checks the trial with `validate_trial`, then steps the translated world in a fresh Gazebo server process for `trial["steps"]` control periods (default 3). With no robot model, each observation reports `base_pose` and `contacts` for the probe sphere.
+- `run_with_robot(trial, robot)` steps the translated robot in a fresh Gazebo server process, calling `robot.control(sensors, command)` once per control period in-process. Targets are validated with `validate_targets`, applied at every Gazebo physics step using the model's actuator gains and force/control limits, and each observation reports `base_pose`, `joints`, `sensors`, and `contacts`. When `robot.control` raises `EndTrial`, the loop stops cleanly and returns the observations recorded so far.
 
-- `base_pose`: the probe centre in the world spec's frame, and its quaternion (scalar first). The probe hangs on prismatic joints, so the quaternion stays `[1, 0, 0, 0]`.
-- `contacts`: the world boxes the probe touches, with penetration depth. They are computed from the probe centre Gazebo reports and the world spec's boxes.
-
-Step 0 is the start pose, before Gazebo steps. With `steps` 0 no Gazebo server starts. A non-finite probe state raises `RuntimeError`. The same spec and trial give the same observations.
+Step 0 is the start pose, before Gazebo advances simulation time. A non-finite state raises `RuntimeError`.
 
 The simulator never grades, never names a scenario, and never ends a trial on a scenario condition; the verifier owns the run result and evaluators own grading.
 
 ## Stop
 
-`stop()` releases the translated world. A second call does nothing. `run` after `stop` raises `RuntimeError` until `setup` is called again.
+`stop()` releases the translated world and robot state. A second call does nothing. `run` or `run_with_robot` after `stop` raises `RuntimeError` until `setup` is called again.

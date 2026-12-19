@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Gazebo implementation of the livingproof-sim simulator contract.
 
-The caller passes the world spec. This module builds it through the declared
-realization and steps it in a fresh Gazebo server process. It does not fetch a
-world, substitute a spec it cannot build, or know any robot maker.
+The caller passes the world spec and optionally an MJCF robot model. This
+module builds the world through the declared realization, translates any
+robot model to SDF, and steps the scene in a fresh Gazebo server process. It
+does not fetch a world, substitute a spec it cannot build, or know any robot
+maker.
 """
 
 from __future__ import annotations
@@ -14,18 +16,27 @@ import math
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from livingproof_sim import validate_setup, validate_trial, validate_values
+from livingproof_sim import (
+    ContractValidationError,
+    EndTrial,
+    validate_setup,
+    validate_targets,
+    validate_trial,
+    validate_values,
+)
 from livingproof_sim.contract import (
     DEFAULT_CONTROL_DT_S,
     DEFAULT_LOOP_STEPS,
+    RobotController,
     SimulationObservation,
 )
 
-from livingproof_sim_gazebo import realization
+from livingproof_sim_gazebo import mjcf_to_sdf, realization
 
 PROBE = "probe"
 """Name reported for the realization's probe sphere, the body a run without a robot observes."""
@@ -45,55 +56,160 @@ class UnsupportedSetup(ValueError):
         super().__init__(f"UNSUPPORTED: gazebo: {key}: {message}")
 
 
+class _RobotWorkerSession:
+    """Line-delimited JSON session talking to ``_robot_worker``."""
+
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+
+    def read_observation(self) -> dict[str, Any]:
+        assert self._proc.stdout is not None
+        line = self._proc.stdout.readline()
+        if not line:
+            stderr = self._proc.stderr.read() if self._proc.stderr else ""
+            rc = self._proc.wait(timeout=5)
+            raise RuntimeError(
+                f"Gazebo robot worker exited unexpectedly (rc={rc}): {stderr[-500:]}"
+            )
+        payload = json.loads(line)
+        if not payload.get("ok"):
+            raise RuntimeError(f"Gazebo robot worker error: {payload.get('error')}")
+        return payload["values"]
+
+    def step(self, targets: dict[str, float]) -> dict[str, Any]:
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(json.dumps({"cmd": "step", "targets": targets}) + "\n")
+        self._proc.stdin.flush()
+        return self.read_observation()
+
+    def close(self) -> None:
+        try:
+            if self._proc.stdin and not self._proc.stdin.closed:
+                self._proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                self._proc.stdin.flush()
+                self._proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self._proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+
+
+@contextmanager
+def _open_robot_session(
+    sdf: str, meta: dict[str, Any]
+) -> Iterator[_RobotWorkerSession]:
+    with tempfile.TemporaryDirectory(prefix="gazebo-robot-trial-") as tmp:
+        tmp_path = Path(tmp)
+        sdf_path = tmp_path / "world.sdf"
+        meta_path = tmp_path / "meta.json"
+        sdf_path.write_text(sdf, encoding="utf-8")
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "livingproof_sim_gazebo._robot_worker",
+                str(sdf_path),
+                str(meta_path),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        session = _RobotWorkerSession(proc)
+        try:
+            yield session
+        finally:
+            session.close()
+
+
 class GazeboSimulator:
     """Physics simulator registered as ``gazebo`` under ``livingproof.sims``.
 
-    ``setup`` translates the caller's world spec to SDF with the realization's
-    probe sphere. ``run`` steps that world in a fresh Gazebo server for
-    ``trial['steps']`` control periods and returns the probe's ground-truth
-    position and its contacts with world geometry. It never grades, never names a
-    scenario, and never ends a trial on a scenario condition. Spawning a robot
-    model is not supported yet, so ``robot``, ``robot_model`` and ``start`` are
-    refused with :class:`UnsupportedSetup`.
+    Implements both ``Simulator`` (open-loop probe runs when no ``robot_model``
+    is supplied) and ``ControlledSimulator`` (``run_with_robot`` calling
+    ``robot.control`` once per control period on a translated MJCF robot model).
+    It never grades, never names a scenario, and never ends a trial on a
+    scenario condition.
     """
 
     def __init__(self) -> None:
         self._ready = False
+        self._world: tuple[dict[str, Any], str, str, str] | None = None
+        self._extension: dict[str, Any] | None = None
         self._sdf: str | None = None
         self._geometry: list[dict[str, Any]] = []
+        self._gravity: tuple[float, float, float] = (0.0, 0.0, -9.81)
         self._radius = 0.0
-        self._start: list[float] = [0.0, 0.0, 0.0]
+        self._start_probe: list[float] = [0.0, 0.0, 0.0]
+        self._start_name: str | None = None
+        self._robot_model: dict[str, Any] | None = None
+        self._setup_has_robot_model = False
+        self._translated: mjcf_to_sdf.TranslatedRobot | None = None
         self._timestep = 0.0
+        self._control_dt_s = DEFAULT_CONTROL_DT_S
         self._period_steps = 1
 
     def setup(self, config: dict[str, Any]) -> None:
-        """Translate ``config['world']`` to SDF. Gazebo is not started here.
+        """Translate ``config['world']`` (and optional ``robot_model``) to SDF.
 
         The config is first checked with livingproof-sim's ``validate_setup``, so an
         unknown key raises ``ContractValidationError``. A refused config leaves the
-        earlier setup in place.
+        earlier setup in place. Gazebo is not started here.
         """
         if not isinstance(config, Mapping):
             raise TypeError("setup config must be a mapping.")
         validate_setup(config)
-        for key in ("robot", "robot_model", "start"):
-            if config.get(key) is not None:
-                raise UnsupportedSetup(
-                    key, "spawning a robot model is not supported yet; pass robot null."
-                )
-        spec, world_id, world_version, digest = _world_request(config.get("world"))
+        world_req = _world_request(config.get("world"))
+        robot_model = _copy_robot_model(config.get("robot_model"))
+        start = config.get("start")
+        self._install(world_req, robot_model, start)
+        self._setup_has_robot_model = robot_model is not None
+
+    def _install(
+        self,
+        world_req: tuple[dict[str, Any], str, str, str],
+        robot_model: dict[str, Any] | None,
+        start: str | None,
+    ) -> None:
+        spec, world_id, world_version, digest = world_req
         extension = realization.accept(
             spec, sha256=digest, world_id=world_id, content_version=world_version
         )
-        start = realization.probe_start(spec, extension)
-        sdf = realization.to_sdf(spec, extension, probe=start)
+        start_pose = _start_pose(spec, start)
         timestep = float(extension["physics"]["max_step_size"])
-        period_steps = _period_steps(DEFAULT_CONTROL_DT_S, timestep)
+        gravity = tuple(float(v) for v in extension["physics"]["gravity"])
+        if robot_model is not None:
+            translated = mjcf_to_sdf.translate_robot(robot_model, start_pose=start_pose)
+            control_dt_s = float(robot_model["control_dt_s"])
+            period_steps = _period_steps(control_dt_s, timestep)
+            sdf = realization.to_sdf(
+                spec, extension, probe=None, robot_sdf=translated.sdf
+            )
+            probe_start = [0.0, 0.0, 0.0]
+        else:
+            translated = None
+            control_dt_s = DEFAULT_CONTROL_DT_S
+            period_steps = _period_steps(control_dt_s, timestep)
+            probe_start = realization.probe_start(spec, extension)
+            sdf = realization.to_sdf(spec, extension, probe=probe_start)
+
+        self._world = world_req
+        self._extension = extension
         self._sdf = sdf
         self._geometry = copy.deepcopy(spec["geometry"])
+        self._gravity = (gravity[0], gravity[1], gravity[2])
         self._radius = float(extension["probe"]["radius"])
-        self._start = start
+        self._start_probe = probe_start
+        self._start_name = start
+        self._robot_model = robot_model
+        self._translated = translated
         self._timestep = timestep
+        self._control_dt_s = control_dt_s
         self._period_steps = period_steps
         self._ready = True
 
@@ -107,15 +223,16 @@ class GazeboSimulator:
         steps = trial.get("steps", DEFAULT_LOOP_STEPS)
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
             raise ValueError("trial 'steps' must be a non-negative integer.")
+        if self._translated is not None:
+            return self._execute_robot(steps, {}, None)
         samples = _worker(self._sdf, steps, self._period_steps) if steps else []
         observations = []
-        for step, position in enumerate([self._start, *samples]):
+        for step, position in enumerate([self._start_probe, *samples]):
             if not all(math.isfinite(value) for value in position):
                 raise RuntimeError(f"non-finite probe state at control period {step}.")
             values: dict[str, Any] = {
                 "base_pose": {
                     "position": [float(value) for value in position],
-                    # The probe hangs on three prismatic joints, so it never rotates.
                     "quaternion": [1.0, 0.0, 0.0, 0.0],
                 },
                 "contacts": _contacts(position, self._radius, self._geometry),
@@ -127,11 +244,147 @@ class GazeboSimulator:
             )
         return observations
 
+    def run_with_robot(
+        self, trial: dict[str, Any], robot: RobotController
+    ) -> list[SimulationObservation]:
+        """Step the world, calling ``robot.control`` once per control period."""
+        if not self._ready:
+            raise RuntimeError(
+                "Simulator.setup() must be called before run_with_robot()."
+            )
+        if not isinstance(robot, RobotController):
+            raise TypeError("robot must have model() and control(sensors, command).")
+        if not isinstance(trial, Mapping):
+            raise TypeError("trial must be a mapping.")
+        validate_trial(trial)
+        steps = trial.get("steps", DEFAULT_LOOP_STEPS)
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+            raise ValueError("trial 'steps' must be a non-negative integer.")
+        command = trial.get("command") or {}
+        if not isinstance(command, Mapping):
+            raise TypeError("trial 'command' must be a mapping.")
+        if not self._setup_has_robot_model:
+            try:
+                described = robot.model().to_config()
+            except Exception as exc:
+                raise TypeError(
+                    "robot.model().to_config() must return the robot_model mapping."
+                ) from exc
+            _check_robots_own_model(described)
+            own = _copy_robot_model(described)
+            if own != self._robot_model:
+                assert self._world is not None
+                self._install(self._world, own, self._start_name)
+        return self._execute_robot(steps, copy.deepcopy(dict(command)), robot)
+
+    def _execute_robot(
+        self,
+        steps: int,
+        command: dict[str, Any],
+        robot: RobotController | None,
+    ) -> list[SimulationObservation]:
+        assert self._sdf is not None and self._translated is not None
+        meta = {
+            "model_name": self._translated.model_name,
+            "base_body": self._translated.base_body,
+            "joints": list(self._translated.joints),
+            "actuators": list(self._translated.actuators),
+            "sensors": list(self._translated.sensors),
+            "colliders": list(self._translated.colliders),
+            "geometry": self._geometry,
+            "gravity": list(self._gravity),
+            "period_steps": self._period_steps,
+            "timestep": self._timestep,
+            "initial_joint_positions": dict(self._translated.initial_joint_positions),
+        }
+        observations: list[SimulationObservation] = []
+        with _open_robot_session(self._sdf, meta) as session:
+            values0 = session.read_observation()
+            validate_values(values0)
+            observations.append(
+                SimulationObservation(step=0, time_s=0.0, values=values0)
+            )
+            for tick in range(1, steps + 1):
+                targets: dict[str, float] = {}
+                if robot is not None:
+                    sensors_in = copy.deepcopy(observations[-1].values)
+                    try:
+                        returned = (
+                            robot.control(sensors_in, copy.deepcopy(command)) or {}
+                        )
+                    except EndTrial:
+                        return observations
+                    if not isinstance(returned, Mapping):
+                        raise TypeError(
+                            "robot.control() must return a mapping of actuator targets."
+                        )
+                    validate_targets(returned, self._robot_model)
+                    targets = {str(k): float(v) for k, v in returned.items()}
+                values = session.step(targets)
+                validate_values(values)
+                time_s = round(tick * self._period_steps * self._timestep, 9)
+                observations.append(
+                    SimulationObservation(step=tick, time_s=time_s, values=values)
+                )
+        return observations
+
     def stop(self) -> None:
         """Release the translated world. A second call does nothing."""
         self._ready = False
+        self._world = None
+        self._extension = None
         self._sdf = None
         self._geometry = []
+        self._robot_model = None
+        self._setup_has_robot_model = False
+        self._translated = None
+        self._start_name = None
+
+
+def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:
+    if robot_model is None:
+        return None
+    if not isinstance(robot_model, Mapping):
+        raise TypeError("robot_model must be a mapping.")
+    copied = copy.deepcopy(dict(robot_model))
+    if isinstance(copied.get("actuators"), tuple):
+        copied["actuators"] = list(copied["actuators"])
+    if isinstance(copied.get("sensors"), tuple):
+        copied["sensors"] = list(copied["sensors"])
+    return copied
+
+
+def _check_robots_own_model(described: Any) -> None:
+    if not isinstance(described, Mapping):
+        raise TypeError(
+            "robot.model().to_config() must return the robot_model mapping."
+        )
+    validate_setup(
+        {
+            "trial": "robot-model-check",
+            "world": None,
+            "robot": None,
+            "robot_model": _copy_robot_model(described),
+        }
+    )
+
+
+def _start_pose(
+    spec: dict[str, Any], start: str | None
+) -> tuple[float, float, float] | None:
+    if start is None:
+        return None
+    for place in spec.get("places", []):
+        if place.get("name") == start:
+            if place.get("type") != "pose":
+                raise ContractValidationError(
+                    f"world place {start!r} is not a pose place.", key="start"
+                )
+            pos = place["position"]
+            return (float(pos[0]), float(pos[1]), float(place.get("yaw_deg", 0.0)))
+    raise ContractValidationError(
+        f"world {spec.get('id', key='start')!r} has no pose place named {start!r}."
+    )
 
 
 def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
@@ -187,30 +440,28 @@ def _contacts(
 
 
 def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
-    """Run Gazebo in a separate process and return the probe centre after each period."""
     with tempfile.TemporaryDirectory(prefix="gazebo-trial-") as tmp:
         path = Path(tmp) / "world.sdf"
         path.write_text(sdf, encoding="utf-8")
+        request = json.dumps({"periods": periods, "period_steps": period_steps})
         done = subprocess.run(
             [
                 sys.executable,
                 "-m",
                 "livingproof_sim_gazebo._trial_worker",
                 str(path),
-                json.dumps({"periods": periods, "period_steps": period_steps}),
+                request,
             ],
-            check=False,
             capture_output=True,
             text=True,
+            check=False,
             timeout=WORKER_TIMEOUT_S,
         )
     if done.returncode != 0:
-        raise RuntimeError(
-            f"Gazebo trial worker failed ({done.returncode}): {done.stderr[-2000:]}"
-        )
-    samples = json.loads(done.stdout.strip().splitlines()[-1])["samples"]
+        detail = (done.stderr or done.stdout).strip()[-500:]
+        raise RuntimeError(f"Gazebo trial worker failed: {detail}")
+    data = json.loads(done.stdout.splitlines()[-1])
+    samples = data["samples"]
     if len(samples) != periods:
-        raise RuntimeError(
-            f"expected {periods} probe samples from Gazebo, got {len(samples)}"
-        )
+        raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
     return samples

@@ -393,7 +393,11 @@ def link_name(marker: str) -> str:
 
 
 def to_sdf(
-    world: dict, extension: dict, probe: list[float] | None = None, cameras: str = ""
+    world: dict,
+    extension: dict,
+    probe: list[float] | None = None,
+    cameras: str = "",
+    robot_sdf: str = "",
 ) -> str:
     """Translate a world spec to SDF 1.9. Geometry is copied verbatim."""
     supported(world, extension)
@@ -526,6 +530,8 @@ def to_sdf(
             ),
             "    </model>",
         ]
+    if robot_sdf:
+        out.append(robot_sdf)
     if cameras:
         out.insert(
             4,
