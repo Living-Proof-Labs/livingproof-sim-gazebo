@@ -13,7 +13,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     container:
       image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
       options: --user 0
@@ -32,7 +32,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Install locked Gazebo apt packages
         run: bash tools/install-gazebo-apt.sh
-        timeout-minutes: 20
+        timeout-minutes: 28
       - name: Report engine compatibility
         run: /usr/bin/python3 tools/image-compat.py | tee -a "$GITHUB_STEP_SUMMARY"
       - run: task setup
@@ -76,6 +76,52 @@ jobs:
           name: gazebo-python-distributions
           path: dist/
           retention-days: 14
+  verify-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    container:
+      image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
+      options: --user 0
+      env:
+        LIVINGPROOF_TOOLING: '1'
+        UV_PROJECT_ENVIRONMENT: /opt/gazebo-venv
+        UV_CACHE_DIR: /opt/gazebo-cache
+        UV_PYTHON_DOWNLOADS: 'never'
+        UV_SYSTEM_CERTS: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Trust workspace checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: Install locked Gazebo apt packages
+        run: bash tools/install-gazebo-apt.sh
+        timeout-minutes: 28
+      - name: Report engine compatibility
+        run: /usr/bin/python3 tools/image-compat.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: task setup
+        timeout-minutes: 10
+      - run: task verify
+      - run: task package
+      - run: task smoke
+      - uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a
+        if: ${{ !cancelled() }}
+        with:
+          name: Gazebo tests (arm64)
+          path: artifacts/*.xml
+          reporter: python-xunit
+          use-actions-summary: 'true'
+          collapsed: never
+          fail-on-error: 'true'
+          fail-on-empty: 'true'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: gazebo-evidence-arm64
+          path: artifacts/
+          retention-days: 14
+          if-no-files-found: error
   packaging:
     needs: verify
     runs-on: ubuntu-24.04
@@ -131,10 +177,27 @@ jobs:
           reporter: python-xunit
           fail-on-error: 'true'
           fail-on-empty: 'true'
+  publish-tests-arm64:
+    needs: verify-arm64
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      checks: write
+    steps:
+      - uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a
+        with:
+          name: Gazebo tests (arm64)
+          artifact: gazebo-evidence-arm64
+          path: '*.xml'
+          reporter: python-xunit
+          fail-on-error: 'true'
+          fail-on-empty: 'true'
   verification-gate:
     name: Gazebo verification gate
     if: always()
-    needs: [verify, packaging, devcontainer, publish-tests]
+    needs: [verify, verify-arm64, packaging, devcontainer, publish-tests, publish-tests-arm64]
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
@@ -153,12 +216,15 @@ jobs:
               raise SystemExit("Unsupported verification event")
           expected = {
               "verify": "success",
+              "verify-arm64": "success",
               "packaging": "success",
               "devcontainer": "success",
               "publish-tests": "success",
+              "publish-tests-arm64": "success",
           }
           if event == "pull_request" and os.environ["IS_FORK"] == "true":
               expected["publish-tests"] = "skipped"
+              expected["publish-tests-arm64"] = "skipped"
           if set(needs) != set(expected):
               raise SystemExit("Missing or unexpected verification jobs")
           for job, result in expected.items():

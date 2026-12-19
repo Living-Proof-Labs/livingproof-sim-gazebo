@@ -21,7 +21,7 @@ Run `task setup` on a Docker host or in the prepared development container.
 Save [`brand.css` from the pinned Docs Theme action release](https://github.com/Living-Proof-Labs/living-proof-labs.github.io/blob/v1.1.0/brand/docs/brand.css)
 as `artifacts/docs-brand.css`, then run `task docs`. CI stages the same stylesheet automatically.
 
-The development environment installs Ubuntu packages from the dated `snapshot.ubuntu.com` ID in `tools/ubuntu-snapshot.pin` on top of the shared `-development` image. That pin, `compose.yaml`, and the lock header must agree. A scheduled workflow may propose a bump as a draft pull request; it is the second writer for snapshot IDs and never writes to `main`. `task docs:reference` refreshes the actual command and Task references;
+The development environment installs Ubuntu packages from the dated `snapshot.ubuntu.com` ID in `tools/ubuntu-snapshot.pin` on top of the shared `-development` image. That pin, `compose.yaml`, and the lock headers must agree. A scheduled workflow may propose a bump as a draft pull request; it is the second writer for snapshot IDs and never writes to `main`. `task docs:reference` refreshes the actual command and Task references;
 `task check` checks their freshness. The manual build stages existing Markdown,
 requires a nonempty staged stylesheet, records the checked-out Git revision, builds with
 Zensical, and checks rendered local links, fragments and brand inclusion.

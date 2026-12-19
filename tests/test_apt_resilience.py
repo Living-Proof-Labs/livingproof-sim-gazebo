@@ -237,11 +237,12 @@ def test_https_updates_use_the_optional_build_ca(tmp_path):
 
 
 def test_verify_jobs_that_install_gazebo_have_a_job_timeout():
-    workflows = {
-        "verify.yml": "verify",
-        "release.yml": "assemble",
-    }
-    for name, job_name in workflows.items():
+    workflows = (
+        ("verify.yml", "verify"),
+        ("verify.yml", "verify-arm64"),
+        ("release.yml", "assemble"),
+    )
+    for name, job_name in workflows:
         job = yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"][
             job_name
         ]
@@ -914,13 +915,12 @@ def apt_install_deadline_in_installer(default_deadline):
 def test_the_apt_deadline_fits_inside_the_ci_install_step_cap(tmp_path):
     kill_grace = 10
     deadline = apt_install_deadline_in_installer(default_deadline_seconds(tmp_path))
-    job = yaml.safe_load((ROOT / ".github/workflows/verify.yml").read_text())["jobs"][
-        "verify"
-    ]
-    caps = [
-        step["timeout-minutes"] * 60
-        for step in job.get("steps", [])
-        if "tools/install-gazebo-apt.sh" in step.get("run", "")
-    ]
-    assert len(caps) == 1, caps
-    assert deadline + kill_grace <= caps[0], (deadline, caps)
+    jobs = yaml.safe_load((ROOT / ".github/workflows/verify.yml").read_text())["jobs"]
+    for job_name in ("verify", "verify-arm64"):
+        caps = [
+            step["timeout-minutes"] * 60
+            for step in jobs[job_name].get("steps", [])
+            if "tools/install-gazebo-apt.sh" in step.get("run", "")
+        ]
+        assert len(caps) == 1, (job_name, caps)
+        assert deadline + kill_grace <= caps[0], (job_name, deadline, caps)

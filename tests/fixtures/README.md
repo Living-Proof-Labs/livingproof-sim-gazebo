@@ -67,3 +67,16 @@ branch that builds the image (issue #101). Compressed source SHA256
 Only those two records changed. The lock lines (527–528) and their recorded
 SHA256 values were updated by hand to the live index; this is not a
 `regenerate-ubuntu-lock.sh` run and no Ubuntu pin moved.
+
+## `osrf-locked-packages-arm64.json`
+
+Captured on 2026-12-19 from the OSRF Noble `arm64` index to verify
+`tools/ubuntu-packages-arm64.lock` offline:
+
+https://packages.osrfoundation.org/gazebo/ubuntu-stable/dists/noble/main/binary-arm64/Packages.gz
+
+Compressed source SHA256:
+`307007cfac7661c7bfd649305147baa5c3d15cd30c2b46ba334225c3cb72e301`.
+Contains all 126 OSRF package records matching `tools/ubuntu-packages-arm64.lock`
+at Ubuntu snapshot `20261216T000000Z` (generated with
+`tools/regenerate-ubuntu-lock.sh 20261216T000000Z --arch arm64 --write --refresh`).
