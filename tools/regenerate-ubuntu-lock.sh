@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Resolve tools/ubuntu-packages.lock against one dated snapshot.ubuntu.com
-# snapshot on top of the pinned -development image, and optionally write the
-# lock (with OSRF sha256 values) and the snapshot ID back to the repo.
+# Resolve tools/ubuntu-packages.lock (amd64) or tools/ubuntu-packages-arm64.lock
+# (arm64) against one dated snapshot.ubuntu.com snapshot on top of the pinned
+# -development image, and optionally write the lock (with OSRF sha256 values)
+# and the snapshot ID back to the repo.
 #
-#   tools/regenerate-ubuntu-lock.sh SNAPSHOT_ID [WORKDIR] [--download] [--write] [--refresh]
+#   tools/regenerate-ubuntu-lock.sh SNAPSHOT_ID [WORKDIR] [--arch amd64|arm64] [--download] [--write] [--refresh]
 #
 # Needs: bash, curl, python3, apt-get with an https method, and docker (unless
 # running directly inside the pinned -development image).
@@ -15,24 +16,40 @@
 # packages.osrfoundation.org with gazebo.gpg. The locked install is simulated
 # with --no-install-recommends.
 set -euo pipefail
-SNAP=${1:?usage: regenerate-ubuntu-lock.sh SNAPSHOT_ID [WORKDIR] [--download] [--write] [--refresh]}
+SNAP=${1:?usage: regenerate-ubuntu-lock.sh SNAPSHOT_ID [WORKDIR] [--arch amd64|arm64] [--download] [--write] [--refresh]}
 shift
 WORK=
+ARCH=amd64
 DOWNLOAD=
 WRITE=
 REFRESH=
-for arg in "$@"; do
+while [[ $# -gt 0 ]]; do
+  arg=$1
+  shift
   case $arg in
     --download) DOWNLOAD=1 ;;
     --write) WRITE=1 ;;
     --refresh) REFRESH=1 ;;
+    --arch)
+      [[ $# -gt 0 ]] || { echo "missing value for --arch (expected amd64 or arm64)" >&2; exit 2; }
+      ARCH=$1
+      shift
+      ;;
+    --arch=*) ARCH=${arg#--arch=} ;;
     --*) echo "unknown flag: $arg" >&2; exit 2 ;;
     *) WORK=$arg ;;
   esac
 done
 
+case $ARCH in
+  amd64) LOCK_REL=tools/ubuntu-packages.lock ;;
+  arm64) LOCK_REL=tools/ubuntu-packages-arm64.lock ;;
+  *) echo "unsupported --arch: $ARCH (expected amd64 or arm64)" >&2; exit 2 ;;
+esac
+
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PIN=$ROOT/tools/ubuntu-snapshot.pin
+LOCK_FILE=$ROOT/$LOCK_REL
 [[ $SNAP =~ ^20[0-9]{6}T[0-9]{6}Z$ ]] || { echo "bad snapshot id: $SNAP" >&2; exit 2; }
 bash "$ROOT/tools/check-snapshot-id.sh" "$SNAP" "2026-01-01T00:00:00Z"
 
@@ -41,7 +58,14 @@ ubuntu_release=$(sed -n 's/^UBUNTU_RELEASE=//p' "$PIN")
 [[ -n $dev_image ]] || { echo "missing DEVELOPMENT_IMAGE in $PIN" >&2; exit 2; }
 [[ -n $ubuntu_release ]] || { echo "missing UBUNTU_RELEASE in $PIN" >&2; exit 2; }
 
-WORK=$(realpath -m "${WORK:-/tmp/apt-snapshot-regen}")
+if [[ -z $WORK ]]; then
+  if [[ $ARCH == amd64 ]]; then
+    WORK=/tmp/apt-snapshot-regen
+  else
+    WORK=/tmp/apt-snapshot-regen-$ARCH
+  fi
+fi
+WORK=$(realpath -m "$WORK")
 mkdir -p "$WORK/img" "$WORK/apt/state/lists/partial" "$WORK/apt/cache/archives/partial"
 mkdir -p "$WORK/apt/sources.list.d" "$WORK/apt/conf.d" "$WORK/apt/prefs.d"
 
@@ -50,8 +74,13 @@ if [[ -s $WORK/img/rootfs/var/lib/dpkg/status && -e $WORK/img/rootfs/usr/share/k
   cp "$WORK/img/rootfs/usr/share/keyrings/ubuntu-archive-keyring.gpg" "$WORK/img/ubuntu-archive-keyring.gpg"
 elif [[ ! -s $WORK/img/status || ! -s $WORK/img/ubuntu-archive-keyring.gpg ]]; then
   if command -v docker >/dev/null 2>&1; then
-    docker run --rm --user 0 "$dev_image" cat /var/lib/dpkg/status > "$WORK/img/status"
-    docker run --rm --user 0 "$dev_image" cat /usr/share/keyrings/ubuntu-archive-keyring.gpg > "$WORK/img/ubuntu-archive-keyring.gpg"
+    cid=$(docker create --platform "linux/$ARCH" "$dev_image")
+    cleanup_cid() { docker rm -f "$cid" >/dev/null 2>&1 || true; }
+    trap cleanup_cid EXIT
+    docker cp "$cid:/var/lib/dpkg/status" "$WORK/img/status"
+    docker cp "$cid:/usr/share/keyrings/ubuntu-archive-keyring.gpg" "$WORK/img/ubuntu-archive-keyring.gpg"
+    cleanup_cid
+    trap - EXIT
   elif [[ -r /var/lib/dpkg/status && -r /usr/share/keyrings/ubuntu-archive-keyring.gpg ]]; then
     cp /var/lib/dpkg/status "$WORK/img/status"
     cp /usr/share/keyrings/ubuntu-archive-keyring.gpg "$WORK/img/ubuntu-archive-keyring.gpg"
@@ -59,6 +88,11 @@ elif [[ ! -s $WORK/img/status || ! -s $WORK/img/ubuntu-archive-keyring.gpg ]]; t
     echo "need docker or a local Ubuntu rootfs to read base dpkg status" >&2
     exit 1
   fi
+fi
+
+if ! grep -qx "Architecture: $ARCH" "$WORK/img/status"; then
+  echo "base dpkg status at $WORK/img/status does not match --arch $ARCH" >&2
+  exit 1
 fi
 
 KEYRING=$WORK/img/ubuntu-archive-keyring.gpg
@@ -69,7 +103,7 @@ Types: deb
 URIs: $snap
 Suites: noble noble-updates noble-backports noble-security
 Components: main universe restricted multiverse
-Architectures: amd64
+Architectures: $ARCH
 Signed-By: $KEYRING
 SRC
 # Host apt 3.0.4 with sqv rejects the OSRF key; Trusted: yes is only for this
@@ -79,7 +113,7 @@ Types: deb
 URIs: https://packages.osrfoundation.org/gazebo/ubuntu-stable
 Suites: noble
 Components: main
-Architectures: amd64
+Architectures: $ARCH
 Trusted: yes
 SRC
 cat > "$WORK/apt.conf" <<CONF
@@ -92,15 +126,16 @@ Dir::Etc::preferencesparts "$WORK/apt/prefs.d";
 Dir::State "$WORK/apt/state";
 Dir::State::status "$WORK/apt/status";
 Dir::Cache "$WORK/apt/cache";
-APT::Architecture "amd64";
-APT::Architectures "amd64";
+APT::Architecture "$ARCH";
+APT::Architectures "$ARCH";
 APT::Sandbox::User "";
 Debug::NoLocking "true";
 Acquire::Languages "none";
 CONF
 export APT_CONFIG=$WORK/apt.conf
 
-echo "base image: $dev_image"
+echo "base image: $dev_image (linux/$ARCH)"
+echo "lock file:  $LOCK_REL"
 echo "snapshot:   $snap"
 update_out=$(apt-get update 2>&1) || {
   printf '%s\n' "$update_out"
@@ -124,12 +159,12 @@ if [[ -n ${REFRESH:-} ]]; then
   )
   echo "pins:       ${#pins[@]} top-level Gazebo/EGL packages (--refresh)"
 else
-  mapfile -t pins < <(python3 - "$ROOT" <<'PY'
+  mapfile -t pins < <(python3 - "$LOCK_FILE" <<'PY'
 import re, sys
 from pathlib import Path
-root = Path(sys.argv[1])
+lock = Path(sys.argv[1])
 seen = {}
-for line in (root / "tools/ubuntu-packages.lock").read_text().splitlines():
+for line in lock.read_text().splitlines():
     line = line.strip()
     if line and not line.startswith("#"):
         name, rest = line.split("=", 1)
@@ -210,17 +245,17 @@ PY
 grep -E '^[0-9]+ upgraded' "$WORK/simulate.out" || true
 
 # Collect OSRF sha256 values from the live index (not the Ubuntu snapshot).
-python3 - "$WORK" "$ROOT/tools/ubuntu-packages.lock" "$WORK/resolved.txt" "$WORK/osrf-sha256.txt" <<'PY'
+python3 - "$WORK" "$LOCK_FILE" "$WORK/resolved.txt" "$WORK/osrf-sha256.txt" "$ARCH" <<'PY'
 import gzip, sys
 from pathlib import Path
 
-work, old_lock, resolved, dest = sys.argv[1:]
+work, old_lock, resolved, dest, target_arch = sys.argv[1:]
 candidates = list(Path(work).joinpath("apt/state/lists").glob("*osrfoundation*Packages*"))
 if not candidates:
     import urllib.request
     url = (
         "https://packages.osrfoundation.org/gazebo/ubuntu-stable/"
-        "dists/noble/main/binary-amd64/Packages.gz"
+        f"dists/noble/main/binary-{target_arch}/Packages.gz"
     )
     payload = gzip.decompress(urllib.request.urlopen(url, timeout=60).read()).decode()
 else:
@@ -283,10 +318,10 @@ if [[ -n ${DOWNLOAD:-} ]]; then
 fi
 
 if [[ -n ${WRITE:-} ]]; then
-  python3 - "$ROOT" "$SNAP" "$ubuntu_release" "$dev_image" "$WORK/resolved.txt" "$WORK/osrf-sha256.txt" <<'PY'
+  python3 - "$ROOT" "$SNAP" "$ubuntu_release" "$dev_image" "$WORK/resolved.txt" "$WORK/osrf-sha256.txt" "$LOCK_REL" "$ARCH" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
-snap, ubuntu_release, dev_image, resolved, osrf_path = sys.argv[2:]
+snap, ubuntu_release, dev_image, resolved, osrf_path, lock_rel, target_arch = sys.argv[2:]
 osrf = {}
 for line in pathlib.Path(osrf_path).read_text().splitlines():
     name, sha = line.split()
@@ -297,9 +332,11 @@ for line in pathlib.Path(resolved).read_text().splitlines():
     name, version = line.split("=", 1)
     lines[name] = version
 
+arch_line = f"# Architecture: {target_arch}\n" if target_arch != "amd64" else ""
 header = (
     "# SPDX-License-Identifier: Apache-2.0\n"
     f"# Ubuntu snapshot: {snap}\n"
+    f"{arch_line}"
     f"# Base image: ubuntu:{ubuntu_release} ({dev_image})\n"
     "# OSRF exception: Gazebo packages from the live OSRF repository resolve by package name because that repository removes old versions. Ubuntu snapshot pins stay exact. A sha256 field marks an OSRF line. https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103\n"
 )
@@ -311,8 +348,8 @@ for name in sorted(lines, key=str.lower):
         body.append(f"{name}={version} sha256:{sha}\n")
     else:
         body.append(f"{name}={version}\n")
-(root / "tools/ubuntu-packages.lock").write_text(header + "".join(body))
-print(f"wrote {len(body)} pins to tools/ubuntu-packages.lock ({sum(1 for n in lines if osrf.get(n) or osrf.get(n.split(':')[0]))} with OSRF sha256)")
+(root / lock_rel).write_text(header + "".join(body))
+print(f"wrote {len(body)} pins to {lock_rel} ({sum(1 for n in lines if osrf.get(n) or osrf.get(n.split(':')[0]))} with OSRF sha256)")
 
 pin = (root / "tools/ubuntu-snapshot.pin").read_text()
 pin = re.sub(r"^UBUNTU_SNAPSHOT=.*$", f"UBUNTU_SNAPSHOT={snap}", pin, flags=re.M)

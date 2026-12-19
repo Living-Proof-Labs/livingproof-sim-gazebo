@@ -40,15 +40,16 @@ jobs:
           print(midnight.strftime("%Y%m%dT%H%M%SZ"))
           ')
           echo "Proposed snapshot ID (latest 00:00:00Z at least 24 hours old): $ID"
-          bash tools/regenerate-ubuntu-lock.sh "$ID" --write --refresh
-          if git diff --quiet -- tools/ubuntu-packages.lock tools/ubuntu-snapshot.pin; then
+          bash tools/regenerate-ubuntu-lock.sh "$ID" --arch amd64 --write --refresh
+          bash tools/regenerate-ubuntu-lock.sh "$ID" --arch arm64 --write --refresh
+          if git diff --quiet -- tools/ubuntu-packages.lock tools/ubuntu-packages-arm64.lock tools/ubuntu-snapshot.pin; then
             echo "No lock or snapshot changes for $ID"
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "apt-snapshot/${ID}"
-          git add tools/ubuntu-packages.lock tools/ubuntu-snapshot.pin
+          git add tools/ubuntu-packages.lock tools/ubuntu-packages-arm64.lock tools/ubuntu-snapshot.pin
           git commit -m "$(cat <<MSG
           chore(deps): bump Ubuntu apt snapshot to ${ID}
 

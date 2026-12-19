@@ -2,7 +2,7 @@
 
 Living Proof Labs' Gazebo slice runs a falling sphere under native Gazebo Harmonic physics. It records measured positions and can capture a finite headless camera frame. This engine evidence does not establish a robot capability result.
 
-On Ubuntu 24.04 amd64 with Gazebo Harmonic and this package installed:
+On Ubuntu 24.04 `amd64` or `arm64` with Gazebo Harmonic and this package installed:
 
 ```sh
 livingproof-sim-gazebo --steps 1000 --timeout 180 --output artifacts/trajectory.json --render-output artifacts/frame.png

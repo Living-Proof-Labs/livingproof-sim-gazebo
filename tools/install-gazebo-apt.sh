@@ -6,7 +6,15 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PIN="$ROOT/tools/ubuntu-snapshot.pin"
-LOCK="$ROOT/tools/ubuntu-packages.lock"
+arch=${LPL_APT_ARCH:-$(dpkg --print-architecture)}
+case "$arch" in
+  amd64) LOCK="$ROOT/tools/ubuntu-packages.lock" ;;
+  arm64) LOCK="$ROOT/tools/ubuntu-packages-arm64.lock" ;;
+  *)
+    echo "install-gazebo-apt.sh supports amd64 and arm64 only (got $arch)" >&2
+    exit 1
+    ;;
+esac
 MARKER="/var/lib/livingproof-gazebo-apt.snapshot"
 
 if [[ $(id -u) -ne 0 ]]; then
@@ -35,7 +43,7 @@ printf '%s\n' \
   'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
   > /etc/apt/sources.list.d/ubuntu.sources
 
-echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' \
+echo "deb [arch=${arch} signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] https://packages.osrfoundation.org/gazebo/ubuntu-stable noble main" \
   > /etc/apt/sources.list.d/gazebo-stable.list
 
 tmp_lock=$(mktemp)

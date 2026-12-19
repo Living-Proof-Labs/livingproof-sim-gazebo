@@ -4,13 +4,13 @@ A bounded, native Gazebo Harmonic physics and camera evidence slice for Living P
 
 ## Supported platform and native prerequisites
 
-- **Supported platform:** Ubuntu 24.04 (`amd64`) only.
-- **Native prerequisites:** Python 3.12 (`>=3.12,<3.13`), **Gazebo Harmonic / Gazebo Sim 8** (`gz-harmonic`, `gz-sim8-cli`, and the Gazebo Python bindings from the OSRF `gazebo-stable` `noble main` apt repository), and **OGRE2 and EGL** software rendering libraries (`libegl1`, `libegl-mesa0`) for camera evidence. Physics-only runs do not require a graphics context. Ubuntu snapshot pins stay exact in [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) and [`tools/ubuntu-snapshot.pin`](tools/ubuntu-snapshot.pin). OSRF packages resolve by name ([#103](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103)).
+- **Supported platform:** Ubuntu 24.04 (`amd64` and `arm64`).
+- **Native prerequisites:** Python 3.12 (`>=3.12,<3.13`), **Gazebo Harmonic / Gazebo Sim 8** (`gz-harmonic`, `gz-sim8-cli`, and the Gazebo Python bindings from the OSRF `gazebo-stable` `noble main` apt repository), and **OGRE2 and EGL** software rendering libraries (`libegl1`, `libegl-mesa0`) for camera evidence. Physics-only runs do not require a graphics context. Ubuntu snapshot pins stay exact in [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) (`amd64`), [`tools/ubuntu-packages-arm64.lock`](tools/ubuntu-packages-arm64.lock) (`arm64`), and [`tools/ubuntu-snapshot.pin`](tools/ubuntu-snapshot.pin). OSRF packages resolve by name ([#103](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103)).
 - **Package scope:** The Python wheel and source distribution contain only the Python CLI, Gazebo realization, and package code (plus `livingproof-common`). **The wheel does not bundle native Gazebo libraries or a world spec**, and **engine evidence does not establish robot capability or safety certification** (it is not a robot capability PASS). It implements the livingproof-sim simulator contract as gazebo (see docs/simulator.md); spawning a robot model is not supported yet. No browser preview or robot stack is included.
 
 ## Installing a released wheel
 
-Released wheels, source distributions, and `SHA256SUMS` are published on [GitHub Releases](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/releases). On an Ubuntu 24.04 `amd64` host with the native Gazebo prerequisites installed, verify the checksums and install the wheel into a virtual environment that exposes the system Gazebo Python bindings:
+Released wheels, source distributions, and `SHA256SUMS` are published on [GitHub Releases](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/releases). On an Ubuntu 24.04 `amd64` or `arm64` host with the native Gazebo prerequisites installed, verify the checksums and install the wheel into a virtual environment that exposes the system Gazebo Python bindings:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
@@ -37,11 +37,13 @@ The [published manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/)
 
 When updating the shared `-development` image in [`compose.yaml`](compose.yaml),
 update `DEVELOPMENT_IMAGE` in [the snapshot pin](tools/ubuntu-snapshot.pin) to
-match, and run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --write --refresh`
-to regenerate [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) against
-a signed Ubuntu snapshot. Commit `compose.yaml`, the pin, and the lock together,
-then run `task setup` and `task verify` on a Docker host. Other dependency updates
-use the regular Renovate policy.
+match, and run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --arch amd64 --write --refresh`
+and `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --arch arm64 --write --refresh`
+to regenerate [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) and
+[`tools/ubuntu-packages-arm64.lock`](tools/ubuntu-packages-arm64.lock) against
+a signed Ubuntu snapshot. Commit `compose.yaml`, the pin, and both lock files
+together, then run `task setup` and `task verify` on a Docker host. Other
+dependency updates use the regular Renovate policy.
 
 ### Released manual delivery
 

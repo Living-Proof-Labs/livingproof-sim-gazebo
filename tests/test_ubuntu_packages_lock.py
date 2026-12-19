@@ -21,6 +21,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK = ROOT / "tools/ubuntu-packages.lock"
+LOCK_ARM64 = ROOT / "tools/ubuntu-packages-arm64.lock"
 MESA = (
     "libegl-mesa0",
     "libgbm1",
@@ -35,9 +36,30 @@ TRANSPORT = re.compile(r"gz-transport13(?:-|:|$)")
 SUITES = ("noble", "noble-updates", "noble-security")
 COMPONENTS = ("main", "universe", "restricted", "multiverse")
 ARCHIVE = "https://archive.ubuntu.com/ubuntu/dists"
+ARCHIVE_ARM64 = "https://ports.ubuntu.com/ubuntu-ports/dists"
 OSRF = (
     "https://packages.osrfoundation.org/gazebo/ubuntu-stable/dists/noble/"
     "main/binary-amd64/Packages.gz"
+)
+OSRF_ARM64 = (
+    "https://packages.osrfoundation.org/gazebo/ubuntu-stable/dists/noble/"
+    "main/binary-arm64/Packages.gz"
+)
+TARGETS = (
+    (
+        "amd64",
+        LOCK,
+        ARCHIVE,
+        OSRF,
+        ROOT / "tests/fixtures/osrf-locked-packages.json",
+    ),
+    (
+        "arm64",
+        LOCK_ARM64,
+        ARCHIVE_ARM64,
+        OSRF_ARM64,
+        ROOT / "tests/fixtures/osrf-locked-packages-arm64.json",
+    ),
 )
 network = pytest.mark.skipif(
     not os.environ.get("LIVINGPROOF_NETWORK"), reason="set LIVINGPROOF_NETWORK=1"
@@ -77,29 +99,31 @@ def _base(name: str) -> str:
     return name.split(":", 1)[0]
 
 
-def test_the_lock_is_well_formed_and_the_mesa_set_shares_one_version():
-    pins = _pins(LOCK)
+@pytest.mark.parametrize("arch,lock", [(t[0], t[1]) for t in TARGETS])
+def test_the_lock_is_well_formed_and_the_mesa_set_shares_one_version(arch, lock):
+    pins = _pins(lock)
     names = [name for name, _ in pins]
-    assert pins and all(version for _, version in pins)
-    assert len(names) == len(set(names))
+    assert pins and all(version for _, version in pins), arch
+    assert len(names) == len(set(names)), arch
     mesa = {name: version for name, version in pins if _base(name) in MESA}
     if mesa:
-        assert {_base(name) for name in mesa} == set(MESA)
-        assert len(set(mesa.values())) == 1
+        assert {_base(name) for name in mesa} == set(MESA), arch
+        assert len(set(mesa.values())) == 1, arch
 
 
-def test_the_osrf_transport13_set_shares_one_version_and_records_digests():
+@pytest.mark.parametrize("arch,lock", [(t[0], t[1]) for t in TARGETS])
+def test_the_osrf_transport13_set_shares_one_version_and_records_digests(arch, lock):
     """The nine Transport 13 packages are one release, each with a digest.
 
     OSRF removed 13.6.0-1~noble from the live index (#46); a half-updated set
     would fail to install with unmet versioned dependencies.
     """
-    pins = [(name, version) for name, version in _pins(LOCK) if TRANSPORT.search(name)]
-    assert len(pins) == 9, pins
-    assert len({version for _, version in pins}) == 1
-    digests = _osrf_sha256s(LOCK)
+    pins = [(name, version) for name, version in _pins(lock) if TRANSPORT.search(name)]
+    assert len(pins) == 9, (arch, pins)
+    assert len({version for _, version in pins}) == 1, arch
+    digests = _osrf_sha256s(lock)
     for name, _ in pins:
-        assert re.fullmatch(r"[0-9a-f]{64}", digests.get(name, "")), name
+        assert re.fullmatch(r"[0-9a-f]{64}", digests.get(name, "")), (arch, name)
 
 
 def _fetch_packages(url: str) -> str:
@@ -129,32 +153,43 @@ def _index_versions(text: str) -> dict[str, set[str]]:
     return versions
 
 
-@network
-def test_every_lock_pin_is_in_the_live_noble_or_osrf_index():
+def _check_lock_pins_against_live_index(
+    arch: str, lock: Path, archive: str, osrf_url: str
+) -> None:
     versions: dict[str, set[str]] = defaultdict(set)
     for suite in SUITES:
         for component in COMPONENTS:
-            url = f"{ARCHIVE}/{suite}/{component}/binary-amd64/Packages.gz"
+            url = f"{archive}/{suite}/{component}/binary-{arch}/Packages.gz"
             for key, found in _index_versions(_fetch_packages(url)).items():
                 versions[key].update(found)
-    osrf = _index_versions(_fetch_packages(OSRF))
-    osrf_names = _osrf_sha256s(LOCK)
+    osrf = _index_versions(_fetch_packages(osrf_url))
+    osrf_names = _osrf_sha256s(lock)
     missing = []
-    for name, version in _pins(LOCK):
+    for name, version in _pins(lock):
         base = _base(name)
         if name in osrf_names:
-            if not (osrf.get(f"{base}:amd64") or osrf.get(f"{base}:all")):
+            if not (osrf.get(f"{base}:{arch}") or osrf.get(f"{base}:all")):
                 missing.append(f"OSRF package {name}")
         else:
-            have = versions.get(f"{base}:amd64", set()) | versions.get(
+            have = versions.get(f"{base}:{arch}", set()) | versions.get(
                 f"{base}:all", set()
             )
             if version not in have:
                 missing.append(f"{name}={version}")
     assert missing == [], (
-        f"{len(missing)} requirement(s) missing from the live indexes: "
+        f"[{arch}] {len(missing)} requirement(s) missing from the live indexes: "
         + ", ".join(missing)
     )
+
+
+@network
+def test_every_lock_pin_is_in_the_live_noble_or_osrf_index():
+    _check_lock_pins_against_live_index("amd64", LOCK, ARCHIVE, OSRF)
+
+
+@network
+def test_every_arm64_lock_pin_is_in_the_live_noble_or_osrf_index():
+    _check_lock_pins_against_live_index("arm64", LOCK_ARM64, ARCHIVE_ARM64, OSRF_ARM64)
 
 
 def _stanzas(text: str) -> list[dict[str, str]]:
@@ -176,7 +211,7 @@ def _stanzas(text: str) -> list[dict[str, str]]:
     return records
 
 
-def _check_exact_dependencies(text: str, lock: Path) -> None:
+def _check_exact_dependencies(text: str, lock: Path, arch: str = "amd64") -> None:
     """Require each exact dependency, including an absent lock entry.
 
     This is deliberately not an apt solver. Fail explicitly on exact-version
@@ -189,7 +224,7 @@ def _check_exact_dependencies(text: str, lock: Path) -> None:
     selected = [
         r
         for r in records
-        if r.get("Architecture") in {"amd64", "all"}
+        if r.get("Architecture") in {arch, "all"}
         and locked.get(r["Package"]) == r["Version"]
     ]
     available = {r["Package"] for r in selected}
@@ -216,7 +251,7 @@ def _check_exact_dependencies(text: str, lock: Path) -> None:
                         f"{record['Package']}: requires {dep.strip()}, "
                         f"locked {found or '<missing>'}"
                     )
-    assert not errors, "OSRF exact dependencies: " + "; ".join(errors)
+    assert not errors, f"[{arch}] OSRF exact dependencies: " + "; ".join(errors)
 
 
 def _check_digest_coverage(osrf: str, ubuntu: dict[str, set[str]], lock: Path) -> None:
@@ -236,12 +271,13 @@ def _check_digest_coverage(osrf: str, ubuntu: dict[str, set[str]], lock: Path) -
     )
 
 
-def _recorded_osrf_index() -> str:
-    records = json.loads(
-        (ROOT / "tests/fixtures/osrf-locked-packages.json").read_text()
-    )
+def _recorded_osrf_index(
+    fixture: Path = ROOT / "tests/fixtures/osrf-locked-packages.json",
+    lock: Path = LOCK,
+) -> str:
+    records = json.loads(fixture.read_text())
     names = {record["Package"] for record in records}
-    missing = {_base(name) for name in _osrf_sha256s(LOCK)} - names
+    missing = {_base(name) for name in _osrf_sha256s(lock)} - names
     assert not missing, f"Refresh recorded OSRF metadata for: {sorted(missing)}"
     return "\n\n".join(
         "\n".join(f"{key}: {value}" for key, value in record.items())
@@ -249,10 +285,12 @@ def _recorded_osrf_index() -> str:
     )
 
 
-def test_locked_osrf_exact_dependencies_match_recorded_index():
-    _check_exact_dependencies(_recorded_osrf_index(), LOCK)
+@pytest.mark.parametrize("arch,lock,fixture", [(t[0], t[1], t[4]) for t in TARGETS])
+def test_locked_osrf_exact_dependencies_match_recorded_index(arch, lock, fixture):
+    _check_exact_dependencies(_recorded_osrf_index(fixture, lock), lock, arch=arch)
 
 
-def test_recorded_osrf_only_pins_have_digests():
+@pytest.mark.parametrize("lock,fixture", [(t[1], t[4]) for t in TARGETS])
+def test_recorded_osrf_only_pins_have_digests(lock, fixture):
     # Conservatively require hashes for every recorded OSRF package name.
-    _check_digest_coverage(_recorded_osrf_index(), {}, LOCK)
+    _check_digest_coverage(_recorded_osrf_index(fixture, lock), {}, lock)

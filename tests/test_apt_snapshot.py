@@ -297,3 +297,77 @@ def test_regenerate_script_treats_download_as_a_flag_not_a_workdir(tmp_path):
     assert result.returncode != 0
     assert "not in the past" in result.stderr
     assert not (tmp_path / "--download").exists()
+
+
+def test_arm64_lock_agrees_with_pin_and_keeps_exact_ubuntu_pins():
+    values = _pin_file()
+    arm64_lock = ROOT / "tools/ubuntu-packages-arm64.lock"
+    assert arm64_lock.is_file()
+    header_lines = []
+    for line in arm64_lock.read_text().splitlines():
+        if not line.startswith("#"):
+            break
+        header_lines.append(line)
+    header_text = "\n".join(header_lines)
+    assert f"# Ubuntu snapshot: {values['UBUNTU_SNAPSHOT']}" in header_text
+    assert "# Architecture: arm64" in header_text
+    assert values["DEVELOPMENT_IMAGE"] in header_text
+    osrf_headers = [line for line in header_lines if _OSRF_ISSUE in line]
+    assert len(osrf_headers) == 1
+    pins = _pins(arm64_lock)
+    digests = _osrf_sha256s(arm64_lock)
+    assert len(digests) >= 120
+    assert set(digests) <= {name for name, _ in pins}
+    lock_names = {_base_name(name) for name, _ in pins}
+    assert [name for name in EXTRAS if name in lock_names] == []
+    expressions = _installer_lock_sed(INSTALLER.read_text())
+    installed = _apply_lock_sed(arm64_lock.read_text(), expressions)
+    expected = []
+    for line in arm64_lock.read_text().splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if _OSRF_SHA_LINE.search(entry):
+            expected.append(entry.split("=", 1)[0])
+        else:
+            assert _EXACT_PIN.fullmatch(entry), entry
+            expected.append(entry)
+    assert installed == expected
+    assert "gz-harmonic" in installed
+
+
+def test_installer_selects_lock_and_osrf_arch_and_rejects_unknown_arch():
+    text = INSTALLER.read_text()
+    assert 'amd64) LOCK="$ROOT/tools/ubuntu-packages.lock" ;;' in text
+    assert 'arm64) LOCK="$ROOT/tools/ubuntu-packages-arm64.lock" ;;' in text
+    assert "deb [arch=${arch} signed-by=" in text
+    parsed = subprocess.run(
+        ["bash", "-n", str(INSTALLER)], check=False, capture_output=True, text=True
+    )
+    assert parsed.returncode == 0, parsed.stderr
+    result = subprocess.run(
+        ["bash", str(INSTALLER)],
+        env={**os.environ, "LPL_APT_ARCH": "s390x"},
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+    assert "amd64 and arm64 only" in result.stderr
+
+
+def test_regenerate_script_validates_arch_flag():
+    for args, needle in (
+        (["--arch", "s390x"], "unsupported --arch"),
+        (["--arch"], "missing value for --arch"),
+    ):
+        result = subprocess.run(
+            ["bash", str(REGENERATE), "20990101T000000Z", *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 2
+        assert needle in result.stderr

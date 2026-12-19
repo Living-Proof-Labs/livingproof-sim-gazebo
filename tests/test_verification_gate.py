@@ -35,9 +35,11 @@ def _run(needs, event="merge_group", fork="false"):
 def _evidence(publisher="success"):
     return {
         "verify": {"result": "success"},
+        "verify-arm64": {"result": "success"},
         "packaging": {"result": "success"},
         "devcontainer": {"result": "success"},
         "publish-tests": {"result": publisher},
+        "publish-tests-arm64": {"result": publisher},
     }
 
 
@@ -67,7 +69,9 @@ def test_complete_evidence_passes(event):
     assert _run(_evidence(), event) == 0
 
 
-@pytest.mark.parametrize("job", ["verify", "publish-tests"])
+@pytest.mark.parametrize(
+    "job", ["verify", "verify-arm64", "publish-tests", "publish-tests-arm64"]
+)
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", "neutral", None])
 def test_incomplete_evidence_fails(job, result):
     needs = _evidence()
@@ -82,6 +86,9 @@ def test_only_external_pull_request_can_skip_publisher():
     assert _run(_evidence("skipped"), "pull_request", "false") != 0
     needs = _evidence("skipped")
     needs["verify"]["result"] = "failure"
+    assert _run(needs, "pull_request", "true") != 0
+    needs = _evidence("skipped")
+    needs["verify-arm64"]["result"] = "failure"
     assert _run(needs, "pull_request", "true") != 0
 
 
