@@ -15,6 +15,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "system-test.yml"
 CONFIG_PATH = ROOT / "system-test" / "config.json"
+EVALUATOR_PATH = ROOT / "system-test" / "evaluator.json"
 IMAGE_REF_RE = re.compile(
     r"^ghcr\.io/living-proof-labs/livingproof-gazebo:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$"
 )
@@ -33,11 +34,15 @@ def _steps_by_name() -> dict[str, dict]:
     }
 
 
-def test_system_test_config_requests_hallway_open_0_2_0():
+def test_system_test_config_requests_closed_loop_hallway_open_0_2_0():
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     assert config["format"] == "livingproof-verifier-config/2.0.0"
     assert config["trial"]["world"] == {"id": "hallway-open", "version": "0.2.0"}
+    assert config["trial"]["duration_s"] > 0
+    assert "velocity_command" in config["trial"]["command"]
     assert config["evaluators"]
+    evaluator = json.loads(EVALUATOR_PATH.read_text(encoding="utf-8"))
+    assert evaluator["id"] == "livingproof-run-integrity"
 
 
 def test_workflow_allows_choosing_digest_pinned_gazebo_image():
@@ -71,7 +76,7 @@ def test_workflow_pins_every_action_and_keeps_least_privilege():
     assert checkout["with"]["fetch-depth"] == 0
 
 
-def test_workflow_overlays_without_pythonpath_and_runs_gazebo_without_robot():
+def test_workflow_overlays_without_pythonpath_and_runs_gazebo_with_go1_robot():
     steps = _workflow()["jobs"]["system-test"]["steps"]
     names = [step.get("name") for step in steps]
     by_name = {step.get("name"): step for step in steps}
@@ -87,19 +92,13 @@ def test_workflow_overlays_without_pythonpath_and_runs_gazebo_without_robot():
     assert overlay["with"]["step"] == "prepare-image"
     assert "env" not in overlay["with"]
     assert "include-system-site-packages = true" in overlay["with"]["post-install"]
-    assert "google.protobuf" in overlay["with"]["post-install"]
+    assert "ControlledSimulator" in overlay["with"]["post-install"]
 
-    check = by_name["Require gazebo simulator and resolve mock evaluator descriptor"]
-    assert check["with"]["sim"] == "gazebo"
-    assert check["with"]["mock"] == "pass"
-
-    verify = by_name["Run verify-action with the gazebo simulator"]
-    assert verify["continue-on-error"] is True
+    verify = by_name["Run verify-action with the gazebo simulator and go1 robot"]
     assert verify["with"]["sim"] == "gazebo"
-    assert verify["with"]["robot"] == ""
+    assert verify["with"]["robot"] == "go1"
     assert verify["with"]["config"] == "system-test/config.json"
-    assert verify["with"]["evaluators"] == "${{ steps.descriptor.outputs.path }}"
-    assert verify["with"]["media"] == "false"
+    assert verify["with"]["evaluators"] == "system-test/evaluator.json"
     assert verify["with"]["output"] == "${{ runner.temp }}/livingproof-results"
 
     save = by_name["Save the verification results"]
@@ -126,16 +125,16 @@ def test_workflow_overlays_without_pythonpath_and_runs_gazebo_without_robot():
         ("", 0, True),
         ("   \t  ", 0, True),
         (
-            "  ghcr.io/living-proof-labs/livingproof-gazebo:17.4.1@sha256:"
+            "  ghcr.io/living-proof-labs/livingproof-gazebo:17.7.0@sha256:"
             + "ab" * 32
             + "  ",
             0,
             False,
         ),
         ("ghcr.io/living-proof-labs/livingproof-gazebo:latest", 1, False),
-        ("ghcr.io/living-proof-labs/livingproof-gazebo:17.4.0", 1, False),
+        ("ghcr.io/living-proof-labs/livingproof-gazebo:17.7.0", 1, False),
         (
-            "ghcr.io/living-proof-labs/livingproof-gazebo:17.4.0@sha256:"
+            "ghcr.io/living-proof-labs/livingproof-gazebo:17.7.0@sha256:"
             + "ab" * 32
             + "\nevil=1",
             1,
@@ -173,6 +172,7 @@ def _write_report_fixture(
     *,
     run_id: str = "run-123",
     sim_name: str = "gazebo",
+    robot_name: str = "go1",
     runs_value: object = None,
     manifest_outcome: str | None = "PASS",
     stop_outcome: str | None = None,
@@ -196,7 +196,7 @@ def _write_report_fixture(
         mcap = (
             run_dir
             / "trials"
-            / "gazebo-hallway-open"
+            / "gazebo-go1-hallway-open"
             / "observation"
             / "sim-observations.mcap"
         )
@@ -205,14 +205,19 @@ def _write_report_fixture(
         artifacts.append(
             {
                 "role": "observation",
-                "path": "trials/gazebo-hallway-open/observation/sim-observations.mcap",
+                "path": "trials/gazebo-go1-hallway-open/observation/sim-observations.mcap",
             }
         )
     if manifest_outcome is not None:
         manifest = run_dir / "manifest.json"
         manifest.write_text(
             json.dumps(
-                {"trial": {"name": "gazebo-hallway-open", "outcome": manifest_outcome}}
+                {
+                    "trial": {
+                        "name": "gazebo-go1-hallway-open",
+                        "outcome": manifest_outcome,
+                    }
+                }
             ),
             encoding="utf-8",
         )
@@ -227,14 +232,17 @@ def _write_report_fixture(
             {
                 "id": run_id,
                 "verdict": "INCONCLUSIVE" if stop_outcome == "ERROR" else "PASS",
-                "trial": {"name": "gazebo-hallway-open"},
+                "trial": {"name": "gazebo-go1-hallway-open"},
                 "provenance": {
                     "simulator": {
                         "name": sim_name,
                         "distribution": "livingproof-sim-gazebo",
                         "version": "2.2.0",
                         "entry_point": "livingproof_sim_gazebo.simulator:GazeboSimulator",
-                    }
+                    },
+                    "robot": {
+                        "name": robot_name,
+                    },
                 },
                 "artifacts": artifacts,
             }
@@ -256,7 +264,7 @@ def _run_verify_step(
             "IMAGE_REF": _workflow()["env"]["DEFAULT_IMAGE_REF"],
             "WHEEL_NAME": "livingproof_sim_gazebo-2.2.0-py3-none-any.whl",
             "WHEEL_SHA256": "a" * 64,
-            "VERIFIER_VERSION": "20.12.1",
+            "VERIFIER_VERSION": "20.14.0",
             "VERIFY_OUTCOME": "success",
             "RUN_ID": run_id,
             "RUN_JSON": str(run_json),
@@ -273,34 +281,38 @@ def _run_verify_step(
     return result, summary.read_text(encoding="utf-8") if summary.exists() else ""
 
 
-def test_verify_report_step_reads_manifest_and_stop_record_outcomes(tmp_path):
+def test_verify_report_step_reads_manifest_and_requires_mcap(tmp_path):
     report_dir, run_json = _write_report_fixture(
         tmp_path / "pass", manifest_outcome="PASS"
     )
     result, summary = _run_verify_step(tmp_path / "pass", report_dir, run_json)
     assert result.returncode == 0, result.stderr
+    assert "- Robot: `go1`" in summary
     assert "- Trial outcome: `PASS`" in summary
     assert "- Observation MCAP present: `True`" in summary
 
-    report_dir_err, run_json_err = _write_report_fixture(
-        tmp_path / "err",
-        manifest_outcome=None,
-        stop_outcome="ERROR",
-        include_mcap=False,
+    report_dir_nomcap, run_json_nomcap = _write_report_fixture(
+        tmp_path / "nomcap", include_mcap=False
     )
-    result_err, summary_err = _run_verify_step(
-        tmp_path / "err", report_dir_err, run_json_err
+    result_nomcap, _ = _run_verify_step(
+        tmp_path / "nomcap", report_dir_nomcap, run_json_nomcap
     )
-    assert result_err.returncode == 0, result_err.stderr
-    assert "- Trial outcome: `ERROR`" in summary_err
-    assert "- Observation MCAP present: `False`" in summary_err
+    assert result_nomcap.returncode != 0
+    assert "MCAP" in result_nomcap.stderr
 
 
-def test_verify_report_step_rejects_wrong_simulator_and_malformed_index(tmp_path):
+def test_verify_report_step_rejects_wrong_simulator_robot_or_index(tmp_path):
     report_dir, run_json = _write_report_fixture(tmp_path / "sim", sim_name="mock")
     result, _ = _run_verify_step(tmp_path / "sim", report_dir, run_json)
     assert result.returncode != 0
     assert "gazebo" in result.stderr
+
+    report_dir_rob, run_json_rob = _write_report_fixture(
+        tmp_path / "rob", robot_name="mock"
+    )
+    result_rob, _ = _run_verify_step(tmp_path / "rob", report_dir_rob, run_json_rob)
+    assert result_rob.returncode != 0
+    assert "go1" in result_rob.stderr
 
     report_dir_bad, run_json_bad = _write_report_fixture(
         tmp_path / "idx", runs_value="bad"

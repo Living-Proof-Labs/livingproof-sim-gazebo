@@ -1,15 +1,23 @@
 {
   "format": "livingproof-verifier-config/2.0.0",
   "trial": {
-    "name": "gazebo-hallway-open",
+    "name": "gazebo-go1-hallway-open",
     "world": {
       "id": "hallway-open",
       "version": "0.2.0"
+    },
+    "duration_s": 5,
+    "command": {
+      "velocity_command": [
+        0.5,
+        0,
+        0
+      ]
     }
   },
   "evaluators": [
     {
-      "descriptor": "replaced-by-the-evaluators-input.json"
+      "descriptor": "evaluator.json"
     }
   ]
 }
