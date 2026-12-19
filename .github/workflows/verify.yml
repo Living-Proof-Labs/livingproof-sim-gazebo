@@ -13,7 +13,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     container:
       image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
       options: --user 0
@@ -32,7 +32,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Install locked Gazebo apt packages
         run: bash tools/install-gazebo-apt.sh
-        timeout-minutes: 20
+        timeout-minutes: 28
       - name: Report engine compatibility
         run: /usr/bin/python3 tools/image-compat.py | tee -a "$GITHUB_STEP_SUMMARY"
       - run: task setup
@@ -78,7 +78,7 @@ jobs:
           retention-days: 14
   verify-arm64:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    timeout-minutes: 55
     container:
       image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
       options: --user 0
@@ -97,7 +97,7 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Install locked Gazebo apt packages
         run: bash tools/install-gazebo-apt.sh
-        timeout-minutes: 20
+        timeout-minutes: 28
       - name: Report engine compatibility
         run: /usr/bin/python3 tools/image-compat.py | tee -a "$GITHUB_STEP_SUMMARY"
       - run: task setup

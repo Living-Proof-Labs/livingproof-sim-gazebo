@@ -54,7 +54,8 @@ trap 'rm -f "$tmp_lock"' EXIT
 # retain the archive signature check.
 sed -E -e '/^#/d' -e '/ sha256:[0-9a-f]{64}$/ s/=[^[:space:]]+ sha256:[0-9a-f]{64}$//' "$LOCK" > "$tmp_lock"
 
-export LPL_APT_DEADLINE=${LPL_APT_DEADLINE:-900}
+export LPL_APT_DEADLINE=${LPL_APT_DEADLINE:-1500}
+export LPL_APT_INSTALL_TIMEOUT=${LPL_APT_INSTALL_TIMEOUT:-1500}
 xargs -a "$tmp_lock" sh "$ROOT/tools/apt-install.sh" --no-install-recommends
 rm -rf /var/lib/apt/lists/*
 printf '%s:%s\n' "$snap" "$arch" > "$MARKER"
