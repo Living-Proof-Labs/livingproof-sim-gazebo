@@ -36,6 +36,7 @@ class TranslatedRobot:
     sensors: tuple[dict[str, Any], ...]
     colliders: tuple[dict[str, Any], ...]
     initial_joint_positions: dict[str, float]
+    initial_link_states: dict[str, dict[str, Any]]
 
 
 def _floats(text: str | None, expected: int | None = None) -> list[float]:
@@ -94,6 +95,18 @@ def quat_rotate(
 def quat_from_yaw(yaw_rad: float) -> tuple[float, float, float, float]:
     half = 0.5 * yaw_rad
     return (math.cos(half), 0.0, 0.0, math.sin(half))
+
+
+def quat_from_axis_angle(
+    axis: tuple[float, float, float], angle_rad: float
+) -> tuple[float, float, float, float]:
+    ax, ay, az = axis
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if norm < _EPS:
+        return (1.0, 0.0, 0.0, 0.0)
+    half = 0.5 * angle_rad
+    s = math.sin(half) / norm
+    return quat_normalize((math.cos(half), ax * s, ay * s, az * s))
 
 
 def quat_to_rpy(q: tuple[float, float, float, float]) -> tuple[float, float, float]:
@@ -401,6 +414,7 @@ def translate_robot(
     bodies_by_name: dict[str, dict[str, Any]] = {}
     colliders: list[dict[str, Any]] = []
     qpos_joint_order: list[tuple[str, str]] = []
+    body_tree: list[dict[str, Any]] = []
 
     actuator_elements: list[ET.Element] = []
     for act_block in root.findall("actuator"):
@@ -427,6 +441,8 @@ def translate_robot(
             raise ValueError("MJCF <body> missing name attribute.")
         active_class = body_el.get("childclass") or inherited_class
         if is_base:
+            rel_pos = (0.0, 0.0, 0.0)
+            rel_quat = (1.0, 0.0, 0.0, 0.0)
             body_pos = (0.0, 0.0, 0.0)
             body_quat = (1.0, 0.0, 0.0, 0.0)
         else:
@@ -444,6 +460,14 @@ def translate_robot(
                 parent_pos[2] + rotated[2],
             )
             body_quat = quat_normalize(quat_mul(parent_quat, rel_quat))
+        node_entry: dict[str, Any] = {
+            "name": name,
+            "parent": parent_name,
+            "rel_pos": rel_pos,
+            "rel_quat": rel_quat,
+            "joints": [],
+        }
+        body_tree.append(node_entry)
 
         bodies_by_name[name] = {
             "link": name,
@@ -552,6 +576,9 @@ def translate_robot(
                 f"<dynamics><damping>{damping!r}</damping>"
                 f"<friction>{friction!r}</friction></dynamics>"
                 "</axis></joint>"
+            )
+            node_entry["joints"].append(
+                {"name": jname, "type": jtype, "axis": tuple(axis), "pos": tuple(jpos)}
             )
             joints_meta.append(
                 {
@@ -730,6 +757,55 @@ def translate_robot(
         + "\n    </model>"
     )
 
+    initial_link_states: dict[str, dict[str, Any]] = {}
+    for node in body_tree:
+        nname = node["name"]
+        if node["parent"] is None:
+            wpos = base_pos
+            wquat = base_quat
+        else:
+            pst = initial_link_states[node["parent"]]
+            ppos = tuple(pst["pos"])
+            pquat = tuple(pst["quat"])
+            rpos = node["rel_pos"]
+            rquat = node["rel_quat"]
+            # Apply parent->child fixed transform, then any child joint displacements.
+            rot_rpos = quat_rotate(pquat, rpos)
+            wpos = (ppos[0] + rot_rpos[0], ppos[1] + rot_rpos[1], ppos[2] + rot_rpos[2])
+            wquat = quat_normalize(quat_mul(pquat, rquat))
+            for jinfo in node["joints"]:
+                q0 = float(initial_joint_positions.get(jinfo["name"], 0.0))
+                if abs(q0) < _EPS:
+                    continue
+                if jinfo["type"] == "hinge":
+                    jpos = jinfo["pos"]
+                    qrot = quat_from_axis_angle(jinfo["axis"], q0)
+                    piv = quat_rotate(wquat, jpos)
+                    new_quat = quat_normalize(quat_mul(wquat, qrot))
+                    piv_after = quat_rotate(new_quat, jpos)
+                    wpos = (
+                        wpos[0] + piv[0] - piv_after[0],
+                        wpos[1] + piv[1] - piv_after[1],
+                        wpos[2] + piv[2] - piv_after[2],
+                    )
+                    wquat = new_quat
+                elif jinfo["type"] == "slide":
+                    ax = jinfo["axis"]
+                    delta = quat_rotate(wquat, (ax[0] * q0, ax[1] * q0, ax[2] * q0))
+                    wpos = (wpos[0] + delta[0], wpos[1] + delta[1], wpos[2] + delta[2])
+        initial_link_states[nname] = {
+            "pos": [float(wpos[0]), float(wpos[1]), float(wpos[2])],
+            "quat": [
+                float(wquat[0]),
+                float(wquat[1]),
+                float(wquat[2]),
+                float(wquat[3]),
+            ],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+
     return TranslatedRobot(
         sdf=model_sdf,
         base_body=base_name,
@@ -748,4 +824,5 @@ def translate_robot(
         sensors=tuple(requested_sensors),
         colliders=tuple(colliders),
         initial_joint_positions=initial_joint_positions,
+        initial_link_states=initial_link_states,
     )

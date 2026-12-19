@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import select
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,9 @@ PROBE = "probe"
 WORKER_TIMEOUT_S = 600.0
 """Wall-clock limit for one Gazebo server process."""
 
+STEP_TIMEOUT_S = 120.0
+"""Wall-clock limit for one robot control step response from the worker."""
+
 
 class UnsupportedSetup(ValueError):
     """The setup config asks for something this simulator does not build yet.
@@ -59,17 +63,34 @@ class UnsupportedSetup(ValueError):
 class _RobotWorkerSession:
     """Line-delimited JSON session talking to ``_robot_worker``."""
 
-    def __init__(self, proc: subprocess.Popen[str]) -> None:
+    def __init__(self, proc: subprocess.Popen[str], stderr_path: Path) -> None:
         self._proc = proc
+        self._stderr_path = stderr_path
+
+    def _stderr_tail(self) -> str:
+        try:
+            return self._stderr_path.read_text(encoding="utf-8", errors="replace")[
+                -1000:
+            ]
+        except OSError:
+            return ""
 
     def read_observation(self) -> dict[str, Any]:
         assert self._proc.stdout is not None
+        ready, _, _ = select.select([self._proc.stdout], [], [], STEP_TIMEOUT_S)
+        if not ready:
+            self._proc.kill()
+            self._proc.wait(timeout=5)
+            raise RuntimeError(
+                f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s: "
+                f"{self._stderr_tail()}"
+            )
         line = self._proc.stdout.readline()
         if not line:
-            stderr = self._proc.stderr.read() if self._proc.stderr else ""
             rc = self._proc.wait(timeout=5)
             raise RuntimeError(
-                f"Gazebo robot worker exited unexpectedly (rc={rc}): {stderr[-500:]}"
+                f"Gazebo robot worker exited unexpectedly (rc={rc}): "
+                f"{self._stderr_tail()}"
             )
         payload = json.loads(line)
         if not payload.get("ok"):
@@ -107,24 +128,26 @@ def _open_robot_session(
         meta_path = tmp_path / "meta.json"
         sdf_path.write_text(sdf, encoding="utf-8")
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "livingproof_sim_gazebo._robot_worker",
-                str(sdf_path),
-                str(meta_path),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        session = _RobotWorkerSession(proc)
-        try:
-            yield session
-        finally:
-            session.close()
+        stderr_path = tmp_path / "worker.log"
+        with stderr_path.open("w", encoding="utf-8") as stderr_file:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "livingproof_sim_gazebo._robot_worker",
+                    str(sdf_path),
+                    str(meta_path),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                text=True,
+            )
+            session = _RobotWorkerSession(proc, stderr_path)
+            try:
+                yield session
+            finally:
+                session.close()
 
 
 class GazeboSimulator:
@@ -296,6 +319,7 @@ class GazeboSimulator:
             "period_steps": self._period_steps,
             "timestep": self._timestep,
             "initial_joint_positions": dict(self._translated.initial_joint_positions),
+            "initial_link_states": copy.deepcopy(self._translated.initial_link_states),
         }
         observations: list[SimulationObservation] = []
         with _open_robot_session(self._sdf, meta) as session:

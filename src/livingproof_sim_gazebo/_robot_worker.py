@@ -254,7 +254,6 @@ def main() -> None:
                     if jname in state["joints"]:
                         state["joints"][jname].reset_position(ecm, [float(q0)])
                 state["initialized"] = True
-                return
             if info.paused:
                 return
             if not state["has_targets"]:
@@ -332,19 +331,27 @@ def main() -> None:
     fixture.on_post_update(post)
     fixture.finalize()
 
-    # Two paused iterations: first configures checks & JointPositionReset, second lets
-    # Physics::PreUpdate apply JointPositionReset and populate initial poses/joint states.
-    fixture.server().run(True, 1, True)
-    fixture.server().run(True, 1, True)
-    if state["error"] is not None or state["snapshot"] is None:
-        print(
-            json.dumps(
-                {"ok": False, "error": state["error"] or "missing initial snapshot"}
-            ),
-            flush=True,
-        )
-        raise SystemExit(1)
-    print(json.dumps({"ok": True, "values": state["snapshot"]}), flush=True)
+    # Emit Step 0 directly from initial world-frame FK (time_s = 0.0, zero velocities).
+    # Note: gz.sim8 Server::Run(blocking=True, iterations=N, paused=True) never
+    # increments processedIterations while paused and blocks forever, so every
+    # server.run() call must pass paused=False.
+    initial_link_states: dict[str, dict[str, Any]] = meta["initial_link_states"]
+    base0 = initial_link_states[base_body]
+    step0_values = {
+        "sensors": compute_sensor_values(sensors_meta, initial_link_states, gravity),
+        "joints": {
+            j["name"]: {
+                "position": float(initial_joint_positions.get(j["name"], 0.0)),
+                "velocity": 0.0,
+            }
+            for j in joints_meta
+        },
+        "base_pose": {"position": base0["pos"], "quaternion": base0["quat"]},
+        "contacts": compute_collider_contacts(
+            colliders_meta, initial_link_states, geometry
+        ),
+    }
+    print(json.dumps({"ok": True, "values": step0_values}), flush=True)
 
     for raw_line in sys.stdin:
         line = raw_line.strip()

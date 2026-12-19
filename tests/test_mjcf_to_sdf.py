@@ -231,3 +231,18 @@ def test_compute_collider_contacts_detects_floor_penetration():
     assert contacts[0]["geom_a"] == "FR"
     assert contacts[0]["geom_b"] == "floor"
     assert contacts[0]["depth"] == pytest.approx(0.003, abs=1e-6)
+
+
+def test_initial_link_states_applies_start_pose_and_keyframe_fk(tmp_path):
+    model = _write_wrapped_model(tmp_path)
+    translated = translate_robot(model, start_pose=(-2.5, 0.25, 90.0))
+
+    trunk = translated.initial_link_states["trunk"]
+    assert trunk["pos"] == pytest.approx([-2.5, 0.25, 0.278])
+    assert trunk["linvel"] == [0.0, 0.0, 0.0]
+
+    # Calf is at local (+0.1, 0, -0.2) from trunk; rotated +90 deg around Z -> (0, +0.1, -0.2).
+    calf = translated.initial_link_states["calf"]
+    assert calf["pos"] == pytest.approx([-2.5, 0.35, 0.078], abs=1e-6)
+    # Keyframe rotates calf by -1.8 rad around its Y axis, so calf quat != trunk quat.
+    assert calf["quat"] != pytest.approx(trunk["quat"], abs=1e-3)
