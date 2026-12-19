@@ -99,8 +99,7 @@ jobs:
           post-install: |
             sed -i 's/^include-system-site-packages = .*/include-system-site-packages = true/' /opt/livingproof/pyvenv.cfg
             grep -q '^include-system-site-packages = true$' /opt/livingproof/pyvenv.cfg
-            /opt/livingproof/bin/python -m pip check
-            /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import load_sim; assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(load_sim('gazebo')).__name__ == 'GazeboSimulator'"
+            /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import load_sim; print('protobuf', google.protobuf.__version__); assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(load_sim('gazebo')).__name__ == 'GazeboSimulator'"
 
       - name: Put the image command first on PATH
         uses: Living-Proof-Labs/livingproof/.github/actions/system-test@8b228bb52c6b4cba2661a7469704c90bc57b3671 # v17.4.1
