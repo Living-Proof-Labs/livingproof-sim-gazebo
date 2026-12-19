@@ -285,12 +285,24 @@ def _recorded_osrf_index(
     )
 
 
-@pytest.mark.parametrize("arch,lock,fixture", [(t[0], t[1], t[4]) for t in TARGETS])
-def test_locked_osrf_exact_dependencies_match_recorded_index(arch, lock, fixture):
-    _check_exact_dependencies(_recorded_osrf_index(fixture, lock), lock, arch=arch)
+def test_locked_osrf_exact_dependencies_match_recorded_index():
+    _check_exact_dependencies(
+        _recorded_osrf_index(TARGETS[0][4], LOCK), LOCK, arch="amd64"
+    )
 
 
-@pytest.mark.parametrize("lock,fixture", [(t[1], t[4]) for t in TARGETS])
-def test_recorded_osrf_only_pins_have_digests(lock, fixture):
+def test_recorded_osrf_only_pins_have_digests():
     # Conservatively require hashes for every recorded OSRF package name.
-    _check_digest_coverage(_recorded_osrf_index(fixture, lock), {}, lock)
+    _check_digest_coverage(_recorded_osrf_index(TARGETS[0][4], LOCK), {}, LOCK)
+
+
+def test_locked_arm64_osrf_exact_dependencies_match_recorded_index():
+    _check_exact_dependencies(
+        _recorded_osrf_index(TARGETS[1][4], LOCK_ARM64), LOCK_ARM64, arch="arm64"
+    )
+
+
+def test_recorded_arm64_osrf_only_pins_have_digests():
+    _check_digest_coverage(
+        _recorded_osrf_index(TARGETS[1][4], LOCK_ARM64), {}, LOCK_ARM64
+    )

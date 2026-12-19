@@ -28,8 +28,8 @@ if [[ -z $snap ]]; then
   exit 1
 fi
 
-if [[ -f $MARKER ]] && [[ $(<"$MARKER") == "$snap" ]] && /usr/bin/python3 -c 'import gz.math7, gz.sim8' >/dev/null 2>&1; then
-  echo "Gazebo apt packages already installed for snapshot $snap"
+if [[ -f $MARKER ]] && [[ $(<"$MARKER") == "${snap}:${arch}" ]] && /usr/bin/python3 -c 'import gz.math7, gz.sim8' >/dev/null 2>&1; then
+  echo "Gazebo apt packages already installed for snapshot $snap ($arch)"
   exit 0
 fi
 
@@ -57,4 +57,4 @@ sed -E -e '/^#/d' -e '/ sha256:[0-9a-f]{64}$/ s/=[^[:space:]]+ sha256:[0-9a-f]{6
 export LPL_APT_DEADLINE=${LPL_APT_DEADLINE:-900}
 xargs -a "$tmp_lock" sh "$ROOT/tools/apt-install.sh" --no-install-recommends
 rm -rf /var/lib/apt/lists/*
-printf '%s\n' "$snap" > "$MARKER"
+printf '%s:%s\n' "$snap" "$arch" > "$MARKER"

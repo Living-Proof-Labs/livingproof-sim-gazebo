@@ -314,6 +314,7 @@ def test_arm64_lock_agrees_with_pin_and_keeps_exact_ubuntu_pins():
     assert values["DEVELOPMENT_IMAGE"] in header_text
     osrf_headers = [line for line in header_lines if _OSRF_ISSUE in line]
     assert len(osrf_headers) == 1
+    assert osrf_headers[0] in REGENERATE.read_text()
     pins = _pins(arm64_lock)
     digests = _osrf_sha256s(arm64_lock)
     assert len(digests) >= 120
@@ -341,6 +342,7 @@ def test_installer_selects_lock_and_osrf_arch_and_rejects_unknown_arch():
     assert 'amd64) LOCK="$ROOT/tools/ubuntu-packages.lock" ;;' in text
     assert 'arm64) LOCK="$ROOT/tools/ubuntu-packages-arm64.lock" ;;' in text
     assert "deb [arch=${arch} signed-by=" in text
+    assert 'printf \'%s:%s\\n\' "$snap" "$arch" > "$MARKER"' in text
     parsed = subprocess.run(
         ["bash", "-n", str(INSTALLER)], check=False, capture_output=True, text=True
     )
@@ -358,9 +360,12 @@ def test_installer_selects_lock_and_osrf_arch_and_rejects_unknown_arch():
 
 
 def test_regenerate_script_validates_arch_flag():
-    for args, needle in (
-        (["--arch", "s390x"], "unsupported --arch"),
-        (["--arch"], "missing value for --arch"),
+    for args, expected, needle in (
+        (["--arch", "s390x"], 2, "unsupported --arch"),
+        (["--arch=s390x"], 2, "unsupported --arch"),
+        (["--arch="], 2, "unsupported --arch"),
+        (["--arch"], 2, "missing value for --arch"),
+        (["--arch", "arm64"], 1, "not in the past"),
     ):
         result = subprocess.run(
             ["bash", str(REGENERATE), "20990101T000000Z", *args],
@@ -369,5 +374,5 @@ def test_regenerate_script_validates_arch_flag():
             text=True,
             timeout=10,
         )
-        assert result.returncode == 2
-        assert needle in result.stderr
+        assert result.returncode == expected, (args, result.stderr)
+        assert needle in result.stderr, (args, result.stderr)

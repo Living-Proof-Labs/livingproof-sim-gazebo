@@ -70,29 +70,47 @@ mkdir -p "$WORK/img" "$WORK/apt/state/lists/partial" "$WORK/apt/cache/archives/p
 mkdir -p "$WORK/apt/sources.list.d" "$WORK/apt/conf.d" "$WORK/apt/prefs.d"
 
 if [[ -s $WORK/img/rootfs/var/lib/dpkg/status && -e $WORK/img/rootfs/usr/share/keyrings/ubuntu-archive-keyring.gpg ]]; then
-  cp "$WORK/img/rootfs/var/lib/dpkg/status" "$WORK/img/status"
-  cp "$WORK/img/rootfs/usr/share/keyrings/ubuntu-archive-keyring.gpg" "$WORK/img/ubuntu-archive-keyring.gpg"
+  cp "$WORK/img/rootfs/var/lib/dpkg/status" "$WORK/img/status.tmp"
+  cp "$WORK/img/rootfs/usr/share/keyrings/ubuntu-archive-keyring.gpg" "$WORK/img/ubuntu-archive-keyring.gpg.tmp"
 elif [[ ! -s $WORK/img/status || ! -s $WORK/img/ubuntu-archive-keyring.gpg ]]; then
   if command -v docker >/dev/null 2>&1; then
     cid=$(docker create --platform "linux/$ARCH" "$dev_image")
     cleanup_cid() { docker rm -f "$cid" >/dev/null 2>&1 || true; }
-    trap cleanup_cid EXIT
-    docker cp "$cid:/var/lib/dpkg/status" "$WORK/img/status"
-    docker cp "$cid:/usr/share/keyrings/ubuntu-archive-keyring.gpg" "$WORK/img/ubuntu-archive-keyring.gpg"
+    trap cleanup_cid EXIT INT TERM
+    docker cp "$cid:/var/lib/dpkg/status" "$WORK/img/status.tmp"
+    docker cp "$cid:/usr/share/keyrings/ubuntu-archive-keyring.gpg" "$WORK/img/ubuntu-archive-keyring.gpg.tmp"
     cleanup_cid
-    trap - EXIT
+    trap - EXIT INT TERM
   elif [[ -r /var/lib/dpkg/status && -r /usr/share/keyrings/ubuntu-archive-keyring.gpg ]]; then
-    cp /var/lib/dpkg/status "$WORK/img/status"
-    cp /usr/share/keyrings/ubuntu-archive-keyring.gpg "$WORK/img/ubuntu-archive-keyring.gpg"
+    cp /var/lib/dpkg/status "$WORK/img/status.tmp"
+    cp /usr/share/keyrings/ubuntu-archive-keyring.gpg "$WORK/img/ubuntu-archive-keyring.gpg.tmp"
   else
     echo "need docker or a local Ubuntu rootfs to read base dpkg status" >&2
     exit 1
   fi
 fi
 
-if ! grep -qx "Architecture: $ARCH" "$WORK/img/status"; then
-  echo "base dpkg status at $WORK/img/status does not match --arch $ARCH" >&2
+status_check="$WORK/img/status"
+[[ -f $WORK/img/status.tmp ]] && status_check="$WORK/img/status.tmp"
+if ! python3 - "$status_check" "$ARCH" <<'PY'
+import sys
+path, want = sys.argv[1], sys.argv[2]
+for block in open(path, encoding="utf-8").read().split("\n\n"):
+    fields = dict(
+        line.split(": ", 1) for line in block.splitlines() if ": " in line and line[0] != " "
+    )
+    if fields.get("Package") == "dpkg" and "install ok installed" in fields.get("Status", ""):
+        raise SystemExit(0 if fields.get("Architecture") == want else 1)
+raise SystemExit(1)
+PY
+then
+  rm -f "$WORK/img/status.tmp" "$WORK/img/ubuntu-archive-keyring.gpg.tmp"
+  echo "base dpkg status does not match --arch $ARCH" >&2
   exit 1
+fi
+if [[ -f $WORK/img/status.tmp ]]; then
+  mv "$WORK/img/status.tmp" "$WORK/img/status"
+  mv "$WORK/img/ubuntu-archive-keyring.gpg.tmp" "$WORK/img/ubuntu-archive-keyring.gpg"
 fi
 
 KEYRING=$WORK/img/ubuntu-archive-keyring.gpg
@@ -250,7 +268,9 @@ import gzip, sys
 from pathlib import Path
 
 work, old_lock, resolved, dest, target_arch = sys.argv[1:]
-candidates = list(Path(work).joinpath("apt/state/lists").glob("*osrfoundation*Packages*"))
+candidates = sorted(
+    Path(work).joinpath("apt/state/lists").glob(f"*osrfoundation*binary-{target_arch}*Packages*")
+)
 if not candidates:
     import urllib.request
     url = (

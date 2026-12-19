@@ -85,7 +85,7 @@ def main():
         f'Docs: {label} · [{commit[:12]}]({REPO}/tree/{commit}).\n\n'
         f'Full source revision: `{commit}`. Working tree modified: `{dirty}`.\n\n'
         f'{description}\n'
-        'Supported native context: Ubuntu 24.04 amd64, Gazebo Harmonic / Sim 8.\n\n'
+        'Supported native context: Ubuntu 24.04 (amd64 and arm64), Gazebo Harmonic / Sim 8.\n\n'
         f'[Machine-readable identity](build.json) · [Source tags]({REPO}/tags).\n\n'
         'Historical rendered manuals are not maintained; use source tags for earlier revisions.\n'
         'Package provenance and native engine versions are reported by `livingproof-sim-gazebo --version`.\n\n'

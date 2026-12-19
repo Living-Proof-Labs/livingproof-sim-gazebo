@@ -339,6 +339,7 @@ def test_release_trigger_permissions_and_pinned_engine():
     assert "release" not in verification["jobs"]
     assert "assemble" not in verification["jobs"]
     assert verification["jobs"]["publish-tests"]["needs"] == "verify"
+    assert verification["jobs"]["publish-tests-arm64"]["needs"] == "verify-arm64"
 
 
 def test_assembly_guard_precedes_any_build_or_publication():
