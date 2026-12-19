@@ -1,0 +1,269 @@
+# SPDX-License-Identifier: Apache-2.0
+# Runs one Gazebo system test on the selected livingproof-gazebo image and publishes
+# a single static report artifact (#187). Trial failures remain informational so
+# infrastructure verification succeeds whenever the chosen image runs and produces
+# a report. Gazebo is not part of release qualification yet (#188).
+name: Gazebo system test report
+on:
+  workflow_dispatch:
+    inputs:
+      image-ref:
+        description: >-
+          Optional digest-pinned livingproof-gazebo image reference
+          (ghcr.io/<repo>:<x.y.z>@sha256:<64-hex>). Defaults to DEFAULT_IMAGE_REF.
+        required: false
+        type: string
+        default: ''
+  pull_request:
+    paths:
+      - '.github/workflows/system-test.yml'
+      - 'system-test/**'
+      - 'src/livingproof_sim_gazebo/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'hatch_build.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/system-test.yml'
+      - 'system-test/**'
+      - 'src/livingproof_sim_gazebo/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'hatch_build.py'
+concurrency:
+  group: gazebo-system-test-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+env:
+  # linux/amd64 only until linux/arm64 support lands in livingproof#441.
+  DEFAULT_IMAGE_REF: ghcr.io/living-proof-labs/livingproof-gazebo:17.4.0@sha256:6408c659ea52e9b1cd31eda90717623cb6b8b53d8742d8a7a4466919c237a2ac
+jobs:
+  system-test:
+    name: Gazebo system test and report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Build and checksum the Gazebo simulator wheel
+        run: |
+          set -euo pipefail
+          uv build --wheel --out-dir "$RUNNER_TEMP/gazebo-wheel"
+          (cd "$RUNNER_TEMP/gazebo-wheel" && sha256sum *.whl > SHA256SUMS)
+          sha256sum "$RUNNER_TEMP/gazebo-wheel"/*.whl
+
+      - name: Select the requested Gazebo image
+        id: choose-image
+        env:
+          REQUESTED_IMAGE: ${{ github.event.inputs.image-ref }}
+        run: |
+          set -euo pipefail
+          requested="${REQUESTED_IMAGE:-}"
+          requested="${requested#"${requested%%[![:space:]]*}"}"
+          requested="${requested%"${requested##*[![:space:]]}"}"
+          ref="${requested:-$DEFAULT_IMAGE_REF}"
+          if [[ ! "$ref" =~ ^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::image-ref must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> reference." >&2
+            exit 1
+          fi
+          echo "image-ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Pull the selected livingproof-gazebo image
+        id: base-image
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@8b228bb52c6b4cba2661a7469704c90bc57b3671 # v17.4.1
+        with:
+          step: load-image
+          image-ref: ${{ steps.choose-image.outputs.image-ref }}
+
+      # Enable include-system-site-packages instead of setting PYTHONPATH so /opt/livingproof
+      # keeps precedence over Ubuntu's python3-protobuf=3.21.12 while exposing gz.math7 and gz.sim8.
+      - name: Overlay the Gazebo simulator wheel onto the image
+        id: image
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@8b228bb52c6b4cba2661a7469704c90bc57b3671 # v17.4.1
+        with:
+          step: prepare-image
+          base-image: ${{ steps.base-image.outputs.image }}
+          wheel-dir: ${{ runner.temp }}/gazebo-wheel
+          post-install: |
+            sed -i 's/^include-system-site-packages = .*/include-system-site-packages = true/' /opt/livingproof/pyvenv.cfg
+            grep -q '^include-system-site-packages = true$' /opt/livingproof/pyvenv.cfg
+            /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import load_sim; print('protobuf', google.protobuf.__version__); assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(load_sim('gazebo')).__name__ == 'GazeboSimulator'"
+
+      - name: Put the image command first on PATH
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@8b228bb52c6b4cba2661a7469704c90bc57b3671 # v17.4.1
+        with:
+          step: setup-shim
+          image: ${{ steps.image.outputs.image }}
+
+      - name: Require gazebo simulator and resolve mock evaluator descriptor
+        id: descriptor
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@8b228bb52c6b4cba2661a7469704c90bc57b3671 # v17.4.1
+        with:
+          step: check-image
+          image: ${{ steps.image.outputs.image }}
+          mock: pass
+          sim: gazebo
+
+      # GazeboSimulator does not spawn robots yet (robot must remain unset), and trial
+      # failures are allowed for #187 as long as a run folder and report are produced.
+      - name: Run verify-action with the gazebo simulator
+        id: verify
+        continue-on-error: true
+        uses: Living-Proof-Labs/verify-action@d1b0e42610e3026dd3bf9bc9c6060a078248b92d # v2.0.2
+        with:
+          commit: ${{ github.event.pull_request.head.sha || github.sha }}
+          config: system-test/config.json
+          output: ${{ runner.temp }}/livingproof-results
+          evaluators: ${{ steps.descriptor.outputs.path }}
+          robot: ''
+          sim: gazebo
+          media: 'false'
+
+      - name: Save the verification results
+        id: results
+        if: ${{ !cancelled() && steps.verify.outputs.run_id != '' }}
+        uses: Living-Proof-Labs/livingproof-results-github-actions@58773e50ad6570ddcef11c39423e5762540ed2b0 # v4.6.3
+        with:
+          source: ${{ runner.temp }}/livingproof-results
+          run-id: ${{ steps.verify.outputs.run_id }}
+          retention-days: 14
+
+      - name: Assemble and upload the single Gazebo system-test report
+        id: report
+        if: ${{ !cancelled() && steps.results.outputs.artifact-id != '' }}
+        uses: Living-Proof-Labs/report-action@0e3e0089209bdf3deb60edc04254570b21bf3dee # v1.10.4
+        with:
+          target: ${{ github.repository }}#${{ steps.results.outputs.artifact-id }}
+          output: ${{ runner.temp }}/livingproof-report
+          artifact-name: gazebo-system-test-report-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify report output and record summary
+        env:
+          IMAGE_REF: ${{ steps.choose-image.outputs.image-ref }}
+          WHEEL_NAME: ${{ steps.image.outputs.wheel-name }}
+          WHEEL_SHA256: ${{ steps.image.outputs.wheel-sha256 }}
+          VERIFIER_VERSION: ${{ steps.image.outputs.verifier-version }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          RUN_ID: ${{ steps.verify.outputs.run_id }}
+          RUN_JSON: ${{ steps.verify.outputs.run_json }}
+          VERDICT: ${{ steps.verify.outputs.verdict }}
+          REPORT_DIR: ${{ runner.temp }}/livingproof-report
+          REPORT_ARTIFACT: gazebo-system-test-report-${{ github.run_id }}-${{ github.run_attempt }}
+          RESULTS_ARTIFACT_ID: ${{ steps.results.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          run_id = os.environ["RUN_ID"]
+          run_json = Path(os.environ["RUN_JSON"]) if os.environ["RUN_JSON"] else None
+          report_dir = Path(os.environ["REPORT_DIR"])
+          verify_outcome = os.environ["VERIFY_OUTCOME"]
+
+          if not run_id or run_json is None or not run_json.is_file():
+              raise SystemExit(
+                  f"No recorded Gazebo run: verify outcome={verify_outcome!r}, "
+                  f"run_id={run_id!r}, run_json={os.environ['RUN_JSON']!r}"
+              )
+          if not os.environ["RESULTS_ARTIFACT_ID"]:
+              raise SystemExit("Results artifact was not uploaded.")
+
+          index_html = report_dir / "index.html"
+          nojekyll = report_dir / ".nojekyll"
+          index_json = report_dir / "index.json"
+          report_run_json = report_dir / "runs" / run_id / "run.json"
+          for required in (index_html, nojekyll, index_json, report_run_json):
+              if not required.is_file():
+                  raise SystemExit(f"Missing expected report file: {required}")
+          if index_html.stat().st_size == 0:
+              raise SystemExit(f"Report viewer is empty: {index_html}")
+          html_text = index_html.read_text(encoding="utf-8", errors="replace")
+          if "runs-list" not in html_text or "run-detail" not in html_text:
+              raise SystemExit(f"Report viewer missing expected elements: {index_html}")
+
+          index_doc = json.loads(index_json.read_text(encoding="utf-8"))
+          runs = index_doc.get("runs") if isinstance(index_doc, dict) else None
+          if not isinstance(runs, list) or not any(
+              isinstance(entry, dict) and entry.get("id") == run_id for entry in runs
+          ):
+              raise SystemExit(f"Report index.json does not list run {run_id!r}")
+
+          run_doc = json.loads(report_run_json.read_text(encoding="utf-8"))
+          if not isinstance(run_doc, dict):
+              raise SystemExit(f"Report run.json is not an object: {report_run_json}")
+          sim = (run_doc.get("provenance") or {}).get("simulator") or {}
+          if sim.get("name") != "gazebo":
+              raise SystemExit(
+                  f"Expected provenance.simulator.name 'gazebo', got {sim.get('name')!r}"
+              )
+
+          artifacts = [item for item in (run_doc.get("artifacts") or []) if isinstance(item, dict)]
+          obs = [
+              item
+              for item in artifacts
+              if item.get("role") == "observation"
+              and isinstance(item.get("path"), str)
+              and item["path"].endswith("sim-observations.mcap")
+          ]
+          obs_present = any((report_run_json.parent / item["path"]).is_file() for item in obs)
+
+          trial_outcome = "unknown"
+          for role, key_path in (
+              ("evidence-manifest", ("trial", "outcome")),
+              ("stop-record", ("outcome",)),
+          ):
+              found = next(
+                  (
+                      report_run_json.parent / item["path"]
+                      for item in artifacts
+                      if item.get("role") == role and isinstance(item.get("path"), str)
+                  ),
+                  None,
+              )
+              if found and found.is_file():
+                  doc = json.loads(found.read_text(encoding="utf-8"))
+                  value = doc
+                  for part in key_path:
+                      value = value.get(part) if isinstance(value, dict) else None
+                  if isinstance(value, str) and value:
+                      trial_outcome = value
+                      break
+
+          verdict = run_doc.get("verdict") or os.environ["VERDICT"] or "none"
+
+          summary_lines = [
+              "### Gazebo system test report",
+              "",
+              f"- Base image: `{os.environ['IMAGE_REF']}`",
+              f"- Overlaid wheel: `{os.environ['WHEEL_NAME']}` (sha256: `{os.environ['WHEEL_SHA256']}`)",
+              f"- Verifier version: `{os.environ['VERIFIER_VERSION']}`",
+              f"- Simulator: `{sim.get('name')}`, {sim.get('distribution')} {sim.get('version')}, entry point `{sim.get('entry_point')}`",
+              f"- Run ID: `{run_id}`",
+              f"- Verify step outcome: `{verify_outcome}`",
+              f"- Trial outcome: `{trial_outcome}`",
+              f"- Verdict: `{verdict}` (informational for #187; not a release qualification gate)",
+              f"- Observation MCAP present: `{obs_present}`",
+              f"- Report artifact: `{os.environ['REPORT_ARTIFACT']}`",
+              f"- Results artifact ID: `{os.environ['RESULTS_ARTIFACT_ID']}`",
+          ]
+          summary = "\n".join(summary_lines) + "\n"
+          print(summary, end="")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as handle:
+                  handle.write(summary)
+          PY
