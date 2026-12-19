@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Guards for the Gazebo system-test report workflow and configuration."""
+"""Guards and executable step checks for the Gazebo system-test report workflow."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,13 +18,19 @@ CONFIG_PATH = ROOT / "system-test" / "config.json"
 IMAGE_REF_RE = re.compile(
     r"^ghcr\.io/living-proof-labs/livingproof-gazebo:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$"
 )
-USES_RE = re.compile(
-    r"uses:\s+(?P<action>[^\s@]+)@(?P<sha>[0-9a-f]{40})\s+#\s+(?P<tag>v\d+\.\d+\.\d+)"
+USES_LINE_RE = re.compile(
+    r"^\s*(?:-\s+)?uses:\s+(?P<action>[^\s@]+)@(?P<sha>[0-9a-f]{40})\s+#\s+(?P<tag>v\d+\.\d+\.\d+)\s*$"
 )
 
 
 def _workflow() -> dict:
     return yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+
+
+def _steps_by_name() -> dict[str, dict]:
+    return {
+        step.get("name"): step for step in _workflow()["jobs"]["system-test"]["steps"]
+    }
 
 
 def test_system_test_config_requests_hallway_open_0_2_0():
@@ -39,22 +48,40 @@ def test_workflow_allows_choosing_digest_pinned_gazebo_image():
     assert dispatch_input["type"] == "string"
     default_image = workflow["env"]["DEFAULT_IMAGE_REF"]
     assert IMAGE_REF_RE.fullmatch(default_image), default_image
+    choose = _steps_by_name()["Select the requested Gazebo image"]
+    assert choose["env"]["REQUESTED_IMAGE"] == "${{ github.event.inputs.image-ref }}"
+    assert "github.event.inputs.image-ref" not in choose["run"]
 
 
 def test_workflow_pins_every_action_and_keeps_least_privilege():
-    text = WORKFLOW_PATH.read_text(encoding="utf-8")
-    all_uses = re.findall(r"^\s*(?:-\s+)?uses:\s+(\S+)", text, re.MULTILINE)
-    pinned = list(USES_RE.finditer(text))
-    assert all_uses and len(pinned) == len(all_uses)
+    raw_lines = [
+        line
+        for line in WORKFLOW_PATH.read_text(encoding="utf-8").splitlines()
+        if re.match(r"^\s*(?:-\s+)?uses:\s+", line)
+    ]
+    assert raw_lines
+    for line in raw_lines:
+        assert USES_LINE_RE.fullmatch(line), f"Unpinned or malformed uses line: {line}"
     workflow = _workflow()
     assert workflow["permissions"] == {"contents": "read", "actions": "read"}
     job = workflow["jobs"]["system-test"]
     assert job["permissions"] == {"contents": "read", "actions": "read"}
+    checkout = job["steps"][0]
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["fetch-depth"] == 0
 
 
 def test_workflow_overlays_without_pythonpath_and_runs_gazebo_without_robot():
     steps = _workflow()["jobs"]["system-test"]["steps"]
+    names = [step.get("name") for step in steps]
     by_name = {step.get("name"): step for step in steps}
+
+    assert names.index("Pull the selected livingproof-gazebo image") < names.index(
+        "Overlay the Gazebo simulator wheel onto the image"
+    )
+    assert names.index(
+        "Overlay the Gazebo simulator wheel onto the image"
+    ) < names.index("Put the image command first on PATH")
 
     overlay = by_name["Overlay the Gazebo simulator wheel onto the image"]
     assert overlay["with"]["step"] == "prepare-image"
@@ -62,17 +89,222 @@ def test_workflow_overlays_without_pythonpath_and_runs_gazebo_without_robot():
     assert "include-system-site-packages = true" in overlay["with"]["post-install"]
     assert "google.protobuf" in overlay["with"]["post-install"]
 
+    check = by_name["Require gazebo simulator and resolve mock evaluator descriptor"]
+    assert check["with"]["sim"] == "gazebo"
+    assert check["with"]["mock"] == "pass"
+
     verify = by_name["Run verify-action with the gazebo simulator"]
     assert verify["continue-on-error"] is True
     assert verify["with"]["sim"] == "gazebo"
     assert verify["with"]["robot"] == ""
     assert verify["with"]["config"] == "system-test/config.json"
+    assert verify["with"]["evaluators"] == "${{ steps.descriptor.outputs.path }}"
     assert verify["with"]["media"] == "false"
+    assert verify["with"]["output"] == "${{ runner.temp }}/livingproof-results"
 
     save = by_name["Save the verification results"]
-    assert save["if"] == "always() && steps.verify.outputs.run_id != ''"
+    assert save["if"] == "${{ !cancelled() && steps.verify.outputs.run_id != '' }}"
+    assert save["with"]["source"] == verify["with"]["output"]
+    assert save["with"]["run-id"] == "${{ steps.verify.outputs.run_id }}"
 
     report = by_name["Assemble and upload the single Gazebo system-test report"]
-    assert report["if"] == "always() && steps.results.outputs.artifact-id != ''"
+    assert (
+        report["if"] == "${{ !cancelled() && steps.results.outputs.artifact-id != '' }}"
+    )
     assert "report-action@" in report["uses"]
+    assert (
+        report["with"]["target"]
+        == "${{ github.repository }}#${{ steps.results.outputs.artifact-id }}"
+    )
+    assert report["with"]["output"] == "${{ runner.temp }}/livingproof-report"
     assert report["with"]["artifact-name"].startswith("gazebo-system-test-report-")
+
+
+@pytest.mark.parametrize(
+    ("requested", "expected_rc", "expected_default"),
+    [
+        ("", 0, True),
+        ("   \t  ", 0, True),
+        (
+            "  ghcr.io/living-proof-labs/livingproof-gazebo:17.4.1@sha256:"
+            + "ab" * 32
+            + "  ",
+            0,
+            False,
+        ),
+        ("ghcr.io/living-proof-labs/livingproof-gazebo:latest", 1, False),
+        ("ghcr.io/living-proof-labs/livingproof-gazebo:17.4.0", 1, False),
+        (
+            "ghcr.io/living-proof-labs/livingproof-gazebo:17.4.0@sha256:"
+            + "ab" * 32
+            + "\nevil=1",
+            1,
+            False,
+        ),
+    ],
+)
+def test_choose_image_script_validates_inputs(
+    tmp_path, requested, expected_rc, expected_default
+):
+    workflow = _workflow()
+    default_image = workflow["env"]["DEFAULT_IMAGE_REF"]
+    script = _steps_by_name()["Select the requested Gazebo image"]["run"]
+    output_file = tmp_path / "github-output"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ,
+            "DEFAULT_IMAGE_REF": default_image,
+            "REQUESTED_IMAGE": requested,
+            "GITHUB_OUTPUT": str(output_file),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == expected_rc, result.stderr
+    if expected_rc == 0:
+        expected = default_image if expected_default else requested.strip()
+        assert output_file.read_text(encoding="utf-8") == f"image-ref={expected}\n"
+
+
+def _write_report_fixture(
+    tmp_path: Path,
+    *,
+    run_id: str = "run-123",
+    sim_name: str = "gazebo",
+    runs_value: object = None,
+    manifest_outcome: str | None = "PASS",
+    stop_outcome: str | None = None,
+    include_mcap: bool = True,
+) -> tuple[Path, Path]:
+    report_dir = tmp_path / "report"
+    run_dir = report_dir / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    (report_dir / ".nojekyll").write_text("", encoding="utf-8")
+    (report_dir / "index.html").write_text(
+        '<div id="runs-list"></div><div id="run-detail"></div>',
+        encoding="utf-8",
+    )
+    if runs_value is None:
+        runs_value = [{"id": run_id, "verdict": "PASS"}]
+    (report_dir / "index.json").write_text(
+        json.dumps({"runs": runs_value}), encoding="utf-8"
+    )
+    artifacts = []
+    if include_mcap:
+        mcap = (
+            run_dir
+            / "trials"
+            / "gazebo-hallway-open"
+            / "observation"
+            / "sim-observations.mcap"
+        )
+        mcap.parent.mkdir(parents=True)
+        mcap.write_bytes(b"mcap")
+        artifacts.append(
+            {
+                "role": "observation",
+                "path": "trials/gazebo-hallway-open/observation/sim-observations.mcap",
+            }
+        )
+    if manifest_outcome is not None:
+        manifest = run_dir / "manifest.json"
+        manifest.write_text(
+            json.dumps(
+                {"trial": {"name": "gazebo-hallway-open", "outcome": manifest_outcome}}
+            ),
+            encoding="utf-8",
+        )
+        artifacts.append({"role": "evidence-manifest", "path": "manifest.json"})
+    if stop_outcome is not None:
+        stop = run_dir / "stop.json"
+        stop.write_text(json.dumps({"outcome": stop_outcome}), encoding="utf-8")
+        artifacts.append({"role": "stop-record", "path": "stop.json"})
+    run_json = run_dir / "run.json"
+    run_json.write_text(
+        json.dumps(
+            {
+                "id": run_id,
+                "verdict": "INCONCLUSIVE" if stop_outcome == "ERROR" else "PASS",
+                "trial": {"name": "gazebo-hallway-open"},
+                "provenance": {
+                    "simulator": {
+                        "name": sim_name,
+                        "distribution": "livingproof-sim-gazebo",
+                        "version": "2.2.0",
+                        "entry_point": "livingproof_sim_gazebo.simulator:GazeboSimulator",
+                    }
+                },
+                "artifacts": artifacts,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return report_dir, run_json
+
+
+def _run_verify_step(
+    tmp_path: Path, report_dir: Path, run_json: Path, run_id: str = "run-123"
+):
+    script = _steps_by_name()["Verify report output and record summary"]["run"]
+    summary = tmp_path / "summary.md"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            **os.environ,
+            "IMAGE_REF": _workflow()["env"]["DEFAULT_IMAGE_REF"],
+            "WHEEL_NAME": "livingproof_sim_gazebo-2.2.0-py3-none-any.whl",
+            "WHEEL_SHA256": "a" * 64,
+            "VERIFIER_VERSION": "20.12.1",
+            "VERIFY_OUTCOME": "success",
+            "RUN_ID": run_id,
+            "RUN_JSON": str(run_json),
+            "VERDICT": "PASS",
+            "REPORT_DIR": str(report_dir),
+            "REPORT_ARTIFACT": "gazebo-system-test-report-1-1",
+            "RESULTS_ARTIFACT_ID": "99",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, summary.read_text(encoding="utf-8") if summary.exists() else ""
+
+
+def test_verify_report_step_reads_manifest_and_stop_record_outcomes(tmp_path):
+    report_dir, run_json = _write_report_fixture(
+        tmp_path / "pass", manifest_outcome="PASS"
+    )
+    result, summary = _run_verify_step(tmp_path / "pass", report_dir, run_json)
+    assert result.returncode == 0, result.stderr
+    assert "- Trial outcome: `PASS`" in summary
+    assert "- Observation MCAP present: `True`" in summary
+
+    report_dir_err, run_json_err = _write_report_fixture(
+        tmp_path / "err",
+        manifest_outcome=None,
+        stop_outcome="ERROR",
+        include_mcap=False,
+    )
+    result_err, summary_err = _run_verify_step(
+        tmp_path / "err", report_dir_err, run_json_err
+    )
+    assert result_err.returncode == 0, result_err.stderr
+    assert "- Trial outcome: `ERROR`" in summary_err
+    assert "- Observation MCAP present: `False`" in summary_err
+
+
+def test_verify_report_step_rejects_wrong_simulator_and_malformed_index(tmp_path):
+    report_dir, run_json = _write_report_fixture(tmp_path / "sim", sim_name="mock")
+    result, _ = _run_verify_step(tmp_path / "sim", report_dir, run_json)
+    assert result.returncode != 0
+    assert "gazebo" in result.stderr
+
+    report_dir_bad, run_json_bad = _write_report_fixture(
+        tmp_path / "idx", runs_value="bad"
+    )
+    result_bad, _ = _run_verify_step(tmp_path / "idx", report_dir_bad, run_json_bad)
+    assert result_bad.returncode != 0
+    assert "index.json" in result_bad.stderr

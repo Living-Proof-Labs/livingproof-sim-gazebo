@@ -70,11 +70,12 @@ jobs:
           REQUESTED_IMAGE: ${{ github.event.inputs.image-ref }}
         run: |
           set -euo pipefail
-          ref="${REQUESTED_IMAGE:-$DEFAULT_IMAGE_REF}"
-          ref="${ref#"${ref%%[![:space:]]*}"}"
-          ref="${ref%"${ref##*[![:space:]]}"}"
+          requested="${REQUESTED_IMAGE:-}"
+          requested="${requested#"${requested%%[![:space:]]*}"}"
+          requested="${requested%"${requested##*[![:space:]]}"}"
+          ref="${requested:-$DEFAULT_IMAGE_REF}"
           if [[ ! "$ref" =~ ^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::image-ref must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> reference; got: $ref" >&2
+            echo "::error::image-ref must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> reference." >&2
             exit 1
           fi
           echo "image-ref=$ref" >> "$GITHUB_OUTPUT"
@@ -133,7 +134,7 @@ jobs:
 
       - name: Save the verification results
         id: results
-        if: always() && steps.verify.outputs.run_id != ''
+        if: ${{ !cancelled() && steps.verify.outputs.run_id != '' }}
         uses: Living-Proof-Labs/livingproof-results-github-actions@58773e50ad6570ddcef11c39423e5762540ed2b0 # v4.6.3
         with:
           source: ${{ runner.temp }}/livingproof-results
@@ -142,7 +143,7 @@ jobs:
 
       - name: Assemble and upload the single Gazebo system-test report
         id: report
-        if: always() && steps.results.outputs.artifact-id != ''
+        if: ${{ !cancelled() && steps.results.outputs.artifact-id != '' }}
         uses: Living-Proof-Labs/report-action@0e3e0089209bdf3deb60edc04254570b21bf3dee # v1.10.4
         with:
           target: ${{ github.repository }}#${{ steps.results.outputs.artifact-id }}
@@ -196,30 +197,53 @@ jobs:
               raise SystemExit(f"Report viewer missing expected elements: {index_html}")
 
           index_doc = json.loads(index_json.read_text(encoding="utf-8"))
-          if not any(
-              isinstance(entry, dict) and entry.get("id") == run_id
-              for entry in (index_doc.get("runs") or [])
+          runs = index_doc.get("runs") if isinstance(index_doc, dict) else None
+          if not isinstance(runs, list) or not any(
+              isinstance(entry, dict) and entry.get("id") == run_id for entry in runs
           ):
               raise SystemExit(f"Report index.json does not list run {run_id!r}")
 
           run_doc = json.loads(report_run_json.read_text(encoding="utf-8"))
+          if not isinstance(run_doc, dict):
+              raise SystemExit(f"Report run.json is not an object: {report_run_json}")
           sim = (run_doc.get("provenance") or {}).get("simulator") or {}
           if sim.get("name") != "gazebo":
               raise SystemExit(
                   f"Expected provenance.simulator.name 'gazebo', got {sim.get('name')!r}"
               )
 
+          artifacts = [item for item in (run_doc.get("artifacts") or []) if isinstance(item, dict)]
           obs = [
               item
-              for item in (run_doc.get("artifacts") or [])
-              if isinstance(item, dict)
-              and item.get("role") == "observation"
+              for item in artifacts
+              if item.get("role") == "observation"
               and isinstance(item.get("path"), str)
               and item["path"].endswith("sim-observations.mcap")
           ]
           obs_present = any((report_run_json.parent / item["path"]).is_file() for item in obs)
-          trial = run_doc.get("trial") or {}
-          trial_outcome = trial.get("outcome", "unknown")
+
+          trial_outcome = "unknown"
+          for role, key_path in (
+              ("evidence-manifest", ("trial", "outcome")),
+              ("stop-record", ("outcome",)),
+          ):
+              found = next(
+                  (
+                      report_run_json.parent / item["path"]
+                      for item in artifacts
+                      if item.get("role") == role and isinstance(item.get("path"), str)
+                  ),
+                  None,
+              )
+              if found and found.is_file():
+                  doc = json.loads(found.read_text(encoding="utf-8"))
+                  value = doc
+                  for part in key_path:
+                      value = value.get(part) if isinstance(value, dict) else None
+                  if isinstance(value, str) and value:
+                      trial_outcome = value
+                      break
+
           verdict = run_doc.get("verdict") or os.environ["VERDICT"] or "none"
 
           summary_lines = [
