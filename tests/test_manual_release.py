@@ -164,3 +164,157 @@ def test_workflow_keeps_preview_native_tests_and_package_publication_separate():
         "task docs" not in s.get("run", "")
         for s in release["jobs"]["assemble"]["steps"]
     )
+
+
+def _load_tool(name: str):
+    import sys
+
+    tools_dir = str(ROOT / "tools")
+    inserted = tools_dir not in sys.path
+    if inserted:
+        sys.path.insert(0, tools_dir)
+    try:
+        tool_spec = importlib.util.spec_from_file_location(
+            name, ROOT / f"tools/{name}.py"
+        )
+        module = importlib.util.module_from_spec(tool_spec)
+        tool_spec.loader.exec_module(module)
+        return module
+    finally:
+        if inserted:
+            sys.path.remove(tools_dir)
+
+
+def test_start_here_uses_relative_scenarios_link_matching_overlay_workflows():
+    import re
+    from urllib.parse import urljoin
+
+    index_md = (ROOT / "docs/index.md").read_text(encoding="utf-8")
+    assert "[Gazebo scenario verification reports](scenarios/)" in index_md
+    assert "https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/" not in (
+        index_md
+    )
+
+    build_manual = _load_tool("build_manual")
+    mp = yaml.safe_load((ROOT / ".github/workflows/manual-previews.yml").read_text())
+    rel = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    mp_subdir = next(
+        s["with"]["overlay-subdir"]
+        for s in mp["jobs"]["publish-previews"]["steps"]
+        if s.get("id") == "assemble"
+    )
+    rel_subdir = next(
+        s["with"]["overlay-subdir"]
+        for s in rel["jobs"]["deploy-docs"]["steps"]
+        if s.get("name") == "Assemble open PR previews"
+    )
+    assert mp_subdir == rel_subdir == "scenarios"
+    assert build_manual.OVERLAY_LINKS == {"index.html": frozenset({f"{mp_subdir}/"})}
+
+    sp = _load_tool("scenario_preview")
+    for base, is_default in [
+        ("https://docs.livingprooflabs.com/livingproof-sim-gazebo/", True),
+        ("https://docs.livingprooflabs.com/livingproof-sim-gazebo/index.html", True),
+        ("https://docs.livingprooflabs.com/livingproof-sim-gazebo/pr/206/", False),
+        (
+            "https://docs.livingprooflabs.com/livingproof-sim-gazebo/pr/206/index.html",
+            False,
+        ),
+    ]:
+        expected_root = base.removesuffix("index.html")
+        forward = urljoin(base, f"{mp_subdir}/")
+        assert forward == f"{expected_root}{mp_subdir}/"
+        html_doc = sp.render_preview_index(
+            "Living-Proof-Labs/livingproof-sim-gazebo",
+            "a" * 40,
+            [],
+            is_default_branch=is_default,
+        )
+        match = re.search(r'<a href="([^"]+)">&larr; Back to ', html_doc)
+        assert match, html_doc
+        assert urljoin(forward, match.group(1)) == expected_root
+
+
+def test_check_site_allows_only_exact_scenarios_overlay_link_on_index(
+    tmp_path, monkeypatch
+):
+    import re
+    import shutil
+
+    build_manual = _load_tool("build_manual")
+    site = tmp_path / "manual"
+    (site / "assets").mkdir(parents=True)
+    (site / "assets/brand.css").write_text("/* brand */", encoding="utf-8")
+    monkeypatch.setattr(build_manual, "SITE", site)
+
+    def page(body: str, brand: str = "assets/brand.css") -> str:
+        return f'<html><head><link href="{brand}"></head><body>{body}</body></html>'
+
+    def reset_site() -> None:
+        sub_dir = site / "sub"
+        if sub_dir.exists():
+            shutil.rmtree(sub_dir)
+        (site / "index.html").write_text(
+            page('<a href="scenarios/">Scenarios</a><a href="contribute.html">C</a>'),
+            encoding="utf-8",
+        )
+        (site / "contribute.html").write_text(
+            page('<a href="index.html">Home</a>'), encoding="utf-8"
+        )
+
+    reset_site()
+    build_manual.check_site()
+
+    for bad_page, bad_markup, bad_link, brand in [
+        (
+            "contribute.html",
+            '<a href="scenarios/">Bad</a>',
+            "scenarios/",
+            "assets/brand.css",
+        ),
+        (
+            "sub/index.html",
+            '<a href="scenarios/">Bad</a>',
+            "scenarios/",
+            "../assets/brand.css",
+        ),
+        ("index.html", '<img src="scenarios/">', "scenarios/", "assets/brand.css"),
+        (
+            "index.html",
+            '<script src="scenarios/"></script>',
+            "scenarios/",
+            "assets/brand.css",
+        ),
+        ("index.html", '<link href="scenarios/">', "scenarios/", "assets/brand.css"),
+        (
+            "index.html",
+            '<a href="scenarios/other">Bad</a>',
+            "scenarios/other",
+            "assets/brand.css",
+        ),
+        (
+            "index.html",
+            '<a href="scenarios/#section">Bad</a>',
+            "scenarios/#section",
+            "assets/brand.css",
+        ),
+        (
+            "index.html",
+            '<a href="scenarios/?q=1">Bad</a>',
+            "scenarios/?q=1",
+            "assets/brand.css",
+        ),
+        (
+            "index.html",
+            '<a href="missing.html">Bad</a>',
+            "missing.html",
+            "assets/brand.css",
+        ),
+    ]:
+        reset_site()
+        target = site / bad_page
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(page(bad_markup, brand=brand), encoding="utf-8")
+        expected = re.escape(f"Broken local link: {target.name}: {bad_link}")
+        with pytest.raises(SystemExit, match=f"^{expected}$"):
+            build_manual.check_site()
