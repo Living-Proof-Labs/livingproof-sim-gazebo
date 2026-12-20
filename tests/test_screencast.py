@@ -349,3 +349,96 @@ def test_media_does_not_change_the_observations(
     ]
     assert strip(plain) == strip(recorded)
     assert "media" not in plain[-1].values
+
+
+def test_add_camera_can_save_rendered_frames(tmp_path):
+    sdf = (
+        '<sdf version="1.9">\n  <world name="w">\n'
+        '    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>\n'
+        "  </world>\n</sdf>\n"
+    )
+    frames = tmp_path / "frames"
+    out = screencast.add_camera(sdf, None, str(frames))
+    sensor = ET.fromstring(out).find(
+        f".//model[@name='{screencast.CAMERA_MODEL}']//sensor[@type='camera']"
+    )
+    save = sensor.find("camera/save")
+    assert save is not None
+    assert save.get("enabled") == "true"
+    assert save.find("path").text == str(frames)
+
+
+def test_saved_camera_png_decodes_to_rgb(tmp_path, av_module):
+    frame = av_module.VideoFrame(screencast.WIDTH, screencast.HEIGHT, "rgb24")
+    frame.planes[0].update(
+        bytes([40, 80, 120]) * (screencast.WIDTH * screencast.HEIGHT)
+    )
+    path = tmp_path / "camera_0.png"
+    with av_module.open(str(path), mode="w") as container:
+        stream = container.add_stream("png", rate=1)
+        stream.width = screencast.WIDTH
+        stream.height = screencast.HEIGHT
+        stream.pix_fmt = "rgb24"
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    data = screencast.read_saved_frame(path)
+    assert data is not None
+    assert len(data) == screencast.WIDTH * screencast.HEIGHT * 3
+    assert data[:3] == bytes([40, 80, 120])
+
+
+@gazebo
+def test_recorder_uses_saved_frame_when_transport_delivers_none(tmp_path, av_module):
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text(
+        '<sdf version="1.9"><world name="hallway-open"></world></sdf>',
+        encoding="utf-8",
+    )
+    media = tmp_path / "media"
+    media.mkdir()
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    image = av_module.VideoFrame(screencast.WIDTH, screencast.HEIGHT, "rgb24")
+    image.planes[0].update(
+        bytes([30, 90, 150]) * (screencast.WIDTH * screencast.HEIGHT)
+    )
+    png = frames / "camera_0.png"
+    with av_module.open(str(png), mode="w") as container:
+        stream = container.add_stream("png", rate=1)
+        stream.width = screencast.WIDTH
+        stream.height = screencast.HEIGHT
+        stream.pix_fmt = "rgb24"
+        for packet in stream.encode(image):
+            container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+    recorder = ScreencastRecorder(
+        sdf,
+        {
+            "media_dir": str(media),
+            "file_name": "mini.webm",
+            "result_path": str(tmp_path / "media.json"),
+            "period_s": 0.02,
+            "frames_dir": str(frames),
+        },
+    )
+    recorder._feed.wait_new = lambda before, timeout=0: None
+    recorder._feed.wait_after = lambda marker, timeout=0: None
+    recorder._mover.move = lambda pose: None
+    recorder._capture(
+        {"base_pose": {"position": [-2.5, 0.0, 0.25]}},
+        0.0,
+    )
+    recorder.finish()
+    video = media / "mini.webm"
+    assert video.is_file()
+    codec, width, height, decoded = _decode(video)
+    assert (codec, width, height) == ("vp9", 640, 480)
+    assert len(decoded) >= 1
+    pixels = decoded[0].to_ndarray(format="rgb24")
+    assert int(pixels.max()) - int(pixels.min()) > 20

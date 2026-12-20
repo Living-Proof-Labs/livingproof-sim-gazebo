@@ -109,7 +109,11 @@ def file_name(trial: Any) -> str:
     return f"{stem}-{digest}.webm"
 
 
-def add_camera(sdf: str, start: tuple[float, float, float] | None = None) -> str:
+def add_camera(
+    sdf: str,
+    start: tuple[float, float, float] | None = None,
+    save_dir: str | None = None,
+) -> str:
     """Return the world SDF with the screencast camera and its rendering systems.
 
     With ``start`` (the robot base position at step 0) the camera starts in its
@@ -120,6 +124,15 @@ def add_camera(sdf: str, start: tuple[float, float, float] | None = None) -> str
         raise RuntimeError("cannot add the screencast camera to this world SDF")
     sdf = sdf.replace(marker, WORLD_PLUGINS + "\n" + marker, 1)
     camera = CAMERA_SDF
+    if save_dir is not None:
+        # Also write each rendered frame as PNG. If Gazebo Transport delivers no
+        # image to the worker, the recorder reads these files instead.
+        save = (
+            '<save enabled="true"><path>'
+            + save_dir.replace("&", "&amp;").replace("<", "&lt;")
+            + "</path></save>"
+        )
+        camera = camera.replace("</clip>", "</clip>" + save, 1)
     if start is not None:
         pose = tracking_pose(start)
         x, y, z, qw, qx, qy, qz = pose
@@ -321,3 +334,48 @@ class CameraMover:
             req.orientation.z,
         ) = pose[3], pose[4], pose[5], pose[6]
         self._node.request(self._service, req, Pose, Boolean, 1000)
+
+
+def saved_frames(directory: Path) -> list[Path]:
+    """PNG frames the screencast camera has written, oldest first."""
+    frames: list[Path] = []
+    for path in directory.glob("*.png"):
+        try:
+            if path.stat().st_size > 0:
+                frames.append(path)
+        except OSError:
+            continue
+    frames.sort(key=lambda item: item.stat().st_mtime_ns)
+    return frames
+
+
+def read_saved_frame(path: Path) -> bytes | None:
+    """RGB bytes of a saved camera PNG, or None if it is incomplete."""
+    import av
+
+    try:
+        with av.open(str(path)) as container:
+            frame = next(container.decode(video=0))
+            rgb = frame.to_ndarray(format="rgb24")
+    except (OSError, ValueError, StopIteration, RuntimeError):
+        return None
+    data = rgb.tobytes()
+    if len(data) != WIDTH * HEIGHT * 3:
+        return None
+    return data
+
+
+def wait_saved_frame(
+    directory: Path, before: set[Path], timeout: float = FRAME_WAIT_S
+) -> bytes | None:
+    """Wait for a PNG written after the frames in before and return its RGB bytes."""
+    deadline = time.monotonic() + timeout
+    while True:
+        fresh = [path for path in saved_frames(directory) if path not in before]
+        for path in reversed(fresh):
+            data = read_saved_frame(path)
+            if data is not None:
+                return data
+        if time.monotonic() > deadline:
+            return None
+        time.sleep(0.02)

@@ -340,16 +340,19 @@ class GazeboSimulator:
         )
         sdf = self._sdf
         result_path: Path | None = None
-        if cast_name is not None:
-            base0 = self._translated.initial_link_states[self._translated.base_body][
-                "pos"
-            ]
-            sdf = screencast.add_camera(
-                sdf, (float(base0[0]), float(base0[1]), float(base0[2]))
-            )
         session_tmp = tempfile.TemporaryDirectory(prefix="gazebo-screencast-")
         try:
             if cast_name is not None:
+                base0 = self._translated.initial_link_states[
+                    self._translated.base_body
+                ]["pos"]
+                frames_dir = Path(session_tmp.name) / "frames"
+                frames_dir.mkdir()
+                sdf = screencast.add_camera(
+                    sdf,
+                    (float(base0[0]), float(base0[1]), float(base0[2])),
+                    str(frames_dir),
+                )
                 assert self._media_dir is not None
                 result_path = Path(session_tmp.name) / "media.json"
                 meta["screencast"] = {
@@ -357,6 +360,7 @@ class GazeboSimulator:
                     "file_name": cast_name,
                     "result_path": str(result_path),
                     "period_s": self._period_steps * self._timestep,
+                    "frames_dir": str(frames_dir),
                 }
             observations = self._robot_loop(sdf, meta, steps, command, robot)
             if cast_name is not None and result_path is not None and observations:

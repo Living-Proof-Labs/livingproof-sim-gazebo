@@ -319,7 +319,10 @@ class ScreencastRecorder:
         )
         self._feed = screencast.CameraFeed()
         self._mover = screencast.CameraMover(world_name)
+        frames_dir = config.get("frames_dir")
+        self._frames_dir = Path(frames_dir) if frames_dir else None
         self._period_s = float(config["period_s"])
+        self._transport_missed = False
         self._ticks = 0
         self._result_path = Path(config["result_path"])
         self._done = False
@@ -329,17 +332,37 @@ class ScreencastRecorder:
             return
         base = snapshot["base_pose"]["position"]
         seen = self._feed.count()
+        saved_before = (
+            set(self._sc.saved_frames(self._frames_dir))
+            if self._frames_dir is not None
+            else set()
+        )
         self._mover.move(
             self._sc.tracking_pose((float(base[0]), float(base[1]), float(base[2])))
         )
         # The camera renders on its own thread; take an image rendered after the move.
-        latest = self._feed.wait_new(seen)
-        if latest is None:
+        # Once Transport has delivered nothing, do not wait the full timeout again.
+        wait_s = 0.2 if self._transport_missed else self._sc.FRAME_WAIT_S
+        latest = self._feed.wait_new(seen, wait_s)
+        if latest is not None:
+            self._encoder.encode(latest[1], time_s)
+            return
+        self._transport_missed = True
+        saved = (
+            self._sc.wait_saved_frame(self._frames_dir, saved_before, timeout=1.0)
+            if self._frames_dir is not None
+            else None
+        )
+        if saved is None and self._frames_dir is not None:
+            existing = self._sc.saved_frames(self._frames_dir)
+            if existing:
+                saved = self._sc.read_saved_frame(existing[-1])
+        if saved is None:
             raise RuntimeError(
                 "the Gazebo screencast camera produced no image; headless OGRE2 "
                 "rendering needs libgz-rendering8-ogre2 and its media files"
             )
-        self._encoder.encode(latest[1], time_s)
+        self._encoder.encode(saved, time_s)
 
     def after_step(self, snapshot: dict[str, Any], sim_time_s: float | None) -> None:
         self._ticks += 1
@@ -358,6 +381,10 @@ class ScreencastRecorder:
             latest = self._feed.wait_after(-1.0)
             if latest is not None:
                 self._encoder.encode(latest[1], 0.0)
+            elif self._frames_dir is not None:
+                saved = self._sc.wait_saved_frame(self._frames_dir, set())
+                if saved is not None:
+                    self._encoder.encode(saved, 0.0)
         reference = self._encoder.finish()
         self._result_path.write_text(json.dumps(reference), encoding="utf-8")
 
