@@ -379,3 +379,40 @@ def wait_saved_frame(
         if time.monotonic() > deadline:
             return None
         time.sleep(0.02)
+
+
+def diagnostics(frames_dir: Path | None) -> str:
+    """Short rendering diagnostics for a missing screencast image."""
+    import os
+
+    parts: list[str] = []
+    home = os.environ.get("HOME", "")
+    parts.append(f"uid={os.getuid()} home={home or '(unset)'}")
+    if home:
+        parts.append("home_writable=" + str(os.access(home, os.W_OK)))
+    if frames_dir is not None:
+        try:
+            names = sorted(path.name for path in frames_dir.iterdir())
+        except OSError as exc:
+            names = [f"unreadable: {exc}"]
+        parts.append(f"saved_frames={names[:8]} count={len(names)}")
+    logs: list[Path] = []
+    if home:
+        logs.extend(sorted(Path(home).glob(".gz/rendering/*.log")))
+        logs.extend(sorted(Path(home).glob(".gz/*.log")))
+    for log in logs[:3]:
+        try:
+            text = log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = [
+            line.strip()
+            for line in text.splitlines()
+            if any(
+                key in line.lower()
+                for key in ("error", "exception", "egl", "fail", "ogre")
+            )
+        ]
+        if lines:
+            parts.append(f"{log.name}: " + " | ".join(lines[-4:])[-500:])
+    return "; ".join(parts)

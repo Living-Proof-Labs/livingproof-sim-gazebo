@@ -95,7 +95,11 @@ class _RobotWorkerSession:
             )
         payload = json.loads(line)
         if not payload.get("ok"):
-            raise RuntimeError(f"Gazebo robot worker error: {payload.get('error')}")
+            detail = str(payload.get("error"))
+            tail = self._stderr_tail().strip()
+            if tail:
+                detail = f"{detail}; worker stderr: {tail[-800:]}"
+            raise RuntimeError(f"Gazebo robot worker error: {detail}")
         return payload["values"]
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
@@ -143,7 +147,11 @@ def _open_robot_session(
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
                 text=True,
-                env={**os.environ, "LIBGL_ALWAYS_SOFTWARE": "1"}
+                env={
+                    **os.environ,
+                    "LIBGL_ALWAYS_SOFTWARE": "1",
+                    "DISPLAY": "",
+                }
                 if meta.get("screencast")
                 else None,
             )

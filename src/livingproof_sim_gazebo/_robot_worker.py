@@ -321,11 +321,38 @@ class ScreencastRecorder:
         self._mover = screencast.CameraMover(world_name)
         frames_dir = config.get("frames_dir")
         self._frames_dir = Path(frames_dir) if frames_dir else None
+        self._topic_echo = self._start_topic_echo()
         self._period_s = float(config["period_s"])
         self._transport_missed = False
         self._ticks = 0
         self._result_path = Path(config["result_path"])
         self._done = False
+
+    def _start_topic_echo(self):
+        """Subscribe with gz topic, as the headless camera capture does."""
+        import subprocess
+
+        try:
+            return subprocess.Popen(
+                ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
+    def _stop_topic_echo(self) -> None:
+        import subprocess
+
+        proc = getattr(self, "_topic_echo", None)
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
     def _capture(self, snapshot: dict[str, Any], time_s: float) -> None:
         if not self._encoder.due(time_s):
@@ -360,7 +387,8 @@ class ScreencastRecorder:
         if saved is None:
             raise RuntimeError(
                 "the Gazebo screencast camera produced no image; headless OGRE2 "
-                "rendering needs libgz-rendering8-ogre2 and its media files"
+                "rendering needs libgz-rendering8-ogre2 and its media files; "
+                + self._sc.diagnostics(self._frames_dir)
             )
         self._encoder.encode(saved, time_s)
 
@@ -377,6 +405,7 @@ class ScreencastRecorder:
         if self._done:
             return
         self._done = True
+        self._stop_topic_echo()
         if not self._encoder.frames:
             latest = self._feed.wait_after(-1.0)
             if latest is not None:
@@ -392,6 +421,7 @@ class ScreencastRecorder:
         if self._done:
             return
         self._done = True
+        self._stop_topic_echo()
         self._encoder.abort()
 
 
@@ -440,6 +470,17 @@ def main() -> None:
 
     sdf_path = Path(sys.argv[1])
     meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    if meta.get("screencast"):
+        import os
+
+        # Match the headless camera CLI, which renders with gz sim --headless-rendering.
+        os.environ["DISPLAY"] = ""
+        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        home = os.environ.get("HOME", "")
+        if not home or not os.access(home, os.W_OK):
+            scratch = str(Path(sys.argv[1]).resolve().parent)
+            os.environ["HOME"] = scratch
+            os.environ["XDG_CACHE_HOME"] = scratch
     model_name: str = meta["model_name"]
     base_body: str = meta["base_body"]
     joints_meta: list[dict[str, Any]] = meta["joints"]

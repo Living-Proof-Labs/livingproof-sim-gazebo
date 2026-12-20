@@ -442,3 +442,12 @@ def test_recorder_uses_saved_frame_when_transport_delivers_none(tmp_path, av_mod
     assert len(decoded) >= 1
     pixels = decoded[0].to_ndarray(format="rgb24")
     assert int(pixels.max()) - int(pixels.min()) > 20
+
+
+def test_missing_image_diagnostics_report_home_and_saved_frames(tmp_path):
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    text = screencast.diagnostics(frames)
+    assert "uid=" in text
+    assert "home=" in text
+    assert "saved_frames=[]" in text
