@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Host-side initializeCommand for .devcontainer/devcontainer.json.
 #
-# Starts the tooling service from the shared -development image, installs the locked Gazebo apt
-# packages as root, and gives the image's vscode user the checkout owner's uid and gid. The Dev
+# Starts the tooling service from the pre-baked livingproof-gazebo image, ensures the locked
+# Gazebo apt packages match tools/ubuntu-snapshot.pin as root (no download when the image marker
+# already matches), and gives the image's vscode user the checkout owner's uid and gid. The Dev
 # Containers CLI reuses the container started here, so its own updateRemoteUserUID step never
 # runs; without this step vscode cannot write to the bind-mounted checkout when the host uid is
 # not 1000 (for example uid 1001 on GitHub-hosted runners).
