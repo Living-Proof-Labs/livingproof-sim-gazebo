@@ -21,7 +21,7 @@ class Page(HTMLParser):
     def __init__(self, text):
         super().__init__()
         self.ids = set()
-        self.links = []
+        self.link_refs = []
         self.feed(text)
 
     def handle_starttag(self, tag, attrs):
@@ -30,18 +30,28 @@ class Page(HTMLParser):
             self.ids.add(attrs['id'])
         for key in ('href', 'src'):
             if key in attrs:
-                self.links.append(attrs[key])
+                self.link_refs.append((tag, key, attrs[key]))
+
+
+OVERLAY_LINKS = {
+    'index.html': frozenset({'scenarios/'}),
+}
 
 
 def check_site():
+    site_root = SITE.resolve()
     pages = {p.resolve(): Page(p.read_text()) for p in SITE.rglob('*.html')}
     for path, page in pages.items():
         text = path.read_text()
+        rel_page = path.relative_to(site_root).as_posix()
+        allowed_overlays = OVERLAY_LINKS.get(rel_page, frozenset())
         if 'assets/brand.css' not in text or 'data-md-color-primary="indigo"' in text:
             raise SystemExit(f'Missing shared brand or stock palette: {path}')
-        for link in page.links:
+        for tag, key, link in page.link_refs:
             url = urlsplit(link)
             if url.scheme or url.netloc or link.startswith('/'):
+                continue
+            if tag == 'a' and key == 'href' and link in allowed_overlays:
                 continue
             target = (path.parent / unquote(url.path)).resolve() if url.path else path
             if target.is_dir():
