@@ -509,3 +509,17 @@ def test_manual_previews_verify_and_release_adopt_v2_8_0_overlays():
     assert rel_assemble["with"]["overlay-artifact"] == "pr-preview-reports"
     assert rel_assemble["with"]["overlay-subdir"] == "scenarios"
     assert rel_assemble["with"]["overlay-default-branch"] == "true"
+
+
+def test_scenarios_default_image_supports_robot_scenarios_entry_points():
+    wf = _load_yaml(".github/workflows/scenarios.yml")
+    ref = wf["env"]["DEFAULT_IMAGE_REF"]
+    match = re.fullmatch(
+        r"ghcr\.io/living-proof-labs/livingproof-gazebo:(\d+)\.(\d+)\.(\d+)@sha256:[0-9a-f]{64}",
+        ref,
+    )
+    assert match, ref
+    version = tuple(int(part) for part in match.groups())
+    # 17.8.5 is the first livingproof-gazebo image bundling livingproof.robot_scenarios
+    # for g1 (5.2.1), go1 (4.3.0), and t1 (4.2.0).
+    assert version >= (17, 8, 5), version
