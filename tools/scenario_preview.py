@@ -18,6 +18,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -386,6 +387,56 @@ def merge_results(raw_dir: Path, merged_dir: Path) -> list[str]:
     return sorted(found)
 
 
+def _trial_outcome_from_run(run_path: Path, run_doc: Mapping[str, Any]) -> str:
+    """Read trial outcome from evidence-manifest or stop-record inside run_path.parent."""
+    artifacts = run_doc.get("artifacts")
+    if not isinstance(artifacts, list):
+        return ""
+    run_root = run_path.parent.resolve()
+    for role, key_path in (
+        ("evidence-manifest", ("trial", "outcome")),
+        ("stop-record", ("outcome",)),
+    ):
+        for item in artifacts:
+            if not isinstance(item, dict) or item.get("role") != role:
+                continue
+            rel = item.get("path")
+            if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
+                continue
+            posix = PurePosixPath(rel)
+            win = PureWindowsPath(rel)
+            if (
+                posix.is_absolute()
+                or win.is_absolute()
+                or win.drive
+                or ".." in posix.parts
+            ):
+                continue
+            candidate = run_path.parent / Path(*posix.parts)
+            symlink = False
+            for part in (candidate, *candidate.parents):
+                if part == run_path.parent:
+                    break
+                if part.is_symlink():
+                    symlink = True
+                    break
+            if symlink:
+                continue
+            resolved = candidate.resolve()
+            if run_root not in resolved.parents or not resolved.is_file():
+                continue
+            try:
+                doc = json.loads(resolved.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            value: Any = doc
+            for part in key_path:
+                value = value.get(part) if isinstance(value, dict) else None
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+
 def record_lane(
     *,
     robot: str,
@@ -411,34 +462,55 @@ def record_lane(
 
     run_path = Path(run_json) if run_json.strip() else None
     if run_id.strip() and run_path is not None and run_path.is_file():
-        doc = json.loads(run_path.read_text(encoding="utf-8"))
-        provenance = doc.get("provenance") or {}
-        simulator_name = str((provenance.get("simulator") or {}).get("name") or "")
-        recorded_robot = str((provenance.get("robot") or {}).get("name") or "")
-        doc_verdict = doc.get("verdict")
-        if isinstance(doc_verdict, str) and doc_verdict:
-            resolved_verdict = doc_verdict
-        if simulator_name != "gazebo":
+        try:
+            doc = json.loads(run_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            doc = None
+            reason = f"Could not parse run.json: {exc}"
+        if not isinstance(doc, dict):
             status = "error"
-            reason = (
-                f"Expected provenance.simulator.name == 'gazebo', "
-                f"got {simulator_name!r}."
-            )
-        elif recorded_robot != robot:
-            status = "error"
-            reason = (
-                f"Expected provenance.robot.name == {robot!r}, got {recorded_robot!r}."
-            )
-        else:
-            status = "recorded"
+            if not reason:
+                reason = "run.json must contain a JSON object."
             if not resolved_verdict:
-                resolved_verdict = "UNKNOWN"
+                resolved_verdict = "ERROR"
+        else:
+            provenance = doc.get("provenance") or {}
+            simulator_name = str((provenance.get("simulator") or {}).get("name") or "")
+            recorded_robot = str((provenance.get("robot") or {}).get("name") or "")
+            doc_verdict = doc.get("verdict")
+            if isinstance(doc_verdict, str) and doc_verdict:
+                resolved_verdict = doc_verdict
+            trial_outcome = _trial_outcome_from_run(run_path, doc)
+            if simulator_name != "gazebo":
+                status = "error"
+                reason = (
+                    f"Expected provenance.simulator.name == 'gazebo', "
+                    f"got {simulator_name!r}."
+                )
+            elif recorded_robot != robot:
+                status = "error"
+                reason = (
+                    f"Expected provenance.robot.name == {robot!r}, "
+                    f"got {recorded_robot!r}."
+                )
+            elif trial_outcome == "ERROR" or verify_outcome == "failure":
+                status = "error"
+                reason = (
+                    f"Trial execution failed (verify_outcome={verify_outcome or 'unknown'}, "
+                    f"trial_outcome={trial_outcome or 'unknown'}); inspect the lane log."
+                )
+                if not resolved_verdict:
+                    resolved_verdict = "ERROR"
+            else:
+                status = "recorded"
+                if not resolved_verdict:
+                    resolved_verdict = "UNKNOWN"
     elif verify_outcome in {"failure", "success"}:
-        status = "refused"
-        resolved_verdict = "REFUSED"
+        status = "error"
+        resolved_verdict = "ERROR"
         reason = (
             f"verify-action did not record a run (outcome={verify_outcome}); "
-            "inspect the lane workflow log for the refusal reason."
+            "inspect the lane workflow log for the failure or refusal reason."
         )
     else:
         status = "error"
@@ -762,7 +834,7 @@ def summarize_report_index(report_dir: Path) -> list[dict[str, str]]:
         provenance = manifest.get("provenance") or {}
         simulator = str((provenance.get("simulator") or {}).get("name") or "")
         robot = str((provenance.get("robot") or {}).get("name") or "")
-        if manifest and simulator != "gazebo":
+        if not manifest or simulator != "gazebo":
             raise ScenarioPreviewError(
                 f"Run {item.get('id') or manifest.get('id')!r} recorded "
                 f"simulator {simulator!r}, expected 'gazebo'."
@@ -865,7 +937,7 @@ def render_preview_index(
                 robot = html.escape(str(lane.get("robot") or ""))
                 scenario = html.escape(str(lane.get("scenario") or ""))
                 world = html.escape(str(lane.get("world") or ""))
-                sim = html.escape(str(lane.get("simulator") or "gazebo"))
+                sim = html.escape(str(lane.get("simulator") or "—"))
                 verdict = html.escape(str(lane.get("verdict") or "UNKNOWN"))
                 reason = str(lane.get("reason") or "")
                 suffix = f" &mdash; {html.escape(reason)}" if reason else ""
@@ -1139,9 +1211,16 @@ def assemble_preview(
                 repo, workflow, artifact_name, head_sha, int(run_id), get_json
             )
             if prior_url is not None:
-                prior_meta, kept = extract_prior_dispatches(
-                    get_bytes(prior_url), output_dir, exclude_dir=dirname
-                )
+                with tempfile.TemporaryDirectory(prefix="gazebo-prior-") as stage:
+                    stage_dir = Path(stage)
+                    staged_meta, kept = extract_prior_dispatches(
+                        get_bytes(prior_url), stage_dir, exclude_dir=dirname
+                    )
+                    for kept_dir in kept:
+                        src = stage_dir / kept_dir
+                        if src.is_dir():
+                            shutil.copytree(src, output_dir / kept_dir, symlinks=False)
+                    prior_meta = staged_meta
                 print(
                     f"Carried forward {len(kept)} prior dispatch(es) for {head_sha[:12]}."
                 )

@@ -26,6 +26,10 @@ on:
         type: string
         default: ''
 
+concurrency:
+  group: gazebo-scenarios-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -105,8 +109,8 @@ jobs:
             -v "$plan_dir:/out" \
             "$IMAGE" \
             /work/tools/scenario_preview.py select-lanes \
-            --robot "$INPUT_ROBOT" \
-            --scenario "$INPUT_SCENARIO" \
+            --robot="$INPUT_ROBOT" \
+            --scenario="$INPUT_SCENARIO" \
             --github-output /out/outputs.txt
           lanes_json="$(grep -E '^lanes=' "$plan_dir/outputs.txt" | tail -n 1 | cut -d= -f2-)"
           if [ -z "$lanes_json" ]; then
@@ -347,6 +351,7 @@ jobs:
         shell: bash
         env:
           EXPECTED_LANES: ${{ needs.plan.outputs.lane_count }}
+          DOWNLOAD_RESULTS_OUTCOME: ${{ steps.download-results.outcome }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -357,10 +362,34 @@ jobs:
           import scenario_preview
 
           expected = int(os.environ["EXPECTED_LANES"])
-          lanes = scenario_preview.load_lanes(Path(os.environ["RUNNER_TEMP"]) / "gazebo-lanes-raw")
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          lanes = scenario_preview.load_lanes(runner_temp / "gazebo-lanes-raw")
           if len(lanes) != expected:
               raise SystemExit(f"Expected {expected} lane record(s), found {len(lanes)}.")
-          print(f"Verified complete accounting for {len(lanes)} lane(s).")
+          keys = [(lane["robot"], lane["scenario"]) for lane in lanes]
+          if len(set(keys)) != len(keys):
+              raise SystemExit(f"Duplicate lane record(s) detected: {keys}")
+          expected_runs = sorted({lane["run_id"] for lane in lanes if lane["run_id"]})
+          if expected_runs and os.environ["DOWNLOAD_RESULTS_OUTCOME"] == "failure":
+              raise SystemExit(
+                  f"download-results failed while {len(expected_runs)} run(s) were recorded: "
+                  f"{', '.join(expected_runs)}"
+              )
+          merged_runs = runner_temp / "gazebo-results-merged" / "runs"
+          missing = [
+              run_id
+              for run_id in expected_runs
+              if not (merged_runs / run_id / "run.json").is_file()
+          ]
+          if missing:
+              raise SystemExit(
+                  f"Merged results missing {len(missing)} recorded run(s): "
+                  f"{', '.join(missing)}"
+              )
+          print(
+              f"Verified complete accounting for {len(lanes)} lane(s) "
+              f"and {len(expected_runs)} merged run(s)."
+          )
           PY
 
       - name: Assemble non-colliding scenario report overlay

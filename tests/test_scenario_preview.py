@@ -139,7 +139,7 @@ def test_record_lane_handles_recorded_refused_and_bad_provenance(tmp_path):
     assert recorded["status"] == "recorded"
     assert recorded["simulator"] == "gazebo"
 
-    refused = sp.record_lane(
+    missing_run = sp.record_lane(
         robot="go1",
         scenario="walk-corner-left",
         world="hallway-corner@0.3.0",
@@ -150,8 +150,86 @@ def test_record_lane_handles_recorded_refused_and_bad_provenance(tmp_path):
         job_url="https://example.invalid/run/1",
         output_dir=tmp_path / "lanes",
     )
-    assert refused["status"] == "refused"
-    assert refused["verdict"] == "REFUSED"
+    assert missing_run["status"] == "error"
+    assert missing_run["verdict"] == "ERROR"
+    assert missing_run["simulator"] == ""
+
+    unsupported_run = tmp_path / "unsupported-run.json"
+    unsupported_run.write_text(
+        json.dumps(
+            {
+                "verdict": "UNSUPPORTED",
+                "provenance": {
+                    "simulator": {"name": "gazebo"},
+                    "robot": {"name": "go1"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    unsupported = sp.record_lane(
+        robot="go1",
+        scenario="walk-corner-right",
+        world="hallway-corner@0.3.0",
+        verify_outcome="success",
+        run_id="run-u",
+        run_json=str(unsupported_run),
+        verdict="UNSUPPORTED",
+        job_url="https://example.invalid/run/1",
+        output_dir=tmp_path / "lanes",
+    )
+    assert unsupported["status"] == "recorded"
+    assert unsupported["verdict"] == "UNSUPPORTED"
+
+    stop_dir = tmp_path / "stop-case"
+    stop_dir.mkdir()
+    (stop_dir / "stop.json").write_text(
+        json.dumps({"outcome": "ERROR"}), encoding="utf-8"
+    )
+    trial_err_json = stop_dir / "run.json"
+    trial_err_json.write_text(
+        json.dumps(
+            {
+                "verdict": "INCONCLUSIVE",
+                "provenance": {
+                    "simulator": {"name": "gazebo"},
+                    "robot": {"name": "g1"},
+                },
+                "artifacts": [{"role": "stop-record", "path": "stop.json"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    trial_err = sp.record_lane(
+        robot="g1",
+        scenario="walk-hallway",
+        world="hallway-open@0.2.0",
+        verify_outcome="failure",
+        run_id="run-err",
+        run_json=str(trial_err_json),
+        verdict="INCONCLUSIVE",
+        job_url="https://example.invalid/run/1",
+        output_dir=tmp_path / "lanes",
+    )
+    assert trial_err["status"] == "error"
+    assert trial_err["verdict"] == "INCONCLUSIVE"
+    assert "ERROR" in trial_err["reason"]
+
+    corrupt_json = tmp_path / "corrupt-run.json"
+    corrupt_json.write_text("{not-json", encoding="utf-8")
+    corrupt = sp.record_lane(
+        robot="g1",
+        scenario="walk-hallway-turn-return",
+        world="hallway-open@0.2.0",
+        verify_outcome="failure",
+        run_id="run-bad",
+        run_json=str(corrupt_json),
+        verdict="",
+        job_url="https://example.invalid/run/1",
+        output_dir=tmp_path / "lanes",
+    )
+    assert corrupt["status"] == "error"
+    assert "Could not parse" in corrupt["reason"]
 
     wrong_sim = tmp_path / "wrong-sim.json"
     wrong_sim.write_text(
@@ -179,6 +257,15 @@ def test_record_lane_handles_recorded_refused_and_bad_provenance(tmp_path):
     )
     assert errored["status"] == "error"
     assert "gazebo" in errored["reason"]
+
+
+def test_summarize_report_index_rejects_missing_manifest(tmp_path):
+    (tmp_path / "index.json").write_text(
+        json.dumps({"runs": [{"id": "r1", "manifest": "runs/r1/run.json"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(sp.ScenarioPreviewError, match="expected 'gazebo'"):
+        sp.summarize_report_index(tmp_path)
 
 
 def test_merge_results_allows_zero_and_merges_multiple(tmp_path):
@@ -215,7 +302,7 @@ def test_extract_prior_dispatches_rejects_symlinks_and_traversal(tmp_path):
         )
 
 
-def test_assemble_preview_parity_and_refusals_only(tmp_path):
+def test_assemble_preview_parity_staging_and_errors(tmp_path):
     lanes_dir = tmp_path / "lanes"
     sp.record_lane(
         robot="g1",
@@ -228,6 +315,40 @@ def test_assemble_preview_parity_and_refusals_only(tmp_path):
         job_url="https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/55",
         output_dir=lanes_dir,
     )
+
+    bad_prior = io.BytesIO()
+    with zipfile.ZipFile(bad_prior, "w") as zf:
+        zf.writestr("40-1/index.html", "partial")
+        info = zipfile.ZipInfo("40-1/evil-link")
+        info.external_attr = (stat.S_IFLNK | 0o777) << 16
+        zf.writestr(info, "/etc/passwd")
+
+    def fake_get_json(url: str):
+        if "workflows/" in url:
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 40,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {
+                            "full_name": "Living-Proof-Labs/livingproof-sim-gazebo"
+                        },
+                    }
+                ]
+            }
+        return {
+            "artifacts": [
+                {
+                    "id": 9,
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "archive_download_url": "https://example.invalid/prior.zip",
+                }
+            ]
+        }
 
     main_summary = tmp_path / "main-summary.md"
     sp.assemble_preview(
@@ -245,11 +366,16 @@ def test_assemble_preview_parity_and_refusals_only(tmp_path):
         verify_result="success",
         is_default_branch=True,
         summary_file=main_summary,
+        get_json=fake_get_json,
+        get_bytes=lambda _url: bad_prior.getvalue(),
     )
+    assert not (tmp_path / "out-main" / "40-1").exists()
     main_html = (tmp_path / "out-main" / "index.html").read_text(encoding="utf-8")
     assert "&larr; Back to manual</a>" in main_html
     assert "Back to PR manual preview" not in main_html
-    assert "REFUSED" in main_html
+    assert "ERROR" in main_html
+    assert "[—]" in main_html
+    assert "[gazebo]" not in main_html
     assert (tmp_path / "out-main" / "55-1" / "index.html").is_file()
     assert (
         "https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/"
@@ -290,6 +416,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
             assert USES_LINE_RE.fullmatch(line), f"Unpinned uses line: {line}"
     wf = _load_yaml(".github/workflows/scenarios.yml")
     assert set(_events(wf)) == {"workflow_dispatch"}
+    assert wf["concurrency"]["cancel-in-progress"] is False
     assert set(_events(wf)["workflow_dispatch"]["inputs"]) == {
         "robot",
         "scenario",
@@ -304,6 +431,15 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert "scenarios/scenario-evaluator.json" in step["with"]["evaluators"]
     assert "system-test/evaluator.json" in step["with"]["evaluators"]
     report = wf["jobs"]["report"]
+    accounting = next(
+        s
+        for s in report["steps"]
+        if s.get("name") == "Require complete lane accounting"
+    )
+    assert (
+        accounting["env"]["DOWNLOAD_RESULTS_OUTCOME"]
+        == "${{ steps.download-results.outcome }}"
+    )
     upload = next(
         s
         for s in report["steps"]
@@ -325,9 +461,19 @@ def test_manual_previews_verify_and_release_adopt_v2_8_0_overlays():
         "Gazebo verification",
         "Gazebo scenario verification",
     ]
-    mp_assemble = next(
-        s for s in mp["jobs"]["publish-previews"]["steps"] if s.get("id") == "assemble"
+    mp_steps = mp["jobs"]["publish-previews"]["steps"]
+    setup_idx = next(
+        i
+        for i, s in enumerate(mp_steps)
+        if str(s.get("uses", "")).startswith("actions/setup-python@")
     )
+    validate_idx = next(
+        i
+        for i, s in enumerate(mp_steps)
+        if s.get("name") == "Read and validate exact published release"
+    )
+    assert setup_idx < validate_idx
+    mp_assemble = next(s for s in mp_steps if s.get("id") == "assemble")
     assert mp_assemble["uses"].endswith(f"@{PAGES_PIN}")
     assert mp_assemble["with"]["main-dir"] == "artifacts/manual"
     assert mp_assemble["with"]["preview-workflow"] == "verify.yml"
