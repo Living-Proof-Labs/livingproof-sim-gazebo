@@ -437,6 +437,31 @@ def _trial_outcome_from_run(run_path: Path, run_doc: Mapping[str, Any]) -> str:
     return ""
 
 
+def _is_safe_https_url(value: Any) -> bool:
+    if not isinstance(value, str) or not value or BAD_TEXT_RE.search(value):
+        return False
+    if any(ch in value for ch in "<>[]()"):
+        return False
+    parsed = urllib.parse.urlsplit(value)
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def _provenance_name(doc: Mapping[str, Any], field: str) -> str:
+    provenance = doc.get("provenance")
+    if not isinstance(provenance, Mapping):
+        return ""
+    section = provenance.get(field)
+    if not isinstance(section, Mapping):
+        return ""
+    value = section.get("name")
+    return value if isinstance(value, str) else ""
+
+
 def record_lane(
     *,
     robot: str,
@@ -474,9 +499,8 @@ def record_lane(
             if not resolved_verdict:
                 resolved_verdict = "ERROR"
         else:
-            provenance = doc.get("provenance") or {}
-            simulator_name = str((provenance.get("simulator") or {}).get("name") or "")
-            recorded_robot = str((provenance.get("robot") or {}).get("name") or "")
+            simulator_name = _provenance_name(doc, "simulator")
+            recorded_robot = _provenance_name(doc, "robot")
             doc_verdict = doc.get("verdict")
             if isinstance(doc_verdict, str) and doc_verdict:
                 resolved_verdict = doc_verdict
@@ -736,8 +760,10 @@ def find_prior_overlay_url(
     head_sha: str,
     current_run_id: int,
     get_json: Callable[[str], Any],
+    *,
+    head_branch: str = "",
 ) -> str | None:
-    """Return the download URL of the newest prior unexpired overlay for exact head_sha."""
+    """Return the download URL of the newest earlier unexpired overlay for exact head_sha."""
     encoded_wf = urllib.parse.quote(workflow, safe="")
     encoded_artifact = urllib.parse.quote(artifact_name, safe="")
     runs_url = (
@@ -748,29 +774,34 @@ def find_prior_overlay_url(
     eligible = [
         run
         for run in runs
-        if run.get("head_sha") == head_sha
+        if isinstance(run, Mapping)
+        and run.get("head_sha") == head_sha
+        and (not head_branch or run.get("head_branch") == head_branch)
         and run.get("conclusion") == "success"
         and run.get("event") in {"workflow_dispatch", "pull_request"}
-        and (run.get("head_repository") or {}).get("full_name") == repo
-        and int(run.get("id") or 0) != current_run_id
+        and isinstance(run.get("head_repository"), Mapping)
+        and run["head_repository"].get("full_name") == repo
+        and isinstance(run.get("id"), int)
+        and not isinstance(run.get("id"), bool)
+        and 0 < run["id"] < current_run_id
     ]
-    eligible.sort(
-        key=lambda r: (int(r["id"]), int(r.get("run_attempt") or 1)), reverse=True
-    )
+    eligible.sort(key=lambda r: (r["id"], int(r.get("run_attempt") or 1)), reverse=True)
     for run in eligible:
         artifacts_url = (
-            f"{API}/repos/{repo}/actions/runs/{int(run['id'])}/artifacts"
+            f"{API}/repos/{repo}/actions/runs/{run['id']}/artifacts"
             f"?name={encoded_artifact}"
         )
         artifacts = [
             item
             for item in _paginate(get_json, artifacts_url, "artifacts")
-            if item.get("name") == artifact_name and item.get("expired") is False
+            if isinstance(item, Mapping)
+            and item.get("name") == artifact_name
+            and item.get("expired") is False
         ]
         artifacts.sort(key=lambda a: int(a.get("id") or 0), reverse=True)
         for item in artifacts:
             url = item.get("archive_download_url")
-            if isinstance(url, str) and url.startswith("https://"):
+            if _is_safe_https_url(url):
                 return url
     return None
 
@@ -831,9 +862,8 @@ def summarize_report_index(report_dir: Path) -> list[dict[str, str]]:
         if not isinstance(item, dict):
             continue
         manifest = _read_manifest_for_entry(report_dir, item.get("manifest"))
-        provenance = manifest.get("provenance") or {}
-        simulator = str((provenance.get("simulator") or {}).get("name") or "")
-        robot = str((provenance.get("robot") or {}).get("name") or "")
+        simulator = _provenance_name(manifest, "simulator")
+        robot = _provenance_name(manifest, "robot")
         if not manifest or simulator != "gazebo":
             raise ScenarioPreviewError(
                 f"Run {item.get('id') or manifest.get('id')!r} recorded "
@@ -858,6 +888,29 @@ def summarize_report_index(report_dir: Path) -> list[dict[str, str]]:
             }
         )
     return rows
+
+
+_INDEX_PAGE_STYLE = """    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      max-width: 56rem;
+      margin: 2.5rem auto;
+      padding: 0 1.25rem;
+      line-height: 1.55;
+      color: #1f2328;
+    }
+    h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
+    h2 { font-size: 1.125rem; margin: 0 0 0.25rem; }
+    .meta { color: #57606a; font-size: 0.9rem; margin: 0 0 0.5rem; }
+    .dispatch {
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      padding: 1rem 1.25rem;
+      margin: 1rem 0;
+    }
+    ul { margin: 0.25rem 0 0; padding-left: 1.25rem; }
+    a { color: #0969da; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.9em; }"""
 
 
 def _render_unrecorded_report(
@@ -894,13 +947,17 @@ def _render_unrecorded_report(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gazebo Dispatch {html.escape(run_id)} (attempt {html.escape(run_attempt)})</title>
+  <style>
+{_INDEX_PAGE_STYLE}
+  </style>
 </head>
 <body>
   <h1>Gazebo Scenario Dispatch {html.escape(run_id)} (attempt {html.escape(run_attempt)})</h1>
-  <p>Repository: <code>{html.escape(repo)}</code> &middot; Commit: <code>{html.escape(head_sha[:12])}</code></p>
-  <p><a href="../">&larr; Back to scenario dispatches</a></p>
+  <p class="meta">Repository: <code>{html.escape(repo)}</code> &middot; Commit: <code>{html.escape(head_sha[:12])}</code> &middot; <a href="../">&larr; Back to scenario dispatches</a></p>
   <p>No runs were recorded in this dispatch. Failed or unrecorded lanes are listed below.</p>
-  {listing}
+  <section class="dispatch">
+    {listing}
+  </section>
 </body>
 </html>
 """,
@@ -914,7 +971,6 @@ def render_preview_index(
     dispatches: list[dict[str, Any]],
     *,
     is_default_branch: bool = False,
-    pr_number: str = "",
 ) -> str:
     """Render an accessible static HTML index for all dispatches on one commit."""
     sections = []
@@ -927,7 +983,7 @@ def render_preview_index(
         run_url = str(entry.get("run_url") or "")
         link_html = (
             f' &middot; <a href="{html.escape(run_url, quote=True)}">workflow run</a>'
-            if run_url.startswith(("https://", "http://"))
+            if _is_safe_https_url(run_url)
             else ""
         )
         list_items: list[str] = []
@@ -982,27 +1038,7 @@ def render_preview_index(
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Gazebo Scenario Verification Reports — {escaped_repo}</title>
   <style>
-    body {{
-      font-family: system-ui, -apple-system, sans-serif;
-      max-width: 56rem;
-      margin: 2.5rem auto;
-      padding: 0 1.25rem;
-      line-height: 1.55;
-      color: #1f2328;
-    }}
-    h1 {{ font-size: 1.5rem; margin-bottom: 0.25rem; }}
-    h2 {{ font-size: 1.125rem; margin: 0 0 0.25rem; }}
-    .meta {{ color: #57606a; font-size: 0.9rem; margin: 0 0 0.5rem; }}
-    .dispatch {{
-      border: 1px solid #d0d7de;
-      border-radius: 6px;
-      padding: 1rem 1.25rem;
-      margin: 1rem 0;
-    }}
-    ul {{ margin: 0.25rem 0 0; padding-left: 1.25rem; }}
-    a {{ color: #0969da; text-decoration: none; }}
-    a:hover {{ text-decoration: underline; }}
-    code {{ font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.9em; }}
+{_INDEX_PAGE_STYLE}
   </style>
 </head>
 <body>
@@ -1048,13 +1084,14 @@ def render_summary(
 ) -> str:
     """Render a Markdown summary for GITHUB_STEP_SUMMARY."""
     dirname = f"{run_id}-{run_attempt}"
+    run_url_display = run_url if _is_safe_https_url(run_url) else "(unavailable)"
     lines = [
         "### Gazebo scenario verification",
         "",
         f"- Commit: `{head_sha}`",
         f"- Filter: {_md_code_cell(filter_label)}",
         f"- Verify matrix result: `{verify_result}`",
-        f"- Workflow run: {run_url}",
+        f"- Workflow run: {run_url_display}",
         "",
     ]
     if is_default_branch:
@@ -1153,6 +1190,7 @@ def assemble_preview(
     workflow: str,
     artifact_name: str,
     head_sha: str,
+    head_branch: str = "",
     run_id: str,
     run_attempt: str,
     robot_filter: str = "",
@@ -1205,7 +1243,13 @@ def assemble_preview(
     if get_json is not None and get_bytes is not None:
         try:
             prior_url = find_prior_overlay_url(
-                repo, workflow, artifact_name, head_sha, int(run_id), get_json
+                repo,
+                workflow,
+                artifact_name,
+                head_sha,
+                int(run_id),
+                get_json,
+                head_branch=head_branch,
             )
             if prior_url is not None:
                 with tempfile.TemporaryDirectory(prefix="gazebo-prior-") as stage:
@@ -1284,7 +1328,6 @@ def assemble_preview(
             head_sha,
             dispatches,
             is_default_branch=is_default_branch,
-            pr_number=pr_number,
         ),
         encoding="utf-8",
     )
@@ -1355,6 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
     preview_cmd.add_argument("--workflow", default="scenarios.yml")
     preview_cmd.add_argument("--artifact", default="pr-preview-reports")
     preview_cmd.add_argument("--head-sha", required=True)
+    preview_cmd.add_argument("--head-branch", default="")
     preview_cmd.add_argument("--run-id", required=True)
     preview_cmd.add_argument("--run-attempt", required=True)
     preview_cmd.add_argument("--robot-filter", default="")
@@ -1368,7 +1412,6 @@ def main(argv: list[str] | None = None) -> int:
     preview_cmd.add_argument("--verify-result", default="unknown")
     preview_cmd.add_argument("--is-default-branch", action="store_true")
     preview_cmd.add_argument("--summary-file", type=Path, default=None)
-    preview_cmd.add_argument("--fail-on-error", action="store_true")
 
     args = parser.parse_args(argv)
     try:
@@ -1434,11 +1477,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "assemble-preview":
             token = os.environ.get("GITHUB_TOKEN", "")
-            current = assemble_preview(
+            assemble_preview(
                 repo=args.repo,
                 workflow=args.workflow,
                 artifact_name=args.artifact,
                 head_sha=args.head_sha,
+                head_branch=args.head_branch,
                 run_id=args.run_id,
                 run_attempt=args.run_attempt,
                 robot_filter=args.robot_filter,
@@ -1454,10 +1498,6 @@ def main(argv: list[str] | None = None) -> int:
                 token=token,
                 summary_file=args.summary_file,
             )
-            if args.fail_on_error and any(
-                lane.get("status") == "error" for lane in current.get("lanes", [])
-            ):
-                return 1
             return 0
     except ScenarioPreviewError as exc:
         print(f"Error: {exc}", file=sys.stderr)

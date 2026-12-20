@@ -414,9 +414,12 @@ def test_assemble_preview_parity_staging_and_errors(tmp_path):
     assert "&larr; Back to PR manual preview</a>" in pr_html
     assert "explicitly refused" not in pr_html
     assert "Setup, provenance, or unrecorded-lane errors" in pr_html
-    assert "Failed or unrecorded lanes" in (
-        tmp_path / "out-pr" / "56-1" / "index.html"
-    ).read_text(encoding="utf-8")
+    unrecorded_html = (tmp_path / "out-pr" / "56-1" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    assert "Failed or unrecorded lanes" in unrecorded_html
+    assert "<style>" in unrecorded_html
+    assert 'class="dispatch"' in unrecorded_html
     pr_summary_text = pr_summary.read_text(encoding="utf-8")
     assert (
         "https://docs.livingprooflabs.com/livingproof-sim-gazebo/pr/199/scenarios/"
@@ -432,9 +435,205 @@ def test_assemble_preview_parity_staging_and_errors(tmp_path):
         SHA,
         [],
         is_default_branch=False,
-        pr_number="",
     )
     assert "&larr; Back to PR manual preview</a>" in branch_html
+
+
+def test_find_prior_overlay_url_filters_branch_and_earlier_run_id():
+    repo = "Living-Proof-Labs/livingproof-sim-gazebo"
+
+    def fake_get_json(url: str):
+        if "workflows/" in url:
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 60,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": 55,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": 50,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "feat/other",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": 40,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": True,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": 45,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": "not-a-dict",
+                    },
+                ]
+            }
+        assert "/actions/runs/40/artifacts" in url
+        return {
+            "artifacts": [
+                {
+                    "id": 11,
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "archive_download_url": "http://example.invalid/insecure.zip",
+                },
+                {
+                    "id": 10,
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "archive_download_url": "https://example.invalid/run-40.zip",
+                },
+            ]
+        }
+
+    assert (
+        sp.find_prior_overlay_url(
+            repo,
+            "scenarios.yml",
+            "pr-preview-reports",
+            SHA,
+            55,
+            fake_get_json,
+            head_branch="main",
+        )
+        == "https://example.invalid/run-40.zip"
+    )
+
+
+def test_non_mapping_provenance_fails_closed(tmp_path):
+    for name, payload in (
+        ("prov-list.json", {"verdict": "PASS", "provenance": ["gazebo"]}),
+        (
+            "sim-str.json",
+            {"verdict": "PASS", "provenance": {"simulator": "gazebo", "robot": "g1"}},
+        ),
+        (
+            "name-int.json",
+            {
+                "verdict": "PASS",
+                "provenance": {"simulator": {"name": 123}, "robot": {"name": "g1"}},
+            },
+        ),
+    ):
+        run_path = tmp_path / name
+        run_path.write_text(json.dumps(payload), encoding="utf-8")
+        record = sp.record_lane(
+            robot="g1",
+            scenario="walk-hallway",
+            world="hallway-open@0.2.0",
+            verify_outcome="success",
+            run_id="r1",
+            run_json=str(run_path),
+            verdict="PASS",
+            job_url="https://example.invalid/run/1",
+            output_dir=tmp_path / "lanes",
+        )
+        assert record["status"] == "error"
+        assert record["simulator"] == ""
+
+    report_dir = tmp_path / "report"
+    (report_dir / "runs" / "r1").mkdir(parents=True)
+    (report_dir / "runs" / "r1" / "run.json").write_text(
+        json.dumps({"id": "r1", "provenance": {"simulator": "gazebo"}}),
+        encoding="utf-8",
+    )
+    (report_dir / "index.json").write_text(
+        json.dumps({"runs": [{"id": "r1", "manifest": "runs/r1/run.json"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(sp.ScenarioPreviewError, match="expected 'gazebo'"):
+        sp.summarize_report_index(report_dir)
+
+
+def test_render_validates_https_run_urls():
+    bad_urls = [
+        "http://example.invalid/run/1",
+        "https://",
+        "https://user:pass@example.invalid/run/1",
+        "https://example.invalid/run/1\n- injected: true",
+        "https://example.invalid/run/1](https://evil.invalid)",
+        "javascript:alert(1)",
+    ]
+    for bad in bad_urls:
+        assert not sp._is_safe_https_url(bad), bad
+        index_html = sp.render_preview_index(
+            "Living-Proof-Labs/livingproof-sim-gazebo",
+            SHA,
+            [
+                {
+                    "dir": "55-1",
+                    "run_id": "55",
+                    "run_attempt": "1",
+                    "run_url": bad,
+                    "lanes": [],
+                    "results": [],
+                }
+            ],
+            is_default_branch=True,
+        )
+        assert "workflow run</a>" not in index_html
+        summary = sp.render_summary(
+            head_sha=SHA,
+            run_id="55",
+            run_attempt="1",
+            filter_label="all",
+            results=[],
+            lanes=[],
+            verify_result="success",
+            base_preview_url=sp.BASE_PREVIEW_URL,
+            pr_number="",
+            run_url=bad,
+            is_default_branch=True,
+        )
+        assert "- Workflow run: (unavailable)" in summary
+        run_line = next(
+            line for line in summary.splitlines() if line.startswith("- Workflow run:")
+        )
+        assert run_line == "- Workflow run: (unavailable)"
+
+    good = "https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/55"
+    assert sp._is_safe_https_url(good)
+    good_html = sp.render_preview_index(
+        "Living-Proof-Labs/livingproof-sim-gazebo",
+        SHA,
+        [{"dir": "55-1", "run_id": "55", "run_attempt": "1", "run_url": good}],
+        is_default_branch=True,
+    )
+    assert f'href="{good}">workflow run</a>' in good_html
 
 
 def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
@@ -460,6 +659,11 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert step["with"]["robot"] == "${{ matrix.robot }}"
     assert "scenarios/scenario-evaluator.json" in step["with"]["evaluators"]
     assert "system-test/evaluator.json" in step["with"]["evaluators"]
+    record_step = next(
+        s for s in verify["steps"] if s.get("name") == "Record lane outcome"
+    )
+    assert "RUN_URL" in record_step["env"]
+    assert "JOB_URL" not in record_step["env"]
     report = wf["jobs"]["report"]
     accounting = next(
         s
@@ -470,6 +674,9 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         accounting["env"]["DOWNLOAD_RESULTS_OUTCOME"]
         == "${{ steps.download-results.outcome }}"
     )
+    assemble = next(s for s in report["steps"] if s.get("id") == "assemble")
+    assert assemble["env"]["HEAD_BRANCH"] == "${{ github.ref_name }}"
+    assert '--head-branch "$HEAD_BRANCH"' in assemble["run"]
     upload = next(
         s
         for s in report["steps"]

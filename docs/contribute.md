@@ -54,8 +54,11 @@ preview for the same head commit), and default-branch scenario reports at `scena
 via `publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.8.1`).
 `release.yml` uses the same overlay configuration so subsequent release deploys re-apply
 the latest unexpired default-branch `scenarios.yml` artifact (and open pull request
-previews and scenario overlays). Once a 14-day `pr-preview-reports` artifact expires
-without a new dispatch, the next deploy omits `scenarios/`.
+previews and scenario overlays). Within a single commit SHA and branch, `scenarios.yml`
+carries forward up to 19 earlier unexpired dispatches (20 runs total); a dispatch on a
+newer `main` commit starts a fresh overlay and replaces prior-commit dispatches at
+`scenarios/`. Once a 14-day `pr-preview-reports` artifact expires without a new
+dispatch, the next deploy omits `scenarios/`.
 The scenario index links back to the manual (`← Back to manual`) or pull request preview
 (`← Back to PR manual preview`).
 
