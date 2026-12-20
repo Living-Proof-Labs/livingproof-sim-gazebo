@@ -87,6 +87,24 @@ def test_compose_and_lock_agree_with_the_pin_file():
     assert not (ROOT / "Dockerfile").exists()
 
 
+def test_tooling_and_verify_jobs_share_the_pinned_gazebo_image():
+    import yaml
+
+    values = _pin_file()
+    compose = yaml.safe_load(COMPOSE.read_text())
+    verify = yaml.safe_load((ROOT / ".github/workflows/verify.yml").read_text())
+    tooling_image = compose["services"]["tooling"]["image"]
+    packaging_image = compose["services"]["packaging"]["image"]
+    assert re.fullmatch(
+        r"ghcr\.io/living-proof-labs/livingproof-gazebo:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}",
+        tooling_image,
+    ), tooling_image
+    assert verify["jobs"]["verify"]["container"]["image"] == tooling_image
+    assert verify["jobs"]["verify-arm64"]["container"]["image"] == tooling_image
+    assert packaging_image == values["DEVELOPMENT_IMAGE"]
+    assert verify["jobs"]["packaging"]["container"]["image"] == packaging_image
+
+
 def test_installer_installs_ubuntu_packages_from_the_snapshot():
     text = INSTALLER.read_text()
     assert "https://snapshot.ubuntu.com/ubuntu/${snap}/" in text

@@ -35,6 +35,17 @@ The [published manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/)
 
 ### Updating the Ubuntu snapshot and development image
 
+The `tooling` service in [`compose.yaml`](compose.yaml) and the `verify` and
+`verify-arm64` jobs in [`.github/workflows/verify.yml`](.github/workflows/verify.yml)
+use the pre-baked multi-arch `ghcr.io/living-proof-labs/livingproof-gazebo` image
+pinned by index digest. When that image's
+`/var/lib/livingproof-gazebo-apt.snapshot` marker matches `tools/ubuntu-snapshot.pin`
+and the architecture, `tools/install-gazebo-apt.sh` exits immediately without
+downloading from `snapshot.ubuntu.com`. When the snapshot pin advances ahead of the
+published image, `tools/install-gazebo-apt.sh` falls back to installing the locked
+packages from the snapshot. The `packaging` service and job stay on
+`DEVELOPMENT_IMAGE` from [`tools/ubuntu-snapshot.pin`](tools/ubuntu-snapshot.pin).
+
 When updating the shared `-development` image in [`compose.yaml`](compose.yaml),
 update `DEVELOPMENT_IMAGE` in [the snapshot pin](tools/ubuntu-snapshot.pin) to
 match, and run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --arch amd64 --write --refresh`
