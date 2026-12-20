@@ -22,7 +22,7 @@ from livingproof_sim import (
 from livingproof_sim.contract import DEFAULT_CONTROL_DT_S, SimulationObservation
 
 from livingproof_sim_gazebo import realization
-from livingproof_sim_gazebo.simulator import GazeboSimulator
+from livingproof_sim_gazebo.simulator import GazeboSimulator, _start_pose
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC_PATH = (
@@ -257,6 +257,13 @@ def test_invalid_start_and_non_mjcf_model_are_refused(sim, config, minimal_robot
     # Prior setup must remain intact after refused setups.
     (only,) = sim.run({"steps": 0})
     assert only.step == 0
+
+
+def test_start_pose_raises_contract_validation_error_for_unknown_place(world):
+    with pytest.raises(ContractValidationError) as raised:
+        _start_pose(world["spec"], "no-such-place")
+    assert raised.value.key == "start"
+    assert "no-such-place" in str(raised.value)
 
 
 def test_run_with_robot_drives_session_and_handles_end_trial(
