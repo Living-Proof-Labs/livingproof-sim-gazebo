@@ -1,0 +1,63 @@
+{
+  "format": "livingproof-evaluator-implementation/1",
+  "id": "livingproof-scenario",
+  "kind": "scenario",
+  "grading": "robot",
+  "package": {
+    "name": "livingproof-evaluator-scenario"
+  },
+  "runtime": {
+    "python": "3.12"
+  },
+  "entrypoint": {
+    "module": "livingproof_evaluator_scenario"
+  },
+  "arguments": [
+    "{evidence_manifest}",
+    "--out",
+    "{result_dir}",
+    {
+      "if": "specs_root",
+      "then": [
+        "--specs-root",
+        "{specs_root}"
+      ]
+    },
+    {
+      "if": "worlds_root",
+      "then": [
+        "--worlds-root",
+        "{worlds_root}"
+      ]
+    }
+  ],
+  "media": {
+    "module": "livingproof_evaluator_scenario.media",
+    "arguments": [
+      "{evidence_manifest}",
+      "{media_dir}",
+      "{result_dir}",
+      {
+        "if": "specs_root",
+        "then": [
+          "--specs-root",
+          "{specs_root}"
+        ]
+      },
+      {
+        "if": "worlds_root",
+        "then": [
+          "--worlds-root",
+          "{worlds_root}"
+        ]
+      },
+      "--identity",
+      "{identity}"
+    ]
+  },
+  "exit_codes": {
+    "0": "result",
+    "1": "refused"
+  },
+  "result": "livingproof-evaluator-result/1.1.0"
+}

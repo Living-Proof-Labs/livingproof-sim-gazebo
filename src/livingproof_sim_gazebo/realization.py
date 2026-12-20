@@ -21,6 +21,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 REALIZATIONS = Path(__file__).parent / "realizations"
 SUPPORTED_FORMAT = "livingproof-world/0.1"
+SUPPORTED_FORMATS = (SUPPORTED_FORMAT, "livingproof-world/0.3")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 GEOMETRY_KEYS = {"name", "type", "role", "centre", "size"}
 PLACE_KEYS = {
@@ -29,6 +30,8 @@ PLACE_KEYS = {
     "polyline": {"name", "type", "points"},
     "pose": {"name", "type", "position", "yaw_deg"},
 }
+TRAVERSAL_KEYS = {"name", "from", "start", "route", "finish"}
+TRAVERSAL_PLACE_FIELDS = ("from", "start", "route", "finish")
 WORLD_KEYS = {
     "format",
     "id",
@@ -48,6 +51,9 @@ WORLD_KEYS = {
     # never ends a trial, so it is checked for shape and builds nothing; the walls and floor
     # edges it names are the geometry built from "geometry".
     "boundaries",
+    # livingproof-world/0.3 adds named traversals referencing declared places. The
+    # simulator checks shape and place references and builds nothing extra.
+    "traversals",
 }
 BOUNDARY_KINDS = ("wall", "floor-edge")
 # Allowlist for *.gazebo.json. ZERO_ONLY keys would move the collision boundary.
@@ -246,14 +252,21 @@ def _number(value) -> bool:
 def supported(world: dict, extension: dict) -> None:
     """Raise Unsupported for the first declared feature that cannot be mapped."""
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
-    if world.get("format") != SUPPORTED_FORMAT:
-        raise Unsupported(fid, ver, f"world format {world.get('format')!r}")
+    world_format = world.get("format")
+    if world_format not in SUPPORTED_FORMATS:
+        raise Unsupported(fid, ver, f"world format {world_format!r}")
     for key in sorted(set(world) - WORLD_KEYS):
         raise Unsupported(fid, ver, f"top-level field {key!r}")
     if "boundaries" in world:
         problem = _boundaries_problem(world["boundaries"])
         if problem:
             raise Unsupported(fid, ver, problem)
+    if world_format == "livingproof-world/0.3":
+        problem = _traversals_problem(world)
+        if problem:
+            raise Unsupported(fid, ver, problem)
+    elif "traversals" in world:
+        raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
     if world.get("units") != "m":
         raise Unsupported(fid, ver, f"units {world.get('units')!r}")
     for geometry in world["geometry"]:
@@ -355,6 +368,40 @@ def _boundaries_problem(value) -> str | None:
             return f"boundaries edges[{index}] name must be a non-empty string"
         if edge["kind"] not in BOUNDARY_KINDS:
             return f"boundaries edges[{index}] kind must be one of {BOUNDARY_KINDS}"
+    return None
+
+
+def _traversals_problem(world: dict) -> str | None:
+    """Why ``traversals`` is malformed or references unknown places, or None."""
+    traversals = world.get("traversals")
+    if not isinstance(traversals, list) or not traversals:
+        return "traversals must be a non-empty list"
+    places = {
+        place.get("name")
+        for place in world.get("places", [])
+        if isinstance(place, dict) and isinstance(place.get("name"), str)
+    }
+    seen_names: set[str] = set()
+    for index, item in enumerate(traversals):
+        if not isinstance(item, dict):
+            return f"traversals[{index}] must be an object"
+        if set(item) != TRAVERSAL_KEYS:
+            return (
+                f"traversals[{index}] must have exactly "
+                f"{', '.join(sorted(TRAVERSAL_KEYS))}"
+            )
+        name = item["name"]
+        if not isinstance(name, str) or not name:
+            return f"traversals[{index}].name must be a non-empty string"
+        if name in seen_names:
+            return f"traversals[{index}].name {name!r} is duplicated"
+        seen_names.add(name)
+        for field in TRAVERSAL_PLACE_FIELDS:
+            target = item[field]
+            if not isinstance(target, str) or not target:
+                return f"traversals[{index}].{field} must be a non-empty string"
+            if target not in places:
+                return f"traversals[{index}].{field} names unknown place {target!r}"
     return None
 
 

@@ -38,17 +38,20 @@ jobs:
       - run: task setup
         timeout-minutes: 10
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+        uses: Living-Proof-Labs/living-proof-labs.github.io@50c38a6ed991a96ba1c218b19500ea55f9b50e31 # v2.8.0
         with:
           destination: artifacts/docs-brand.css
       - run: task verify
       - run: task docs
+      - name: Package PR preview artifact
+        if: github.event_name == 'pull_request'
+        run: tar --dereference --hard-dereference -C artifacts/manual -cf "$RUNNER_TEMP/pr-preview.tar" .
       - name: Upload PR preview artifact
         if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: repository-manual-preview-${{ github.event.pull_request.number }}
-          path: artifacts/manual/
+          name: pr-preview-site
+          path: ${{ runner.temp }}/pr-preview.tar
           retention-days: 14
           if-no-files-found: error
       - run: task package
