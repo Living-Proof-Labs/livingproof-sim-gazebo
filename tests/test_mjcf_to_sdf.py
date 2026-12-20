@@ -2,6 +2,8 @@
 """Unit tests for MJCF-to-SDF robot translation and closed-loop worker physics math."""
 
 import hashlib
+import io
+import json
 import math
 import xml.etree.ElementTree as ET
 
@@ -12,6 +14,8 @@ from livingproof_sim_gazebo._robot_worker import (
     compute_actuator_force,
     compute_collider_contacts,
     compute_sensor_values,
+    run_command_loop,
+    step_control_period,
 )
 from livingproof_sim_gazebo.mjcf_to_sdf import translate_robot
 
@@ -246,3 +250,158 @@ def test_initial_link_states_applies_start_pose_and_keyframe_fk(tmp_path):
     assert calf["pos"] == pytest.approx([-2.5, 0.35, 0.078], abs=1e-6)
     # Keyframe rotates calf by -1.8 rad around its Y axis, so calf quat != trunk quat.
     assert calf["quat"] != pytest.approx(trunk["quat"], abs=1e-3)
+
+
+def test_translate_and_compute_rangefinder_sensors(tmp_path):
+    xml = """<mujoco model="rf_bot">
+  <worldbody>
+    <body name="trunk" pos="0 0 0.5">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <site name="range_front" pos="0 0 0.2" zaxis="1 0 0"/>
+      <geom name="body" type="box" size="0.1 0.1 0.1"/>
+      <body name="leg" pos="0 0 -0.2">
+        <joint name="hip" type="hinge" axis="0 1 0" range="-1 1"/>
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.005 0.005 0.005"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="hip" joint="hip" kp="10" kv="1"/>
+  </actuator>
+  <sensor>
+    <rangefinder name="range_front" site="range_front"/>
+    <rangefinder name="range_short" site="range_front" cutoff="1.0"/>
+  </sensor>
+</mujoco>
+"""
+    xml_path = tmp_path / "rf_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "trunk",
+            "keyframe": None,
+            "actuators": ["hip"],
+            "sensors": ["range_front", "range_short"],
+            "control_dt_s": 0.02,
+        }
+    )
+    assert [s["type"] for s in translated.sensors] == ["rangefinder", "rangefinder"]
+
+    wall_geometry = [
+        {
+            "name": "wall",
+            "type": "box",
+            "role": "wall",
+            "centre": [2.0, 0.0, 0.7],
+            "size": [0.2, 2.0, 2.0],
+        }
+    ]
+    readings = compute_sensor_values(
+        list(translated.sensors),
+        translated.initial_link_states,
+        (0.0, 0.0, -9.81),
+        wall_geometry,
+    )
+    # Wall front face is at x = 2.0 - 0.1 = 1.9 m; site is at x = 0.0, z = 0.7.
+    assert readings["range_front"] == pytest.approx([1.9], abs=1e-6)
+    # Cutoff is 1.0 m < 1.9 m, so range_short reports -1.0 (no hit within cutoff).
+    assert readings["range_short"] == [-1.0]
+
+    open_readings = compute_sensor_values(
+        list(translated.sensors),
+        translated.initial_link_states,
+        (0.0, 0.0, -9.81),
+        (),
+    )
+    assert open_readings["range_front"] == [-1.0]
+
+
+def test_step_control_period_rejects_non_advancing_and_short_steps():
+    class FakeServer:
+        def __init__(self, behavior):
+            self._behavior = behavior
+
+        def run(self, blocking, iterations, paused):
+            assert blocking is True
+            assert paused is False
+            return self._behavior(iterations)
+
+    def _fresh_state():
+        return {
+            "targets": {},
+            "has_targets": False,
+            "snapshot": None,
+            "error": None,
+            "iterations": 0,
+            "sim_time_s": 0.0,
+            "step_updates": 0,
+        }
+
+    # 1. Normal advancing step succeeds and records fresh snapshot.
+    state = _fresh_state()
+
+    def _advance_full(n):
+        state["iterations"] += n
+        state["sim_time_s"] += n * 0.002
+        state["step_updates"] += n
+        state["snapshot"] = {"tick": state["iterations"]}
+        return True
+
+    snap1 = step_control_period(FakeServer(_advance_full), state, 10, {"hip": 0.1})
+    assert snap1 == {"tick": 10}
+
+    # 2. Non-advancing step (server.run returns False without callbacks) must NOT reuse
+    #    the previous snapshot and must fail the worker command loop cleanly.
+    stdin = io.StringIO(json.dumps({"cmd": "step", "targets": {"hip": 0.2}}) + "\n")
+    stdout = io.StringIO()
+    with pytest.raises(SystemExit) as exc_info:
+        run_command_loop(stdin, stdout, FakeServer(lambda _n: False), state, 10)
+    assert exc_info.value.code == 1
+    reply = json.loads(stdout.getvalue().strip())
+    assert reply["ok"] is False
+    assert "False" in reply["error"]
+    assert state["snapshot"] is None
+
+    # 3. Short step (fewer iterations than period_steps) must fail.
+    short_state = _fresh_state()
+
+    def _advance_short(n):
+        ran = n - 1
+        short_state["iterations"] += ran
+        short_state["sim_time_s"] += ran * 0.002
+        short_state["step_updates"] += ran
+        short_state["snapshot"] = {"tick": short_state["iterations"]}
+        return True
+
+    with pytest.raises(RuntimeError, match="expected 10"):
+        step_control_period(FakeServer(_advance_short), short_state, 10)
+
+    # 4. Non-advancing sim_time must fail even if iteration count increased.
+    frozen_state = _fresh_state()
+
+    def _freeze_time(n):
+        frozen_state["iterations"] += n
+        frozen_state["step_updates"] += n
+        frozen_state["snapshot"] = {"tick": frozen_state["iterations"]}
+        return True
+
+    with pytest.raises(RuntimeError, match="simulation time did not advance"):
+        step_control_period(FakeServer(_freeze_time), frozen_state, 10)
+
+    # 5. server.run() returning False after callbacks must still fail.
+    false_state = _fresh_state()
+
+    def _run_then_false(n):
+        false_state["iterations"] += n
+        false_state["sim_time_s"] += n * 0.002
+        false_state["step_updates"] += n
+        false_state["snapshot"] = {"tick": false_state["iterations"]}
+        return False
+
+    with pytest.raises(RuntimeError, match="returned False"):
+        step_control_period(FakeServer(_run_then_false), false_state, 10)

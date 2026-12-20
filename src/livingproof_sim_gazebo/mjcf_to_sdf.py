@@ -678,6 +678,20 @@ def translate_robot(
                         if ref_target is not None:
                             entry["ref"] = ref_target
                     sensors_by_name[sname] = entry
+            elif stype == "rangefinder":
+                site_name = s_el.get("site")
+                if site_name and site_name in sites_by_name:
+                    rf_entry: dict[str, Any] = {
+                        "name": sname,
+                        "type": "rangefinder",
+                        **sites_by_name[site_name],
+                    }
+                    cutoff_raw = s_el.get("cutoff")
+                    if cutoff_raw is not None:
+                        cutoff = float(cutoff_raw)
+                        if cutoff > 0.0:
+                            rf_entry["cutoff"] = cutoff
+                    sensors_by_name[sname] = rf_entry
 
     requested_sensors: list[dict[str, Any]] = []
     for sname in robot_model["sensors"]:
