@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     container:
-      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.5@sha256:2bdd3d9b73fbc605e35993a9b75dae6d29b636f322eb9fc4e95938c6f1d55a76
+      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.6@sha256:3c04d854bd83d5cf773b109f9f1d56c481345c94ba72ac6f7d83081154c9cb54
       options: --user 0
       env:
         LIVINGPROOF_TOOLING: '1'
@@ -38,7 +38,7 @@ jobs:
       - run: task setup
         timeout-minutes: 10
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@50c38a6ed991a96ba1c218b19500ea55f9b50e31 # v2.8.0
+        uses: Living-Proof-Labs/living-proof-labs.github.io@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
         with:
           destination: artifacts/docs-brand.css
       - run: task verify
@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 55
     container:
-      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.5@sha256:2bdd3d9b73fbc605e35993a9b75dae6d29b636f322eb9fc4e95938c6f1d55a76
+      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.6@sha256:3c04d854bd83d5cf773b109f9f1d56c481345c94ba72ac6f7d83081154c9cb54
       options: --user 0
       env:
         LIVINGPROOF_TOOLING: '1'
@@ -129,7 +129,7 @@ jobs:
     needs: verify
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
+      image: ghcr.io/living-proof-labs/livingproof:17.8.6-development@sha256:4dc49bf8930e105ab7c5f32a4bf4e4b596d05e92194d038beaf1bd00aa398efa
       options: --user 0
       env:
         HOME: /tmp/home
@@ -155,7 +155,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@50c38a6ed991a96ba1c218b19500ea55f9b50e31 # v2.8.0
+        uses: Living-Proof-Labs/living-proof-labs.github.io@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
         with:
           destination: artifacts/docs-brand.css
       - name: Verify development container without Docker inside
