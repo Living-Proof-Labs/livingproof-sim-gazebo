@@ -170,12 +170,19 @@ def _load_tool(name: str):
     import sys
 
     tools_dir = str(ROOT / "tools")
-    if tools_dir not in sys.path:
+    inserted = tools_dir not in sys.path
+    if inserted:
         sys.path.insert(0, tools_dir)
-    tool_spec = importlib.util.spec_from_file_location(name, ROOT / f"tools/{name}.py")
-    module = importlib.util.module_from_spec(tool_spec)
-    tool_spec.loader.exec_module(module)
-    return module
+    try:
+        tool_spec = importlib.util.spec_from_file_location(
+            name, ROOT / f"tools/{name}.py"
+        )
+        module = importlib.util.module_from_spec(tool_spec)
+        tool_spec.loader.exec_module(module)
+        return module
+    finally:
+        if inserted:
+            sys.path.remove(tools_dir)
 
 
 def test_start_here_uses_relative_scenarios_link_matching_overlay_workflows():
@@ -231,37 +238,83 @@ def test_start_here_uses_relative_scenarios_link_matching_overlay_workflows():
 def test_check_site_allows_only_exact_scenarios_overlay_link_on_index(
     tmp_path, monkeypatch
 ):
+    import re
+    import shutil
+
     build_manual = _load_tool("build_manual")
     site = tmp_path / "manual"
     (site / "assets").mkdir(parents=True)
     (site / "assets/brand.css").write_text("/* brand */", encoding="utf-8")
     monkeypatch.setattr(build_manual, "SITE", site)
 
-    def page(body: str) -> str:
-        return (
-            '<html><head><link href="assets/brand.css"></head>'
-            f"<body>{body}</body></html>"
-        )
+    def page(body: str, brand: str = "assets/brand.css") -> str:
+        return f'<html><head><link href="{brand}"></head><body>{body}</body></html>'
 
-    (site / "index.html").write_text(
-        page('<a href="scenarios/">Scenarios</a><a href="contribute.html">C</a>'),
-        encoding="utf-8",
-    )
-    (site / "contribute.html").write_text(page('<a href="index.html">Home</a>'))
-    build_manual.check_site()
-
-    for bad_page, bad_href in [
-        ("contribute.html", "scenarios/"),
-        ("index.html", "scenarios/other"),
-        ("index.html", "scenarios/#section"),
-        ("index.html", "scenarios/?q=1"),
-        ("index.html", "missing.html"),
-    ]:
+    def reset_site() -> None:
+        sub_dir = site / "sub"
+        if sub_dir.exists():
+            shutil.rmtree(sub_dir)
         (site / "index.html").write_text(
             page('<a href="scenarios/">Scenarios</a><a href="contribute.html">C</a>'),
             encoding="utf-8",
         )
-        (site / "contribute.html").write_text(page('<a href="index.html">Home</a>'))
-        (site / bad_page).write_text(page(f'<a href="{bad_href}">Bad</a>'))
-        with pytest.raises(SystemExit, match="Broken local link"):
+        (site / "contribute.html").write_text(
+            page('<a href="index.html">Home</a>'), encoding="utf-8"
+        )
+
+    reset_site()
+    build_manual.check_site()
+
+    for bad_page, bad_markup, bad_link, brand in [
+        (
+            "contribute.html",
+            '<a href="scenarios/">Bad</a>',
+            "scenarios/",
+            "assets/brand.css",
+        ),
+        (
+            "sub/index.html",
+            '<a href="scenarios/">Bad</a>',
+            "scenarios/",
+            "../assets/brand.css",
+        ),
+        ("index.html", '<img src="scenarios/">', "scenarios/", "assets/brand.css"),
+        (
+            "index.html",
+            '<script src="scenarios/"></script>',
+            "scenarios/",
+            "assets/brand.css",
+        ),
+        ("index.html", '<link href="scenarios/">', "scenarios/", "assets/brand.css"),
+        (
+            "index.html",
+            '<a href="scenarios/other">Bad</a>',
+            "scenarios/other",
+            "assets/brand.css",
+        ),
+        (
+            "index.html",
+            '<a href="scenarios/#section">Bad</a>',
+            "scenarios/#section",
+            "assets/brand.css",
+        ),
+        (
+            "index.html",
+            '<a href="scenarios/?q=1">Bad</a>',
+            "scenarios/?q=1",
+            "assets/brand.css",
+        ),
+        (
+            "index.html",
+            '<a href="missing.html">Bad</a>',
+            "missing.html",
+            "assets/brand.css",
+        ),
+    ]:
+        reset_site()
+        target = site / bad_page
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(page(bad_markup, brand=brand), encoding="utf-8")
+        expected = re.escape(f"Broken local link: {target.name}: {bad_link}")
+        with pytest.raises(SystemExit, match=f"^{expected}$"):
             build_manual.check_site()
