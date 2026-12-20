@@ -12,5 +12,29 @@
     "pip-compile",
     "custom.regex",
     "pep621"
+  ],
+  "packageRules": [
+    {
+      "description": "Gazebo packaging provenance: rotate this tag and digest with DEVELOPMENT_IMAGE and both Ubuntu snapshot locks.",
+      "matchManagers": [
+        "docker-compose",
+        "github-actions"
+      ],
+      "matchFileNames": [
+        "compose.yaml",
+        ".github/workflows/verify.yml"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/living-proof-labs/livingproof"
+      ],
+      "matchCurrentValue": "17.1.1-development",
+      "matchJsonata": [
+        "currentDigest = 'sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e'"
+      ],
+      "enabled": false
+    }
   ]
 }
