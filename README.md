@@ -40,15 +40,20 @@ The `tooling` service in [`compose.yaml`](compose.yaml) and the `verify` and
 use the pre-baked multi-arch `ghcr.io/living-proof-labs/livingproof-gazebo` image
 pinned by index digest. When that image's
 `/var/lib/livingproof-gazebo-apt.snapshot` marker matches `tools/ubuntu-snapshot.pin`
-and the architecture, `tools/install-gazebo-apt.sh` exits immediately without
-downloading from `snapshot.ubuntu.com`. When the snapshot pin advances ahead of the
-published image, `tools/install-gazebo-apt.sh` falls back to installing the locked
-packages from the snapshot. The `packaging` service and job stay on
-`DEVELOPMENT_IMAGE` from [`tools/ubuntu-snapshot.pin`](tools/ubuntu-snapshot.pin).
+and the architecture and `gz.math7`/`gz.sim8` import cleanly,
+`tools/install-gazebo-apt.sh` exits immediately without downloading from
+`snapshot.ubuntu.com`. On any marker mismatch or missing binding,
+`tools/install-gazebo-apt.sh` falls back to installing the locked packages from the
+snapshot (`tools/apt-install.sh` does not pass `--allow-downgrades`, so keep
+`tools/ubuntu-snapshot.pin` and the locks aligned when bumping `livingproof-gazebo`
+across snapshot or base-epoch changes). Refresh `docker/gazebo/` in
+`Living-Proof-Labs/livingproof` after a snapshot bump to restore the zero-download
+fast path. The `packaging` service and job stay on `DEVELOPMENT_IMAGE` from
+[`tools/ubuntu-snapshot.pin`](tools/ubuntu-snapshot.pin).
 
-When updating the shared `-development` image in [`compose.yaml`](compose.yaml),
-update `DEVELOPMENT_IMAGE` in [the snapshot pin](tools/ubuntu-snapshot.pin) to
-match, and run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --arch amd64 --write --refresh`
+When updating the shared `-development` image used by `packaging` in
+[`compose.yaml`](compose.yaml), update `DEVELOPMENT_IMAGE` in
+[the snapshot pin](tools/ubuntu-snapshot.pin) to match, and run `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --arch amd64 --write --refresh`
 and `bash tools/regenerate-ubuntu-lock.sh <snapshot-id> --arch arm64 --write --refresh`
 to regenerate [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) and
 [`tools/ubuntu-packages-arm64.lock`](tools/ubuntu-packages-arm64.lock) against

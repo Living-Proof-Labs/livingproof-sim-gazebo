@@ -1,7 +1,7 @@
 services:
   # Pre-baked multi-arch livingproof-gazebo image built from the matching Ubuntu snapshot
-  # (tools/install-gazebo-apt.sh skips downloads when the marker matches and falls back if
-  # tools/ubuntu-snapshot.pin advances ahead of this image). Renovate keeps this digest current.
+  # (tools/install-gazebo-apt.sh skips downloads when the marker and bindings match and falls
+  # back on mismatch; no --allow-downgrades). Renovate keeps this digest current.
   tooling:
     image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.5@sha256:2bdd3d9b73fbc605e35993a9b75dae6d29b636f322eb9fc4e95938c6f1d55a76
     user: "0:0"
