@@ -407,7 +407,8 @@ def _start_pose(
             pos = place["position"]
             return (float(pos[0]), float(pos[1]), float(place.get("yaw_deg", 0.0)))
     raise ContractValidationError(
-        f"world {spec.get('id', key='start')!r} has no pose place named {start!r}."
+        f"world {spec.get('id')!r} has no pose place named {start!r}.",
+        key="start",
     )
 
 
