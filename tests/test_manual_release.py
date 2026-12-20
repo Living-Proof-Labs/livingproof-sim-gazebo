@@ -164,3 +164,104 @@ def test_workflow_keeps_preview_native_tests_and_package_publication_separate():
         "task docs" not in s.get("run", "")
         for s in release["jobs"]["assemble"]["steps"]
     )
+
+
+def _load_tool(name: str):
+    import sys
+
+    tools_dir = str(ROOT / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    tool_spec = importlib.util.spec_from_file_location(name, ROOT / f"tools/{name}.py")
+    module = importlib.util.module_from_spec(tool_spec)
+    tool_spec.loader.exec_module(module)
+    return module
+
+
+def test_start_here_uses_relative_scenarios_link_matching_overlay_workflows():
+    import re
+    from urllib.parse import urljoin
+
+    index_md = (ROOT / "docs/index.md").read_text(encoding="utf-8")
+    assert "[Gazebo scenario verification reports](scenarios/)" in index_md
+    assert "https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/" not in (
+        index_md
+    )
+
+    build_manual = _load_tool("build_manual")
+    mp = yaml.safe_load((ROOT / ".github/workflows/manual-previews.yml").read_text())
+    rel = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    mp_subdir = next(
+        s["with"]["overlay-subdir"]
+        for s in mp["jobs"]["publish-previews"]["steps"]
+        if s.get("id") == "assemble"
+    )
+    rel_subdir = next(
+        s["with"]["overlay-subdir"]
+        for s in rel["jobs"]["deploy-docs"]["steps"]
+        if s.get("name") == "Assemble open PR previews"
+    )
+    assert mp_subdir == rel_subdir == "scenarios"
+    assert build_manual.OVERLAY_LINKS == {"index.html": frozenset({f"{mp_subdir}/"})}
+
+    sp = _load_tool("scenario_preview")
+    for base, is_default in [
+        ("https://docs.livingprooflabs.com/livingproof-sim-gazebo/", True),
+        ("https://docs.livingprooflabs.com/livingproof-sim-gazebo/index.html", True),
+        ("https://docs.livingprooflabs.com/livingproof-sim-gazebo/pr/206/", False),
+        (
+            "https://docs.livingprooflabs.com/livingproof-sim-gazebo/pr/206/index.html",
+            False,
+        ),
+    ]:
+        expected_root = base.removesuffix("index.html")
+        forward = urljoin(base, f"{mp_subdir}/")
+        assert forward == f"{expected_root}{mp_subdir}/"
+        html_doc = sp.render_preview_index(
+            "Living-Proof-Labs/livingproof-sim-gazebo",
+            "a" * 40,
+            [],
+            is_default_branch=is_default,
+        )
+        match = re.search(r'<a href="([^"]+)">&larr; Back to ', html_doc)
+        assert match, html_doc
+        assert urljoin(forward, match.group(1)) == expected_root
+
+
+def test_check_site_allows_only_exact_scenarios_overlay_link_on_index(
+    tmp_path, monkeypatch
+):
+    build_manual = _load_tool("build_manual")
+    site = tmp_path / "manual"
+    (site / "assets").mkdir(parents=True)
+    (site / "assets/brand.css").write_text("/* brand */", encoding="utf-8")
+    monkeypatch.setattr(build_manual, "SITE", site)
+
+    def page(body: str) -> str:
+        return (
+            '<html><head><link href="assets/brand.css"></head>'
+            f"<body>{body}</body></html>"
+        )
+
+    (site / "index.html").write_text(
+        page('<a href="scenarios/">Scenarios</a><a href="contribute.html">C</a>'),
+        encoding="utf-8",
+    )
+    (site / "contribute.html").write_text(page('<a href="index.html">Home</a>'))
+    build_manual.check_site()
+
+    for bad_page, bad_href in [
+        ("contribute.html", "scenarios/"),
+        ("index.html", "scenarios/other"),
+        ("index.html", "scenarios/#section"),
+        ("index.html", "scenarios/?q=1"),
+        ("index.html", "missing.html"),
+    ]:
+        (site / "index.html").write_text(
+            page('<a href="scenarios/">Scenarios</a><a href="contribute.html">C</a>'),
+            encoding="utf-8",
+        )
+        (site / "contribute.html").write_text(page('<a href="index.html">Home</a>'))
+        (site / bad_page).write_text(page(f'<a href="{bad_href}">Bad</a>'))
+        with pytest.raises(SystemExit, match="Broken local link"):
+            build_manual.check_site()

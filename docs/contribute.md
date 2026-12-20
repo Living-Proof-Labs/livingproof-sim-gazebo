@@ -59,8 +59,9 @@ carries forward up to 19 earlier unexpired dispatches (20 runs total); a dispatc
 newer `main` commit starts a fresh overlay and replaces prior-commit dispatches at
 `scenarios/`. Once a 14-day `pr-preview-reports` artifact expires without a new
 dispatch, the next deploy omits `scenarios/`.
-The scenario index links back to the manual (`← Back to manual`) or pull request preview
-(`← Back to PR manual preview`).
+The Start here page links to `scenarios/` relatively so both `main` and `pr/<number>/`
+stay within their own root, and the scenario index links back to the manual
+(`← Back to manual`) or pull request preview (`← Back to PR manual preview`).
 
 Prerequisites: enable GitHub Pages with GitHub Actions as its source, allow the
 pinned Pages actions, and restrict the `github-pages` deployment environment to
