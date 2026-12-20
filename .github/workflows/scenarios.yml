@@ -235,7 +235,7 @@ jobs:
           output: ${{ runner.temp }}/scenario-results-${{ matrix.robot }}-${{ matrix.scenario }}
           robot: ${{ matrix.robot }}
           sim: gazebo
-          media: 'false'
+          media: 'true'
           commit: ${{ needs.plan.outputs.source_sha }}
 
       - name: Record lane outcome

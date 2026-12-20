@@ -299,12 +299,82 @@ def step_control_period(
     return state["snapshot"]
 
 
+class ScreencastRecorder:
+    """Follow the robot base with the screencast camera and encode due frames."""
+
+    def __init__(self, sdf_path: Path, config: dict[str, Any]) -> None:
+        import os
+
+        from livingproof_sim_gazebo import screencast
+
+        self._sc = screencast
+        # Software rendering needs no GPU; keep a caller's explicit choice.
+        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        import xml.etree.ElementTree as ET
+
+        world = ET.parse(sdf_path).getroot().find("world")
+        world_name = world.get("name", "default") if world is not None else "default"
+        self._encoder = screencast.Encoder(
+            Path(config["media_dir"]), config["file_name"]
+        )
+        self._feed = screencast.CameraFeed()
+        self._mover = screencast.CameraMover(world_name)
+        self._period_s = float(config["period_s"])
+        self._ticks = 0
+        self._result_path = Path(config["result_path"])
+        self._done = False
+
+    def _capture(self, snapshot: dict[str, Any], time_s: float) -> None:
+        if not self._encoder.due(time_s):
+            return
+        base = snapshot["base_pose"]["position"]
+        seen = self._feed.count()
+        self._mover.move(
+            self._sc.tracking_pose((float(base[0]), float(base[1]), float(base[2])))
+        )
+        # The camera renders on its own thread; take an image rendered after the move.
+        latest = self._feed.wait_new(seen)
+        if latest is None:
+            raise RuntimeError(
+                "the Gazebo screencast camera produced no image; headless OGRE2 "
+                "rendering needs libgz-rendering8-ogre2 and its media files"
+            )
+        self._encoder.encode(latest[1], time_s)
+
+    def after_step(self, snapshot: dict[str, Any], sim_time_s: float | None) -> None:
+        self._ticks += 1
+        time_s = (
+            float(sim_time_s)
+            if sim_time_s is not None
+            else self._ticks * self._period_s
+        )
+        self._capture(snapshot, time_s)
+
+    def finish(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        if not self._encoder.frames:
+            latest = self._feed.wait_after(-1.0)
+            if latest is not None:
+                self._encoder.encode(latest[1], 0.0)
+        reference = self._encoder.finish()
+        self._result_path.write_text(json.dumps(reference), encoding="utf-8")
+
+    def abort(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._encoder.abort()
+
+
 def run_command_loop(
     stdin: Any,
     stdout: Any,
     server: Any,
     state: dict[str, Any],
     period_steps: int,
+    cast: ScreencastRecorder | None = None,
 ) -> None:
     """Process line-delimited JSON step/stop commands against a Gazebo server."""
     for raw_line in stdin:
@@ -327,6 +397,8 @@ def run_command_loop(
             snapshot = step_control_period(
                 server, state, period_steps, msg.get("targets") or {}
             )
+            if cast is not None:
+                cast.after_step(snapshot, state.get("sim_time_s"))
         except RuntimeError as exc:
             stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
             stdout.flush()
@@ -514,7 +586,19 @@ def main() -> None:
     }
     print(json.dumps({"ok": True, "values": step0_values}), flush=True)
 
-    run_command_loop(sys.stdin, sys.stdout, fixture.server(), state, period_steps)
+    cast = None
+    if meta.get("screencast"):
+        cast = ScreencastRecorder(sdf_path, meta["screencast"])
+    try:
+        run_command_loop(
+            sys.stdin, sys.stdout, fixture.server(), state, period_steps, cast
+        )
+    except BaseException:
+        if cast is not None:
+            cast.abort()
+        raise
+    if cast is not None:
+        cast.finish()
 
 
 if __name__ == "__main__":

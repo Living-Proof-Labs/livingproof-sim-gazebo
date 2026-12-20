@@ -131,7 +131,7 @@ jobs:
           evaluators: system-test/evaluator.json
           robot: ${{ matrix.robot }}
           sim: gazebo
-          media: 'false'
+          media: 'true'
 
       - name: Save the verification results
         id: results

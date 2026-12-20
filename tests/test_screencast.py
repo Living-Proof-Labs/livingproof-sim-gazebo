@@ -1,0 +1,351 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The optional Gazebo trial screencast (#210): a playable VP9 WebM in media_dir."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+from livingproof_sim import EndRequest, EndTrial, validate_values
+
+from livingproof_sim_gazebo import screencast
+from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = ROOT / "tests" / "fixtures" / "worlds" / "hallway-open" / "0.2.0" / "world.json"
+
+MINIMAL_MJCF = """<mujoco model="mini-bot">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="trunk" pos="0 0 0.3">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="trunk_box" type="box" size="0.1 0.05 0.05" contype="0" conaffinity="0"/>
+      <body name="leg" pos="0 0 -0.1">
+        <inertial pos="0 0 -0.05" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="hip_joint" type="hinge" axis="0 1 0"/>
+        <geom name="foot" type="sphere" size="0.04" pos="0 0 -0.1"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="hip_act" joint="hip_joint" kp="20"/>
+  </actuator>
+  <keyframe>
+    <key name="home" qpos="0 0 0.25 1 0 0 0 0.2"/>
+  </keyframe>
+</mujoco>
+"""
+
+gazebo = pytest.mark.usefixtures("gz_bindings")
+
+
+@pytest.fixture
+def gz_bindings():
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    pytest.importorskip("gz.transport13", reason="Gazebo Transport bindings missing")
+
+
+@pytest.fixture
+def av_module():
+    return pytest.importorskip("av", reason="PyAV (media extra) is not installed")
+
+
+@pytest.fixture(scope="module")
+def world():
+    raw = SPEC.read_bytes()
+    return {"spec": json.loads(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+@pytest.fixture
+def robot_model(tmp_path):
+    xml_path = tmp_path / "mini.xml"
+    xml_path.write_text(MINIMAL_MJCF, encoding="utf-8")
+    return {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+        "base_body": "trunk",
+        "keyframe": "home",
+        "actuators": ["hip_act"],
+        "sensors": [],
+        "control_dt_s": 0.02,
+    }
+
+
+class _Robot:
+    def __init__(self, model_cfg, stop_at=None):
+        self._cfg = model_cfg
+        self._stop_at = stop_at
+        self.calls = 0
+
+    def model(self):
+        return self
+
+    def to_config(self):
+        return copy.deepcopy(self._cfg)
+
+    def control(self, sensors, command):
+        self.calls += 1
+        if self._stop_at is not None and self.calls == self._stop_at:
+            raise EndTrial(EndRequest(reason="verdict-settled", tick=self.calls))
+        return {"hip_act": 0.2}
+
+
+def _setup(world, robot_model, media_dir=None):
+    sim = GazeboSimulator()
+    config = {
+        "trial": "mini",
+        "world": copy.deepcopy(world),
+        "robot": "mini",
+        "robot_model": robot_model,
+        "start": "spawn-entrance",
+    }
+    if media_dir is not None:
+        config["media_dir"] = str(media_dir)
+    sim.setup(config)
+    return sim
+
+
+def _decode(path):
+    import av
+
+    with av.open(str(path)) as container:
+        stream = container.streams.video[0]
+        frames = [frame for frame in container.decode(stream)]
+        return stream.codec_context.name, stream.width, stream.height, frames
+
+
+def _is_blank(frame) -> bool:
+    image = frame.to_image().convert("L")
+    from PIL import ImageStat
+
+    return ImageStat.Stat(image).stddev[0] < 3
+
+
+# --- camera setup -----------------------------------------------------------
+
+
+def test_add_camera_adds_rendering_systems_and_a_tracking_camera():
+    sdf = (
+        '<sdf version="1.9">\n  <world name="w">\n'
+        '    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>\n'
+        "  </world>\n</sdf>\n"
+    )
+    out = screencast.add_camera(sdf, (-2.5, 0.0, 0.25))
+    root = ET.fromstring(out)
+    plugins = {p.get("filename") for p in root.iter("plugin")}
+    assert "gz-sim-sensors-system" in plugins
+    assert "gz-sim-user-commands-system" in plugins
+    camera = root.find(f".//model[@name='{screencast.CAMERA_MODEL}']")
+    assert camera is not None
+    sensor = camera.find(".//sensor[@type='camera']")
+    assert sensor.find("always_on").text == "true"
+    assert sensor.find("topic").text == screencast.CAMERA_TOPIC
+    image = sensor.find("camera/image")
+    assert (int(image.find("width").text), int(image.find("height").text)) == (
+        screencast.WIDTH,
+        screencast.HEIGHT,
+    )
+    pose = [float(v) for v in camera.find("pose").text.split()]
+    # Behind the robot along -x, above it, inside a 1.5 m hallway.
+    assert pose[0] < -2.5
+    assert pose[1] == pytest.approx(0.0, abs=1e-6)
+    assert pose[2] > 0.25
+
+
+def test_tracking_pose_looks_at_the_target_from_behind():
+    target = (1.0, 0.5, 0.6)
+    x, y, z, qw, qx, qy, qz = screencast.tracking_pose(target)
+    assert x < target[0]
+    assert y == pytest.approx(target[1])
+    assert z > target[2]
+    # Camera forward axis is +x of its frame, rotated by the quaternion.
+    fx = 1 - 2 * (qy * qy + qz * qz)
+    fy = 2 * (qx * qy + qw * qz)
+    fz = 2 * (qx * qz - qw * qy)
+    to_target = [target[i] - (x, y, z)[i] for i in range(3)]
+    norm = math.sqrt(sum(v * v for v in to_target))
+    dot = (fx * to_target[0] + fy * to_target[1] + fz * to_target[2]) / norm
+    assert dot == pytest.approx(1.0, abs=1e-6)
+
+
+def test_file_name_is_a_plain_webm_name():
+    assert screencast.file_name({"name": "walk"}) == "walk.webm"
+    odd = screencast.file_name({"name": "../walk hallway"})
+    assert "/" not in odd and odd.endswith(".webm")
+
+
+def test_media_dir_must_be_an_existing_directory(tmp_path, av_module):
+    assert screencast.media_dir(None) is None
+    assert screencast.media_dir(str(tmp_path)) == tmp_path
+    with pytest.raises(ValueError):
+        screencast.media_dir(str(tmp_path / "missing"))
+
+
+# --- encoding ---------------------------------------------------------------
+
+
+def _solid(rgb):
+    return bytes(rgb) * (screencast.WIDTH * screencast.HEIGHT)
+
+
+def test_encoder_writes_a_decodable_vp9_webm(tmp_path, av_module):
+    encoder = screencast.Encoder(tmp_path, "clip.webm")
+    for index in range(10):
+        encoder.encode(_solid((200, 30, 30)), index / screencast.FPS)
+    ref = encoder.finish()
+    assert ref["role"] == "video"
+    assert ref["media_type"] == "video/webm"
+    assert ref["codec"] == "vp9"
+    assert ref["frames"] == 10
+    content = (tmp_path / "clip.webm").read_bytes()
+    assert content[:4] == b"\x1a\x45\xdf\xa3"
+    assert ref["sha256"] == hashlib.sha256(content).hexdigest()
+    assert ref["bytes"] == len(content)
+    codec, width, height, frames = _decode(tmp_path / "clip.webm")
+    assert (codec, width, height) == ("vp9", 640, 480)
+    assert len(frames) == 10
+    assert not list(tmp_path.glob(".*.partial"))
+
+
+def test_encoder_due_follows_simulation_time_at_25_fps(tmp_path, av_module):
+    encoder = screencast.Encoder(tmp_path, "due.webm")
+    assert encoder.due(0.0)
+    encoder.encode(_solid((0, 0, 200)), 0.0)
+    assert not encoder.due(0.02)
+    assert encoder.due(0.04)
+    encoder.abort()
+
+
+def test_abort_keeps_the_partial_video_playable(tmp_path, av_module):
+    encoder = screencast.Encoder(tmp_path, "partial.webm")
+    for index in range(4):
+        encoder.encode(_solid((30, 200, 30)), index / screencast.FPS)
+    encoder.abort()
+    codec, _, _, frames = _decode(tmp_path / "partial.webm")
+    assert codec == "vp9"
+    assert len(frames) == 4
+    assert not list(tmp_path.glob(".*.partial"))
+
+
+# --- simulator integration --------------------------------------------------
+
+
+def test_setup_without_media_leaves_the_trial_world_unchanged(
+    world, robot_model, monkeypatch
+):
+    seen = {}
+
+    @contextmanager
+    def fake_open(sdf, meta):
+        seen["sdf"] = sdf
+        seen["meta"] = meta
+        raise RuntimeError("stop here")
+        yield
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", fake_open
+    )
+    sim = _setup(world, robot_model)
+    with pytest.raises(RuntimeError):
+        sim.run_with_robot({"name": "mini", "steps": 1}, _Robot(robot_model))
+    assert screencast.CAMERA_MODEL not in seen["sdf"]
+    assert "screencast" not in seen["meta"]
+
+
+def test_media_dir_adds_the_camera_and_passes_the_screencast_to_the_worker(
+    world, robot_model, tmp_path, av_module, monkeypatch
+):
+    seen = {}
+
+    @contextmanager
+    def fake_open(sdf, meta):
+        seen["sdf"] = sdf
+        seen["meta"] = copy.deepcopy(meta)
+        raise RuntimeError("stop here")
+        yield
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", fake_open
+    )
+    media = tmp_path / "media"
+    media.mkdir()
+    sim = _setup(world, robot_model, media)
+    with pytest.raises(RuntimeError):
+        sim.run_with_robot({"name": "mini", "steps": 1}, _Robot(robot_model))
+    assert screencast.CAMERA_MODEL in seen["sdf"]
+    assert seen["meta"]["screencast"]["media_dir"] == str(media)
+    assert seen["meta"]["screencast"]["file_name"] == "mini.webm"
+
+
+@gazebo
+def test_robot_trial_records_a_playable_screencast_showing_the_scene(
+    world, robot_model, tmp_path, av_module
+):
+    media = tmp_path / "media"
+    media.mkdir()
+    sim = _setup(world, robot_model, media)
+    observations = sim.run_with_robot(
+        {"name": "mini", "steps": 50}, _Robot(robot_model)
+    )
+    sim.stop()
+    assert len(observations) == 51
+    media_refs = observations[-1].values["media"]
+    validate_values(observations[-1].values)
+    assert len(media_refs) == 1
+    ref = media_refs[0]
+    assert ref["path"] == "mini.webm"
+    video = media / "mini.webm"
+    assert video.is_file()
+    codec, width, height, frames = _decode(video)
+    assert (codec, width, height) == ("vp9", 640, 480)
+    assert len(frames) == ref["frames"] >= 20
+    assert not any(_is_blank(frame) for frame in frames)
+    # The first frame already looks down the hallway at the robot, not at a wall.
+    assert (frames[0].width, frames[0].height) == (640, 480)
+
+
+@gazebo
+def test_early_settled_trial_keeps_the_partial_video(
+    world, robot_model, tmp_path, av_module
+):
+    media = tmp_path / "media"
+    media.mkdir()
+    sim = _setup(world, robot_model, media)
+    observations = sim.run_with_robot(
+        {"name": "mini", "steps": 100}, _Robot(robot_model, stop_at=21)
+    )
+    sim.stop()
+    assert [o.step for o in observations] == list(range(21))
+    ref = observations[-1].values["media"][0]
+    codec, _, _, frames = _decode(media / ref["path"])
+    assert codec == "vp9"
+    assert len(frames) == ref["frames"] >= 5
+    assert ref["frames"] < 20
+    assert not any(_is_blank(frame) for frame in frames)
+
+
+@gazebo
+def test_media_does_not_change_the_observations(
+    world, robot_model, tmp_path, av_module
+):
+    plain = _setup(world, robot_model).run_with_robot(
+        {"name": "mini", "steps": 25}, _Robot(robot_model)
+    )
+    media = tmp_path / "media"
+    media.mkdir()
+    recorded = _setup(world, robot_model, media).run_with_robot(
+        {"name": "mini", "steps": 25}, _Robot(robot_model)
+    )
+    strip = lambda obs: [
+        {k: v for k, v in o.values.items() if k != "media"} for o in obs
+    ]
+    assert strip(plain) == strip(recorded)
+    assert "media" not in plain[-1].values

@@ -1,0 +1,323 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Optional trial screencast: headless Gazebo camera frames encoded as a WebM (VP9) video.
+
+The simulator records a screencast only when its setup config names a `media_dir`.
+The trial world then gets a camera sensor rendered by OGRE2 (software rendering is
+fine, no GPU needed) and the robot worker moves that camera to follow the robot's
+base, reads the camera images over Gazebo Transport and encodes them.
+
+Frames are stamped with simulation time, so the video plays at simulation speed
+whatever the control period. The parameters match the MuJoCo screencast and the
+livingproof-reporter video contract: 640x480, 25 fps, VP9, yuv420p, `video/webm`.
+
+Encoding needs PyAV, which is in the optional `media` extra
+(`livingproof-sim-gazebo[media]`) and ships in the livingproof image. It is imported
+only when media is requested.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+import threading
+import time
+from contextlib import suppress
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+FPS = 25
+WIDTH = 640
+HEIGHT = 480
+MEDIA_TYPE = "video/webm"
+CODEC = "vp9"
+_ENCODER = "libvpx-vp9"
+_ENCODER_OPTIONS = {
+    "deadline": "realtime",
+    "cpu-used": "8",
+    "row-mt": "1",
+    "crf": "34",
+    "b": "0",
+}
+_TIME_BASE = Fraction(1, 1000)
+_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_UNSAFE_RUN = re.compile(r"[^A-Za-z0-9._-]+")
+_STEM_CHARS = 100
+
+CAMERA_MODEL = "livingproof_screencast_camera"
+CAMERA_TOPIC = "/livingproof/screencast/camera"
+WORLD_PLUGINS = (
+    '    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">'
+    "<render_engine>ogre2</render_engine></plugin>\n"
+    '    <plugin filename="gz-sim-user-commands-system" '
+    'name="gz::sim::systems::UserCommands"/>'
+)
+CAMERA_SDF = (
+    f'    <model name="{CAMERA_MODEL}"><static>true</static>'
+    '<pose>-3.5 -3.5 2 0 0.3 0.785</pose><link name="link">'
+    '<sensor name="camera" type="camera"><always_on>true</always_on>'
+    f"<update_rate>{FPS}</update_rate><topic>{CAMERA_TOPIC}</topic>"
+    "<camera><horizontal_fov>1.2</horizontal_fov>"
+    f"<image><width>{WIDTH}</width><height>{HEIGHT}</height><format>R8G8B8</format></image>"
+    "<clip><near>0.05</near><far>100</far></clip></camera></sensor></link></model>"
+)
+# Tracking view, like MuJoCo's tracking camera: distance, azimuth and elevation.
+TRACK_DISTANCE = 1.8
+TRACK_AZIMUTH_DEG = 0.0
+TRACK_ELEVATION_DEG = -20.0
+FRAME_WAIT_S = 5.0
+"""Longest wait for the renderer to deliver the frame of the current simulation time."""
+
+MISSING_ENCODER = (
+    "trial media was requested (setup config 'media_dir') but PyAV is not installed. "
+    "Install livingproof-sim-gazebo[media] to record the screencast, or turn media off "
+    "(livingproof-verifier --no-media, or leave 'media_dir' out of the setup config)."
+)
+
+
+def require_encoder() -> Any:
+    """Return the `av` module, or raise a RuntimeError naming the `media` extra."""
+    try:
+        import av
+    except ImportError as exc:
+        raise RuntimeError(MISSING_ENCODER) from exc
+    return av
+
+
+def media_dir(raw: Any) -> Path | None:
+    """The setup config's `media_dir`: `None` (no media) or an existing directory."""
+    if raw is None:
+        return None
+    if not isinstance(raw, (str, os.PathLike)) or not os.fspath(raw):
+        raise ValueError("setup config 'media_dir' must be a directory path.")
+    path = Path(os.fspath(raw))
+    if not path.is_dir():
+        raise ValueError(f"setup config 'media_dir' {raw!r} is not a directory.")
+    require_encoder()
+    return path
+
+
+def file_name(trial: Any) -> str:
+    """A plain file name in `media_dir` for the trial's screencast, never a path."""
+    name = str(trial.get("name", "trial"))
+    if _SAFE_NAME.fullmatch(name):
+        return f"{name}.webm"
+    stem = _UNSAFE_RUN.sub("-", name)[:_STEM_CHARS].strip("._-") or "trial"
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    return f"{stem}-{digest}.webm"
+
+
+def add_camera(sdf: str, start: tuple[float, float, float] | None = None) -> str:
+    """Return the world SDF with the screencast camera and its rendering systems.
+
+    With ``start`` (the robot base position at step 0) the camera starts in its
+    tracking pose, so the first rendered image already shows the robot.
+    """
+    marker = '    <plugin filename="gz-sim-contact-system"'
+    if marker not in sdf or "</world>" not in sdf:
+        raise RuntimeError("cannot add the screencast camera to this world SDF")
+    sdf = sdf.replace(marker, WORLD_PLUGINS + "\n" + marker, 1)
+    camera = CAMERA_SDF
+    if start is not None:
+        pose = tracking_pose(start)
+        x, y, z, qw, qx, qy, qz = pose
+        roll, pitch, yaw = _rpy(qw, qx, qy, qz)
+        camera = camera.replace(
+            "<pose>-3.5 -3.5 2 0 0.3 0.785</pose>",
+            f"<pose>{x:.6f} {y:.6f} {z:.6f} {roll:.6f} {pitch:.6f} {yaw:.6f}</pose>",
+        )
+    return sdf.replace("</world>", camera + "\n  </world>", 1)
+
+
+def _rpy(w: float, x: float, y: float, z: float) -> tuple[float, float, float]:
+    """Roll, pitch, yaw of a quaternion (SDF pose angles)."""
+    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return roll, pitch, yaw
+
+
+def tracking_pose(
+    target: tuple[float, float, float],
+    azimuth_deg: float = TRACK_AZIMUTH_DEG,
+    elevation_deg: float = TRACK_ELEVATION_DEG,
+    distance: float = TRACK_DISTANCE,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Camera position and orientation (x, y, z, qw, qx, qy, qz) looking at `target`."""
+    azimuth = math.radians(azimuth_deg)
+    elevation = math.radians(elevation_deg)
+    # The camera sits opposite its viewing direction; negative elevation puts it above.
+    cx = target[0] - distance * math.cos(elevation) * math.cos(azimuth)
+    cy = target[1] - distance * math.cos(elevation) * math.sin(azimuth)
+    cz = target[2] - distance * math.sin(elevation)
+    yaw = azimuth
+    pitch = -elevation
+    cy_, sy_ = math.cos(yaw / 2), math.sin(yaw / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    return (cx, cy, cz, cy_ * cp, -sy_ * sp, cy_ * sp, sy_ * cp)
+
+
+class Encoder:
+    """Encode RGB frames into a partial WebM, then move it to its final name."""
+
+    def __init__(self, directory: Path, name: str) -> None:
+        av = require_encoder()
+        self._av = av
+        self._directory = directory
+        self.name = name
+        self.frames = 0
+        self._last_pts = -1
+        self._partial = directory / f".{name}.partial"
+        self._container = None
+        self._stream = None
+        try:
+            self._container = av.open(str(self._partial), mode="w", format="webm")
+            stream = self._container.add_stream(_ENCODER, rate=FPS)
+            stream.width = WIDTH
+            stream.height = HEIGHT
+            stream.pix_fmt = "yuv420p"
+            stream.codec_context.time_base = _TIME_BASE
+            stream.options = dict(_ENCODER_OPTIONS)
+            self._stream = stream
+        except Exception as exc:
+            self.abort()
+            raise RuntimeError(f"cannot start the trial screencast: {exc}") from exc
+
+    def due(self, time_s: float) -> bool:
+        return time_s + 1e-9 >= self.frames / FPS
+
+    def encode(self, rgb: bytes, time_s: float) -> None:
+        pts = round(time_s * 1000)
+        if pts <= self._last_pts:
+            pts = self._last_pts + 1
+        frame = self._av.VideoFrame(WIDTH, HEIGHT, "rgb24")
+        frame.planes[0].update(rgb)
+        frame.pts = pts
+        frame.time_base = _TIME_BASE
+        for packet in self._stream.encode(frame):
+            self._container.mux(packet)
+        self.frames += 1
+        self._last_pts = pts
+
+    def _close(self) -> None:
+        container, self._container = self._container, None
+        if container is None:
+            return
+        try:
+            if self._stream is not None:
+                for packet in self._stream.encode():
+                    container.mux(packet)
+        finally:
+            container.close()
+
+    def finish(self) -> dict[str, Any] | None:
+        """Close the file; return its media reference, or None when no frame was encoded."""
+        self._close()
+        if not self.frames:
+            self._partial.unlink(missing_ok=True)
+            return None
+        target = self._directory / self.name
+        os.replace(self._partial, target)
+        content = target.read_bytes()
+        return {
+            "role": "video",
+            "path": self.name,
+            "media_type": MEDIA_TYPE,
+            "codec": CODEC,
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "bytes": len(content),
+            "width": WIDTH,
+            "height": HEIGHT,
+            "frames": self.frames,
+            "duration_s": round(max(self._last_pts, 0) / 1000, 3),
+        }
+
+    def abort(self) -> None:
+        """Close after a failure, keeping any frames already recorded."""
+        # Best effort: the trial's own error is the one to report.
+        with suppress(Exception):
+            self._close()
+            if self.frames and self._partial.exists():
+                os.replace(self._partial, self._directory / self.name)
+        self._partial.unlink(missing_ok=True)
+
+
+class CameraFeed:
+    """Latest camera image from Gazebo Transport, with its simulation stamp."""
+
+    def __init__(self, topic: str = CAMERA_TOPIC) -> None:
+        from gz.msgs10.image_pb2 import Image
+        from gz.transport13 import Node
+
+        self._lock = threading.Lock()
+        self._latest: tuple[float, bytes] | None = None
+        self._count = 0
+        self._node = Node()
+
+        def cb(msg: Any) -> None:
+            stamp = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
+            data = bytes(msg.data)
+            if len(data) != WIDTH * HEIGHT * 3:
+                return
+            with self._lock:
+                self._latest = (stamp, data)
+                self._count += 1
+
+        self._cb = cb
+        if not self._node.subscribe(Image, topic, cb):
+            raise RuntimeError(
+                f"cannot subscribe to the screencast camera topic {topic}"
+            )
+
+    def latest(self) -> tuple[float, bytes] | None:
+        with self._lock:
+            return self._latest
+
+    def count(self) -> int:
+        with self._lock:
+            return self._count
+
+    def wait_new(self, before: int, timeout: float = FRAME_WAIT_S):
+        """Wait for an image published after the feed had received ``before`` images."""
+        deadline = time.monotonic() + timeout
+        while self.count() <= before and time.monotonic() < deadline:
+            time.sleep(0.005)
+        return self.latest()
+
+    def wait_after(self, count_marker: float, timeout: float = FRAME_WAIT_S):
+        """Wait for an image stamped at or after `count_marker` (simulation seconds)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            latest = self.latest()
+            if latest is not None and latest[0] + 1e-6 >= count_marker:
+                return latest
+            if time.monotonic() > deadline:
+                return latest
+            time.sleep(0.005)
+
+
+class CameraMover:
+    """Move the screencast camera through the world's set_pose service."""
+
+    def __init__(self, world_name: str) -> None:
+        from gz.transport13 import Node
+
+        self._node = Node()
+        self._service = f"/world/{world_name}/set_pose"
+
+    def move(self, pose: tuple[float, ...]) -> None:
+        from gz.msgs10.boolean_pb2 import Boolean
+        from gz.msgs10.pose_pb2 import Pose
+
+        req = Pose()
+        req.name = CAMERA_MODEL
+        req.position.x, req.position.y, req.position.z = pose[0], pose[1], pose[2]
+        (
+            req.orientation.w,
+            req.orientation.x,
+            req.orientation.y,
+            req.orientation.z,
+        ) = pose[3], pose[4], pose[5], pose[6]
+        self._node.request(self._service, req, Pose, Boolean, 1000)
