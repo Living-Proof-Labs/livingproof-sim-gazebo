@@ -32,7 +32,7 @@ services:
   # original archives (tools/package.sh, tools/check-archives.sh). Renovate keeps this pin on the
   # latest released image.
   packaging:
-    image: ghcr.io/living-proof-labs/livingproof:17.8.6-development@sha256:4dc49bf8930e105ab7c5f32a4bf4e4b596d05e92194d038beaf1bd00aa398efa
+    image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     working_dir: /workspace/gazebo
     environment:

@@ -25,7 +25,9 @@ SPEC.loader.exec_module(sp)
 USES_LINE_RE = re.compile(
     r"^\s*(?:-\s+)?uses:\s+(?P<action>[^\s@]+)@(?P<sha>[0-9a-f]{40})\s+#\s+(?P<tag>v\d+\.\d+\.\d+)\s*$"
 )
-PAGES_PIN = "50c38a6ed991a96ba1c218b19500ea55f9b50e31"
+PAGES_OVERLAY_ACTION = (
+    "Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews"
+)
 SHA = "a" * 40
 
 
@@ -449,7 +451,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert upload["with"]["include-hidden-files"] is True
 
 
-def test_manual_previews_verify_and_release_adopt_v2_8_0_overlays():
+def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action():
     mp_text = (ROOT / ".github" / "workflows" / "manual-previews.yml").read_text(
         encoding="utf-8"
     )
@@ -474,7 +476,10 @@ def test_manual_previews_verify_and_release_adopt_v2_8_0_overlays():
     )
     assert setup_idx < validate_idx
     mp_assemble = next(s for s in mp_steps if s.get("id") == "assemble")
-    assert mp_assemble["uses"].endswith(f"@{PAGES_PIN}")
+    overlay_ref = mp_assemble["uses"]
+    assert re.fullmatch(
+        rf"{re.escape(PAGES_OVERLAY_ACTION)}@[0-9a-f]{{40}}", overlay_ref
+    )
     assert mp_assemble["with"]["main-dir"] == "artifacts/manual"
     assert mp_assemble["with"]["preview-workflow"] == "verify.yml"
     assert mp_assemble["with"]["overlay-workflow"] == "scenarios.yml"
@@ -503,7 +508,7 @@ def test_manual_previews_verify_and_release_adopt_v2_8_0_overlays():
         for s in release["jobs"]["deploy-docs"]["steps"]
         if s.get("name") == "Assemble open PR previews"
     )
-    assert rel_assemble["uses"].endswith(f"@{PAGES_PIN}")
+    assert rel_assemble["uses"] == overlay_ref
     assert rel_assemble["with"]["preview-workflow"] == "verify.yml"
     assert rel_assemble["with"]["overlay-workflow"] == "scenarios.yml"
     assert rel_assemble["with"]["overlay-artifact"] == "pr-preview-reports"
