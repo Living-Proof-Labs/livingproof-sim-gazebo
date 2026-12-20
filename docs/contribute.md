@@ -18,7 +18,7 @@ bounded navigation exception to dependency pinning.
 ## Build
 
 Run `task setup` on a Docker host or in the prepared development container.
-Save [`brand.css` from the pinned Docs Theme action release](https://github.com/Living-Proof-Labs/living-proof-labs.github.io/blob/v1.1.0/brand/docs/brand.css)
+Save [`brand.css` from the pinned Docs Theme release](https://github.com/Living-Proof-Labs/living-proof-labs.github.io/blob/v2.8.1/brand/docs/brand.css)
 as `artifacts/docs-brand.css`, then run `task docs`. CI stages the same stylesheet automatically.
 
 The `tooling` development environment uses the digest-pinned multi-arch `ghcr.io/living-proof-labs/livingproof-gazebo` image so `tools/install-gazebo-apt.sh` skips `snapshot.ubuntu.com` downloads when the image marker matches `tools/ubuntu-snapshot.pin` and the architecture and `gz.math7`/`gz.sim8` import cleanly, and falls back to installing the locked Ubuntu packages from that dated snapshot on any marker mismatch or missing binding (without `--allow-downgrades`). Refresh `docker/gazebo/` in `Living-Proof-Labs/livingproof` after a snapshot bump to restore the zero-download fast path. That pin, `compose.yaml` (`packaging`), and the lock headers must agree on `DEVELOPMENT_IMAGE`. A scheduled workflow may propose a bump as a draft pull request; it is the second writer for snapshot IDs and never writes to `main`. `task docs:reference` refreshes the actual command and Task references;
@@ -29,23 +29,45 @@ Review output in `artifacts/manual/`; serve that directory with a static HTTP se
 
 ## Publication
 
-The existing Gazebo verification workflow uploads only `artifacts/manual/` for
-Pages after all verification, packaging and smoke steps succeed on `main`.
-A separate deployment job uses the `github-pages` environment with Pages and
-identity-token write permissions; pull requests never deploy. Immediately before
-deployment, the job reads the current main ref through the GitHub API and refuses
-a stale workflow revision. API failures also stop deployment. The workflow-wide
-main concurrency group stays held through this check and deployment, so an old
-rerun cannot overwrite a newer deployment.
+The released manual is built from the exact immutable release tag in `release.yml`
+(`build-manual`) and deployed from a separate `deploy-docs` job using the `github-pages`
+environment with Pages and identity-token write permissions. Immediately before
+deployment, the job reads the current `main` ref through the GitHub API and refuses a
+stale workflow revision. API failures also stop deployment. The `deploy-docs` job in
+`release.yml` and the `publish-previews` job in `manual-previews.yml` share the
+`repository-manual-pages` concurrency group (`cancel-in-progress: false`) to serialize
+Pages deployments, while `release.yml` also holds the workflow-level `gazebo-release`
+group. Unlike `release.yml`, `manual-previews.yml` has no `main` freshness check; it
+always resolves and builds the latest published release tag alongside current open pull
+request and overlay artifacts.
+
+Verification (`verify.yml`) builds a development manual and, on `pull_request` events,
+packages and uploads `pr-preview-site` (`pr-preview.tar`). Manual, non-blocking robot
+scenario runs (`scenarios.yml`, `workflow_dispatch` only) execute packaged Unitree G1,
+Unitree Go1, and Booster T1 scenarios with `sim: gazebo` and upload `pr-preview-reports`.
+`manual-previews.yml` listens to completed `verify.yml` `pull_request` runs and
+successful `scenarios.yml` `workflow_dispatch` runs from the same repository, checks out
+and builds the latest published release manual as the root site, and overlays open pull
+request previews at `pr/<number>/`, matching pull request scenario reports at
+`pr/<number>/scenarios/` (only when that pull request also has an active `pr/<number>/`
+preview for the same head commit), and default-branch scenario reports at `scenarios/`
+via `publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.8.1`).
+`release.yml` uses the same overlay configuration so subsequent release deploys re-apply
+the latest unexpired default-branch `scenarios.yml` artifact (and open pull request
+previews and scenario overlays). Once a 14-day `pr-preview-reports` artifact expires
+without a new dispatch, the next deploy omits `scenarios/`.
+The scenario index links back to the manual (`← Back to manual`) or pull request preview
+(`← Back to PR manual preview`).
 
 Prerequisites: enable GitHub Pages with GitHub Actions as its source, allow the
 pinned Pages actions, and restrict the `github-pages` deployment environment to
-`main`. These settings require separately authorized setup; this PR changes none.
+`main`. These settings require separately authorized setup and are managed separately
+from documentation updates.
 The organization domain must route the repository Pages path. The workflow's
 reported `page_url` is authoritative; the configured URL alone proves nothing.
 After merge and deployment, verify source identity, README navigation, deep links,
 search, sibling links, and desktop/mobile/keyboard use before marking the manual live.
-Review artifacts last 14 days; the Pages transfer artifact lasts one day.
+Review and scenario overlay artifacts last 14 days; the Pages transfer artifact lasts one day.
 
 ## Adoption limits
 
@@ -54,5 +76,6 @@ There is no separately supported public library API documented here.
 World realization, including how a caller passes a world spec, is described in
 the world realization guide. This repository does not grade a run or write a
 result document.
-Measured line coverage and browsable scenario-result integration are not available.
+Scenario report integration is manual and non-blocking; it is separate from required pull
+request verification gates. Measured line coverage is not available.
 Independent review and live deployment verification remain required adoption evidence.
