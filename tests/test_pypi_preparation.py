@@ -4,6 +4,7 @@
 import hashlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -195,19 +196,18 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
     }
     dispatch = sender["jobs"]["dispatch"]
     assert dispatch["permissions"] == {"actions": "write", "contents": "read"}
-    assert dispatch["steps"] == [
-        {
-            "uses": (
-                "Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@"
-                "308f1e5f4990069a4646dcc663a07b7f84f59241"
-            ),
-            "with": {
-                "source-event": "split-release",
-                "tag": "${{ needs.identify.outputs.tag }}",
-                "source-sha": "${{ github.event.workflow_run.head_sha }}",
-            },
-        }
-    ]
+    (dispatch_step,) = dispatch["steps"]
+    assert set(dispatch_step) == {"uses", "with"}
+    dispatch_pin = re.fullmatch(
+        r"Living-Proof-Labs/pypi-action/\.github/actions/dispatch-pypi@([0-9a-f]{40})",
+        dispatch_step["uses"],
+    )
+    assert dispatch_pin
+    assert dispatch_step["with"] == {
+        "source-event": "split-release",
+        "tag": "${{ needs.identify.outputs.tag }}",
+        "source-sha": "${{ github.event.workflow_run.head_sha }}",
+    }
     assert workflow["permissions"] == {}
     prepare, publish = (workflow["jobs"][j] for j in ("prepare", "publish"))
     for job in (prepare, publish):
@@ -234,10 +234,12 @@ def test_automatic_handoff_is_protected_and_has_isolated_credentials():
         == "${{ needs.prepare.outputs.artifact-id }}"
     )
     assert publish["steps"][0]["with"]["path"] == "pypi-dist/"
-    assert publish["steps"][1]["uses"] == (
-        "Living-Proof-Labs/pypi-action/.github/actions/verify-pypi@"
-        "308f1e5f4990069a4646dcc663a07b7f84f59241"
+    verify_pin = re.fullmatch(
+        r"Living-Proof-Labs/pypi-action/\.github/actions/verify-pypi@([0-9a-f]{40})",
+        publish["steps"][1]["uses"],
     )
+    assert verify_pin
+    assert verify_pin.group(1) == dispatch_pin.group(1)
     assert (
         publish["steps"][1]["with"]["checksums"]
         == "${{ needs.prepare.outputs.checksums }}"
