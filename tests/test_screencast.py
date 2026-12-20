@@ -451,3 +451,59 @@ def test_missing_image_diagnostics_report_home_and_saved_frames(tmp_path):
     assert "uid=" in text
     assert "home=" in text
     assert "saved_frames=[]" in text
+
+
+def test_first_frame_wait_is_longer_than_later_frames():
+    assert screencast.FIRST_FRAME_WAIT_S >= 30.0
+    assert (
+        screencast.frame_wait_timeout(first_frame=True, transport_missed=False)
+        == screencast.FIRST_FRAME_WAIT_S
+    )
+    assert (
+        screencast.frame_wait_timeout(first_frame=True, transport_missed=True)
+        == screencast.FIRST_FRAME_WAIT_S
+    )
+    assert (
+        screencast.frame_wait_timeout(first_frame=False, transport_missed=False)
+        == screencast.FRAME_WAIT_S
+    )
+    assert screencast.frame_wait_timeout(first_frame=False, transport_missed=True) < 1.0
+
+
+def test_recorder_waits_the_first_frame_timeout_before_failing(tmp_path, monkeypatch):
+    import time
+
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text(
+        '<sdf version="1.9"><world name="hallway-open"></world></sdf>',
+        encoding="utf-8",
+    )
+    media = tmp_path / "media"
+    media.mkdir()
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    monkeypatch.setattr(screencast, "FIRST_FRAME_WAIT_S", 0.4)
+    monkeypatch.setattr(screencast, "FRAME_WAIT_S", 0.05)
+    recorder = ScreencastRecorder(
+        sdf,
+        {
+            "media_dir": str(media),
+            "file_name": "mini.webm",
+            "result_path": str(tmp_path / "media.json"),
+            "period_s": 0.02,
+            "frames_dir": str(frames),
+        },
+    )
+    recorder._mover.move = lambda pose: None
+    started = time.monotonic()
+    try:
+        recorder._capture({"base_pose": {"position": [-2.5, 0.0, 0.25]}}, 0.0)
+    except RuntimeError as exc:
+        assert "produced no image" in str(exc)
+    else:
+        raise AssertionError("expected the missing first frame to fail")
+    elapsed = time.monotonic() - started
+    recorder.abort()
+    assert elapsed >= 0.35

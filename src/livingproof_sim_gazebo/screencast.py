@@ -69,6 +69,9 @@ TRACK_AZIMUTH_DEG = 0.0
 TRACK_ELEVATION_DEG = -20.0
 FRAME_WAIT_S = 5.0
 """Longest wait for the renderer to deliver the frame of the current simulation time."""
+# The first rendered frame compiles OGRE2 shaders and loads meshes, which on a
+# cold software-rendering CI runner can take far longer than later frames.
+FIRST_FRAME_WAIT_S = 45.0
 
 MISSING_ENCODER = (
     "trial media was requested (setup config 'media_dir') but PyAV is not installed. "
@@ -416,3 +419,12 @@ def diagnostics(frames_dir: Path | None) -> str:
         if lines:
             parts.append(f"{log.name}: " + " | ".join(lines[-4:])[-500:])
     return "; ".join(parts)
+
+
+def frame_wait_timeout(*, first_frame: bool, transport_missed: bool) -> float:
+    """Wall-clock seconds to wait for a screencast frame."""
+    if first_frame:
+        return FIRST_FRAME_WAIT_S
+    if transport_missed:
+        return 0.2
+    return FRAME_WAIT_S

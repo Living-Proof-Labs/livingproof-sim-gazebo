@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -368,18 +369,40 @@ class ScreencastRecorder:
             self._sc.tracking_pose((float(base[0]), float(base[1]), float(base[2])))
         )
         # The camera renders on its own thread; take an image rendered after the move.
-        # Once Transport has delivered nothing, do not wait the full timeout again.
-        wait_s = 0.2 if self._transport_missed else self._sc.FRAME_WAIT_S
-        latest = self._feed.wait_new(seen, wait_s)
+        # The first frame may wait for cold shader compilation. Later frames are
+        # quick, and once Transport has delivered nothing they use a short wait.
+        first = not self._encoder.frames
+        wait_s = self._sc.frame_wait_timeout(
+            first_frame=first, transport_missed=self._transport_missed
+        )
+        deadline = time.monotonic() + wait_s
+        latest = None
+        saved = None
+        while True:
+            if self._feed.count() > seen:
+                latest = self._feed.latest()
+                if latest is not None:
+                    break
+            if self._frames_dir is not None:
+                fresh = [
+                    path
+                    for path in self._sc.saved_frames(self._frames_dir)
+                    if path not in saved_before
+                ]
+                for path in reversed(fresh):
+                    saved = self._sc.read_saved_frame(path)
+                    if saved is not None:
+                        break
+                if saved is not None:
+                    self._transport_missed = True
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
         if latest is not None:
             self._encoder.encode(latest[1], time_s)
             return
         self._transport_missed = True
-        saved = (
-            self._sc.wait_saved_frame(self._frames_dir, saved_before, timeout=1.0)
-            if self._frames_dir is not None
-            else None
-        )
         if saved is None and self._frames_dir is not None:
             existing = self._sc.saved_frames(self._frames_dir)
             if existing:
