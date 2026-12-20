@@ -500,11 +500,61 @@ def test_find_prior_overlay_url_filters_branch_and_earlier_run_id():
                         "event": "workflow_dispatch",
                         "head_repository": "not-a-dict",
                     },
+                    {
+                        "id": 0,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": -5,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    "not-a-run-object",
+                    {
+                        "id": 39,
+                        "run_attempt": {"bad": 1},
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": 40,
+                        "run_attempt": "abc",
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
                 ]
             }
         assert "/actions/runs/40/artifacts" in url
         return {
             "artifacts": [
+                "not-an-artifact-object",
+                {
+                    "id": {"bad": 1},
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "archive_download_url": "https://example.invalid/bad-id.zip",
+                },
+                {
+                    "id": "abc",
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "archive_download_url": "https://example.invalid/str-id.zip",
+                },
                 {
                     "id": 11,
                     "name": "pr-preview-reports",
@@ -532,6 +582,101 @@ def test_find_prior_overlay_url_filters_branch_and_earlier_run_id():
         )
         == "https://example.invalid/run-40.zip"
     )
+    # Whitespace-only branch filter falls back to matching any branch for earlier runs.
+    seen_urls: list[str] = []
+
+    def tracking_get_json(url: str):
+        seen_urls.append(url)
+        if "workflows/" in url:
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 50,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "feat/other",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                    {
+                        "id": 40,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "main",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    },
+                ]
+            }
+        return {"artifacts": []}
+
+    assert (
+        sp.find_prior_overlay_url(
+            repo,
+            "scenarios.yml",
+            "pr-preview-reports",
+            SHA,
+            55,
+            tracking_get_json,
+            head_branch="   ",
+        )
+        is None
+    )
+    assert any("/actions/runs/50/artifacts" in u for u in seen_urls)
+
+
+def test_assemble_preview_forwards_head_branch(tmp_path):
+    repo = "Living-Proof-Labs/livingproof-sim-gazebo"
+    lanes_dir = tmp_path / "lanes"
+    sp.record_lane(
+        robot="g1",
+        scenario="walk-hallway",
+        world="hallway-open@0.2.0",
+        verify_outcome="failure",
+        run_id="",
+        run_json="",
+        verdict="",
+        job_url=f"https://github.com/{repo}/actions/runs/55",
+        output_dir=lanes_dir,
+    )
+    queried: list[str] = []
+
+    def fake_get_json(url: str):
+        queried.append(url)
+        if "workflows/" in url:
+            return {
+                "workflow_runs": [
+                    {
+                        "id": 50,
+                        "run_attempt": 1,
+                        "head_sha": SHA,
+                        "head_branch": "feat/other",
+                        "conclusion": "success",
+                        "event": "workflow_dispatch",
+                        "head_repository": {"full_name": repo},
+                    }
+                ]
+            }
+        return {"artifacts": []}
+
+    sp.assemble_preview(
+        repo=repo,
+        workflow="scenarios.yml",
+        artifact_name="pr-preview-reports",
+        head_sha=SHA,
+        head_branch="main",
+        run_id="55",
+        run_attempt="1",
+        report_dir=tmp_path / "no-report",
+        lanes_dir=lanes_dir,
+        output_dir=tmp_path / "out",
+        is_default_branch=True,
+        get_json=fake_get_json,
+        get_bytes=lambda _url: b"",
+    )
+    assert not any("/actions/runs/50/artifacts" in u for u in queried)
 
 
 def test_non_mapping_provenance_fails_closed(tmp_path):
@@ -564,6 +709,9 @@ def test_non_mapping_provenance_fails_closed(tmp_path):
         )
         assert record["status"] == "error"
         assert record["simulator"] == ""
+        assert "gazebo" in record["reason"]
+        if name != "name-int.json":
+            assert record["recorded_robot"] == ""
 
     report_dir = tmp_path / "report"
     (report_dir / "runs" / "r1").mkdir(parents=True)
@@ -583,6 +731,9 @@ def test_render_validates_https_run_urls():
     bad_urls = [
         "http://example.invalid/run/1",
         "https://",
+        "https://example.invalid:notaport/run/1",
+        "https://example.invalid/a\\b",
+        "https://example.invalid/\x80bad",
         "https://user:pass@example.invalid/run/1",
         "https://example.invalid/run/1\n- injected: true",
         "https://example.invalid/run/1](https://evil.invalid)",
@@ -625,7 +776,7 @@ def test_render_validates_https_run_urls():
         )
         assert run_line == "- Workflow run: (unavailable)"
 
-    good = "https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/55"
+    good = "https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/55?a=1&b=2"
     assert sp._is_safe_https_url(good)
     good_html = sp.render_preview_index(
         "Living-Proof-Labs/livingproof-sim-gazebo",
@@ -633,7 +784,10 @@ def test_render_validates_https_run_urls():
         [{"dir": "55-1", "run_id": "55", "run_attempt": "1", "run_url": good}],
         is_default_branch=True,
     )
-    assert f'href="{good}">workflow run</a>' in good_html
+    assert (
+        'href="https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/55?a=1&amp;b=2">workflow run</a>'
+        in good_html
+    )
 
 
 def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():

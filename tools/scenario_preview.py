@@ -440,9 +440,15 @@ def _trial_outcome_from_run(run_path: Path, run_doc: Mapping[str, Any]) -> str:
 def _is_safe_https_url(value: Any) -> bool:
     if not isinstance(value, str) or not value or BAD_TEXT_RE.search(value):
         return False
-    if any(ch in value for ch in "<>[]()"):
+    if any(ch in value for ch in "<>[]()\\") or any(
+        0x80 <= ord(ch) <= 0x9F for ch in value
+    ):
         return False
     parsed = urllib.parse.urlsplit(value)
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
     return (
         parsed.scheme == "https"
         and bool(parsed.hostname)
@@ -753,6 +759,12 @@ def extract_prior_dispatches(
     return [by_dir[dirname] for dirname in kept], kept
 
 
+def _positive_int(value: Any, default: int) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return default
+
+
 def find_prior_overlay_url(
     repo: str,
     workflow: str,
@@ -764,6 +776,7 @@ def find_prior_overlay_url(
     head_branch: str = "",
 ) -> str | None:
     """Return the download URL of the newest earlier unexpired overlay for exact head_sha."""
+    branch_filter = head_branch.strip()
     encoded_wf = urllib.parse.quote(workflow, safe="")
     encoded_artifact = urllib.parse.quote(artifact_name, safe="")
     runs_url = (
@@ -776,7 +789,7 @@ def find_prior_overlay_url(
         for run in runs
         if isinstance(run, Mapping)
         and run.get("head_sha") == head_sha
-        and (not head_branch or run.get("head_branch") == head_branch)
+        and (not branch_filter or run.get("head_branch") == branch_filter)
         and run.get("conclusion") == "success"
         and run.get("event") in {"workflow_dispatch", "pull_request"}
         and isinstance(run.get("head_repository"), Mapping)
@@ -785,7 +798,9 @@ def find_prior_overlay_url(
         and not isinstance(run.get("id"), bool)
         and 0 < run["id"] < current_run_id
     ]
-    eligible.sort(key=lambda r: (r["id"], int(r.get("run_attempt") or 1)), reverse=True)
+    eligible.sort(
+        key=lambda r: (r["id"], _positive_int(r.get("run_attempt"), 1)), reverse=True
+    )
     for run in eligible:
         artifacts_url = (
             f"{API}/repos/{repo}/actions/runs/{run['id']}/artifacts"
@@ -797,8 +812,11 @@ def find_prior_overlay_url(
             if isinstance(item, Mapping)
             and item.get("name") == artifact_name
             and item.get("expired") is False
+            and isinstance(item.get("id"), int)
+            and not isinstance(item.get("id"), bool)
+            and item["id"] > 0
         ]
-        artifacts.sort(key=lambda a: int(a.get("id") or 0), reverse=True)
+        artifacts.sort(key=lambda a: a["id"], reverse=True)
         for item in artifacts:
             url = item.get("archive_download_url")
             if _is_safe_https_url(url):
@@ -954,8 +972,9 @@ def _render_unrecorded_report(
 <body>
   <h1>Gazebo Scenario Dispatch {html.escape(run_id)} (attempt {html.escape(run_attempt)})</h1>
   <p class="meta">Repository: <code>{html.escape(repo)}</code> &middot; Commit: <code>{html.escape(head_sha[:12])}</code> &middot; <a href="../">&larr; Back to scenario dispatches</a></p>
-  <p>No runs were recorded in this dispatch. Failed or unrecorded lanes are listed below.</p>
+  <p>No runs were recorded in this dispatch.</p>
   <section class="dispatch">
+    <h2>Failed or unrecorded lanes</h2>
     {listing}
   </section>
 </body>
