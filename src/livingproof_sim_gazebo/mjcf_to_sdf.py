@@ -283,6 +283,7 @@ def _geom_spec(
     active_class: str,
     angle_deg: bool,
     fallback_name: str,
+    pair_attrs: dict[str, str] | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Return (is_collidable, sdf_collision_xml, collider_metadata) for one MJCF geom."""
     attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
@@ -291,7 +292,7 @@ def _geom_spec(
         return False, "", None
     contype = int(attrs.get("contype", "1"))
     conaffinity = int(attrs.get("conaffinity", "1"))
-    collidable = (contype != 0) or (conaffinity != 0)
+    collidable = (contype != 0) or (conaffinity != 0) or (pair_attrs is not None)
     name = attrs.get("name") or fallback_name
 
     if "fromto" in attrs:
@@ -336,9 +337,17 @@ def _geom_spec(
     else:
         return False, "", None
 
-    friction = _floats(attrs.get("friction"))
-    mu = friction[0] if friction else 1.0
-    mu2 = friction[0] if friction else 1.0
+    pair_friction = _floats(pair_attrs.get("friction")) if pair_attrs else []
+    geom_friction = _floats(attrs.get("friction"))
+    if pair_friction:
+        mu = pair_friction[0]
+        mu2 = pair_friction[1] if len(pair_friction) >= 2 else pair_friction[0]
+    elif geom_friction:
+        mu = geom_friction[0]
+        mu2 = geom_friction[0]
+    else:
+        mu = 1.0
+        mu2 = 1.0
     pose_xml = f"<pose>{_pose_str(pos, quat)}</pose>"
     surface_xml = (
         f"<surface><friction><ode><mu>{mu!r}</mu><mu2>{mu2!r}</mu2></ode></friction>"
@@ -354,6 +363,38 @@ def _geom_spec(
         "params": params,
     }
     return collidable, collision_xml, meta
+
+
+def _collect_external_pair_overrides(
+    root: ET.Element,
+    defaults: dict[str, dict[str, dict[str, str]]],
+    robot_geom_names: set[str],
+) -> dict[str, dict[str, str]]:
+    """Return robot geom name -> merged <pair> attributes for pairs with non-robot geoms.
+
+    In MJCF, geoms with contype="0" conaffinity="0" still collide with the world
+    (for example a worldbody "floor" plane) when explicitly listed in a
+    <contact><pair geom1="..." geom2="..."/> element. Pairs between two robot
+    geoms are self-collision pairs (ignored because <self_collide> is false) and
+    must not turn body geoms into world colliders.
+    """
+    overrides: dict[str, dict[str, str]] = {}
+    for contact_block in root.findall("contact"):
+        for pair_el in contact_block.findall("pair"):
+            attrs = _merged_attrs(pair_el, "pair", defaults, "")
+            geom1 = attrs.get("geom1")
+            geom2 = attrs.get("geom2")
+            if not geom1 or not geom2:
+                continue
+            g1_robot = geom1 in robot_geom_names
+            g2_robot = geom2 in robot_geom_names
+            if g1_robot == g2_robot:
+                continue
+            robot_geom = geom1 if g1_robot else geom2
+            existing = overrides.get(robot_geom)
+            if existing is None or ("friction" not in existing and "friction" in attrs):
+                overrides[robot_geom] = attrs
+    return overrides
 
 
 def _find_body(root: ET.Element, name: str) -> ET.Element | None:
@@ -417,6 +458,10 @@ def translate_robot(
     body_tree: list[dict[str, Any]] = []
     all_link_names = {b.get("name") for b in base_el.iter("body") if b.get("name")}
     used_sdf_joint_names: set[str] = set()
+    robot_geom_names = {g.get("name") for g in base_el.iter("geom") if g.get("name")}
+    external_pair_overrides = _collect_external_pair_overrides(
+        root, defaults, robot_geom_names
+    )
 
     actuator_elements: list[ET.Element] = []
     for act_block in root.findall("actuator"):
@@ -496,8 +541,15 @@ def translate_robot(
         visual_parts: list[str] = []
         for idx, geom_el in enumerate(body_el.findall("geom")):
             fallback = f"{name}_geom_{idx}"
+            gname = geom_el.get("name")
+            pair_attrs = external_pair_overrides.get(gname) if gname else None
             collidable, col_xml, meta = _geom_spec(
-                geom_el, defaults, active_class, angle_deg, fallback
+                geom_el,
+                defaults,
+                active_class,
+                angle_deg,
+                fallback,
+                pair_attrs=pair_attrs,
             )
             if collidable and col_xml and meta is not None:
                 collision_parts.append(col_xml)

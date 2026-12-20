@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import struct
@@ -20,6 +21,10 @@ OP_FOOTER = 0x02
 OP_MESSAGE = 0x05
 OP_CHUNK = 0x06
 
+MIN_BASE_Z_M = 0.05
+MIN_HORIZONTAL_DISPLACEMENT_M = 0.5
+MIN_CONTACT_STEPS = 1
+
 
 @dataclass(frozen=True)
 class McapSummary:
@@ -27,6 +32,12 @@ class McapSummary:
     message_count: int
     first_log_time_ns: int
     last_log_time_ns: int
+    pose_samples: int = 0
+    min_z_m: float | None = None
+    max_z_m: float | None = None
+    horizontal_displacement_m: float | None = None
+    contact_steps: int = 0
+    total_contacts: int = 0
 
 
 def _read_u16(buf: memoryview, offset: int) -> tuple[int, int]:
@@ -83,10 +94,50 @@ def _decompress_chunk(compression: str, payload: bytes) -> bytes:
     raise ValueError(f"unsupported MCAP chunk compression {compression!r}")
 
 
+def _record_physical_telemetry(payload: bytes, telemetry: dict[str, Any]) -> None:
+    """Extract base_pose and contact counts from JSON simulator observation payloads."""
+    try:
+        doc = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if not isinstance(doc, dict):
+        return
+    values = doc.get("values")
+    if not isinstance(values, dict):
+        return
+    base_pose = values.get("base_pose")
+    if isinstance(base_pose, dict):
+        pos = base_pose.get("position")
+        if (
+            isinstance(pos, list)
+            and len(pos) >= 3
+            and all(
+                isinstance(coord, (int, float))
+                and not isinstance(coord, bool)
+                and math.isfinite(coord)
+                for coord in pos[:3]
+            )
+        ):
+            x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
+            telemetry["pose_samples"] += 1
+            if telemetry["first_xy"] is None:
+                telemetry["first_xy"] = (x, y)
+            telemetry["last_xy"] = (x, y)
+            if telemetry["min_z"] is None or z < telemetry["min_z"]:
+                telemetry["min_z"] = z
+            if telemetry["max_z"] is None or z > telemetry["max_z"]:
+                telemetry["max_z"] = z
+    contacts = values.get("contacts")
+    if isinstance(contacts, list) and contacts:
+        telemetry["contact_steps"] += 1
+        telemetry["total_contacts"] += len(contacts)
+
+
 def _parse_message_records(
     buf: memoryview,
     last_time_by_channel: dict[int, int],
     stats: dict[str, int | None],
+    telemetry: dict[str, Any],
 ) -> None:
     offset = 0
     end = len(buf)
@@ -116,6 +167,9 @@ def _parse_message_records(
                 stats["min_time"] = log_time
             if stats["max_time"] is None or log_time > stats["max_time"]:
                 stats["max_time"] = log_time
+            _record_physical_telemetry(
+                bytes(buf[body_start + 22 : body_end]), telemetry
+            )
         offset = body_end
 
 
@@ -138,6 +192,15 @@ def verify_mcap_file(path: Path) -> McapSummary:
     saw_footer = False
     last_time_by_channel: dict[int, int] = {}
     stats: dict[str, int | None] = {"count": 0, "min_time": None, "max_time": None}
+    telemetry: dict[str, Any] = {
+        "pose_samples": 0,
+        "first_xy": None,
+        "last_xy": None,
+        "min_z": None,
+        "max_z": None,
+        "contact_steps": 0,
+        "total_contacts": 0,
+    }
 
     while offset < end:
         if offset + 9 > end:
@@ -157,7 +220,9 @@ def verify_mcap_file(path: Path) -> McapSummary:
         elif opcode == OP_FOOTER:
             saw_footer = True
         elif opcode == OP_MESSAGE:
-            _parse_message_records(view[offset:body_end], last_time_by_channel, stats)
+            _parse_message_records(
+                view[offset:body_end], last_time_by_channel, stats, telemetry
+            )
         elif opcode == OP_CHUNK:
             pos = 0
             _msg_start, pos = _read_u64(body, pos)
@@ -185,7 +250,9 @@ def verify_mcap_file(path: Path) -> McapSummary:
                         f"observation MCAP {path.name} chunk CRC32 mismatch "
                         f"({actual_crc:#x} != {uncompressed_crc:#x})"
                     )
-            _parse_message_records(memoryview(raw_records), last_time_by_channel, stats)
+            _parse_message_records(
+                memoryview(raw_records), last_time_by_channel, stats, telemetry
+            )
         offset = body_end
 
     if not saw_header or not saw_footer:
@@ -204,11 +271,22 @@ def verify_mcap_file(path: Path) -> McapSummary:
             f"observation MCAP {path.name} message timestamps do not increase "
             f"({min_time} -> {max_time})"
         )
+    horiz_disp: float | None = None
+    if telemetry["first_xy"] is not None and telemetry["last_xy"] is not None:
+        x0, y0 = telemetry["first_xy"]
+        x1, y1 = telemetry["last_xy"]
+        horiz_disp = math.hypot(x1 - x0, y1 - y0)
     return McapSummary(
         path=path,
         message_count=count,
         first_log_time_ns=min_time,
         last_log_time_ns=max_time,
+        pose_samples=telemetry["pose_samples"],
+        min_z_m=telemetry["min_z"],
+        max_z_m=telemetry["max_z"],
+        horizontal_displacement_m=horiz_disp,
+        contact_steps=telemetry["contact_steps"],
+        total_contacts=telemetry["total_contacts"],
     )
 
 
@@ -353,6 +431,44 @@ def verify_report(env: dict[str, str]) -> tuple[list[str], str]:
     if verdict != "PASS":
         errors.append(f"Expected verdict 'PASS', got {verdict!r}.")
 
+    sim_summaries = [item for item in mcap_summaries if item.pose_samples > 0]
+    if mcap_summaries and not sim_summaries:
+        errors.append(
+            "Observation MCAPs contain no simulator base_pose samples for physical sanity verification."
+        )
+    for item in sim_summaries:
+        if item.min_z_m is None or item.min_z_m <= MIN_BASE_Z_M:
+            errors.append(
+                f"Observation MCAP {item.path.name} failed physical sanity: "
+                f"min base z={item.min_z_m!r} m <= {MIN_BASE_Z_M:.2f} m."
+            )
+        if item.contact_steps < MIN_CONTACT_STEPS:
+            errors.append(
+                f"Observation MCAP {item.path.name} failed physical sanity: "
+                f"recorded 0 contact steps across {item.pose_samples} samples."
+            )
+        if (
+            item.horizontal_displacement_m is None
+            or item.horizontal_displacement_m < MIN_HORIZONTAL_DISPLACEMENT_M
+        ):
+            errors.append(
+                f"Observation MCAP {item.path.name} failed physical sanity: "
+                f"horizontal displacement {item.horizontal_displacement_m!r} m "
+                f"< {MIN_HORIZONTAL_DISPLACEMENT_M:.2f} m."
+            )
+
+    sanity_detail = (
+        "; ".join(
+            f"{item.path.name}: min_z={item.min_z_m:.3f}m, "
+            f"horiz_disp={item.horizontal_displacement_m:.3f}m, "
+            f"contacts={item.contact_steps}/{item.pose_samples}"
+            for item in sim_summaries
+            if item.min_z_m is not None and item.horizontal_displacement_m is not None
+        )
+        if sim_summaries
+        else "none"
+    )
+
     mcap_detail = (
         ", ".join(
             f"{item.path.name} ({item.message_count} msgs)" for item in mcap_summaries
@@ -377,6 +493,7 @@ def verify_report(env: dict[str, str]) -> tuple[list[str], str]:
         f"- Trial outcome: `{trial_outcome}` (source: `{trial_source}`)",
         f"- Verdict: `{verdict}`",
         f"- Observation MCAPs verified: `{len(mcap_summaries) > 0 and not any('MCAP' in e for e in errors)}` ({mcap_detail})",
+        f"- Physical sanity: `{sanity_detail}`",
         f"- Report artifact: `{env.get('REPORT_ARTIFACT', '')}`",
         f"- Results artifact ID: `{env.get('RESULTS_ARTIFACT_ID', '')}`",
     ]
