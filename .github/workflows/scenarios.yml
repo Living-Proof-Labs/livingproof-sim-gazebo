@@ -1,0 +1,457 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Gazebo scenario verification
+
+# Manual, non-blocking verification workflow (#193).
+# Runs packaged G1, Go1, and Booster T1 scenario configs with sim=gazebo against
+# the candidate livingproof-sim-gazebo wheel overlaid onto the digest-pinned
+# livingproof-gazebo image, completely separate from verify.yml and required gates.
+on:
+  workflow_dispatch:
+    inputs:
+      robot:
+        description: Optional robot ID filter (g1, go1, or t1; leave blank for all)
+        required: false
+        type: string
+        default: ''
+      scenario:
+        description: Optional scenario ID filter (leave blank to run all packaged scenarios)
+        required: false
+        type: string
+        default: ''
+      image-ref:
+        description: >-
+          Optional digest-pinned livingproof-gazebo image reference
+          (ghcr.io/<repo>:<x.y.z>@sha256:<64-hex>). Defaults to DEFAULT_IMAGE_REF.
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: gazebo-scenarios-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Multi-arch (linux/amd64 and linux/arm64) livingproof-gazebo image.
+  DEFAULT_IMAGE_REF: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.3@sha256:758d7fc471f40f08b2da47e7e8857deaefbc59f10f5caeccf5cee1a561f70a6a
+
+jobs:
+  plan:
+    name: Plan robot x scenario runs
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      lanes: ${{ steps.select.outputs.lanes }}
+      lane_count: ${{ steps.select.outputs.lane_count }}
+      source_sha: ${{ steps.source.outputs.sha }}
+      image_ref: ${{ steps.choose-image.outputs.image-ref }}
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.16'
+
+      - name: Record checked-out commit
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Select the requested Gazebo image
+        id: choose-image
+        shell: bash
+        env:
+          REQUESTED_IMAGE: ${{ github.event.inputs.image-ref }}
+        run: |
+          set -euo pipefail
+          requested="${REQUESTED_IMAGE:-}"
+          requested="${requested#"${requested%%[![:space:]]*}"}"
+          requested="${requested%"${requested##*[![:space:]]}"}"
+          ref="${requested:-$DEFAULT_IMAGE_REF}"
+          if [[ ! "$ref" =~ ^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::image-ref must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> reference." >&2
+            exit 1
+          fi
+          echo "image-ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Pull the selected livingproof-gazebo image
+        id: base-image
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@cc9d084d097770ab0a76b65fd8060ac728486150 # v17.8.3
+        with:
+          step: load-image
+          image-ref: ${{ steps.choose-image.outputs.image-ref }}
+
+      - name: Select packaged robot x scenario lanes from the image
+        id: select
+        shell: bash
+        env:
+          IMAGE: ${{ steps.base-image.outputs.image }}
+          INPUT_ROBOT: ${{ github.event.inputs.robot }}
+          INPUT_SCENARIO: ${{ github.event.inputs.scenario }}
+        run: |
+          set -euo pipefail
+          plan_dir="$RUNNER_TEMP/gazebo-plan"
+          mkdir -p "$plan_dir"
+          docker run --rm --entrypoint /opt/livingproof/bin/python \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$PWD:/work:ro" \
+            -v "$plan_dir:/out" \
+            "$IMAGE" \
+            /work/tools/scenario_preview.py select-lanes \
+            --robot="$INPUT_ROBOT" \
+            --scenario="$INPUT_SCENARIO" \
+            --github-output /out/outputs.txt
+          lanes_json="$(grep -E '^lanes=' "$plan_dir/outputs.txt" | tail -n 1 | cut -d= -f2-)"
+          if [ -z "$lanes_json" ]; then
+            echo "::error::select-lanes did not emit any lanes." >&2
+            exit 1
+          fi
+          count="$(python3 -c 'import json, sys; print(len(json.loads(sys.argv[1])))' "$lanes_json")"
+          echo "lanes=$lanes_json" >> "$GITHUB_OUTPUT"
+          echo "lane_count=$count" >> "$GITHUB_OUTPUT"
+          echo "Selected $count lane(s): $lanes_json"
+
+      - name: Look up open same-repository PR for preview link
+        id: pr
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 tools/scenario_preview.py find-pr \
+            --repo "$GITHUB_REPOSITORY" \
+            --head-sha "$SOURCE_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  verify:
+    name: Verify (${{ matrix.robot }} / ${{ matrix.scenario }})
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.lanes) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.16'
+
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Build and checksum the Gazebo simulator wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv build --wheel --out-dir "$RUNNER_TEMP/gazebo-wheel"
+          (cd "$RUNNER_TEMP/gazebo-wheel" && sha256sum *.whl > SHA256SUMS)
+          sha256sum "$RUNNER_TEMP/gazebo-wheel"/*.whl
+
+      - name: Pull the selected livingproof-gazebo image
+        id: base-image
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@cc9d084d097770ab0a76b65fd8060ac728486150 # v17.8.3
+        with:
+          step: load-image
+          image-ref: ${{ needs.plan.outputs.image_ref }}
+
+      # Enable include-system-site-packages instead of setting PYTHONPATH so /opt/livingproof
+      # keeps precedence over Ubuntu's python3-protobuf=3.21.12 while exposing gz.math7 and gz.sim8.
+      - name: Overlay the Gazebo simulator wheel onto the image
+        id: image
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@cc9d084d097770ab0a76b65fd8060ac728486150 # v17.8.3
+        with:
+          step: prepare-image
+          base-image: ${{ steps.base-image.outputs.image }}
+          wheel-dir: ${{ runner.temp }}/gazebo-wheel
+          post-install: |
+            sed -i 's/^include-system-site-packages = .*/include-system-site-packages = true/' /opt/livingproof/pyvenv.cfg
+            grep -q '^include-system-site-packages = true$' /opt/livingproof/pyvenv.cfg
+            /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import ControlledSimulator, load_sim; sim = load_sim('gazebo'); print('protobuf', google.protobuf.__version__); assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(sim).__name__ == 'GazeboSimulator'; assert isinstance(sim, ControlledSimulator)"
+
+      - name: Put the image command first on PATH
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@cc9d084d097770ab0a76b65fd8060ac728486150 # v17.8.3
+        with:
+          step: setup-shim
+          image: ${{ steps.image.outputs.image }}
+
+      - name: Require gazebo simulator in the prepared image
+        id: descriptor
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@cc9d084d097770ab0a76b65fd8060ac728486150 # v17.8.3
+        with:
+          step: check-image
+          image: ${{ steps.image.outputs.image }}
+          mock: pass
+          sim: gazebo
+
+      - name: Export packaged scenario config from the overlaid image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          ROBOT: ${{ matrix.robot }}
+          SCENARIO_ID: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/scenario-config"
+          mkdir -p "$out_dir"
+          docker run --rm --entrypoint /opt/livingproof/bin/python \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$PWD:/work:ro" \
+            -v "$out_dir:/out" \
+            "$IMAGE" \
+            /work/tools/scenario_preview.py write-config \
+            --robot "$ROBOT" \
+            --scenario "$SCENARIO_ID" \
+            --output-dir /out
+
+      - name: Run verify-action with the gazebo simulator
+        id: verify
+        continue-on-error: true
+        uses: Living-Proof-Labs/verify-action@75c62daa8785c9d680f2c172f7ab09ce8ecbf633 # v2.0.4
+        with:
+          config: ${{ runner.temp }}/scenario-config/${{ matrix.robot }}-${{ matrix.scenario }}.json
+          evaluators: system-test/evaluator.json scenarios/scenario-evaluator.json
+          output: ${{ runner.temp }}/scenario-results-${{ matrix.robot }}-${{ matrix.scenario }}
+          robot: ${{ matrix.robot }}
+          sim: gazebo
+          media: 'false'
+          commit: ${{ needs.plan.outputs.source_sha }}
+
+      - name: Record lane outcome
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          ROBOT: ${{ matrix.robot }}
+          SCENARIO_ID: ${{ matrix.scenario }}
+          WORLD_ID: ${{ matrix.world }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          RUN_ID: ${{ steps.verify.outputs.run_id }}
+          RUN_JSON: ${{ steps.verify.outputs.run_json }}
+          VERDICT: ${{ steps.verify.outputs.verdict }}
+          JOB_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 tools/scenario_preview.py record-lane \
+            --robot "$ROBOT" \
+            --scenario "$SCENARIO_ID" \
+            --world "$WORLD_ID" \
+            --verify-outcome "$VERIFY_OUTCOME" \
+            --run-id "$RUN_ID" \
+            --run-json "$RUN_JSON" \
+            --verdict "$VERDICT" \
+            --job-url "$JOB_URL" \
+            --output-dir "$RUNNER_TEMP/gazebo-lane"
+
+      - name: Upload short-lived lane record
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gazebo-lane-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.robot }}-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/gazebo-lane
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload short-lived results for report assembly
+        if: ${{ !cancelled() && steps.verify.outputs.run_id != '' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: livingproof-results-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.robot }}-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/scenario-results-${{ matrix.robot }}-${{ matrix.scenario }}
+          if-no-files-found: error
+          retention-days: 1
+
+  report:
+    name: Assemble preview report
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    needs: [plan, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.16'
+
+      - name: Download lane status records
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: gazebo-lane-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/gazebo-lanes-raw
+
+      - name: Download recorded results (if any)
+        id: download-results
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: livingproof-results-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/gazebo-results-raw
+
+      - name: Merge recorded results
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/scenario_preview.py merge-results \
+            --raw-dir "$RUNNER_TEMP/gazebo-results-raw" \
+            --merged-dir "$RUNNER_TEMP/gazebo-results-merged" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Pull the selected livingproof-gazebo image for report assembly
+        if: steps.merge.outputs.count != '0'
+        id: report-image
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@cc9d084d097770ab0a76b65fd8060ac728486150 # v17.8.3
+        with:
+          step: load-image
+          image-ref: ${{ needs.plan.outputs.image_ref }}
+
+      - name: Assemble static report from recorded results
+        if: steps.merge.outputs.count != '0'
+        shell: bash
+        env:
+          IMAGE: ${{ steps.report-image.outputs.image }}
+        run: |
+          set -euo pipefail
+          merged="$RUNNER_TEMP/gazebo-results-merged"
+          report="$RUNNER_TEMP/scenario-report"
+          mkdir -p "$report"
+          docker run --rm --entrypoint bash \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$RUNNER_TEMP:$RUNNER_TEMP" \
+            "$IMAGE" \
+            -c 'set -euo pipefail; /opt/livingproof/bin/livingproof results index rebuild --store "$1"; /opt/livingproof/bin/livingproof report assemble --results-dir "$1" --output "$2"' _ "$merged" "$report"
+
+      - name: Require complete lane accounting
+        shell: bash
+        env:
+          EXPECTED_LANES: ${{ needs.plan.outputs.lane_count }}
+          DOWNLOAD_RESULTS_OUTCOME: ${{ steps.download-results.outcome }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools")
+          import scenario_preview
+
+          expected = int(os.environ["EXPECTED_LANES"])
+          runner_temp = Path(os.environ["RUNNER_TEMP"])
+          lanes = scenario_preview.load_lanes(runner_temp / "gazebo-lanes-raw")
+          if len(lanes) != expected:
+              raise SystemExit(f"Expected {expected} lane record(s), found {len(lanes)}.")
+          keys = [(lane["robot"], lane["scenario"]) for lane in lanes]
+          if len(set(keys)) != len(keys):
+              raise SystemExit(f"Duplicate lane record(s) detected: {keys}")
+          expected_runs = sorted({lane["run_id"] for lane in lanes if lane["run_id"]})
+          if expected_runs and os.environ["DOWNLOAD_RESULTS_OUTCOME"] == "failure":
+              raise SystemExit(
+                  f"download-results failed while {len(expected_runs)} run(s) were recorded: "
+                  f"{', '.join(expected_runs)}"
+              )
+          merged_runs = runner_temp / "gazebo-results-merged" / "runs"
+          missing = [
+              run_id
+              for run_id in expected_runs
+              if not (merged_runs / run_id / "run.json").is_file()
+          ]
+          if missing:
+              raise SystemExit(
+                  f"Merged results missing {len(missing)} recorded run(s): "
+                  f"{', '.join(missing)}"
+              )
+          print(
+              f"Verified complete accounting for {len(lanes)} lane(s) "
+              f"and {len(expected_runs)} merged run(s)."
+          )
+          PY
+
+      - name: Assemble non-colliding scenario report overlay
+        id: assemble
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+          SOURCE_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_ROBOT: ${{ github.event.inputs.robot }}
+          INPUT_SCENARIO: ${{ github.event.inputs.scenario }}
+          PR_NUMBER: ${{ needs.plan.outputs.pr_number }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          extra_args=()
+          if [ -n "$DEFAULT_BRANCH" ] && [ "$SOURCE_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+            extra_args+=(--is-default-branch)
+          fi
+          python3 tools/scenario_preview.py assemble-preview \
+            --repo "$GITHUB_REPOSITORY" \
+            --workflow scenarios.yml \
+            --artifact pr-preview-reports \
+            --head-sha "$SOURCE_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --robot-filter="$INPUT_ROBOT" \
+            --scenario-filter="$INPUT_SCENARIO" \
+            --report-dir "$RUNNER_TEMP/scenario-report" \
+            --lanes-dir "$RUNNER_TEMP/gazebo-lanes-raw" \
+            --output-dir "$RUNNER_TEMP/pr-preview-reports" \
+            --pr-number "$PR_NUMBER" \
+            --run-url "$RUN_URL" \
+            --verify-result "$VERIFY_RESULT" \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            "${extra_args[@]}"
+
+      - name: Upload PR preview overlay artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pr-preview-reports
+          path: ${{ runner.temp }}/pr-preview-reports
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Fail if any lane hit a setup or provenance error
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          import os
+          sys.path.insert(0, "tools")
+          import scenario_preview
+
+          lanes = scenario_preview.load_lanes(Path(os.environ["RUNNER_TEMP"]) / "gazebo-lanes-raw")
+          errors = [lane for lane in lanes if lane["status"] == "error"]
+          if errors:
+              details = "; ".join(f"{l['robot']}/{l['scenario']}: {l['reason']}" for l in errors)
+              raise SystemExit(f"Scenario lane tooling/provenance error(s): {details}")
+          PY

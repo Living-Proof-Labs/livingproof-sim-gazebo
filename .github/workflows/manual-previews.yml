@@ -5,7 +5,7 @@ on:
   workflow_run:
     workflows:
       - Gazebo verification
-      - Repository manual
+      - Gazebo scenario verification
     types:
       - completed
 
@@ -14,7 +14,14 @@ permissions:
 
 jobs:
   publish-previews:
-    if: github.event.workflow_run.event == 'pull_request'
+    if: >-
+      github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      ((github.event.workflow_run.path == '.github/workflows/verify.yml' &&
+        github.event.workflow_run.event == 'pull_request') ||
+       (github.event.workflow_run.path == '.github/workflows/scenarios.yml' &&
+        github.event.workflow_run.event == 'workflow_dispatch' &&
+        github.event.workflow_run.conclusion == 'success'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -30,20 +37,87 @@ jobs:
     steps:
       - name: Resolve latest released manual
         id: release
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@50c38a6ed991a96ba1c218b19500ea55f9b50e31 # v2.8.0
 
-      - name: Assemble open PR previews over latest release
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+      - name: Check out latest release tag
+        if: steps.release.outputs.has-release == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          preview-workflow: release.yml
-          release-workflow: release.yml
-          release-tag: ${{ steps.release.outputs.tag }}
-          release-commit: ${{ steps.release.outputs.commit }}
+          ref: refs/tags/${{ steps.release.outputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: steps.release.outputs.has-release == 'true'
+        with:
+          python-version: '3.12.16'
+
+      - name: Read and validate exact published release
+        if: steps.release.outputs.has-release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/manual-release.json"
+          python3 tools/manual_release.py validate \
+            --release "$RUNNER_TEMP/manual-release.json" \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --sha "$RELEASE_COMMIT"
+
+      - name: Install Zensical docs builder outside checkout
+        if: steps.release.outputs.has-release == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/docs-venv"
+          "$RUNNER_TEMP/docs-venv/bin/pip" install --quiet "zensical==0.0.73"
+
+      - name: Stage shared docs theme
+        if: steps.release.outputs.has-release == 'true'
+        uses: Living-Proof-Labs/living-proof-labs.github.io@50c38a6ed991a96ba1c218b19500ea55f9b50e31 # v2.8.0
+        with:
+          destination: ${{ runner.temp }}/brand.css
+
+      - name: Build and accept released manual from verified tag
+        if: steps.release.outputs.has-release == 'true'
+        shell: bash
+        env:
+          DOCS_BRAND_CSS: ${{ runner.temp }}/brand.css
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          set -euo pipefail
+          PATH="$RUNNER_TEMP/docs-venv/bin:$PATH" python3 tools/build_manual.py --release "$RUNNER_TEMP/manual-release.json"
+          python3 tools/manual_release.py accept \
+            --release "$RUNNER_TEMP/manual-release.json" \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --sha "$RELEASE_COMMIT"
+
+      - name: Assemble open PR previews and scenario overlay over latest release
+        id: assemble
+        if: steps.release.outputs.has-release == 'true'
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@50c38a6ed991a96ba1c218b19500ea55f9b50e31 # v2.8.0
+        with:
+          main-dir: artifacts/manual
+          preview-workflow: verify.yml
+          overlay-workflow: scenarios.yml
+          overlay-artifact: pr-preview-reports
+          overlay-subdir: scenarios
+          overlay-default-branch: 'true'
           output-dir: ${{ runner.temp }}/combined-site
           artifact-name: github-pages-${{ github.run_attempt }}
 
       - name: Deploy Pages
         id: deployment
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@d63892a3d2549c6e33910d9dae64e5a5d989ad8e # v2.4.6
+        if: steps.assemble.outputs.published == 'true'
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@50c38a6ed991a96ba1c218b19500ea55f9b50e31 # v2.8.0
         with:
           artifact_name: github-pages-${{ github.run_attempt }}

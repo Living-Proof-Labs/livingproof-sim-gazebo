@@ -32,6 +32,7 @@ be the document's `id` and `content_version`.
 |---|---|
 | hallway-open 0.1.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.1.0.gazebo.json` |
 | hallway-open 0.2.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.2.0.gazebo.json` |
+| hallway-corner 0.3.0 (`livingproof-world/0.3`) | `realizations/hallway-corner-0.3.0.gazebo.json` |
 
 hallway-open 0.2.0 adds `boundaries`, the region a runner ends a trial at. The
 simulator never ends a trial, so `boundaries` is checked for shape (at least 3
@@ -39,6 +40,12 @@ floor-plane vertices, one edge per vertex, each with a non-empty `name` and a
 `kind` of `wall` or `floor-edge`) and builds nothing. A malformed `boundaries` is
 `UNSUPPORTED`. Geometry and places are unchanged, so both versions build the
 same SDF.
+
+hallway-corner 0.3.0 uses `livingproof-world/0.3`, which adds `traversals`
+naming existing places (`from`, `start`, `route`, `finish`). `traversals` is
+checked for shape and place references and builds nothing extra. Missing or
+malformed `traversals`, or `traversals` declared on a `livingproof-world/0.1`
+spec, raise `UNSUPPORTED`.
 
 ## Refusal before Gazebo starts
 
