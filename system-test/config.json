@@ -1,7 +1,7 @@
 {
   "format": "livingproof-verifier-config/2.0.0",
   "trial": {
-    "name": "gazebo-go1-hallway-open",
+    "name": "gazebo-hallway-open",
     "world": {
       "id": "hallway-open",
       "version": "0.2.0"

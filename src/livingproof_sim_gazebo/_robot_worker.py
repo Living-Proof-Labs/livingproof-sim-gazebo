@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -48,10 +49,43 @@ def compute_actuator_force(
     return max(float(f_lo), min(float(f_hi), raw))
 
 
+def _ray_aabb_distance(
+    origin: tuple[float, float, float],
+    direction: tuple[float, float, float],
+    box: dict[str, Any],
+) -> float | None:
+    """Return the nearest non-negative ray hit distance against an axis-aligned box."""
+    tmin = -math.inf
+    tmax = math.inf
+    centre = box["centre"]
+    size = box["size"]
+    for i in range(3):
+        lo = float(centre[i]) - 0.5 * float(size[i])
+        hi = float(centre[i]) + 0.5 * float(size[i])
+        d = direction[i]
+        o = origin[i]
+        if abs(d) < 1e-12:
+            if o < lo or o > hi:
+                return None
+            continue
+        t1 = (lo - o) / d
+        t2 = (hi - o) / d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = max(tmin, t1)
+        tmax = min(tmax, t2)
+        if tmin > tmax:
+            return None
+    if tmax < 0.0:
+        return None
+    return max(tmin, 0.0)
+
+
 def compute_sensor_values(
     sensors: list[dict[str, Any]],
     link_states: dict[str, dict[str, Any]],
     gravity: tuple[float, float, float],
+    geometry: Sequence[dict[str, Any]] = (),
 ) -> dict[str, list[float]]:
     """Compute MJCF-compatible sensor readings from Gazebo link states."""
 
@@ -111,6 +145,18 @@ def compute_sensor_values(
             out[spec["name"]] = [linvel[0], linvel[1], linvel[2]]
         elif stype == "frameangvel":
             out[spec["name"]] = [angvel[0], angvel[1], angvel[2]]
+        elif stype == "rangefinder":
+            direction = quat_rotate(quat, (0.0, 0.0, 1.0))
+            best: float | None = None
+            for box in geometry:
+                hit = _ray_aabb_distance(pos, direction, box)
+                if hit is not None and (best is None or hit < best):
+                    best = hit
+            cutoff = spec.get("cutoff")
+            if best is None or (cutoff is not None and best > float(cutoff)):
+                out[spec["name"]] = [-1.0]
+            else:
+                out[spec["name"]] = [float(best)]
     return out
 
 
@@ -190,6 +236,105 @@ def _vec3(v: Any) -> list[float]:
     return [float(v.x()), float(v.y()), float(v.z())]
 
 
+def _sim_time_seconds(info: Any) -> float | None:
+    sim_time = getattr(info, "sim_time", None)
+    if sim_time is None:
+        return None
+    if hasattr(sim_time, "total_seconds"):
+        return float(sim_time.total_seconds())
+    return float(sim_time)
+
+
+def step_control_period(
+    server: Any,
+    state: dict[str, Any],
+    period_steps: int,
+    targets: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Advance Gazebo by one control period and verify that the step actually advanced."""
+    if period_steps < 1:
+        raise RuntimeError(f"period_steps must be >= 1, got {period_steps!r}")
+    if targets:
+        state["targets"] = {k: float(v) for k, v in targets.items()}
+        state["has_targets"] = True
+    state["error"] = None
+    state["snapshot"] = None
+    state["step_updates"] = 0
+    start_iterations = int(state.get("iterations", 0))
+    start_sim_time_s = state.get("sim_time_s")
+
+    ran = server.run(True, period_steps, False)
+
+    if state["error"] is not None:
+        raise RuntimeError(str(state["error"]))
+    if ran is False:
+        raise RuntimeError(
+            "Gazebo server.run() returned False before completing the control period"
+        )
+    step_updates = int(state.get("step_updates", 0))
+    if step_updates < period_steps:
+        raise RuntimeError(
+            f"Gazebo step recorded {step_updates} updates, expected {period_steps}"
+        )
+    end_iterations = int(state.get("iterations", 0))
+    advanced_iterations = end_iterations - start_iterations
+    if advanced_iterations < period_steps:
+        raise RuntimeError(
+            f"Gazebo step advanced {advanced_iterations} iterations, "
+            f"expected {period_steps}"
+        )
+    end_sim_time_s = state.get("sim_time_s")
+    if end_sim_time_s is not None:
+        baseline_time = 0.0 if start_sim_time_s is None else float(start_sim_time_s)
+        if (
+            not math.isfinite(float(end_sim_time_s))
+            or float(end_sim_time_s) <= baseline_time
+        ):
+            raise RuntimeError(
+                f"Gazebo simulation time did not advance "
+                f"({baseline_time!r} -> {end_sim_time_s!r})"
+            )
+    if state["snapshot"] is None:
+        raise RuntimeError("missing step snapshot")
+    return state["snapshot"]
+
+
+def run_command_loop(
+    stdin: Any,
+    stdout: Any,
+    server: Any,
+    state: dict[str, Any],
+    period_steps: int,
+) -> None:
+    """Process line-delimited JSON step/stop commands against a Gazebo server."""
+    for raw_line in stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        if msg.get("cmd") == "stop":
+            break
+        if msg.get("cmd") != "step":
+            stdout.write(
+                json.dumps(
+                    {"ok": False, "error": f"unknown command {msg.get('cmd')!r}"}
+                )
+                + "\n"
+            )
+            stdout.flush()
+            raise SystemExit(1)
+        try:
+            snapshot = step_control_period(
+                server, state, period_steps, msg.get("targets") or {}
+            )
+        except RuntimeError as exc:
+            stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+            stdout.flush()
+            raise SystemExit(1) from exc
+        stdout.write(json.dumps({"ok": True, "values": snapshot}) + "\n")
+        stdout.flush()
+
+
 def main() -> None:
     import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
     from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
@@ -222,6 +367,9 @@ def main() -> None:
         "has_targets": False,
         "snapshot": None,
         "error": None,
+        "iterations": 0,
+        "sim_time_s": None,
+        "step_updates": 0,
         "links": {},
         "joints": {},
     }
@@ -240,7 +388,8 @@ def main() -> None:
             state["links"][lname] = link
         for j in joints_meta:
             jname = j["name"]
-            ent = model.joint_by_name(ecm, jname)
+            sdf_jname = j.get("sdf_name", jname)
+            ent = model.joint_by_name(ecm, sdf_jname)
             joint = Joint(ent)
             joint.enable_position_check(ecm, True)
             joint.enable_velocity_check(ecm, True)
@@ -279,6 +428,8 @@ def main() -> None:
     def post(info: Any, ecm: Any) -> None:
         try:
             _resolve_entities(ecm)
+            if getattr(info, "paused", False):
+                return
             link_states: dict[str, dict[str, Any]] = {}
             for lname, link in state["links"].items():
                 pose = link.world_pose(ecm)
@@ -317,13 +468,21 @@ def main() -> None:
                 joint_values[jname] = {"position": q, "velocity": qd}
             base = link_states[base_body]
             state["snapshot"] = {
-                "sensors": compute_sensor_values(sensors_meta, link_states, gravity),
+                "sensors": compute_sensor_values(
+                    sensors_meta, link_states, gravity, geometry
+                ),
                 "joints": joint_values,
                 "base_pose": {"position": base["pos"], "quaternion": base["quat"]},
                 "contacts": compute_collider_contacts(
                     colliders_meta, link_states, geometry
                 ),
             }
+            state["step_updates"] = int(state.get("step_updates", 0)) + 1
+            if hasattr(info, "iterations"):
+                state["iterations"] = int(info.iterations)
+            sim_time_s = _sim_time_seconds(info)
+            if sim_time_s is not None:
+                state["sim_time_s"] = sim_time_s
         except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
             state["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -338,7 +497,9 @@ def main() -> None:
     initial_link_states: dict[str, dict[str, Any]] = meta["initial_link_states"]
     base0 = initial_link_states[base_body]
     step0_values = {
-        "sensors": compute_sensor_values(sensors_meta, initial_link_states, gravity),
+        "sensors": compute_sensor_values(
+            sensors_meta, initial_link_states, gravity, geometry
+        ),
         "joints": {
             j["name"]: {
                 "position": float(initial_joint_positions.get(j["name"], 0.0)),
@@ -353,36 +514,7 @@ def main() -> None:
     }
     print(json.dumps({"ok": True, "values": step0_values}), flush=True)
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        if msg.get("cmd") == "stop":
-            break
-        if msg.get("cmd") != "step":
-            print(
-                json.dumps(
-                    {"ok": False, "error": f"unknown command {msg.get('cmd')!r}"}
-                ),
-                flush=True,
-            )
-            raise SystemExit(1)
-        targets = msg.get("targets") or {}
-        if targets:
-            state["targets"] = {k: float(v) for k, v in targets.items()}
-            state["has_targets"] = True
-        state["error"] = None
-        fixture.server().run(True, period_steps, False)
-        if state["error"] is not None or state["snapshot"] is None:
-            print(
-                json.dumps(
-                    {"ok": False, "error": state["error"] or "missing step snapshot"}
-                ),
-                flush=True,
-            )
-            raise SystemExit(1)
-        print(json.dumps({"ok": True, "values": state["snapshot"]}), flush=True)
+    run_command_loop(sys.stdin, sys.stdout, fixture.server(), state, period_steps)
 
 
 if __name__ == "__main__":
