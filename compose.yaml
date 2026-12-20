@@ -29,8 +29,8 @@ services:
       - gazebo-venv:/opt/gazebo-venv
       - gazebo-cache:/opt/gazebo-cache
   # The released shared Living Proof development image builds the distributions and installs the
-  # original archives (tools/package.sh, tools/check-archives.sh). Renovate keeps this pin on the
-  # latest released image.
+  # original archives (tools/package.sh, tools/check-archives.sh). Rotate this pin together
+  # with the snapshot pin, both Ubuntu snapshot locks, and the Renovate packaging exception.
   packaging:
     image: ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"

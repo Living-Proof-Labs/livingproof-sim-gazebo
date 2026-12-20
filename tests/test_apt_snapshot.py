@@ -7,6 +7,7 @@ compose.yaml.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -103,6 +104,29 @@ def test_tooling_and_verify_jobs_share_the_pinned_gazebo_image():
     assert verify["jobs"]["verify-arm64"]["container"]["image"] == tooling_image
     assert packaging_image == values["DEVELOPMENT_IMAGE"]
     assert verify["jobs"]["packaging"]["container"]["image"] == packaging_image
+
+
+def test_renovate_excludes_only_the_coordinated_packaging_image():
+    ref = _pin_file()["DEVELOPMENT_IMAGE"]
+    named_tag, digest = ref.split("@", maxsplit=1)
+    package, tag = named_tag.rsplit(":", maxsplit=1)
+    config = json.loads((ROOT / "renovate.json").read_text())
+    rules = [
+        rule
+        for rule in config["packageRules"]
+        if rule.get("description", "").startswith("Gazebo packaging provenance:")
+    ]
+    assert len(rules) == 1
+    scope = {key: value for key, value in rules[0].items() if key != "description"}
+    assert scope == {
+        "matchManagers": ["docker-compose", "github-actions"],
+        "matchFileNames": ["compose.yaml", ".github/workflows/verify.yml"],
+        "matchDatasources": ["docker"],
+        "matchPackageNames": [package],
+        "matchCurrentValue": tag,
+        "matchJsonata": [f"currentDigest = '{digest}'"],
+        "enabled": False,
+    }
 
 
 def test_installer_installs_ubuntu_packages_from_the_snapshot():
