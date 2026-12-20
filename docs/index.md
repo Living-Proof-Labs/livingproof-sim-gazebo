@@ -1,6 +1,6 @@
 # Start here
 
-Living Proof Labs' Gazebo slice runs a falling sphere under native Gazebo Harmonic physics. It records measured positions and can capture a finite headless camera frame. This engine evidence does not establish a robot capability result.
+Living Proof Labs' Gazebo slice runs native Gazebo Harmonic physics for the probe sphere and closed-loop MJCF robot trials. It records measured positions and can capture a finite headless camera frame. This engine evidence does not establish a robot capability result or safety certification.
 
 On Ubuntu 24.04 `amd64` or `arm64` with Gazebo Harmonic and this package installed:
 
@@ -8,7 +8,7 @@ On Ubuntu 24.04 `amd64` or `arm64` with Gazebo Harmonic and this package install
 livingproof-sim-gazebo --steps 1000 --timeout 180 --output artifacts/trajectory.json --render-output artifacts/frame.png
 ```
 
-The camera path uses OGRE2, EGL, and software rendering. Physics alone does not require a graphics context. A runner can load it by name as the gazebo simulator; see [Use as a simulator](simulator.md). A caller can pass a world spec for this engine to build; see [World realization](world-realization.md). See the [command reference](command.md), [distribution and verification](verification.md), and [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/).
+The camera path uses OGRE2, EGL, and software rendering. Physics alone does not require a graphics context. A runner can load it by name as the `gazebo` simulator; see [Use as a simulator](simulator.md). A caller can pass a world spec for this engine to build; see [World realization](world-realization.md). Manual, non-blocking robot scenario verification runs (`scenarios.yml`) are published at [Gazebo scenario verification reports](https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/) from default-branch dispatches and under `pr/<number>/scenarios/` on open pull request previews. See the [command reference](command.md), [distribution and verification](verification.md), and [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/).
 
 ## First run from source
 

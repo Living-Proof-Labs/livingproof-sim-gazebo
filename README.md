@@ -1,12 +1,12 @@
 # livingproof-sim-gazebo
 
-A bounded, native Gazebo Harmonic physics and camera evidence slice for Living Proof Labs. **[Start here: Gazebo manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/)**. The companion [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/) covers its separate engine implementation.
+A bounded, native Gazebo Harmonic physics and camera evidence slice for Living Proof Labs. **[Start here: Gazebo manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/)**. Published manual non-blocking [Gazebo scenario verification reports](https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/) are overlaid beside the manual from `main` dispatches. The companion [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/) covers its separate engine implementation.
 
 ## Supported platform and native prerequisites
 
 - **Supported platform:** Ubuntu 24.04 (`amd64` and `arm64`).
 - **Native prerequisites:** Python 3.12 (`>=3.12,<3.13`), **Gazebo Harmonic / Gazebo Sim 8** (`gz-harmonic`, `gz-sim8-cli`, and the Gazebo Python bindings from the OSRF `gazebo-stable` `noble main` apt repository), and **OGRE2 and EGL** software rendering libraries (`libegl1`, `libegl-mesa0`) for camera evidence. Physics-only runs do not require a graphics context. Ubuntu snapshot pins stay exact in [`tools/ubuntu-packages.lock`](tools/ubuntu-packages.lock) (`amd64`), [`tools/ubuntu-packages-arm64.lock`](tools/ubuntu-packages-arm64.lock) (`arm64`), and [`tools/ubuntu-snapshot.pin`](tools/ubuntu-snapshot.pin). OSRF packages resolve by name ([#103](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103)).
-- **Package scope:** The Python wheel and source distribution contain only the Python CLI, Gazebo realization, and package code (plus `livingproof-common`). **The wheel does not bundle native Gazebo libraries or a world spec**, and **engine evidence does not establish robot capability or safety certification** (it is not a robot capability PASS). It implements the livingproof-sim simulator contract as gazebo (see docs/simulator.md); spawning a robot model is not supported yet. No browser preview or robot stack is included.
+- **Package scope:** The Python wheel and source distribution contain only the Python CLI, Gazebo realization, and package code (plus `livingproof-common`). **The wheel does not bundle native Gazebo libraries or a world spec**, and **engine evidence does not establish robot capability or safety certification** (it is not a robot capability PASS). It implements the `livingproof-sim` simulator contract as `gazebo` (see [docs/simulator.md](docs/simulator.md)), including closed-loop MJCF robot trials. No browser preview or robot stack is included.
 
 ## Installing a released wheel
 
@@ -31,7 +31,7 @@ If `assemble` fails before publication, the draft remains **unpublished**. Re-ru
 
 On a Docker host, run `task setup` then `task verify`. Inside the development container the same commands work without Docker. `task test` writes JUnit results and explicit finite trajectory and PNG evidence to `artifacts/`. See [distribution and verification](docs/verification.md).
 
-The [published manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/) is served through GitHub Pages. See [publication details](docs/contribute.md#publication).
+The [published manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/) is served through GitHub Pages. Manual, non-blocking robot scenario runs (`.github/workflows/scenarios.yml`) are published at [Gazebo scenario verification reports](https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/) from `main` dispatches and under `pr/<number>/scenarios/` alongside `pr/<number>/` previews for open pull requests. See [publication details](docs/contribute.md#publication).
 
 ### Updating the Ubuntu snapshot and development image
 
