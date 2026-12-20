@@ -388,7 +388,8 @@ def main() -> None:
             state["links"][lname] = link
         for j in joints_meta:
             jname = j["name"]
-            ent = model.joint_by_name(ecm, jname)
+            sdf_jname = j.get("sdf_name", jname)
+            ent = model.joint_by_name(ecm, sdf_jname)
             joint = Joint(ent)
             joint.enable_position_check(ecm, True)
             joint.enable_velocity_check(ecm, True)

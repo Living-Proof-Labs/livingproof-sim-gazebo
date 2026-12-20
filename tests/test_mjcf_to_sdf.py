@@ -405,3 +405,49 @@ def test_step_control_period_rejects_non_advancing_and_short_steps():
 
     with pytest.raises(RuntimeError, match="returned False"):
         step_control_period(FakeServer(_run_then_false), false_state, 10)
+
+
+def test_translate_robot_disambiguates_joint_name_matching_link_name(tmp_path):
+    """SDFormat shares one namespace for model links and joints (e.g. Booster T1 Waist)."""
+    xml = """<mujoco model="waist_bot">
+  <worldbody>
+    <body name="Trunk" pos="0 0 0.6">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
+      <body name="Waist" pos="0 0 -0.1">
+        <joint name="Waist" type="hinge" axis="0 0 1" range="-1.5 1.5"/>
+        <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="Waist" joint="Waist" kp="50" kv="2"/>
+  </actuator>
+</mujoco>
+"""
+    xml_path = tmp_path / "waist_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "Trunk",
+            "keyframe": None,
+            "actuators": ["Waist"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+
+    sdf_root = ET.fromstring(translated.sdf)
+    link_names = {el.get("name") for el in sdf_root.findall("link")}
+    joint_names = {el.get("name") for el in sdf_root.findall("joint")}
+    assert link_names == {"Trunk", "Waist"}
+    assert link_names.isdisjoint(joint_names)
+    assert joint_names == {"Waist__joint"}
+
+    assert translated.joints[0]["name"] == "Waist"
+    assert translated.joints[0]["sdf_name"] == "Waist__joint"
+    assert translated.actuators[0]["joint"] == "Waist"

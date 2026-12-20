@@ -415,6 +415,8 @@ def translate_robot(
     colliders: list[dict[str, Any]] = []
     qpos_joint_order: list[tuple[str, str]] = []
     body_tree: list[dict[str, Any]] = []
+    all_link_names = {b.get("name") for b in base_el.iter("body") if b.get("name")}
+    used_sdf_joint_names: set[str] = set()
 
     actuator_elements: list[ET.Element] = []
     for act_block in root.findall("actuator"):
@@ -564,8 +566,12 @@ def translate_robot(
                 lo, hi = -1e6, 1e6
             effort = joint_effort_by_joint.get(jname, 1e6)
             sdf_jtype = "revolute" if jtype == "hinge" else "prismatic"
+            sdf_jname = jname
+            while sdf_jname in all_link_names or sdf_jname in used_sdf_joint_names:
+                sdf_jname = f"{sdf_jname}__joint"
+            used_sdf_joint_names.add(sdf_jname)
             joints_xml.append(
-                f"      <joint name={quoteattr(jname)} type={quoteattr(sdf_jtype)}>"
+                f"      <joint name={quoteattr(sdf_jname)} type={quoteattr(sdf_jtype)}>"
                 f"<parent>{parent_name}</parent><child>{name}</child>"
                 f"<pose relative_to={quoteattr(name)}>"
                 f"{jpos[0]!r} {jpos[1]!r} {jpos[2]!r} 0 0 0</pose>"
@@ -583,6 +589,7 @@ def translate_robot(
             joints_meta.append(
                 {
                     "name": jname,
+                    "sdf_name": sdf_jname,
                     "type": jtype,
                     "range": [lo, hi],
                     "damping": damping,
