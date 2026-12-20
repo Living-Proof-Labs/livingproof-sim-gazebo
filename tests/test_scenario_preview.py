@@ -113,7 +113,7 @@ def test_prepare_gazebo_config_relabels_mujoco_trial_names():
     )
 
 
-def test_record_lane_handles_recorded_refused_and_bad_provenance(tmp_path):
+def test_record_lane_handles_recorded_unrecorded_and_bad_provenance(tmp_path):
     good_run = tmp_path / "good-run.json"
     good_run.write_text(
         json.dumps(
@@ -260,6 +260,15 @@ def test_record_lane_handles_recorded_refused_and_bad_provenance(tmp_path):
     assert errored["status"] == "error"
     assert "gazebo" in errored["reason"]
 
+    bad_status_dir = tmp_path / "bad-status"
+    bad_status_dir.mkdir()
+    (bad_status_dir / "legacy.json").write_text(
+        json.dumps({"robot": "g1", "scenario": "walk-hallway", "status": "refused"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(sp.ScenarioPreviewError, match="invalid status 'refused'"):
+        sp.load_lanes(bad_status_dir)
+
 
 def test_summarize_report_index_rejects_missing_manifest(tmp_path):
     (tmp_path / "index.json").write_text(
@@ -403,10 +412,29 @@ def test_assemble_preview_parity_staging_and_errors(tmp_path):
     )
     pr_html = (tmp_path / "out-pr" / "index.html").read_text(encoding="utf-8")
     assert "&larr; Back to PR manual preview</a>" in pr_html
+    assert "explicitly refused" not in pr_html
+    assert "Setup, provenance, or unrecorded-lane errors" in pr_html
+    assert "Failed or unrecorded lanes" in (
+        tmp_path / "out-pr" / "56-1" / "index.html"
+    ).read_text(encoding="utf-8")
+    pr_summary_text = pr_summary.read_text(encoding="utf-8")
     assert (
         "https://docs.livingprooflabs.com/livingproof-sim-gazebo/pr/199/scenarios/"
-        in pr_summary.read_text(encoding="utf-8")
+        in pr_summary_text
     )
+    assert "explicitly refused" not in pr_summary_text
+    assert "Setup, provenance, or unrecorded-lane errors" in pr_summary_text
+
+    # Dispatching on a feature branch before opening a PR on that SHA still mounts
+    # under pr/<number>/scenarios/ once published, so the back link targets the PR preview.
+    branch_html = sp.render_preview_index(
+        "Living-Proof-Labs/livingproof-sim-gazebo",
+        SHA,
+        [],
+        is_default_branch=False,
+        pr_number="",
+    )
+    assert "&larr; Back to PR manual preview</a>" in branch_html
 
 
 def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():

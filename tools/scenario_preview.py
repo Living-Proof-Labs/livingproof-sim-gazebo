@@ -45,7 +45,7 @@ MAX_PRIOR_BYTES = 250 * 1024 * 1024
 MAX_RUNS_JSON_BYTES = 5 * 1024 * 1024
 PAGE_SIZE = 100
 MAX_PAGES = 10
-LANE_STATUSES = ("recorded", "refused", "error")
+LANE_STATUSES = ("recorded", "error")
 
 
 class ScenarioPreviewError(RuntimeError):
@@ -860,7 +860,7 @@ def summarize_report_index(report_dir: Path) -> list[dict[str, str]]:
     return rows
 
 
-def _render_refusals_report(
+def _render_unrecorded_report(
     dest_dir: Path,
     *,
     repo: str,
@@ -899,7 +899,7 @@ def _render_refusals_report(
   <h1>Gazebo Scenario Dispatch {html.escape(run_id)} (attempt {html.escape(run_attempt)})</h1>
   <p>Repository: <code>{html.escape(repo)}</code> &middot; Commit: <code>{html.escape(head_sha[:12])}</code></p>
   <p><a href="../">&larr; Back to scenario dispatches</a></p>
-  <p>No runs were recorded in this dispatch. Refused or failed lanes are listed below.</p>
+  <p>No runs were recorded in this dispatch. Failed or unrecorded lanes are listed below.</p>
   {listing}
 </body>
 </html>
@@ -974,11 +974,7 @@ def render_preview_index(
     )
     escaped_repo = html.escape(repo)
     escaped_sha = html.escape(head_sha[:12])
-    back_label = (
-        "Back to PR manual preview"
-        if not is_default_branch and pr_number and POS_INT_RE.fullmatch(pr_number)
-        else "Back to manual"
-    )
+    back_label = "Back to manual" if is_default_branch else "Back to PR manual preview"
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1016,8 +1012,9 @@ def render_preview_index(
   </p>
   <p>
     Measured results from manual non-blocking Gazebo dispatches across packaged robot
-    scenarios. Honest FAIL, UNSUPPORTED, INCONCLUSIVE, or explicitly refused lanes are
-    recorded with their reason and are not a required PR gate.
+    scenarios. Honest FAIL, UNSUPPORTED, or INCONCLUSIVE runs are recorded with their
+    reason and are not a required PR gate. Setup, provenance, or unrecorded-lane errors
+    fail this workflow.
   </p>
 {body}
 </body>
@@ -1132,8 +1129,8 @@ def render_summary(
         [
             "",
             (
-                "Honest `FAIL`, `UNSUPPORTED`, `INCONCLUSIVE`, or explicitly refused lanes "
-                "are recorded with their reason. Setup or tooling errors fail this workflow."
+                "Honest `FAIL`, `UNSUPPORTED`, or `INCONCLUSIVE` runs are recorded with "
+                "their reason. Setup, provenance, or unrecorded-lane errors fail this workflow."
             ),
             "",
         ]
@@ -1245,7 +1242,7 @@ def assemble_preview(
         assert report_dir is not None
         shutil.copytree(report_dir, dispatch_dir, symlinks=False)
     else:
-        _render_refusals_report(
+        _render_unrecorded_report(
             dispatch_dir,
             repo=repo,
             head_sha=head_sha,
