@@ -33,9 +33,13 @@ The released manual is built from the exact immutable release tag in `release.ym
 (`build-manual`) and deployed from a separate `deploy-docs` job using the `github-pages`
 environment with Pages and identity-token write permissions. Immediately before
 deployment, the job reads the current `main` ref through the GitHub API and refuses a
-stale workflow revision. API failures also stop deployment. Both `release.yml` and
-`manual-previews.yml` share the `repository-manual-pages` concurrency group so an old
-run cannot overwrite a newer deployment.
+stale workflow revision. API failures also stop deployment. The `deploy-docs` job in
+`release.yml` and the `publish-previews` job in `manual-previews.yml` share the
+`repository-manual-pages` concurrency group (`cancel-in-progress: false`) to serialize
+Pages deployments, while `release.yml` also holds the workflow-level `gazebo-release`
+group. Unlike `release.yml`, `manual-previews.yml` has no `main` freshness check; it
+always resolves and builds the latest published release tag alongside current open pull
+request and overlay artifacts.
 
 Verification (`verify.yml`) builds a development manual and, on `pull_request` events,
 packages and uploads `pr-preview-site` (`pr-preview.tar`). Manual, non-blocking robot
@@ -45,15 +49,20 @@ Unitree Go1, and Booster T1 scenarios with `sim: gazebo` and upload `pr-preview-
 successful `scenarios.yml` `workflow_dispatch` runs from the same repository, checks out
 and builds the latest published release manual as the root site, and overlays open pull
 request previews at `pr/<number>/`, matching pull request scenario reports at
-`pr/<number>/scenarios/`, and default-branch scenario reports at `scenarios/` via
-`publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.8.1`). `release.yml`
-uses the same overlay configuration so subsequent release deploys preserve `scenarios/`.
+`pr/<number>/scenarios/` (only when that pull request also has an active `pr/<number>/`
+preview for the same head commit), and default-branch scenario reports at `scenarios/`
+via `publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.8.1`).
+`release.yml` uses the same overlay configuration so subsequent release deploys re-apply
+the latest unexpired default-branch `scenarios.yml` artifact (and open pull request
+previews and scenario overlays). Once a 14-day `pr-preview-reports` artifact expires
+without a new dispatch, the next deploy omits `scenarios/`.
 The scenario index links back to the manual (`← Back to manual`) or pull request preview
 (`← Back to PR manual preview`).
 
 Prerequisites: enable GitHub Pages with GitHub Actions as its source, allow the
 pinned Pages actions, and restrict the `github-pages` deployment environment to
-`main`. These settings require separately authorized setup; this PR changes none.
+`main`. These settings require separately authorized setup and are managed separately
+from documentation updates.
 The organization domain must route the repository Pages path. The workflow's
 reported `page_url` is authoritative; the configured URL alone proves nothing.
 After merge and deployment, verify source identity, README navigation, deep links,
