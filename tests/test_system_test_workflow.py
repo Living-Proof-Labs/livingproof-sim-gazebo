@@ -53,12 +53,30 @@ def _build_mcap_bytes(
     *,
     corrupt_crc: bool = False,
     truncate: bool = False,
+    positions: list[list[float]] | None = None,
+    contacts_per_step: list[list[dict[str, object]]] | None = None,
+    include_physical_values: bool = True,
 ) -> bytes:
     """Build a minimal spec-compliant MCAP v0 file with an uncompressed chunk."""
     header = _mcap_record(0x01, _mcap_string("") + _mcap_string("test"))
     msg_records = bytearray()
+    n = max(len(timestamps_ns) - 1, 1)
     for seq, ts in enumerate(timestamps_ns):
-        payload = json.dumps({"step": seq, "time_s": ts / 1e9}).encode("utf-8")
+        record: dict[str, object] = {"step": seq, "time_s": ts / 1e9}
+        if include_physical_values:
+            pos = (
+                positions[seq] if positions is not None else [2.0 * seq / n, 0.0, 0.30]
+            )
+            contacts = (
+                contacts_per_step[seq]
+                if contacts_per_step is not None
+                else [{"geom_a": "floor", "geom_b": "foot", "depth": 0.001}]
+            )
+            record["values"] = {
+                "base_pose": {"position": pos, "quaternion": [1.0, 0.0, 0.0, 0.0]},
+                "contacts": contacts,
+            }
+        payload = json.dumps(record).encode("utf-8")
         body = struct.pack("<HIQQ", 1, seq, ts, ts) + payload
         msg_records.extend(_mcap_record(0x05, body))
     chunk_records = bytes(msg_records)
@@ -498,3 +516,61 @@ def test_verify_report_step_rejects_wrong_simulator_robot_or_index(tmp_path):
     result_bad, _ = _run_verify_step(tmp_path / "idx", report_dir_bad, run_json_bad)
     assert result_bad.returncode != 0
     assert "index.json" in result_bad.stderr
+
+
+@pytest.mark.parametrize(
+    ("label", "mcap_bytes", "expected_error"),
+    [
+        (
+            "free-fall-through-floor",
+            _build_mcap_bytes(
+                [0, 20_000_000, 40_000_000],
+                positions=[[0.0, 0.0, 0.755], [0.03, 0.0, -5.0], [0.07, 0.01, -121.9]],
+                contacts_per_step=[[], [], []],
+            ),
+            "min base z",
+        ),
+        (
+            "zero-contacts",
+            _build_mcap_bytes(
+                [0, 20_000_000, 40_000_000],
+                positions=[[0.0, 0.0, 0.75], [1.0, 0.0, 0.75], [2.0, 0.0, 0.75]],
+                contacts_per_step=[[], [], []],
+            ),
+            "0 contact steps",
+        ),
+        (
+            "no-horizontal-motion",
+            _build_mcap_bytes(
+                [0, 20_000_000, 40_000_000],
+                positions=[[0.0, 0.0, 0.75], [0.02, 0.0, 0.75], [0.07, 0.01, 0.75]],
+            ),
+            "horizontal displacement",
+        ),
+        (
+            "missing-base-pose",
+            _build_mcap_bytes(
+                [0, 20_000_000, 40_000_000],
+                include_physical_values=False,
+            ),
+            "no simulator base_pose samples",
+        ),
+    ],
+)
+def test_verify_report_rejects_physically_invalid_trial_even_on_pass_verdict(
+    tmp_path, label, mcap_bytes, expected_error
+):
+    case_dir = tmp_path / label
+    report_dir, run_json = _write_report_fixture(
+        case_dir,
+        robot_name="g1",
+        manifest_outcome="PASS",
+        verdict="PASS",
+        mcap_bytes=mcap_bytes,
+    )
+    result, summary = _run_verify_step(
+        case_dir, report_dir, run_json, expected_robot="g1"
+    )
+    assert result.returncode != 0
+    assert expected_error in result.stderr
+    assert "#### Failures" in summary

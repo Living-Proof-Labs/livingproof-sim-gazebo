@@ -451,3 +451,87 @@ def test_translate_robot_disambiguates_joint_name_matching_link_name(tmp_path):
     assert translated.joints[0]["name"] == "Waist"
     assert translated.joints[0]["sdf_name"] == "Waist__joint"
     assert translated.actuators[0]["joint"] == "Waist"
+
+
+def test_translate_robot_honors_contact_pair_for_zero_contype_conaffinity_geoms(
+    tmp_path,
+):
+    """MJCF <contact><pair> with external geoms (e.g. G1 feet vs floor) must emit collisions."""
+    xml = """<mujoco model="g1_pair_bot">
+  <default>
+    <default class="g1">
+      <geom condim="1" contype="0" conaffinity="0"/>
+      <default class="foot">
+        <geom type="box" size="0.09 0.03 0.008"/>
+      </default>
+    </default>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="0 0 0.01"/>
+    <body name="pelvis" pos="0 0 0.75" childclass="g1">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
+      <geom name="left_thigh" type="capsule" size="0.06" fromto="0 0 0 0 0 -0.2"/>
+      <geom name="left_shin" type="capsule" size="0.08" fromto="0 0 -0.2 0 0 -0.4"/>
+      <geom name="left_hand_collision" type="capsule" size="0.05" fromto="0 0.2 0 0 0.2 -0.2"/>
+      <body name="left_ankle_roll_link" pos="0 0.1 -0.7">
+        <joint name="left_ankle" type="hinge" axis="0 1 0" range="-0.5 0.5"/>
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+        <geom name="left_foot" class="foot" pos="0.04 0 -0.029"/>
+      </body>
+      <body name="right_ankle_roll_link" pos="0 -0.1 -0.7">
+        <joint name="right_ankle" type="hinge" axis="0 1 0" range="-0.5 0.5"/>
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+        <geom name="right_foot" class="foot" pos="0.04 0 -0.029"/>
+      </body>
+    </body>
+  </worldbody>
+  <contact>
+    <pair name="left_foot_floor" geom1="left_foot" geom2="floor" condim="3" friction="0.6 0.55"/>
+    <pair name="right_foot_floor" geom1="floor" geom2="right_foot" condim="3" friction="0.6 0.6"/>
+    <pair name="left_hand_thigh" geom1="left_hand_collision" geom2="left_thigh" condim="1"/>
+    <pair name="left_foot_right_foot" geom1="left_foot" geom2="right_foot" condim="1"/>
+  </contact>
+  <actuator>
+    <position name="left_ankle_act" joint="left_ankle" kp="40"/>
+  </actuator>
+</mujoco>
+"""
+    xml_path = tmp_path / "g1_pair_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "pelvis",
+            "keyframe": None,
+            "actuators": ["left_ankle_act"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+
+    # Only geoms paired with an external geom (floor) become world colliders;
+    # unpaired geoms (left_shin) and robot-robot self-collision pairs
+    # (left_hand_collision / left_thigh) remain omitted.
+    assert [c["name"] for c in translated.colliders] == ["left_foot", "right_foot"]
+
+    sdf_root = ET.fromstring(translated.sdf)
+    collisions_by_name = {
+        col.get("name"): col for col in sdf_root.findall(".//collision")
+    }
+    assert set(collisions_by_name) == {"left_foot", "right_foot"}
+    assert float(
+        collisions_by_name["left_foot"].findtext(".//ode/mu")
+    ) == pytest.approx(0.6)
+    assert float(
+        collisions_by_name["left_foot"].findtext(".//ode/mu2")
+    ) == pytest.approx(0.55)
+    assert float(
+        collisions_by_name["right_foot"].findtext(".//ode/mu")
+    ) == pytest.approx(0.6)
+    assert float(
+        collisions_by_name["right_foot"].findtext(".//ode/mu2")
+    ) == pytest.approx(0.6)
