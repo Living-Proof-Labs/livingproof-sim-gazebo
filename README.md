@@ -1,6 +1,6 @@
 # livingproof-sim-gazebo
 
-A bounded, native Gazebo Harmonic physics and camera evidence slice for Living Proof Labs. **[Start here: Gazebo manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/)**. Published manual, non-blocking [Gazebo scenario verification reports](https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/) are overlaid beside the manual from `main` dispatches. The companion [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/) covers its separate engine implementation.
+A bounded, native Gazebo Harmonic physics and camera evidence slice for Living Proof Labs. **[Start here: Gazebo manual](https://docs.livingprooflabs.com/livingproof-sim-gazebo/)**. Manual, non-blocking [Gazebo scenario verification reports](https://docs.livingprooflabs.com/livingproof-sim-gazebo/scenarios/) are overlaid beside the manual from `main` dispatches. The companion [MuJoCo manual](https://docs.livingprooflabs.com/livingproof-sim-mujoco/) covers its separate engine implementation.
 
 ## Supported platform and native prerequisites
 
