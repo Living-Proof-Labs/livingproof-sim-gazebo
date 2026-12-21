@@ -128,7 +128,7 @@ jobs:
       - run: task setup
         timeout-minutes: 25
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io@d2f3e6b049be39ad72f373f4e5f4d05bea2d346d # v2.9.0
         with:
           destination: artifacts/docs-brand.css
       - run: task docs -- --release artifacts/manual-release.json
@@ -239,7 +239,7 @@ jobs:
           tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
           test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@d2f3e6b049be39ad72f373f4e5f4d05bea2d346d # v2.9.0
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -247,6 +247,7 @@ jobs:
           overlay-artifact: pr-preview-reports
           overlay-subdir: scenarios
           overlay-default-branch: 'true'
+          overlay-missing-message: Scenario verification reports are not published for this revision yet. Run the manual scenarios.yml workflow to populate them.
           output-dir: ${{ runner.temp }}/combined-site
           artifact-name: github-pages-${{ github.run_attempt }}
       - name: Check deployment freshness
@@ -290,6 +291,6 @@ jobs:
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@d2f3e6b049be39ad72f373f4e5f4d05bea2d346d # v2.9.0
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
