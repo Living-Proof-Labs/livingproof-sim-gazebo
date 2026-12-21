@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     container:
-      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.6@sha256:3c04d854bd83d5cf773b109f9f1d56c481345c94ba72ac6f7d83081154c9cb54
+      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.8@sha256:6fc6848456a505b99e648bfae67f1495f0d51e34bab306b7868d4337b3de0dc1
       options: --user 0
       env:
         LIVINGPROOF_TOOLING: '1'
@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 55
     container:
-      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.6@sha256:3c04d854bd83d5cf773b109f9f1d56c481345c94ba72ac6f7d83081154c9cb54
+      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.8@sha256:6fc6848456a505b99e648bfae67f1495f0d51e34bab306b7868d4337b3de0dc1
       options: --user 0
       env:
         LIVINGPROOF_TOOLING: '1'
