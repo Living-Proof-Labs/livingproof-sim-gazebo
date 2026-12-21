@@ -326,6 +326,7 @@ class ScreencastRecorder:
         self._period_s = float(config["period_s"])
         self._transport_missed = False
         self._ticks = 0
+        self._first_frame_wait_s = 0.0
         self._result_path = Path(config["result_path"])
         self._done = False
 
@@ -375,7 +376,8 @@ class ScreencastRecorder:
         wait_s = self._sc.frame_wait_timeout(
             first_frame=first, transport_missed=self._transport_missed
         )
-        deadline = time.monotonic() + wait_s
+        started = time.monotonic()
+        deadline = started + wait_s
         latest = None
         saved = None
         while True:
@@ -411,8 +413,11 @@ class ScreencastRecorder:
             if not self._encoder.frames:
                 # The Sensors render thread initializes OGRE2 during a step and
                 # renders on a later step. Waiting longer after this step cannot
-                # produce a frame, so try again after the next control step.
-                return
+                # produce a frame, so try again after the next control step,
+                # but fail once the waits add up instead of retrying forever.
+                self._first_frame_wait_s += time.monotonic() - started
+                if self._first_frame_wait_s < self._sc.FIRST_FRAME_TOTAL_WAIT_S:
+                    return
             raise RuntimeError(self._missing_image_error())
         self._encoder.encode(saved, time_s)
 

@@ -72,6 +72,11 @@ FRAME_WAIT_S = 5.0
 # The first rendered frame compiles OGRE2 shaders and loads meshes, which on a
 # cold software-rendering CI runner can take far longer than later frames.
 FIRST_FRAME_WAIT_S = 45.0
+# Before any frame is recorded, each control step waits at most this long, and
+# the waits across steps add up to at most FIRST_FRAME_TOTAL_WAIT_S. The sensor
+# renders on later steps, so waiting longer within one step does not help.
+FIRST_FRAME_STEP_WAIT_S = 2.0
+FIRST_FRAME_TOTAL_WAIT_S = 30.0
 
 MISSING_ENCODER = (
     "trial media was requested (setup config 'media_dir') but PyAV is not installed. "
@@ -384,8 +389,20 @@ def wait_saved_frame(
         time.sleep(0.02)
 
 
+def _log_excerpt(text: str) -> str:
+    """Last log lines plus lines reporting errors, warnings, EGL or GL state."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    keys = ("err", "fail", "egl", "exception", "wrn", "warn", "gl_")
+    flagged = [line for line in lines if any(key in line.lower() for key in keys)]
+    chosen = flagged[-6:]
+    for line in lines[-15:]:
+        if line not in chosen:
+            chosen.append(line)
+    return " | ".join(chosen)[-1500:]
+
+
 def diagnostics(frames_dir: Path | None) -> str:
-    """Short rendering diagnostics for a missing screencast image."""
+    """Rendering diagnostics for a missing screencast image."""
     import os
 
     parts: list[str] = []
@@ -408,23 +425,16 @@ def diagnostics(frames_dir: Path | None) -> str:
             text = log.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        lines = [
-            line.strip()
-            for line in text.splitlines()
-            if any(
-                key in line.lower()
-                for key in ("error", "exception", "egl", "fail", "ogre")
-            )
-        ]
-        if lines:
-            parts.append(f"{log.name}: " + " | ".join(lines[-4:])[-500:])
+        excerpt = _log_excerpt(text)
+        if excerpt:
+            parts.append(f"{log.name}: " + excerpt)
     return "; ".join(parts)
 
 
 def frame_wait_timeout(*, first_frame: bool, transport_missed: bool) -> float:
     """Wall-clock seconds to wait for a screencast frame."""
     if first_frame:
-        return FIRST_FRAME_WAIT_S
+        return FIRST_FRAME_STEP_WAIT_S
     if transport_missed:
         return 0.2
     return FRAME_WAIT_S

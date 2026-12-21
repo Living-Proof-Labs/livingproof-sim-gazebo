@@ -454,14 +454,15 @@ def test_missing_image_diagnostics_report_home_and_saved_frames(tmp_path):
 
 
 def test_first_frame_wait_is_longer_than_later_frames():
-    assert screencast.FIRST_FRAME_WAIT_S >= 30.0
+    assert screencast.FIRST_FRAME_STEP_WAIT_S <= 2.0
+    assert screencast.FIRST_FRAME_TOTAL_WAIT_S >= 15.0
     assert (
         screencast.frame_wait_timeout(first_frame=True, transport_missed=False)
-        == screencast.FIRST_FRAME_WAIT_S
+        == screencast.FIRST_FRAME_STEP_WAIT_S
     )
     assert (
         screencast.frame_wait_timeout(first_frame=True, transport_missed=True)
-        == screencast.FIRST_FRAME_WAIT_S
+        == screencast.FIRST_FRAME_STEP_WAIT_S
     )
     assert (
         screencast.frame_wait_timeout(first_frame=False, transport_missed=False)
@@ -537,3 +538,62 @@ def test_recorder_retries_a_missing_first_frame_on_the_next_step(
         assert "produced no image" in str(exc)
     else:
         raise AssertionError("expected a trial without any frame to fail")
+
+
+def test_recorder_fails_fast_when_no_first_frame_ever_arrives(tmp_path, monkeypatch):
+    import time
+
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text(
+        '<sdf version="1.9"><world name="hallway-open"></world></sdf>',
+        encoding="utf-8",
+    )
+    media = tmp_path / "media"
+    media.mkdir()
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    monkeypatch.setattr(screencast, "FIRST_FRAME_STEP_WAIT_S", 0.05)
+    monkeypatch.setattr(screencast, "FIRST_FRAME_TOTAL_WAIT_S", 0.3)
+    recorder = ScreencastRecorder(
+        sdf,
+        {
+            "media_dir": str(media),
+            "file_name": "mini.webm",
+            "result_path": str(tmp_path / "media.json"),
+            "period_s": 0.02,
+            "frames_dir": str(frames),
+        },
+    )
+    recorder._mover.move = lambda pose: None
+    snapshot = {"base_pose": {"position": [-2.5, 0.0, 0.25]}}
+    started = time.monotonic()
+    failed = False
+    for tick in range(1, 40):
+        try:
+            recorder.after_step(snapshot, tick * 0.02)
+        except RuntimeError as exc:
+            assert "produced no image" in str(exc)
+            failed = True
+            break
+    elapsed = time.monotonic() - started
+    recorder.abort()
+    assert failed, "a camera that never renders must fail instead of retrying forever"
+    assert elapsed < 5.0
+
+
+def test_diagnostics_include_the_log_tail_without_ogre_lines(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    log_dir = home / ".gz" / "rendering"
+    log_dir.mkdir(parents=True)
+    (log_dir / "ogre2.log").write_text(
+        "Added resource location '/usr/share/gz/gz-rendering8/ogre2/media'\n"
+        "Parsing scripts for resource group General\n"
+        "Can't assign material scene::Material(1) because this Material does not exist\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    text = screencast.diagnostics(None)
+    assert "Can't assign material" in text
+    assert "Parsing scripts" in text
