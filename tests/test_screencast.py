@@ -470,9 +470,9 @@ def test_first_frame_wait_is_longer_than_later_frames():
     assert screencast.frame_wait_timeout(first_frame=False, transport_missed=True) < 1.0
 
 
-def test_recorder_waits_the_first_frame_timeout_before_failing(tmp_path, monkeypatch):
-    import time
-
+def test_recorder_retries_a_missing_first_frame_on_the_next_step(
+    tmp_path, monkeypatch, av_module
+):
     from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
 
     sdf = tmp_path / "world.sdf"
@@ -484,26 +484,56 @@ def test_recorder_waits_the_first_frame_timeout_before_failing(tmp_path, monkeyp
     media.mkdir()
     frames = tmp_path / "frames"
     frames.mkdir()
-    monkeypatch.setattr(screencast, "FIRST_FRAME_WAIT_S", 0.4)
+    monkeypatch.setattr(screencast, "FIRST_FRAME_WAIT_S", 0.05)
     monkeypatch.setattr(screencast, "FRAME_WAIT_S", 0.05)
-    recorder = ScreencastRecorder(
-        sdf,
-        {
-            "media_dir": str(media),
-            "file_name": "mini.webm",
-            "result_path": str(tmp_path / "media.json"),
-            "period_s": 0.02,
-            "frames_dir": str(frames),
-        },
+
+    def make(name):
+        recorder = ScreencastRecorder(
+            sdf,
+            {
+                "media_dir": str(media),
+                "file_name": name,
+                "result_path": str(tmp_path / (name + ".json")),
+                "period_s": 0.02,
+                "frames_dir": str(frames),
+            },
+        )
+        recorder._mover.move = lambda pose: None
+        return recorder
+
+    snapshot = {"base_pose": {"position": [-2.5, 0.0, 0.25]}}
+    # OGRE2 can still be initializing when the first step returns, so a missing
+    # first frame is retried after the next control step instead of failing.
+    recorder = make("retry.webm")
+    recorder.after_step(snapshot, 0.02)
+    assert recorder._encoder.frames == 0
+
+    image = av_module.VideoFrame(screencast.WIDTH, screencast.HEIGHT, "rgb24")
+    image.planes[0].update(
+        bytes([30, 90, 150]) * (screencast.WIDTH * screencast.HEIGHT)
     )
-    recorder._mover.move = lambda pose: None
-    started = time.monotonic()
+    with av_module.open(str(frames / "camera_0.png"), mode="w") as container:
+        stream = container.add_stream("png", rate=1)
+        stream.width = screencast.WIDTH
+        stream.height = screencast.HEIGHT
+        stream.pix_fmt = "rgb24"
+        for packet in stream.encode(image):
+            container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    recorder.after_step(snapshot, 0.04)
+    assert recorder._encoder.frames == 1
+    recorder.finish()
+    assert (media / "retry.webm").is_file()
+
+    # A trial that never renders a frame is still an error.
+    for path in frames.glob("*.png"):
+        path.unlink()
+    recorder = make("empty.webm")
+    recorder.after_step(snapshot, 0.02)
     try:
-        recorder._capture({"base_pose": {"position": [-2.5, 0.0, 0.25]}}, 0.0)
+        recorder.finish()
     except RuntimeError as exc:
         assert "produced no image" in str(exc)
     else:
-        raise AssertionError("expected the missing first frame to fail")
-    elapsed = time.monotonic() - started
-    recorder.abort()
-    assert elapsed >= 0.35
+        raise AssertionError("expected a trial without any frame to fail")

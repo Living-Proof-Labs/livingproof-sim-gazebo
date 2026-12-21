@@ -408,12 +408,20 @@ class ScreencastRecorder:
             if existing:
                 saved = self._sc.read_saved_frame(existing[-1])
         if saved is None:
-            raise RuntimeError(
-                "the Gazebo screencast camera produced no image; headless OGRE2 "
-                "rendering needs libgz-rendering8-ogre2 and its media files; "
-                + self._sc.diagnostics(self._frames_dir)
-            )
+            if not self._encoder.frames:
+                # The Sensors render thread initializes OGRE2 during a step and
+                # renders on a later step. Waiting longer after this step cannot
+                # produce a frame, so try again after the next control step.
+                return
+            raise RuntimeError(self._missing_image_error())
         self._encoder.encode(saved, time_s)
+
+    def _missing_image_error(self) -> str:
+        return (
+            "the Gazebo screencast camera produced no image; headless OGRE2 "
+            "rendering needs libgz-rendering8-ogre2 and its media files; "
+            + self._sc.diagnostics(self._frames_dir)
+        )
 
     def after_step(self, snapshot: dict[str, Any], sim_time_s: float | None) -> None:
         self._ticks += 1
@@ -437,6 +445,9 @@ class ScreencastRecorder:
                 saved = self._sc.wait_saved_frame(self._frames_dir, set())
                 if saved is not None:
                     self._encoder.encode(saved, 0.0)
+        if not self._encoder.frames:
+            self._encoder.abort()
+            raise RuntimeError(self._missing_image_error())
         reference = self._encoder.finish()
         self._result_path.write_text(json.dumps(reference), encoding="utf-8")
 
