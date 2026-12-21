@@ -38,7 +38,7 @@ jobs:
       - run: task setup
         timeout-minutes: 10
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io@d2f3e6b049be39ad72f373f4e5f4d05bea2d346d # v2.9.0
         with:
           destination: artifacts/docs-brand.css
       - run: task verify
@@ -155,7 +155,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@f3710c0b1019d1a9e13173498c9db6516bab820a # v2.8.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io@d2f3e6b049be39ad72f373f4e5f4d05bea2d346d # v2.9.0
         with:
           destination: artifacts/docs-brand.css
       - name: Verify development container without Docker inside

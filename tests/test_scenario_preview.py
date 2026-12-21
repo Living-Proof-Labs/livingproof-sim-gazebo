@@ -875,6 +875,10 @@ def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action()
     assert mp_assemble["with"]["overlay-artifact"] == "pr-preview-reports"
     assert mp_assemble["with"]["overlay-subdir"] == "scenarios"
     assert mp_assemble["with"]["overlay-default-branch"] == "true"
+    missing_message = mp_assemble["with"]["overlay-missing-message"]
+    assert isinstance(missing_message, str) and missing_message.strip()
+    assert len(missing_message.strip()) <= 500
+    assert "scenarios.yml" in missing_message
     mp_deploy = next(
         s
         for s in mp["jobs"]["publish-previews"]["steps"]
@@ -903,6 +907,7 @@ def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action()
     assert rel_assemble["with"]["overlay-artifact"] == "pr-preview-reports"
     assert rel_assemble["with"]["overlay-subdir"] == "scenarios"
     assert rel_assemble["with"]["overlay-default-branch"] == "true"
+    assert rel_assemble["with"]["overlay-missing-message"] == missing_message
 
 
 def test_scenarios_default_image_supports_robot_scenarios_entry_points():
