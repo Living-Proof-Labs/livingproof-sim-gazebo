@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import select
 import subprocess
 import sys
@@ -37,7 +38,7 @@ from livingproof_sim.contract import (
     SimulationObservation,
 )
 
-from livingproof_sim_gazebo import mjcf_to_sdf, realization
+from livingproof_sim_gazebo import mjcf_to_sdf, realization, screencast
 
 PROBE = "probe"
 """Name reported for the realization's probe sphere, the body a run without a robot observes."""
@@ -94,7 +95,11 @@ class _RobotWorkerSession:
             )
         payload = json.loads(line)
         if not payload.get("ok"):
-            raise RuntimeError(f"Gazebo robot worker error: {payload.get('error')}")
+            detail = str(payload.get("error"))
+            tail = self._stderr_tail().strip()
+            if tail:
+                detail = f"{detail}; worker stderr: {tail[-800:]}"
+            raise RuntimeError(f"Gazebo robot worker error: {detail}")
         return payload["values"]
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
@@ -142,6 +147,13 @@ def _open_robot_session(
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
                 text=True,
+                env={
+                    **os.environ,
+                    "LIBGL_ALWAYS_SOFTWARE": "1",
+                    "DISPLAY": "",
+                }
+                if meta.get("screencast")
+                else None,
             )
             session = _RobotWorkerSession(proc, stderr_path)
             try:
@@ -176,6 +188,7 @@ class GazeboSimulator:
         self._timestep = 0.0
         self._control_dt_s = DEFAULT_CONTROL_DT_S
         self._period_steps = 1
+        self._media_dir: Path | None = None
 
     def setup(self, config: dict[str, Any]) -> None:
         """Translate ``config['world']`` (and optional ``robot_model``) to SDF.
@@ -190,8 +203,10 @@ class GazeboSimulator:
         world_req = _world_request(config.get("world"))
         robot_model = _copy_robot_model(config.get("robot_model"))
         start = config.get("start")
+        media_dir = screencast.media_dir(config.get("media_dir"))
         self._install(world_req, robot_model, start)
         self._setup_has_robot_model = robot_model is not None
+        self._media_dir = media_dir
 
     def _install(
         self,
@@ -247,7 +262,7 @@ class GazeboSimulator:
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
             raise ValueError("trial 'steps' must be a non-negative integer.")
         if self._translated is not None:
-            return self._execute_robot(steps, {}, None)
+            return self._execute_robot(steps, {}, None, dict(trial))
         samples = _worker(self._sdf, steps, self._period_steps) if steps else []
         observations = []
         for step, position in enumerate([self._start_probe, *samples]):
@@ -298,14 +313,18 @@ class GazeboSimulator:
             if own != self._robot_model:
                 assert self._world is not None
                 self._install(self._world, own, self._start_name)
-        return self._execute_robot(steps, copy.deepcopy(dict(command)), robot)
+        return self._execute_robot(
+            steps, copy.deepcopy(dict(command)), robot, dict(trial)
+        )
 
     def _execute_robot(
         self,
         steps: int,
         command: dict[str, Any],
         robot: RobotController | None,
+        trial: dict[str, Any] | None = None,
     ) -> list[SimulationObservation]:
+        self._trial_for_media = trial or {}
         assert self._sdf is not None and self._translated is not None
         meta = {
             "model_name": self._translated.model_name,
@@ -322,7 +341,59 @@ class GazeboSimulator:
             "initial_link_states": copy.deepcopy(self._translated.initial_link_states),
         }
         observations: list[SimulationObservation] = []
-        with _open_robot_session(self._sdf, meta) as session:
+        cast_name = (
+            screencast.file_name(self._trial_for_media)
+            if self._media_dir is not None
+            else None
+        )
+        sdf = self._sdf
+        result_path: Path | None = None
+        session_tmp = tempfile.TemporaryDirectory(prefix="gazebo-screencast-")
+        try:
+            if cast_name is not None:
+                base0 = self._translated.initial_link_states[
+                    self._translated.base_body
+                ]["pos"]
+                frames_dir = Path(session_tmp.name) / "frames"
+                frames_dir.mkdir()
+                sdf = screencast.add_camera(
+                    sdf,
+                    (float(base0[0]), float(base0[1]), float(base0[2])),
+                    str(frames_dir),
+                )
+                assert self._media_dir is not None
+                result_path = Path(session_tmp.name) / "media.json"
+                meta["screencast"] = {
+                    "media_dir": str(self._media_dir),
+                    "file_name": cast_name,
+                    "result_path": str(result_path),
+                    "period_s": self._period_steps * self._timestep,
+                    "frames_dir": str(frames_dir),
+                }
+            observations = self._robot_loop(sdf, meta, steps, command, robot)
+            if cast_name is not None and result_path is not None and observations:
+                reference = _read_media_result(result_path)
+                if reference is not None:
+                    last = observations[-1]
+                    observations[-1] = SimulationObservation(
+                        step=last.step,
+                        time_s=last.time_s,
+                        values={**last.values, "media": [reference]},
+                    )
+        finally:
+            session_tmp.cleanup()
+        return observations
+
+    def _robot_loop(
+        self,
+        sdf: str,
+        meta: dict[str, Any],
+        steps: int,
+        command: dict[str, Any],
+        robot: RobotController | None,
+    ) -> list[SimulationObservation]:
+        observations: list[SimulationObservation] = []
+        with _open_robot_session(sdf, meta) as session:
             values0 = session.read_observation()
             validate_values(values0)
             observations.append(
@@ -363,6 +434,7 @@ class GazeboSimulator:
         self._setup_has_robot_model = False
         self._translated = None
         self._start_name = None
+        self._media_dir = None
 
 
 def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:
@@ -440,6 +512,15 @@ def _period_steps(control_dt_s: float, timestep: float) -> int:
             f"realized timestep {timestep} s."
         )
     return count
+
+
+def _read_media_result(path: Path) -> dict[str, Any] | None:
+    """The worker's media reference, or None when it recorded no frame."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _contacts(

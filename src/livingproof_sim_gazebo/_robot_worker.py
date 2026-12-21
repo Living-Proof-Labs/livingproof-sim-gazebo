@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -299,12 +300,188 @@ def step_control_period(
     return state["snapshot"]
 
 
+class ScreencastRecorder:
+    """Follow the robot base with the screencast camera and encode due frames."""
+
+    def __init__(self, sdf_path: Path, config: dict[str, Any]) -> None:
+        import os
+
+        from livingproof_sim_gazebo import screencast
+
+        self._sc = screencast
+        # Software rendering needs no GPU; keep a caller's explicit choice.
+        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        import xml.etree.ElementTree as ET
+
+        world = ET.parse(sdf_path).getroot().find("world")
+        world_name = world.get("name", "default") if world is not None else "default"
+        self._encoder = screencast.Encoder(
+            Path(config["media_dir"]), config["file_name"]
+        )
+        self._feed = screencast.CameraFeed()
+        self._mover = screencast.CameraMover(world_name)
+        frames_dir = config.get("frames_dir")
+        self._frames_dir = Path(frames_dir) if frames_dir else None
+        self._topic_echo = self._start_topic_echo()
+        self._period_s = float(config["period_s"])
+        self._transport_missed = False
+        self._ticks = 0
+        self._first_frame_wait_s = 0.0
+        self._mover_ok = 0
+        self._mover_failed = 0
+        self._result_path = Path(config["result_path"])
+        self._done = False
+
+    def _start_topic_echo(self):
+        """Subscribe with gz topic, as the headless camera capture does."""
+        import subprocess
+
+        try:
+            return subprocess.Popen(
+                ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+
+    def _stop_topic_echo(self) -> None:
+        import subprocess
+
+        proc = getattr(self, "_topic_echo", None)
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def _capture(self, snapshot: dict[str, Any], time_s: float) -> None:
+        if not self._encoder.due(time_s):
+            return
+        base = snapshot["base_pose"]["position"]
+        seen = self._feed.count()
+        saved_before = (
+            set(self._sc.saved_frames(self._frames_dir))
+            if self._frames_dir is not None
+            else set()
+        )
+        moved = self._mover.move(
+            self._sc.tracking_pose((float(base[0]), float(base[1]), float(base[2])))
+        )
+        if moved:
+            self._mover_ok += 1
+        else:
+            self._mover_failed += 1
+        # The camera renders on its own thread; take an image rendered after the move.
+        # The first frame may wait for cold shader compilation. Later frames are
+        # quick, and once Transport has delivered nothing they use a short wait.
+        first = not self._encoder.frames
+        wait_s = self._sc.frame_wait_timeout(
+            first_frame=first, transport_missed=self._transport_missed
+        )
+        started = time.monotonic()
+        deadline = started + wait_s
+        latest = None
+        saved = None
+        while True:
+            if self._feed.count() > seen:
+                latest = self._feed.latest()
+                if latest is not None:
+                    break
+            if self._frames_dir is not None:
+                fresh = [
+                    path
+                    for path in self._sc.saved_frames(self._frames_dir)
+                    if path not in saved_before
+                ]
+                for path in reversed(fresh):
+                    saved = self._sc.read_saved_frame(path)
+                    if saved is not None:
+                        break
+                if saved is not None:
+                    self._transport_missed = True
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        if latest is not None:
+            self._encoder.encode(latest[1], time_s)
+            return
+        self._transport_missed = True
+        if saved is None and self._frames_dir is not None:
+            existing = self._sc.saved_frames(self._frames_dir)
+            if existing:
+                saved = self._sc.read_saved_frame(existing[-1])
+        if saved is None:
+            if not self._encoder.frames:
+                # The Sensors render thread initializes OGRE2 during a step and
+                # renders on a later step. Waiting longer after this step cannot
+                # produce a frame, so try again after the next control step,
+                # but fail once the waits add up instead of retrying forever.
+                self._first_frame_wait_s += time.monotonic() - started
+                if self._first_frame_wait_s < self._sc.FIRST_FRAME_TOTAL_WAIT_S:
+                    return
+            raise RuntimeError(self._missing_image_error())
+        self._encoder.encode(saved, time_s)
+
+    def _missing_image_error(self) -> str:
+        return (
+            "the Gazebo screencast camera produced no image; headless OGRE2 "
+            "rendering needs libgz-rendering8-ogre2 and its media files; "
+            + self._sc.diagnostics(
+                self._frames_dir,
+                transport_count=self._feed.count(),
+                mover_ok=self._mover_ok,
+                mover_failed=self._mover_failed,
+            )
+        )
+
+    def after_step(self, snapshot: dict[str, Any], sim_time_s: float | None) -> None:
+        self._ticks += 1
+        time_s = (
+            float(sim_time_s)
+            if sim_time_s is not None
+            else self._ticks * self._period_s
+        )
+        self._capture(snapshot, time_s)
+
+    def finish(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._stop_topic_echo()
+        if not self._encoder.frames:
+            latest = self._feed.wait_after(-1.0)
+            if latest is not None:
+                self._encoder.encode(latest[1], 0.0)
+            elif self._frames_dir is not None:
+                saved = self._sc.wait_saved_frame(self._frames_dir, set())
+                if saved is not None:
+                    self._encoder.encode(saved, 0.0)
+        if not self._encoder.frames:
+            self._encoder.abort()
+            raise RuntimeError(self._missing_image_error())
+        reference = self._encoder.finish()
+        self._result_path.write_text(json.dumps(reference), encoding="utf-8")
+
+    def abort(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        self._stop_topic_echo()
+        self._encoder.abort()
+
+
 def run_command_loop(
     stdin: Any,
     stdout: Any,
     server: Any,
     state: dict[str, Any],
     period_steps: int,
+    cast: ScreencastRecorder | None = None,
 ) -> None:
     """Process line-delimited JSON step/stop commands against a Gazebo server."""
     for raw_line in stdin:
@@ -327,6 +504,8 @@ def run_command_loop(
             snapshot = step_control_period(
                 server, state, period_steps, msg.get("targets") or {}
             )
+            if cast is not None:
+                cast.after_step(snapshot, state.get("sim_time_s"))
         except RuntimeError as exc:
             stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
             stdout.flush()
@@ -335,12 +514,37 @@ def run_command_loop(
         stdout.flush()
 
 
+def configure_transport_env() -> None:
+    """Keep Gazebo Transport discovery on loopback in this trial's own partition.
+
+    Call before gz.transport or gz.sim is imported, because discovery reads
+    GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
+    """
+    import os
+
+    os.environ.setdefault("GZ_IP", "127.0.0.1")
+    os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{os.getpid()}")
+
+
 def main() -> None:
+    sdf_path = Path(sys.argv[1])
+    meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    if meta.get("screencast"):
+        configure_transport_env()
     import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
     from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
 
-    sdf_path = Path(sys.argv[1])
-    meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    if meta.get("screencast"):
+        import os
+
+        # Match the headless camera CLI, which renders with gz sim --headless-rendering.
+        os.environ["DISPLAY"] = ""
+        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        home = os.environ.get("HOME", "")
+        if not home or not os.access(home, os.W_OK):
+            scratch = str(Path(sys.argv[1]).resolve().parent)
+            os.environ["HOME"] = scratch
+            os.environ["XDG_CACHE_HOME"] = scratch
     model_name: str = meta["model_name"]
     base_body: str = meta["base_body"]
     joints_meta: list[dict[str, Any]] = meta["joints"]
@@ -514,7 +718,19 @@ def main() -> None:
     }
     print(json.dumps({"ok": True, "values": step0_values}), flush=True)
 
-    run_command_loop(sys.stdin, sys.stdout, fixture.server(), state, period_steps)
+    cast = None
+    if meta.get("screencast"):
+        cast = ScreencastRecorder(sdf_path, meta["screencast"])
+    try:
+        run_command_loop(
+            sys.stdin, sys.stdout, fixture.server(), state, period_steps, cast
+        )
+    except BaseException:
+        if cast is not None:
+            cast.abort()
+        raise
+    if cast is not None:
+        cast.finish()
 
 
 if __name__ == "__main__":

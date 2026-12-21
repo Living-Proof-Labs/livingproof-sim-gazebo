@@ -16,6 +16,11 @@ dependencies = [
     "livingproof-sim>=2.0.0",
 ]
 
+[project.optional-dependencies]
+# PyAV encodes the optional trial screencast (setup config media_dir). 12.0.0 is the
+# first release with CPython 3.12 wheels, matching livingproof-sim-mujoco[media].
+media = ["av>=12.0.0"]
+
 [project.scripts]
 livingproof-sim-gazebo = "livingproof_sim_gazebo.cli:main"
 
@@ -23,7 +28,7 @@ livingproof-sim-gazebo = "livingproof_sim_gazebo.cli:main"
 gazebo = "livingproof_sim_gazebo.simulator:GazeboSimulator"
 
 [dependency-groups]
-dev = ["pytest>=8.4.2", "ruff>=0.14.2", "pillow>=13.0.0", "zensical>=0.0.73"]
+dev = ["av>=12.0.0", "pytest>=8.4.2", "ruff>=0.14.2", "pillow>=13.0.0", "zensical>=0.0.73"]
 
 [tool.hatch.version]
 source = "vcs"
