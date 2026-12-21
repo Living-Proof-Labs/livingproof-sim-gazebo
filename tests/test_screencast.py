@@ -597,3 +597,31 @@ def test_diagnostics_include_the_log_tail_without_ogre_lines(tmp_path, monkeypat
     text = screencast.diagnostics(None)
     assert "Can't assign material" in text
     assert "Parsing scripts" in text
+
+
+def test_transport_env_uses_loopback_and_a_trial_partition(monkeypatch):
+    import os
+
+    from livingproof_sim_gazebo._robot_worker import configure_transport_env
+
+    monkeypatch.delenv("GZ_IP", raising=False)
+    monkeypatch.delenv("GZ_PARTITION", raising=False)
+    configure_transport_env()
+    assert os.environ["GZ_IP"] == "127.0.0.1"
+    assert os.environ["GZ_PARTITION"].startswith("livingproof_screencast_")
+
+    monkeypatch.setenv("GZ_IP", "10.0.0.5")
+    monkeypatch.setenv("GZ_PARTITION", "caller")
+    configure_transport_env()
+    assert os.environ["GZ_IP"] == "10.0.0.5"
+    assert os.environ["GZ_PARTITION"] == "caller"
+
+
+def test_diagnostics_report_transport_settings_and_counts(monkeypatch):
+    monkeypatch.setenv("GZ_IP", "127.0.0.1")
+    monkeypatch.setenv("GZ_PARTITION", "livingproof_screencast_1")
+    text = screencast.diagnostics(None, transport_count=0, mover_ok=0, mover_failed=15)
+    assert "GZ_IP=127.0.0.1" in text
+    assert "GZ_PARTITION=livingproof_screencast_1" in text
+    assert "transport_count=0" in text
+    assert "mover_ok=0 mover_failed=15" in text

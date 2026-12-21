@@ -328,7 +328,7 @@ class CameraMover:
         self._node = Node()
         self._service = f"/world/{world_name}/set_pose"
 
-    def move(self, pose: tuple[float, ...]) -> None:
+    def move(self, pose: tuple[float, ...]) -> bool:
         from gz.msgs10.boolean_pb2 import Boolean
         from gz.msgs10.pose_pb2 import Pose
 
@@ -341,7 +341,8 @@ class CameraMover:
             req.orientation.y,
             req.orientation.z,
         ) = pose[3], pose[4], pose[5], pose[6]
-        self._node.request(self._service, req, Pose, Boolean, 1000)
+        executed, response = self._node.request(self._service, req, Pose, Boolean, 1000)
+        return bool(executed and response.data)
 
 
 def saved_frames(directory: Path) -> list[Path]:
@@ -401,7 +402,13 @@ def _log_excerpt(text: str) -> str:
     return " | ".join(chosen)[-1500:]
 
 
-def diagnostics(frames_dir: Path | None) -> str:
+def diagnostics(
+    frames_dir: Path | None,
+    *,
+    transport_count: int | None = None,
+    mover_ok: int | None = None,
+    mover_failed: int | None = None,
+) -> str:
     """Rendering diagnostics for a missing screencast image."""
     import os
 
@@ -410,6 +417,16 @@ def diagnostics(frames_dir: Path | None) -> str:
     parts.append(f"uid={os.getuid()} home={home or '(unset)'}")
     if home:
         parts.append("home_writable=" + str(os.access(home, os.W_OK)))
+    parts.append(
+        "GZ_IP="
+        + (os.environ.get("GZ_IP") or "(unset)")
+        + " GZ_PARTITION="
+        + (os.environ.get("GZ_PARTITION") or "(unset)")
+    )
+    if transport_count is not None:
+        parts.append(f"transport_count={transport_count}")
+    if mover_ok is not None or mover_failed is not None:
+        parts.append(f"mover_ok={mover_ok} mover_failed={mover_failed}")
     if frames_dir is not None:
         try:
             names = sorted(path.name for path in frames_dir.iterdir())

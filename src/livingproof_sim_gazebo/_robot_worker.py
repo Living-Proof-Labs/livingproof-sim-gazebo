@@ -327,6 +327,8 @@ class ScreencastRecorder:
         self._transport_missed = False
         self._ticks = 0
         self._first_frame_wait_s = 0.0
+        self._mover_ok = 0
+        self._mover_failed = 0
         self._result_path = Path(config["result_path"])
         self._done = False
 
@@ -366,9 +368,13 @@ class ScreencastRecorder:
             if self._frames_dir is not None
             else set()
         )
-        self._mover.move(
+        moved = self._mover.move(
             self._sc.tracking_pose((float(base[0]), float(base[1]), float(base[2])))
         )
+        if moved:
+            self._mover_ok += 1
+        else:
+            self._mover_failed += 1
         # The camera renders on its own thread; take an image rendered after the move.
         # The first frame may wait for cold shader compilation. Later frames are
         # quick, and once Transport has delivered nothing they use a short wait.
@@ -425,7 +431,12 @@ class ScreencastRecorder:
         return (
             "the Gazebo screencast camera produced no image; headless OGRE2 "
             "rendering needs libgz-rendering8-ogre2 and its media files; "
-            + self._sc.diagnostics(self._frames_dir)
+            + self._sc.diagnostics(
+                self._frames_dir,
+                transport_count=self._feed.count(),
+                mover_ok=self._mover_ok,
+                mover_failed=self._mover_failed,
+            )
         )
 
     def after_step(self, snapshot: dict[str, Any], sim_time_s: float | None) -> None:
@@ -503,12 +514,26 @@ def run_command_loop(
         stdout.flush()
 
 
+def configure_transport_env() -> None:
+    """Keep Gazebo Transport discovery on loopback in this trial's own partition.
+
+    Call before gz.transport or gz.sim is imported, because discovery reads
+    GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
+    """
+    import os
+
+    os.environ.setdefault("GZ_IP", "127.0.0.1")
+    os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{os.getpid()}")
+
+
 def main() -> None:
+    sdf_path = Path(sys.argv[1])
+    meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    if meta.get("screencast"):
+        configure_transport_env()
     import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
     from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
 
-    sdf_path = Path(sys.argv[1])
-    meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
     if meta.get("screencast"):
         import os
 
