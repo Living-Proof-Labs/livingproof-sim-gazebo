@@ -876,8 +876,19 @@ def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action()
     assert mp_assemble["with"]["overlay-subdir"] == "scenarios"
     assert mp_assemble["with"]["overlay-default-branch"] == "true"
     missing_message = mp_assemble["with"]["overlay-missing-message"]
-    assert isinstance(missing_message, str) and missing_message.strip()
-    assert len(missing_message.strip()) <= 500
+    assert isinstance(missing_message, str) and missing_message
+    assert missing_message == missing_message.strip()
+    assert not missing_message.startswith("-")
+    assert len(missing_message) <= 500
+    assert not any(
+        ord(ch) < 32
+        or ord(ch) == 127
+        or 0x80 <= ord(ch) <= 0x9F
+        or ord(ch) in (0x2028, 0x2029)
+        or 0x202A <= ord(ch) <= 0x202E
+        or 0x2066 <= ord(ch) <= 0x2069
+        for ch in missing_message
+    )
     assert "scenarios.yml" in missing_message
     mp_deploy = next(
         s

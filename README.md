@@ -75,7 +75,10 @@ The root manual published to Pages comes only from that accepted release site;
 default-branch `scenarios.yml` artifact via `publish-pr-previews` under the
 `repository-manual-pages` job concurrency group. Same-commit, same-branch scenario
 dispatches accumulate up to 20 runs inside `pr-preview-reports`; a dispatch on a newer
-`main` commit replaces prior-commit dispatches at `scenarios/`. A separate deployment job holds Pages
+`main` commit replaces prior-commit dispatches at `scenarios/`. When no matching unexpired
+artifact exists (for a pull request preview or on `main` after the 14-day artifact expires),
+`publish-pr-previews` writes a short unavailable message with a relative back link at
+`pr/<number>/scenarios/` or `scenarios/` instead of returning HTTP 404. A separate deployment job holds Pages
 permissions and checks current main before deployment. Release concurrency
 (`gazebo-release`) spans assembly, manual build and deployment. Evidence artifacts
 include the release tag and source SHA in their names; preview artifacts remain
