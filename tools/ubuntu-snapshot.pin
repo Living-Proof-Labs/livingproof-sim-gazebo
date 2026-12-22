@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Recorded -development image and the apt snapshot ID the Gazebo install must use.
 # compose.yaml, tools/ubuntu-packages.lock, and this file must agree.
-UBUNTU_SNAPSHOT=20261216T000000Z
+UBUNTU_SNAPSHOT=20261221T000000Z
 DEVELOPMENT_IMAGE=ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e
 UBUNTU_RELEASE=24.04
