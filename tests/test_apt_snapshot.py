@@ -418,3 +418,458 @@ def test_regenerate_script_validates_arch_flag():
         )
         assert result.returncode == expected, (args, result.stderr)
         assert needle in result.stderr, (args, result.stderr)
+
+
+def _write_exec(path: Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _setup_mock_regen_repo(tmp_path: Path, dev_image: str) -> tuple[Path, Path]:
+    repo = tmp_path / "repo"
+    tools = repo / "tools"
+    tools.mkdir(parents=True)
+    for name in ("regenerate-ubuntu-lock.sh", "check-snapshot-id.sh"):
+        target = tools / name
+        target.write_text((ROOT / "tools" / name).read_text(encoding="utf-8"))
+        target.chmod(0o755)
+    (tools / "ubuntu-snapshot.pin").write_text(
+        f"UBUNTU_SNAPSHOT=20261216T000000Z\nDEVELOPMENT_IMAGE={dev_image}\nUBUNTU_RELEASE=24.04\n",
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_exec(
+        bin_dir / "apt-get",
+        "#!/usr/bin/env bash\necho MOCK_APT_UPDATE_REACHED\nexit 99\n",
+    )
+    return tools / "regenerate-ubuntu-lock.sh", bin_dir
+
+
+def _install_mock_docker(
+    bin_dir: Path,
+    state_file: Path,
+    manifest_json: str | None,
+    *,
+    cached_platform: str | None = None,
+    manifest_rc: int = 0,
+) -> None:
+    script = f"""#!/usr/bin/env python3
+import json, pathlib, sys
+
+state_path = pathlib.Path({str(state_file)!r})
+state = json.loads(state_path.read_text()) if state_path.exists() else {{"calls": [], "digests": {{}}}}
+args = sys.argv[1:]
+state["calls"].append(args)
+
+def save():
+    state_path.write_text(json.dumps(state))
+
+if args[:2] == ["image", "inspect"]:
+    cached = {cached_platform!r}
+    save()
+    if cached:
+        print(cached)
+        sys.exit(0)
+    sys.stderr.write("No such image\\n")
+    sys.exit(1)
+
+if args[:2] == ["manifest", "inspect"]:
+    save()
+    rc = {manifest_rc}
+    if rc != 0:
+        sys.stderr.write("manifest unavailable\\n")
+        sys.exit(rc)
+    print({manifest_json!r})
+    sys.exit(0)
+
+if args[:1] == ["create"]:
+    plat = args[args.index("--platform") + 1]
+    ref = args[-1]
+    digest = ref.split("@", 1)[1] if "@" in ref else ref
+    prev = state["digests"].get(digest)
+    if prev and prev != plat:
+        save()
+        sys.stderr.write(f"cannot overwrite digest {{digest}}\\n")
+        sys.exit(1)
+    state["digests"][digest] = plat
+    save()
+    arch = plat.split("/", 1)[1]
+    print(f"cid-{{arch}}")
+    sys.exit(0)
+
+if args[:1] == ["cp"]:
+    src, dst = args[1], args[2]
+    arch = "arm64" if src.startswith("cid-arm64:") else "amd64"
+    save()
+    if dst.endswith("status.tmp"):
+        pathlib.Path(dst).write_text(
+            f"Package: dpkg\\nStatus: install ok installed\\nArchitecture: {{arch}}\\n\\n"
+        )
+    else:
+        pathlib.Path(dst).write_bytes(b"keyring")
+    sys.exit(0)
+
+if args[:1] == ["rm"]:
+    save()
+    sys.exit(0)
+
+save()
+sys.stderr.write(f"unexpected docker call: {{args}}\\n")
+sys.exit(2)
+"""
+    _write_exec(bin_dir / "docker", script)
+
+
+def test_regenerate_resolves_per_platform_digests_without_index_collision(tmp_path):
+    idx = "sha256:" + "0" * 64
+    amd64_d = "sha256:" + "a" * 64
+    arm64_d = "sha256:" + "b" * 64
+    attest_d = "sha256:" + "c" * 64
+    artifact_d = "sha256:" + "d" * 64
+    dev_image = f"localhost:5000/living-proof-labs/livingproof:17.1.1-dev@{idx}"
+    manifest = json.dumps(
+        {
+            "schemaVersion": 2,
+            "manifests": [
+                {
+                    "digest": attest_d,
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                    "annotations": {
+                        "vnd.docker.reference.type": "attestation-manifest"
+                    },
+                },
+                {
+                    "digest": artifact_d,
+                    "artifactType": "application/vnd.example.sbom+json",
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                },
+                {
+                    "digest": amd64_d,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "platform": {"os": "linux", "architecture": "amd64"},
+                },
+                {
+                    "digest": arm64_d,
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "platform": {
+                        "os": "linux",
+                        "architecture": "arm64",
+                        "variant": "v8",
+                    },
+                },
+            ],
+        }
+    )
+    regen, bin_dir = _setup_mock_regen_repo(tmp_path, dev_image)
+    state_file = tmp_path / "docker-state.json"
+    _install_mock_docker(bin_dir, state_file, manifest)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    for arch in ("amd64", "arm64"):
+        res = subprocess.run(
+            [
+                "bash",
+                str(regen),
+                "20261220T000000Z",
+                str(tmp_path / arch),
+                "--arch",
+                arch,
+            ],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res.returncode == 1, (arch, res.returncode, res.stdout, res.stderr)
+        assert "MOCK_APT_UPDATE_REACHED" in res.stdout, (arch, res.stdout, res.stderr)
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    manifest_calls = [c for c in state["calls"] if c[:2] == ["manifest", "inspect"]]
+    assert manifest_calls == [
+        ["manifest", "inspect", f"localhost:5000/living-proof-labs/livingproof@{idx}"],
+        ["manifest", "inspect", f"localhost:5000/living-proof-labs/livingproof@{idx}"],
+    ]
+    create_calls = [c for c in state["calls"] if c[:1] == ["create"]]
+    assert create_calls == [
+        [
+            "create",
+            "--platform",
+            "linux/amd64",
+            f"localhost:5000/living-proof-labs/livingproof@{amd64_d}",
+        ],
+        [
+            "create",
+            "--platform",
+            "linux/arm64",
+            f"localhost:5000/living-proof-labs/livingproof@{arm64_d}",
+        ],
+    ]
+
+
+def test_regenerate_reuses_cached_matching_arch_and_fails_closed_if_missing(tmp_path):
+    idx = "sha256:" + "0" * 64
+    amd64_d = "sha256:" + "a" * 64
+    dev_image = f"ghcr.io/living-proof-labs/livingproof:17.1.1-dev@{idx}"
+    regen, bin_dir = _setup_mock_regen_repo(tmp_path, dev_image)
+    state_file = tmp_path / "docker-state.json"
+    _install_mock_docker(
+        bin_dir,
+        state_file,
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "manifests": [
+                    {
+                        "digest": amd64_d,
+                        "platform": {"os": "linux", "architecture": "amd64"},
+                    }
+                ],
+            }
+        ),
+        cached_platform="linux/amd64",
+    )
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    ok = subprocess.run(
+        [
+            "bash",
+            str(regen),
+            "20261220T000000Z",
+            str(tmp_path / "amd64"),
+            "--arch",
+            "amd64",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert ok.returncode == 1, (ok.returncode, ok.stdout, ok.stderr)
+    assert "MOCK_APT_UPDATE_REACHED" in ok.stdout, (ok.stdout, ok.stderr)
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert [c for c in state["calls"] if c[:2] == ["manifest", "inspect"]] == []
+
+    missing = subprocess.run(
+        [
+            "bash",
+            str(regen),
+            "20261220T000000Z",
+            str(tmp_path / "arm64"),
+            "--arch",
+            "arm64",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert missing.returncode != 0
+    assert "no linux/arm64 image manifest found" in missing.stderr
+
+
+def test_regenerate_warns_and_falls_back_when_manifest_inspect_fails(tmp_path):
+    idx = "sha256:" + "0" * 64
+    dev_image = f"ghcr.io/living-proof-labs/livingproof:17.1.1-dev@{idx}"
+    regen, bin_dir = _setup_mock_regen_repo(tmp_path, dev_image)
+    state_file = tmp_path / "docker-state.json"
+    _install_mock_docker(bin_dir, state_file, None, manifest_rc=1)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    res = subprocess.run(
+        [
+            "bash",
+            str(regen),
+            "20261220T000000Z",
+            str(tmp_path / "amd64"),
+            "--arch",
+            "amd64",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res.returncode == 1, (res.returncode, res.stdout, res.stderr)
+    assert "MOCK_APT_UPDATE_REACHED" in res.stdout, (res.stdout, res.stderr)
+    assert "warning: docker manifest inspect failed" in res.stderr
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert [c for c in state["calls"] if c[:1] == ["create"]] == [
+        ["create", "--platform", "linux/amd64", dev_image]
+    ]
+
+
+@pytest.mark.parametrize(
+    "case,arch,manifest_json,needle",
+    [
+        ("invalid-json", "amd64", "{not json", "could not parse manifest JSON"),
+        ("non-dict-json", "amd64", "[]", "expected manifest object JSON"),
+        ("null-manifests", "amd64", '{"manifests": null}', "expected manifests list"),
+        (
+            "empty-manifests",
+            "arm64",
+            '{"manifests": []}',
+            "no linux/arm64 image manifest found",
+        ),
+        (
+            "amd64-unexpected-variant",
+            "amd64",
+            json.dumps(
+                {
+                    "manifests": [
+                        {
+                            "digest": "sha256:" + "a" * 64,
+                            "platform": {
+                                "os": "linux",
+                                "architecture": "amd64",
+                                "variant": "v3",
+                            },
+                        }
+                    ]
+                }
+            ),
+            "no linux/amd64 image manifest found",
+        ),
+        (
+            "duplicate-distinct-digests",
+            "arm64",
+            json.dumps(
+                {
+                    "manifests": [
+                        {
+                            "digest": "sha256:" + "a" * 64,
+                            "platform": {
+                                "os": "linux",
+                                "architecture": "arm64",
+                                "variant": "v8",
+                            },
+                        },
+                        {
+                            "digest": "sha256:" + "b" * 64,
+                            "platform": {
+                                "os": "linux",
+                                "architecture": "arm64",
+                                "variant": "v8",
+                            },
+                        },
+                    ]
+                }
+            ),
+            "multiple linux/arm64 image manifests found",
+        ),
+    ],
+)
+def test_regenerate_fails_closed_on_invalid_or_ambiguous_manifests(
+    tmp_path, case, arch, manifest_json, needle
+):
+    idx = "sha256:" + "0" * 64
+    dev_image = f"ghcr.io/living-proof-labs/livingproof@{idx}"
+    regen, bin_dir = _setup_mock_regen_repo(tmp_path, dev_image)
+    state_file = tmp_path / "docker-state.json"
+    _install_mock_docker(bin_dir, state_file, manifest_json)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+
+    res = subprocess.run(
+        ["bash", str(regen), "20261220T000000Z", str(tmp_path / case), "--arch", arch],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res.returncode != 0, (case, res.stdout, res.stderr)
+    assert needle in res.stderr, (case, res.stderr)
+
+
+def test_regenerate_accepts_single_arch_manifest_and_prefers_empty_variant(tmp_path):
+    idx = "sha256:" + "0" * 64
+    dev_image = f"localhost:5000/living-proof-labs/livingproof@{idx}"
+    regen, bin_dir = _setup_mock_regen_repo(tmp_path, dev_image)
+    state_file = tmp_path / "docker-state.json"
+    _install_mock_docker(
+        bin_dir,
+        state_file,
+        json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            }
+        ),
+    )
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+    single = subprocess.run(
+        [
+            "bash",
+            str(regen),
+            "20261220T000000Z",
+            str(tmp_path / "single"),
+            "--arch",
+            "amd64",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert single.returncode == 1, (single.returncode, single.stdout, single.stderr)
+    assert "MOCK_APT_UPDATE_REACHED" in single.stdout
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert [c for c in state["calls"] if c[:1] == ["create"]] == [
+        ["create", "--platform", "linux/amd64", dev_image]
+    ]
+
+    plain_d = "sha256:" + "f" * 64
+    v8_d = "sha256:" + "e" * 64
+    state_file.unlink()
+    _install_mock_docker(
+        bin_dir,
+        state_file,
+        json.dumps(
+            {
+                "manifests": [
+                    {
+                        "digest": v8_d,
+                        "platform": {
+                            "os": "linux",
+                            "architecture": "arm64",
+                            "variant": "v8",
+                        },
+                    },
+                    {
+                        "digest": plain_d,
+                        "platform": {"os": "linux", "architecture": "arm64"},
+                    },
+                ]
+            }
+        ),
+    )
+    pref = subprocess.run(
+        [
+            "bash",
+            str(regen),
+            "20261220T000000Z",
+            str(tmp_path / "pref"),
+            "--arch",
+            "arm64",
+        ],
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert pref.returncode == 1, (pref.returncode, pref.stdout, pref.stderr)
+    assert "MOCK_APT_UPDATE_REACHED" in pref.stdout
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert [c for c in state["calls"] if c[:1] == ["create"]] == [
+        [
+            "create",
+            "--platform",
+            "linux/arm64",
+            f"localhost:5000/living-proof-labs/livingproof@{plain_d}",
+        ]
+    ]
