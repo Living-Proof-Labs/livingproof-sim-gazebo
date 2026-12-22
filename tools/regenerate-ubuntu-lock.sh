@@ -74,7 +74,83 @@ if [[ -s $WORK/img/rootfs/var/lib/dpkg/status && -e $WORK/img/rootfs/usr/share/k
   cp "$WORK/img/rootfs/usr/share/keyrings/ubuntu-archive-keyring.gpg" "$WORK/img/ubuntu-archive-keyring.gpg.tmp"
 elif [[ ! -s $WORK/img/status || ! -s $WORK/img/ubuntu-archive-keyring.gpg ]]; then
   if command -v docker >/dev/null 2>&1; then
-    cid=$(docker create --platform "linux/$ARCH" "$dev_image")
+    create_image=$(python3 - "$dev_image" "$ARCH" <<'PY'
+import json, re, subprocess, sys
+
+dev_image, arch = sys.argv[1], sys.argv[2]
+want_platform = f"linux/{arch}"
+
+inspected = subprocess.run(
+    ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", dev_image],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if inspected.returncode == 0 and inspected.stdout.strip() == want_platform:
+    print(dev_image)
+    raise SystemExit(0)
+
+# Classic Docker graphdrivers cannot store two platform manifests under the same
+# multi-arch index digest ("cannot overwrite digest ..."). Resolve the target
+# platform's manifest digest so sequential --arch amd64 and --arch arm64 runs
+# never collide on the index digest or delete the caller's cached image.
+repo_and_tag, at, index_digest = dev_image.partition("@")
+slash = repo_and_tag.rfind("/")
+colon = repo_and_tag.rfind(":")
+repo_part = repo_and_tag[:colon] if colon > slash else repo_and_tag
+manifest_ref = f"{repo_part}@{index_digest}" if at else dev_image
+
+manifest = subprocess.run(
+    ["docker", "manifest", "inspect", manifest_ref],
+    capture_output=True,
+    text=True,
+    check=False,
+)
+if manifest.returncode != 0:
+    print(
+        f"warning: docker manifest inspect failed for {manifest_ref}; "
+        f"falling back to {dev_image}: {manifest.stderr.strip()}",
+        file=sys.stderr,
+    )
+    print(dev_image)
+    raise SystemExit(0)
+
+try:
+    doc = json.loads(manifest.stdout)
+except json.JSONDecodeError as exc:
+    print(f"error: could not parse manifest JSON for {manifest_ref}: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+manifests = doc.get("manifests")
+if not isinstance(manifests, list):
+    print(dev_image)
+    raise SystemExit(0)
+
+matches = []
+for entry in manifests:
+    if not isinstance(entry, dict):
+        continue
+    plat = entry.get("platform") or {}
+    if plat.get("os") != "linux" or plat.get("architecture") != arch:
+        continue
+    annotations = entry.get("annotations") or {}
+    if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+        continue
+    digest = entry.get("digest", "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        continue
+    variant = plat.get("variant") or ""
+    matches.append((0 if variant == "" else 1 if variant == "v8" else 2, variant, digest))
+
+if not matches:
+    print(f"error: no {want_platform} manifest found in {manifest_ref}", file=sys.stderr)
+    raise SystemExit(1)
+
+matches.sort()
+print(f"{repo_part}@{matches[0][2]}")
+PY
+    )
+    cid=$(docker create --platform "linux/$ARCH" "$create_image")
     cleanup_cid() { docker rm -f "$cid" >/dev/null 2>&1 || true; }
     trap cleanup_cid EXIT INT TERM
     docker cp "$cid:/var/lib/dpkg/status" "$WORK/img/status.tmp"
