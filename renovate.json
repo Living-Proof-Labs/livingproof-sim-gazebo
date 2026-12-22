@@ -35,6 +35,24 @@
         "currentDigest = 'sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e'"
       ],
       "enabled": false
+    },
+    {
+      "description": "Gazebo Verify/Compose: 17.8.17 cannot satisfy the signed Ubuntu curl locks on either architecture (PR #218). Recheck with a compatible image or coordinated snapshot and lock refresh.",
+      "matchManagers": [
+        "docker-compose",
+        "github-actions"
+      ],
+      "matchFileNames": [
+        "compose.yaml",
+        ".github/workflows/verify.yml"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "ghcr.io/living-proof-labs/livingproof-gazebo"
+      ],
+      "allowedVersions": "!/^(?:v)?17\\.8\\.17$/"
     }
   ]
 }
