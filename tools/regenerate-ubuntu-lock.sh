@@ -79,13 +79,24 @@ import json, re, subprocess, sys
 
 dev_image, arch = sys.argv[1], sys.argv[2]
 want_platform = f"linux/{arch}"
+IMAGE_MEDIA_TYPES = {
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+}
 
-inspected = subprocess.run(
-    ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", dev_image],
-    capture_output=True,
-    text=True,
-    check=False,
-)
+try:
+    inspected = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", dev_image],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+except subprocess.TimeoutExpired:
+    print(f"error: docker image inspect timed out for {dev_image}", file=sys.stderr)
+    raise SystemExit(1)
+
 if inspected.returncode == 0 and inspected.stdout.strip() == want_platform:
     print(dev_image)
     raise SystemExit(0)
@@ -100,12 +111,19 @@ colon = repo_and_tag.rfind(":")
 repo_part = repo_and_tag[:colon] if colon > slash else repo_and_tag
 manifest_ref = f"{repo_part}@{index_digest}" if at else dev_image
 
-manifest = subprocess.run(
-    ["docker", "manifest", "inspect", manifest_ref],
-    capture_output=True,
-    text=True,
-    check=False,
-)
+try:
+    manifest = subprocess.run(
+        ["docker", "manifest", "inspect", manifest_ref],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+except subprocess.TimeoutExpired:
+    print(f"error: docker manifest inspect timed out for {manifest_ref}", file=sys.stderr)
+    raise SystemExit(1)
+
 if manifest.returncode != 0:
     print(
         f"warning: docker manifest inspect failed for {manifest_ref}; "
@@ -121,33 +139,67 @@ except json.JSONDecodeError as exc:
     print(f"error: could not parse manifest JSON for {manifest_ref}: {exc}", file=sys.stderr)
     raise SystemExit(1)
 
-manifests = doc.get("manifests")
-if not isinstance(manifests, list):
+if not isinstance(doc, dict):
+    print(f"error: expected manifest object JSON for {manifest_ref}", file=sys.stderr)
+    raise SystemExit(1)
+
+if "manifests" not in doc:
     print(dev_image)
     raise SystemExit(0)
+
+manifests = doc["manifests"]
+if not isinstance(manifests, list):
+    print(f"error: expected manifests list in {manifest_ref}", file=sys.stderr)
+    raise SystemExit(1)
 
 matches = []
 for entry in manifests:
     if not isinstance(entry, dict):
         continue
-    plat = entry.get("platform") or {}
+    if entry.get("artifactType"):
+        continue
+    media_type = entry.get("mediaType")
+    if media_type is not None and media_type not in IMAGE_MEDIA_TYPES:
+        continue
+    plat = entry.get("platform")
+    if not isinstance(plat, dict):
+        continue
     if plat.get("os") != "linux" or plat.get("architecture") != arch:
         continue
-    annotations = entry.get("annotations") or {}
-    if annotations.get("vnd.docker.reference.type") == "attestation-manifest":
+    annotations = entry.get("annotations")
+    if isinstance(annotations, dict) and (
+        annotations.get("vnd.docker.reference.type") == "attestation-manifest"
+    ):
         continue
-    digest = entry.get("digest", "")
-    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+    digest = entry.get("digest")
+    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         continue
     variant = plat.get("variant") or ""
-    matches.append((0 if variant == "" else 1 if variant == "v8" else 2, variant, digest))
+    if not isinstance(variant, str):
+        continue
+    if variant == "":
+        rank = 0
+    elif arch == "arm64" and variant == "v8":
+        rank = 1
+    else:
+        continue
+    matches.append((rank, variant, digest))
 
 if not matches:
-    print(f"error: no {want_platform} manifest found in {manifest_ref}", file=sys.stderr)
+    print(f"error: no {want_platform} image manifest found in {manifest_ref}", file=sys.stderr)
     raise SystemExit(1)
 
-matches.sort()
-print(f"{repo_part}@{matches[0][2]}")
+best_rank = min(item[0] for item in matches)
+best_digests = sorted({item[2] for item in matches if item[0] == best_rank})
+if len(best_digests) != 1:
+    print(
+        f"error: multiple {want_platform} image manifests found in {manifest_ref}: "
+        + ", ".join(best_digests),
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+print(f"{repo_part}@{best_digests[0]}")
 PY
     )
     cid=$(docker create --platform "linux/$ARCH" "$create_image")
