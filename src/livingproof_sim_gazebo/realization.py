@@ -153,12 +153,16 @@ class SpecMismatch(Exception):
         self.received = received
         super().__init__(
             "world spec does not match this Gazebo realization, so Gazebo was not "
-            f"started: expected id {expected['id']!r}, version {expected['version']!r}, "
-            f"format {expected['format']!r}; received id {received['id']!r}, "
-            f"version {received['version']!r}, format {received['format']!r}. "
+            f"started: expected id {_safe_repr(expected['id'])}, "
+            f"version {_safe_repr(expected['version'])}, "
+            f"format {_safe_repr(expected['format'])}; "
+            f"received id {_safe_repr(received['id'])}, "
+            f"version {_safe_repr(received['version'])}, "
+            f"format {_safe_repr(received['format'])}. "
             "Pass the parsed world document, the SHA-256 of those bytes, and the same "
-            f"world id and content version. Example: translate(document, sha256=digest, "
-            f"world_id={expected['id']!r}, content_version={expected['version']!r})."
+            "world id and content version. Example: translate(document, sha256=digest, "
+            f"world_id={_safe_repr(expected['id'])}, "
+            f"content_version={_safe_repr(expected['version'])})."
         )
 
 

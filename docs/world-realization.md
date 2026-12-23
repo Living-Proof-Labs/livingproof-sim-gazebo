@@ -55,8 +55,8 @@ spec, raise `UNSUPPORTED`.
 `probe` settings as the shipped `*.gazebo.json` files) when no explicit
 `*.gazebo.json` realization exists for the requested or document
 `(world_id, content_version)`, the caller passes the matching non-empty
-`world_id` and `content_version` (without whitespace or control characters), and
-the lookup uses the package's built-in `REALIZATIONS` directory. Upcoming
+`world_id` and `content_version` (without whitespace, control, or non-printable
+characters), and the lookup uses the package's built-in `REALIZATIONS` directory. Upcoming
 `livingproof-world/0.4` worlds therefore work without per-version boilerplate.
 Explicit `*.gazebo.json` files still take precedence and cannot be bypassed by
 `0.4` format drift; custom `root` directories retain strict file-only matching.
@@ -150,12 +150,15 @@ Nothing is substituted.
 
 ## Checks
 
-Pytest loads fixture specs from `tests/fixtures/worlds/`,
-`tests/fixtures/worlds-0.4/`, and `tests/fixtures/worlds-0.4/released/`,
-translates them, runs the probe in Gazebo, and asserts geometry, places,
-gravity, and reset against each spec and its realization. Each fixture
-directory's `PROVENANCE.json` names the `livingproof-worlds` tag and commit the
-specs were copied from. The package does not import those fixtures.
+Pytest loads fixture specs from `tests/fixtures/worlds/`, translates them,
+runs the probe in Gazebo, and asserts geometry, places, gravity, and reload
+reset against each spec and its realization. Additional fixtures under
+`tests/fixtures/worlds-0.4/` and `tests/fixtures/worlds-0.4/released/` check
+`PROVENANCE.json` digests, `gz sdf -k`, geometry, rotation, and place
+readback, contact channels, and probe setup and stepping in Gazebo. Each
+`PROVENANCE.json` (at a fixture directory root or inside a world-version
+subdirectory) names the `livingproof-worlds` tag and commit the specs were
+copied from. The package does not import those fixtures.
 
 The probe is a sliding sphere: three prismatic joints and no rotation. Its
 radius, density, friction, and speed limit come from the realization. It starts
