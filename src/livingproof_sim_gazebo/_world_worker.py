@@ -31,16 +31,23 @@ def yaw_deg(pose):
     )
 
 
+def quat_list(pose):
+    q = pose.rot()
+    return [q.w(), q.x(), q.y(), q.z()]
+
+
 def read_back(world, ecm, names, markers):
     """World boxes, rotations, place poses and probe centre, or None until boxes exist."""
-    boxes, rot = {}, {}
+    boxes, rot, quats = {}, {}, {}
     for n in names:
         link = Link(Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link"))
         box = link.world_axis_aligned_box(ecm)
         if box is None:
             return None
+        pose = link.world_pose(ecm)
         boxes[n] = {"min": vec(box.min()), "max": vec(box.max())}
-        rot[n] = rotation_deg(link.world_pose(ecm))
+        rot[n] = rotation_deg(pose)
+        quats[n] = quat_list(pose)
     places = {}
     model = Model(world.model_by_name(ecm, "places"))
     for marker in markers:
@@ -52,6 +59,7 @@ def read_back(world, ecm, names, markers):
     read = {
         "boxes": boxes,
         "rotation_deg": rot,
+        "rotation_quat": quats,
         "places": places,
         "gravity": vec(gravity),
     }
@@ -181,7 +189,7 @@ def main():
         if not run:
             if info.iterations < 3:
                 return
-            boxes, rot = {}, {}
+            boxes, rot, quats = {}, {}, {}
             for n in names:
                 link = Link(
                     Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
@@ -189,8 +197,10 @@ def main():
                 box = link.world_axis_aligned_box(ecm)
                 if box is None:
                     return
+                pose = link.world_pose(ecm)
                 boxes[n] = {"min": vec(box.min()), "max": vec(box.max())}
-                rot[n] = rotation_deg(link.world_pose(ecm))
+                rot[n] = rotation_deg(pose)
+                quats[n] = quat_list(pose)
             places = {}
             model = Model(world.model_by_name(ecm, "places"))
             for marker in scenario["markers"]:
@@ -204,6 +214,7 @@ def main():
             state["read"] = {
                 "boxes": boxes,
                 "rotation_deg": rot,
+                "rotation_quat": quats,
                 "places": places,
                 "gravity": vec(gravity),
             }

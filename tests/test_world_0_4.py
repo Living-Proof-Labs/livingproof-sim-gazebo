@@ -155,11 +155,52 @@ def test_valid_0_4_fixtures_translate_to_sdf(tmp_path: Path, name: str):
             ]
             visuals = link.findall("visual")
             assert len(visuals) == g["steps"]
+            ref_steps = realization.stepped_ramp_steps(g)
+            for col, vis, ref_step in zip(collisions, visuals, ref_steps, strict=True):
+                expected_offset = [
+                    ref_step["centre"][i] - g["centre"][i] for i in range(3)
+                ]
+                for el in (col, vis):
+                    el_pose = [float(v) for v in el.findtext("pose", "").split()]
+                    assert el_pose[:3] == pytest.approx(expected_offset, abs=1e-12)
+                    assert el_pose[3:] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
+                    el_size = [
+                        float(v) for v in el.findtext("geometry/box/size", "").split()
+                    ]
+                    assert el_size == pytest.approx(ref_step["size"], abs=1e-12)
         else:
             size_text = link.findtext("collision/geometry/box/size", "")
             assert [float(v) for v in size_text.split()] == pytest.approx(
                 g["size"], abs=1e-12
             )
+
+
+def test_stepped_ramp_x_axis_negative_uphill(tmp_path: Path):
+    document, digest = _load_fixture("stepped-ramp.json")
+    document = copy.deepcopy(document)
+    ramp = {
+        "name": "ramp-x-down",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [-1.5, 0.0, 0.15],
+        "size": [1.2, 1.0, 0.3],
+        "axis": "x",
+        "steps": 3,
+        "uphill": "-",
+    }
+    document["geometry"] = [g for g in document["geometry"] if g["role"] != "ramp"]
+    document["geometry"].append(ramp)
+    sdf = _translate_04(tmp_path, document, digest)
+    world = ET.fromstring(sdf).find("world")
+    assert world is not None
+    model = next(m for m in world.findall("model") if m.attrib["name"] == "ramp-x-down")
+    cols = model.findall("link/collision")
+    assert len(cols) == 3
+    # Low step (step-1) sits at +x end, high step (step-3) sits at -x end.
+    xs = [float(c.findtext("pose", "").split()[0]) for c in cols]
+    heights = [float(c.findtext("geometry/box/size", "").split()[2]) for c in cols]
+    assert xs == pytest.approx([0.4, 0.0, -0.4], abs=1e-12)
+    assert heights == pytest.approx([0.1, 0.2, 0.3], abs=1e-12)
 
 
 def test_elevated_region_and_pose_markers(tmp_path: Path):
@@ -194,12 +235,18 @@ def test_elevated_start_pose_lifts_robot(tmp_path: Path):
         <body name="base" pos="0 0 0.25">
           <freejoint name="root"/>
           <geom name="body" type="box" size="0.1 0.1 0.05" mass="1"/>
+          <body name="child" pos="0 0 0.15">
+            <geom name="sensor_pod" type="sphere" size="0.04" mass="0.2"/>
+          </body>
         </body>
       </worldbody>
+      <keyframe>
+        <key name="stand" qpos="0 0 0.35 1 0 0 0"/>
+      </keyframe>
     </mujoco>"""
     path = tmp_path / "mini.xml"
     path.write_text(mjcf, encoding="utf-8")
-    model = {
+    base_model = {
         "format": "mjcf",
         "path": str(path),
         "sha256": hashlib.sha256(mjcf.encode("utf-8")).hexdigest(),
@@ -208,10 +255,18 @@ def test_elevated_start_pose_lifts_robot(tmp_path: Path):
         "sensors": [],
         "control_dt_s": 0.02,
     }
-    base_3 = translate_robot(model, start_pose=(0.0, 2.5, -90.0))
-    base_4 = translate_robot(model, start_pose=(0.0, 2.5, 0.51, -90.0))
-    assert base_3.base_pose[2] == pytest.approx(0.25)
-    assert base_4.base_pose[2] == pytest.approx(0.76)
+    # Without keyframe: shifts MJCF base body pos z (0.25) by +0.51.
+    no_key_3 = translate_robot(base_model, start_pose=(0.0, 2.5, -90.0))
+    no_key_4 = translate_robot(base_model, start_pose=(0.0, 2.5, 0.51, -90.0))
+    assert no_key_3.base_pose[2] == pytest.approx(0.25)
+    assert no_key_4.base_pose[2] == pytest.approx(0.76)
+    assert no_key_4.initial_link_states["child"]["pos"][2] == pytest.approx(0.91)
+    # With keyframe: shifts keyframe z (0.35) by +0.51 on both base and child links.
+    key_model = {**base_model, "keyframe": "stand"}
+    key_4 = translate_robot(key_model, start_pose=(0.0, 2.5, 0.51, -90.0))
+    assert key_4.base_pose[2] == pytest.approx(0.86)
+    assert key_4.initial_link_states["base"]["pos"][2] == pytest.approx(0.86)
+    assert key_4.initial_link_states["child"]["pos"][2] == pytest.approx(1.01)
 
 
 def test_contacts_and_rangefinder_cover_0_4_roles_and_ramps():
@@ -266,6 +321,33 @@ def test_contacts_and_rangefinder_cover_0_4_roles_and_ramps():
         0.1 - 0.09 * math.cos(theta), abs=1e-6
     )
 
+    # Capsule collider touching pitched ramp reports ramp name and exact depth.
+    cap_colliders = [
+        {
+            "name": "shin",
+            "link": "base",
+            "shape": "capsule",
+            "params": {"radius": 0.05, "length": 0.1},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    cap_state = {
+        "base": {
+            "pos": [0.0, top_y, top_z + 0.09],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+    }
+    cap_hits = compute_collider_contacts(cap_colliders, cap_state, [ramp])
+    assert len(cap_hits) == 1
+    assert cap_hits[0]["geom_a"] == "ramp-1" and cap_hits[0]["geom_b"] == "shin"
+    assert cap_hits[0]["depth"] == pytest.approx(
+        0.05 - 0.04 * math.cos(theta), abs=1e-6
+    )
+
     # Declining ramp (-x axis): -x end is higher than +x end.
     dec = next(g for g in decline_doc["geometry"] if g["name"] == "ramp-down-1")
     dtheta = math.radians(dec["pitch_deg"])
@@ -289,7 +371,7 @@ def test_contacts_and_rangefinder_cover_0_4_roles_and_ramps():
     low_x = dec["centre"][0] + 0.6 * math.cos(dtheta)
     assert _contacts([low_x, 0.0, high_z + 0.09], 0.1, [dec]) == []
 
-    # Downward rangefinder hits pitched ramp top face at expected vertical distance.
+    # Downward rangefinder hits pitched ramp (+y), declining ramp (-x), and stepped ramp.
     sensors = [
         {
             "name": "down",
@@ -312,12 +394,25 @@ def test_contacts_and_rangefinder_cover_0_4_roles_and_ramps():
     reading = compute_sensor_values(sensors, ray_state, (0.0, 0.0, -9.81), [ramp])
     assert reading["down"][0] == pytest.approx(0.5, abs=1e-6)
 
-    # Stepped ramp reports one deepest contact under the ramp's declared name.
+    dec_ray_state = {"base": {**ray_state["base"], "pos": [high_x, 0.0, high_z + 0.4]}}
+    dec_reading = compute_sensor_values(
+        sensors, dec_ray_state, (0.0, 0.0, -9.81), [dec]
+    )
+    assert dec_reading["down"][0] == pytest.approx(0.4, abs=1e-6)
+
+    # Stepped ramp deduplicates riser/tread seam contact under the ramp's declared name.
     step_ramp = next(g for g in steps_doc["geometry"] if g["name"] == "ramp-steps-1")
-    step_hits = _contacts([0.0, 1.85, 0.345], 0.1, [step_ramp])
-    assert len(step_hits) == 1
-    assert step_hits[0]["geom_b"] == "ramp-steps-1"
-    assert step_hits[0]["depth"] > 0.0
+    step_ray_state = {"base": {**ray_state["base"], "pos": [0.0, 1.85, 0.755]}}
+    step_reading = compute_sensor_values(
+        sensors, step_ray_state, (0.0, 0.0, -9.81), [step_ramp]
+    )
+    assert step_reading["down"][0] == pytest.approx(0.5, abs=1e-6)
+
+    # [0.0, 1.7, 0.25] touches both step-2 (top 0.17, max y 1.7) and step-3 (min y 1.7, top 0.255).
+    seam_hits = _contacts([0.0, 1.7, 0.25], 0.1, [step_ramp])
+    assert len(seam_hits) == 1
+    assert seam_hits[0]["geom_b"] == "ramp-steps-1"
+    assert seam_hits[0]["depth"] == pytest.approx(0.1, abs=1e-6)
 
 
 def test_0_4_mismatch_against_0_3_realization():
@@ -334,6 +429,26 @@ def test_0_4_mismatch_against_0_3_realization():
 @pytest.mark.parametrize(
     ("fixture", "edit", "needle"),
     [
+        (
+            "coaming-and-thresholds.json",
+            lambda d: d.pop("geometry"),
+            "geometry must be a non-empty list",
+        ),
+        (
+            "coaming-and-thresholds.json",
+            lambda d: d.update(geometry=[]),
+            "geometry must be a non-empty list",
+        ),
+        (
+            "coaming-and-thresholds.json",
+            lambda d: d.update(geometry={}),
+            "geometry must be a non-empty list",
+        ),
+        (
+            "coaming-and-thresholds.json",
+            lambda d: d["geometry"][0].update(centre=[-1.05, 0.0, float("nan")]),
+            "must be a list of 3 finite numbers",
+        ),
         (
             "coaming-and-thresholds.json",
             lambda d: d["geometry"].append(
@@ -381,8 +496,28 @@ def test_0_4_mismatch_against_0_3_realization():
         ),
         (
             "pitched-ramp.json",
+            lambda d: d["geometry"][6].update(pitch_deg=1e-12),
+            "pitch_deg 1e-12",
+        ),
+        (
+            "pitched-ramp.json",
+            lambda d: d["geometry"][6].update(pitch_deg=float("nan")),
+            "pitch_deg nan",
+        ),
+        (
+            "pitched-ramp.json",
             lambda d: d["geometry"][6].update(pitch_deg=50.0),
             "pitch_deg 50.0",
+        ),
+        (
+            "pitched-ramp.json",
+            lambda d: d["geometry"][6].pop("axis"),
+            "axis None",
+        ),
+        (
+            "pitched-ramp.json",
+            lambda d: d["geometry"][6].pop("pitch_deg"),
+            "pitch_deg None",
         ),
         (
             "pitched-ramp.json",
@@ -401,8 +536,18 @@ def test_0_4_mismatch_against_0_3_realization():
         ),
         (
             "stepped-ramp.json",
+            lambda d: d["geometry"][6].update(steps=2.0),
+            "steps 2.0",
+        ),
+        (
+            "stepped-ramp.json",
             lambda d: d["geometry"][6].update(steps=True),
             "steps True",
+        ),
+        (
+            "stepped-ramp.json",
+            lambda d: d["geometry"][6].pop("uphill"),
+            "uphill None",
         ),
         (
             "stepped-ramp.json",
@@ -416,8 +561,52 @@ def test_0_4_mismatch_against_0_3_realization():
         ),
         (
             "stairs-and-landing.json",
+            lambda d: d["places"][-1].update(z=float("inf")),
+            "z inf",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: d["places"][-1].update(z=5.0),
+            "z 5.0",
+        ),
+        (
+            "stairs-and-landing.json",
             lambda d: d["places"][-1].update(z=True),
             "z True",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: d["places"][-1].update(x=[0.75, -0.75]),
+            "strictly increasing",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: d["places"][-1].pop("y"),
+            "list of 2 finite numbers",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "spawn-north").update(
+                position=[0.0, 2.5, -0.2]
+            ),
+            "position z must be >= 0",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "spawn-north").update(
+                yaw_deg=float("nan")
+            ),
+            "yaw_deg nan",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: d["places"].append(copy.deepcopy(d["places"][-1])),
+            "is duplicated",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: d["places"].append("bad"),
+            "place item must be an object",
         ),
         (
             "stairs-and-landing.json",
@@ -492,6 +681,14 @@ def test_0_4_roles_and_region_z_remain_unsupported_on_0_1_and_0_3():
         )
 
 
+def _assert_quat_matches(
+    actual: list[float], expected: tuple[float, float, float, float]
+):
+    dot = sum(a * b for a, b in zip(actual, expected, strict=True))
+    sign = 1.0 if dot >= 0.0 else -1.0
+    assert [sign * a for a in actual] == pytest.approx(list(expected), abs=1e-4)
+
+
 @pytest.mark.parametrize("name", VALID_NAMES)
 def test_0_4_fixtures_pass_gz_sdf_and_read_back_in_gazebo(tmp_path: Path, name: str):
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
@@ -511,9 +708,11 @@ def test_0_4_fixtures_pass_gz_sdf_and_read_back_in_gazebo(tmp_path: Path, name: 
     )
     for g in document["geometry"]:
         if realization.is_pitched_ramp(g):
+            _, _, expected_quat = realization.pitched_ramp_box(g)
             assert read["rotation_deg"][g["name"]] == pytest.approx(
                 abs(g["pitch_deg"]), abs=1e-3
             )
+            _assert_quat_matches(read["rotation_quat"][g["name"]], expected_quat)
             corners = _ref_pitched_ramp_corners(g)
             expected_min = [min(c[i] for c in corners) for i in range(3)]
             expected_max = [max(c[i] for c in corners) for i in range(3)]
@@ -525,6 +724,7 @@ def test_0_4_fixtures_pass_gz_sdf_and_read_back_in_gazebo(tmp_path: Path, name: 
             )
         else:
             assert read["rotation_deg"][g["name"]] == pytest.approx(0.0, abs=1e-3)
+            _assert_quat_matches(read["rotation_quat"][g["name"]], (1.0, 0.0, 0.0, 0.0))
             expected_min = [g["centre"][i] - 0.5 * g["size"][i] for i in range(3)]
             expected_max = [g["centre"][i] + 0.5 * g["size"][i] for i in range(3)]
             assert read["boxes"][g["name"]]["min"] == pytest.approx(
@@ -537,3 +737,65 @@ def test_0_4_fixtures_pass_gz_sdf_and_read_back_in_gazebo(tmp_path: Path, name: 
         assert read["places"][marker]["xyz"] == pytest.approx(xyz, abs=1e-3)
         if yaw is not None:
             assert read["places"][marker]["yaw_deg"] == pytest.approx(yaw, abs=1e-2)
+
+
+def test_0_4_probe_contacts_and_steps_in_gazebo(tmp_path: Path):
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    ramp_doc, _ = _load_fixture("pitched-ramp.json")
+    ramp = next(g for g in ramp_doc["geometry"] if g["name"] == "ramp-1")
+    theta = math.radians(ramp["pitch_deg"])
+    ramp_top_y = ramp["centre"][1] - 0.5 * ramp["size"][2] * math.sin(theta)
+    ramp_top_z = ramp["centre"][2] + 0.5 * ramp["size"][2] * math.cos(theta)
+    cases = [
+        ("coaming-and-thresholds.json", [-2.0, 0.0, 0.3], "coaming-1"),
+        ("pitched-ramp.json", [0.0, ramp_top_y, ramp_top_z], "ramp-1"),
+        ("stepped-ramp.json", [0.0, 1.85, 0.255], "ramp-steps-1"),
+    ]
+    for fixture_name, start_xyz, expected_geom in cases:
+        document, _ = _load_fixture(fixture_name)
+        document = copy.deepcopy(document)
+        document["places"].append(
+            {
+                "name": "spawn-centre",
+                "type": "pose",
+                "position": start_xyz,
+                "yaw_deg": 0.0,
+            }
+        )
+        raw = json.dumps(document).encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        _write_realization(tmp_path, document)
+        ext = json.loads(
+            (
+                tmp_path / f"{document['id']}-{document['content_version']}.gazebo.json"
+            ).read_text(encoding="utf-8")
+        )
+        sim = GazeboSimulator()
+        orig_realizations = realization.REALIZATIONS
+        realization.REALIZATIONS = tmp_path
+        try:
+            sim.setup(
+                {
+                    "trial": "probe",
+                    "world": {"spec": document, "sha256": digest},
+                    "robot": None,
+                }
+            )
+            observations = sim.run({"name": "probe", "steps": 5})
+            sim.stop()
+        finally:
+            realization.REALIZATIONS = orig_realizations
+        assert len(observations) == 6
+        assert observations[-1].values["base_pose"]["position"][2] >= (
+            start_xyz[2] + 0.08
+        )
+        contact_names = {
+            c["geom_a"] if c["geom_b"] == "probe" else c["geom_b"]
+            for obs in observations
+            for c in obs.values["contacts"]
+        }
+        assert expected_geom in contact_names, (fixture_name, contact_names)
+        assert not any(n.startswith(f"{expected_geom}-step-") for n in contact_names)
+        assert ext["world_format"] == "livingproof-world/0.4"

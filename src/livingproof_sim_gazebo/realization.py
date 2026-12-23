@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from xml.sax.saxutils import escape, quoteattr
+from xml.sax.saxutils import quoteattr
 
 REALIZATIONS = Path(__file__).parent / "realizations"
 SUPPORTED_FORMAT = "livingproof-world/0.1"
@@ -572,7 +572,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         pitch_deg = geometry.get("pitch_deg")
         if (
             not _finite_number(pitch_deg)
-            or float(pitch_deg) == 0.0
+            or abs(float(pitch_deg)) <= 1e-9
             or abs(float(pitch_deg)) > 45.0
         ):
             return f"geometry {name!r} pitch_deg {pitch_deg!r}"
@@ -618,6 +618,81 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
     return f"geometry {name!r} type {gtype!r}"
 
 
+def _interval_problem(value, label: str) -> str | None:
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or not all(_finite_number(item) for item in value)
+    ):
+        return f"{label} must be a list of 2 finite numbers"
+    if float(value[0]) >= float(value[1]):
+        return f"{label} must be strictly increasing"
+    return None
+
+
+def _world_04_places_problem(places, wall_height: float) -> str | None:
+    if not isinstance(places, list) or not places:
+        return "places must be a non-empty list"
+    seen_names: set[str] = set()
+    for place in places:
+        if not isinstance(place, dict):
+            return "place item must be an object"
+        name = place.get("name")
+        if not isinstance(name, str) or not name:
+            return "place name must be a non-empty string"
+        if name in seen_names:
+            return f"place name {name!r} is duplicated"
+        seen_names.add(name)
+        kind = place.get("type")
+        allowed = WORLD_04_PLACE_KEYS.get(kind)
+        if allowed is None:
+            return f"place {name!r} type {kind!r}"
+        for key in sorted(set(place) - allowed):
+            return f"place {name!r} field {key!r}"
+        if kind == "region":
+            problem = _interval_problem(
+                place.get("x"), f"place {name!r} x"
+            ) or _interval_problem(place.get("y"), f"place {name!r} y")
+            if problem:
+                return problem
+            if "z" in place:
+                z_val = place["z"]
+                if (
+                    not _finite_number(z_val)
+                    or float(z_val) < 0.0
+                    or float(z_val) >= wall_height - 1e-9
+                ):
+                    return f"place {name!r} z {z_val!r}"
+        elif kind == "pose":
+            problem = _vec3_problem(place.get("position"), f"place {name!r} position")
+            if problem:
+                return problem
+            if float(place["position"][2]) < 0.0:
+                return f"place {name!r} position z must be >= 0"
+            if not _finite_number(place.get("yaw_deg")):
+                return f"place {name!r} yaw_deg {place.get('yaw_deg')!r}"
+        elif kind == "segment":
+            pts = place.get("points")
+            if not isinstance(pts, list) or len(pts) != 2:
+                return f"place {name!r} points must have 2 points"
+            for idx, pt in enumerate(pts):
+                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
+                if problem:
+                    return problem
+            problem = _vec3_problem(place.get("reference"), f"place {name!r} reference")
+            if problem:
+                return problem
+        elif kind == "polyline":
+            pts = place.get("points")
+            if not isinstance(pts, list) or len(pts) < 2:
+                return f"place {name!r} points must have at least 2 points"
+            for idx, pt in enumerate(pts):
+                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
+                if problem:
+                    return problem
+    return None
+
+
 def supported(world: dict, extension: dict) -> None:
     """Raise Unsupported for the first declared feature that cannot be mapped."""
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
@@ -645,8 +720,11 @@ def supported(world: dict, extension: dict) -> None:
         )
         if not _finite_number(wall_height) or float(wall_height) <= 0.0:
             raise Unsupported(fid, ver, f"dimensions.wall_height {wall_height!r}")
+        geometries = world.get("geometry")
+        if not isinstance(geometries, list) or not geometries:
+            raise Unsupported(fid, ver, "geometry must be a non-empty list")
         seen_names: set[str] = set()
-        for geometry in world["geometry"]:
+        for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
             problem = _world_04_geometry_problem(geometry, float(wall_height))
@@ -656,7 +734,9 @@ def supported(world: dict, extension: dict) -> None:
             if name in seen_names:
                 raise Unsupported(fid, ver, f"geometry name {name!r} is duplicated")
             seen_names.add(name)
-        place_keys = WORLD_04_PLACE_KEYS
+        problem = _world_04_places_problem(world.get("places"), float(wall_height))
+        if problem:
+            raise Unsupported(fid, ver, problem)
     else:
         for geometry in world["geometry"]:
             if geometry.get("type") != "box":
@@ -675,19 +755,16 @@ def supported(world: dict, extension: dict) -> None:
                 raise Unsupported(
                     fid, ver, f"geometry {geometry.get('name')!r} field {key!r}"
                 )
-        place_keys = PLACE_KEYS
-    for place in world["places"]:
-        allowed = place_keys.get(place.get("type"))
-        if allowed is None:
-            raise Unsupported(
-                fid, ver, f"place {place.get('name')!r} type {place.get('type')!r}"
-            )
-        for key in sorted(set(place) - allowed):
-            raise Unsupported(fid, ver, f"place {place.get('name')!r} field {key!r}")
-        if world_format == FORMAT_04 and place.get("type") == "region" and "z" in place:
-            z_val = place["z"]
-            if not _finite_number(z_val) or float(z_val) < 0.0:
-                raise Unsupported(fid, ver, f"place {place.get('name')!r} z {z_val!r}")
+        for place in world["places"]:
+            allowed = PLACE_KEYS.get(place.get("type"))
+            if allowed is None:
+                raise Unsupported(
+                    fid, ver, f"place {place.get('name')!r} type {place.get('type')!r}"
+                )
+            for key in sorted(set(place) - allowed):
+                raise Unsupported(
+                    fid, ver, f"place {place.get('name')!r} field {key!r}"
+                )
     for key in sorted(set(extension) - EXTENSION_KEYS[""] - {"_path"}):
         raise Unsupported(fid, ver, f"extension field {key!r}")
     if (
@@ -952,7 +1029,7 @@ def to_sdf(
         ]
         size = [region["x"][1] - region["x"][0], region["y"][1] - region["y"][0], 0.001]
         out.append(
-            f'      <link name="region-visual--{escape(region["name"])}">'
+            f"      <link name={quoteattr(f'region-visual--{region["name"]}')}>"
             f"<pose>{_pose(centre)}</pose>"
             f'<visual name="v"><geometry><box><size>{_v(size)}</size></box></geometry>'
             "<material><diffuse>0.1 0.6 0.5 1</diffuse><ambient>0.1 0.6 0.5 1</ambient>"
