@@ -10,6 +10,7 @@ Gazebo starts.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -109,6 +110,34 @@ REQUIRED = {
     "physics": ("engine", "max_step_size", "gravity"),
     "surface": ("mu", "mu2", "kp", "kd", "max_vel", "min_depth", "soft_cfm"),
     "probe": ("radius", "density", "mu", "drive", "effort_limit", "max_speed"),
+}
+DEFAULT_REALIZATION_SETTINGS = {
+    "note": (
+        "Gazebo-only settings. Geometry and named places come from the caller's "
+        "world spec and are never overridden here."
+    ),
+    "physics": {
+        "engine": "dartsim",
+        "max_step_size": 0.001,
+        "gravity": [0.0, 0.0, -9.81],
+    },
+    "surface": {
+        "mu": 1.0,
+        "mu2": 1.0,
+        "kp": 1000000000000.0,
+        "kd": 1.0,
+        "max_vel": 0.01,
+        "min_depth": 0.0,
+        "soft_cfm": 0.0,
+    },
+    "probe": {
+        "radius": 0.1,
+        "density": 1000.0,
+        "mu": 0.1,
+        "drive": "joint velocity command on x and y prismatic joints",
+        "effort_limit": 50.0,
+        "max_speed": 0.25,
+    },
 }
 
 
@@ -216,6 +245,22 @@ def _declared_expected(
     )
 
 
+def default_realization(
+    world_id: str, world_version: str, *, world_format: str = FORMAT_04
+) -> dict:
+    """Return canonical Gazebo-only realization settings for a world identity."""
+    return {
+        "world_id": world_id,
+        "world_version": world_version,
+        "world_format": world_format,
+        **copy.deepcopy(DEFAULT_REALIZATION_SETTINGS),
+    }
+
+
+def _valid_identity_token(value) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+
+
 def accept(
     document: dict,
     *,
@@ -228,6 +273,12 @@ def accept(
 
     ``document`` is the parsed world spec. ``sha256`` is the digest of the bytes
     the caller parsed. Nothing in this package opens a world file.
+
+    Explicit ``*.gazebo.json`` realizations always take precedence and cannot be
+    bypassed by format drift. When using the built-in ``REALIZATIONS`` directory,
+    any ``livingproof-world/0.4`` spec whose identity matches the caller's
+    request and has no explicit realization dispatches to
+    :func:`default_realization`.
     """
     _require_sha256(sha256)
     received = _require_document(document)
@@ -244,6 +295,20 @@ def accept(
     ]
     if len(matches) == 1:
         return matches[0]
+    declared_for_request_or_doc = any(
+        (item.get("world_id"), item.get("world_version"))
+        in ((world_id, content_version), (received["id"], received["version"]))
+        for item in declared
+    )
+    if (
+        Path(root).resolve() == REALIZATIONS.resolve()
+        and not declared_for_request_or_doc
+        and received["format"] == FORMAT_04
+        and _valid_identity_token(world_id)
+        and _valid_identity_token(content_version)
+        and (world_id, content_version) == (received["id"], received["version"])
+    ):
+        return default_realization(world_id, content_version, world_format=FORMAT_04)
     expected = _declared_expected(declared, world_id, content_version, received)
     # When the request names a spec the document itself does not, report the
     # request. Otherwise report the document, which is the spec that arrived.

@@ -33,6 +33,7 @@ be the document's `id` and `content_version`.
 | hallway-open 0.1.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.1.0.gazebo.json` |
 | hallway-open 0.2.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.2.0.gazebo.json` |
 | hallway-corner 0.3.0 (`livingproof-world/0.3`) | `realizations/hallway-corner-0.3.0.gazebo.json` |
+| Any `livingproof-world/0.4` spec (including `livingproof-worlds` `v2.5.0`: `hallway-open` `0.3.0`–`0.8.0`, `stairs-straight` `0.1.0`, `ramp-ada` `0.1.0`, `ramp-industrial` `0.1.0`, `floor-uneven` `0.1.0`) | `default_realization()` (`DEFAULT_REALIZATION_SETTINGS`) unless overridden by an explicit `*.gazebo.json` |
 
 hallway-open 0.2.0 adds `boundaries`, the region a runner ends a trial at. The
 simulator never ends a trial, so `boundaries` is checked for shape (at least 3
@@ -49,10 +50,16 @@ spec, raise `UNSUPPORTED`.
 
 ### `livingproof-world/0.4` geometry roles and elevated places
 
-`realization.py` accepts `livingproof-world/0.4` specs when a matching
-`*.gazebo.json` realization declares `world_format: "livingproof-world/0.4"`.
-No `0.4` worlds are released yet in `livingproof-worlds`, so no default `0.4`
-realization file is bundled until those worlds exist.
+`accept()` automatically dispatches `livingproof-world/0.4` specs to
+`default_realization()` (using the same canonical `physics`, `surface`, and
+`probe` settings as the shipped `*.gazebo.json` files) when no explicit
+`*.gazebo.json` realization exists for the requested or document
+`(world_id, content_version)`, the caller passes the matching non-empty
+`world_id` and `content_version` (without leading or trailing whitespace), and
+the lookup uses the package's built-in `REALIZATIONS` directory. Upcoming
+`livingproof-world/0.4` worlds therefore work without per-version boilerplate.
+Explicit `*.gazebo.json` files still take precedence and cannot be bypassed by
+`0.4` format drift; custom `root` directories retain strict file-only matching.
 
 Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 
