@@ -60,7 +60,7 @@ def yaw_deg(pose):
     )
 
 
-def read_back(world, ecm, names, markers):
+def read_back(world, ecm, names, markers, *, include_probe: bool = True):
     """World boxes, rotations, place poses and probe centre, or None until boxes exist."""
     boxes, rot, quats = {}, {}, {}
     for n in names:
@@ -78,6 +78,8 @@ def read_back(world, ecm, names, markers):
     model = Model(world.model_by_name(ecm, "places"))
     for marker in markers:
         pose = Link(model.link_by_name(ecm, marker.replace("/", "--"))).world_pose(ecm)
+        if pose is None:
+            return None
         places[marker] = {"xyz": vec(pose.pos()), "yaw_deg": yaw_deg(pose)}
     gravity = world.gravity(ecm)
     if gravity is None:
@@ -89,12 +91,13 @@ def read_back(world, ecm, names, markers):
         "places": places,
         "gravity": vec(gravity),
     }
-    probe = world.model_by_name(ecm, "probe")
-    if probe:
-        pose = Link(Model(probe).link_by_name(ecm, "ball")).world_pose(ecm)
-        if pose is None:
-            return None
-        read["probe"] = vec(pose.pos())
+    if include_probe:
+        probe = world.model_by_name(ecm, "probe")
+        if probe:
+            pose = Link(Model(probe).link_by_name(ecm, "ball")).world_pose(ecm)
+            if pose is None:
+                return None
+            read["probe"] = vec(pose.pos())
     return read
 
 
@@ -215,37 +218,11 @@ def main():
         if not run:
             if info.iterations < 3:
                 return
-            boxes, rot, quats = {}, {}, {}
-            for n in names:
-                link = Link(
-                    Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
-                )
-                local_box = link.axis_aligned_box(ecm)
-                if local_box is None:
-                    return
-                pose = link.world_pose(ecm)
-                if pose is None:
-                    return
-                boxes[n] = world_aabb(local_box, pose)
-                rot[n] = rotation_deg(pose)
-                quats[n] = quat_list(pose)
-            places = {}
-            model = Model(world.model_by_name(ecm, "places"))
-            for marker in scenario["markers"]:
-                pose = Link(
-                    model.link_by_name(ecm, marker.replace("/", "--"))
-                ).world_pose(ecm)
-                places[marker] = {"xyz": vec(pose.pos()), "yaw_deg": yaw_deg(pose)}
-            gravity = world.gravity(ecm)
-            if gravity is None:
-                return
-            state["read"] = {
-                "boxes": boxes,
-                "rotation_deg": rot,
-                "rotation_quat": quats,
-                "places": places,
-                "gravity": vec(gravity),
-            }
+            read = read_back(
+                world, ecm, names, scenario["markers"], include_probe=False
+            )
+            if read is not None:
+                state["read"] = read
             return
         ball = Link(Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball"))
         pose, vel = ball.world_pose(ecm), ball.world_linear_velocity(ecm)
