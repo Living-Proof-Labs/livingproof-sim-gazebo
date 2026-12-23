@@ -3363,6 +3363,8 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
         ("+phase", "0.1.0"),
         ("a" * 129, "0.1.0"),
         ("phase-c-future-world", "0.1.0" + "a" * 124),
+        ("phase-\u0661", "0.1.0"),
+        ("phase-c-future-world", "0.1.\u0660"),
     ):
         bad_doc = copy.deepcopy(future)
         bad_doc["id"] = bad_id
@@ -3375,8 +3377,10 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
                 content_version=bad_ver,
             )
 
-    # Valid ASCII slugs, semver prerelease/build tags, and boundary length (128) succeed.
+    # Valid ASCII slugs, semver prerelease/build tags, and length bounds (1 and 128)
+    # succeed.
     for good_id, good_ver in (
+        ("a", "1"),
         ("a" * 128, "0.1.0"),
         ("PhaseC_World-2", "0.1.0-alpha.1+build.42"),
     ):
@@ -3391,6 +3395,7 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
         )
         assert accepted["world_id"] == good_id
         assert accepted["world_version"] == good_ver
+        assert accepted["world_format"] == realization.FORMAT_04
 
     # Non-string, unhashable, and huge-int identities are refused cleanly without
     # TypeError or Python's 4300-digit integer repr ValueError.
@@ -3439,8 +3444,12 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
         "format": realization.FORMAT_04,
     }
 
-    # Explicit 0.1 realizations cannot be bypassed by declaring format 0.4.
-    for pinned_id, pinned_ver in (("hallway-open", "0.1.0"), ("hallway-open", "0.2.0")):
+    # Explicit 0.1 and 0.3 realizations cannot be bypassed by declaring format 0.4.
+    for pinned_id, pinned_ver in (
+        ("hallway-open", "0.1.0"),
+        ("hallway-open", "0.2.0"),
+        ("hallway-corner", "0.3.0"),
+    ):
         drift = copy.deepcopy(future)
         drift["id"] = pinned_id
         drift["content_version"] = pinned_ver
@@ -3556,7 +3565,8 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
         "format": realization.FORMAT_04,
     }
 
-    # Case (f): duplicate realizations declared for the document identity, none for request.
+    # Case (f): duplicate realizations declared for the document identity, none for
+    # request.
     dup_doc_root = tmp_path / "dup-doc"
     write_realization(dup_doc_root, "a.gazebo.json", "doc-world", "0.2.0")
     write_realization(dup_doc_root, "b.gazebo.json", "doc-world", "0.2.0")
@@ -3578,3 +3588,174 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
         "version": "0.2.0",
         "format": realization.FORMAT_04,
     }
+
+    # Case (a): request matches a declared realization (with >= 2 declared), document
+    # differs; expected names the requested realization and received keeps the doc.
+    req_match_root = tmp_path / "req-match"
+    write_realization(req_match_root, "req.gazebo.json", "requested-world", "0.9.0")
+    write_realization(req_match_root, "other.gazebo.json", "other-world", "0.1.0")
+    with pytest.raises(realization.SpecMismatch) as raised_a:
+        realization.accept(
+            doc,
+            sha256=digest,
+            world_id="requested-world",
+            content_version="0.9.0",
+            root=req_match_root,
+        )
+    assert raised_a.value.expected == {
+        "id": "requested-world",
+        "version": "0.9.0",
+        "format": realization.FORMAT_04,
+    }
+    assert raised_a.value.received == {
+        "id": "doc-world",
+        "version": "0.2.0",
+        "format": realization.FORMAT_04,
+    }
+
+    # Case (c): >= 2 declared realizations where document matches a unique one and
+    # request matches none; expected names the doc's realization and received reports
+    # the mismatched request.
+    multi_doc_root = tmp_path / "multi-doc"
+    write_realization(multi_doc_root, "doc.gazebo.json", "doc-world", "0.2.0")
+    write_realization(multi_doc_root, "other.gazebo.json", "other-world", "0.1.0")
+    with pytest.raises(realization.SpecMismatch) as raised_c:
+        realization.accept(
+            doc,
+            sha256=digest,
+            world_id="requested-world",
+            content_version="0.9.0",
+            root=multi_doc_root,
+        )
+    assert raised_c.value.expected == {
+        "id": "doc-world",
+        "version": "0.2.0",
+        "format": realization.FORMAT_04,
+    }
+    assert raised_c.value.received == {
+        "id": "requested-world",
+        "version": "0.9.0",
+        "format": realization.FORMAT_04,
+    }
+
+    # Format drift combined with request mismatch exposes both the declared format
+    # and the drifted format alongside the mismatched request identity.
+    drift_doc = copy.deepcopy(doc)
+    drift_doc["id"] = "hallway-open"
+    drift_doc["content_version"] = "0.1.0"
+    with pytest.raises(realization.SpecMismatch) as raised_drift:
+        realization.accept(
+            drift_doc,
+            sha256=digest,
+            world_id="requested-world",
+            content_version="0.9.0",
+        )
+    assert raised_drift.value.expected == {
+        "id": "hallway-open",
+        "version": "0.1.0",
+        "format": realization.SUPPORTED_FORMAT,
+    }
+    assert raised_drift.value.received == {
+        "id": "requested-world",
+        "version": "0.9.0",
+        "format": realization.FORMAT_04,
+    }
+
+    # Non-string realization metadata cannot match, and bool/int values (True/1,
+    # False/0) never equate in identity matching or SpecMismatch rewriting.
+    for int_id, bool_id in ((1, True), (0, False)):
+        nonstr_root = tmp_path / f"nonstr-{int_id}"
+        write_realization(nonstr_root, "int.gazebo.json", int_id, "0.1.0")
+        int_doc = copy.deepcopy(doc)
+        int_doc["id"] = int_id
+        int_doc["content_version"] = "0.1.0"
+        bool_doc = copy.deepcopy(doc)
+        bool_doc["id"] = bool_id
+        bool_doc["content_version"] = "0.1.0"
+
+        with pytest.raises(realization.SpecMismatch) as raised_int:
+            realization.accept(
+                int_doc,
+                sha256=digest,
+                world_id=int_id,
+                content_version="0.1.0",
+                root=nonstr_root,
+            )
+        assert type(raised_int.value.received["id"]) is int
+        assert raised_int.value.received["id"] == int_id
+
+        with pytest.raises(realization.SpecMismatch) as raised_bool_match:
+            realization.accept(
+                bool_doc,
+                sha256=digest,
+                world_id=bool_id,
+                content_version="0.1.0",
+                root=nonstr_root,
+            )
+        assert type(raised_bool_match.value.received["id"]) is bool
+        assert raised_bool_match.value.received["id"] is bool_id
+
+        with pytest.raises(realization.SpecMismatch) as raised_bool_doc:
+            realization.accept(
+                bool_doc,
+                sha256=digest,
+                world_id=int_id,
+                content_version="0.1.0",
+                root=nonstr_root,
+            )
+        assert type(raised_bool_doc.value.expected["id"]) is int
+        assert raised_bool_doc.value.expected["id"] == int_id
+        assert type(raised_bool_doc.value.received["id"]) is bool
+        assert raised_bool_doc.value.received["id"] is bool_id
+
+        # With a second declared file, bool_doc + bool request must not match int_id.
+        write_realization(nonstr_root, "other.gazebo.json", "other-world", "0.1.0")
+        with pytest.raises(realization.SpecMismatch) as raised_multi_bool:
+            realization.accept(
+                bool_doc,
+                sha256=digest,
+                world_id=bool_id,
+                content_version="0.1.0",
+                root=nonstr_root,
+            )
+        assert raised_multi_bool.value.expected == {
+            "id": bool_id,
+            "version": "0.1.0",
+            "format": None,
+        }
+        assert type(raised_multi_bool.value.expected["id"]) is bool
+        assert type(raised_multi_bool.value.received["id"]) is bool
+        assert raised_multi_bool.value.received["id"] is bool_id
+
+        # supported() also rejects bool/int identity mismatches directly.
+        int_ext = realization.default_realization(
+            int_id, "0.1.0", world_format=realization.FORMAT_04
+        )
+        with pytest.raises(
+            realization.Unsupported,
+            match="extension written for another world, version, or format",
+        ):
+            realization.supported(bool_doc, int_ext)
+
+    # Nested containers containing bool/int values never equate in _declared_expected.
+    list_root = tmp_path / "list-nonstr"
+    write_realization(list_root, "int.gazebo.json", [1], "0.1.0")
+    write_realization(list_root, "other.gazebo.json", "other-world", "0.1.0")
+    bool_list_doc = copy.deepcopy(doc)
+    bool_list_doc["id"] = [True]
+    bool_list_doc["content_version"] = "0.1.0"
+    with pytest.raises(realization.SpecMismatch) as raised_list:
+        realization.accept(
+            bool_list_doc,
+            sha256=digest,
+            world_id=[True],
+            content_version="0.1.0",
+            root=list_root,
+        )
+    assert raised_list.value.expected == {
+        "id": [True],
+        "version": "0.1.0",
+        "format": None,
+    }
+    assert type(raised_list.value.received["id"][0]) is bool
+    assert raised_list.value.received["id"][0] is True
