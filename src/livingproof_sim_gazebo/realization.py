@@ -379,7 +379,7 @@ def translate(
 
 
 def _number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return type(value) in (int, float)
 
 
 def _finite_number(value) -> bool:
@@ -1016,7 +1016,7 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
 
 def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
     name = geometry.get("name")
-    if not isinstance(name, str) or not name:
+    if type(name) is not str or not name:
         return "geometry name must be a non-empty string"
     if name in RESERVED_MODEL_NAMES:
         return f"geometry name {name!r} is reserved for Gazebo models"
@@ -1130,7 +1130,14 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(
             fid, ver, "extension written for another world, version, or format"
         )
-    if type(fid) is not str or not fid or type(ver) is not str or not ver:
+    if (
+        "id" not in world
+        or "content_version" not in world
+        or type(fid) is not str
+        or not fid
+        or type(ver) is not str
+        or not ver
+    ):
         raise Unsupported(
             fid, ver, "world id and content_version must be non-empty strings"
         )
