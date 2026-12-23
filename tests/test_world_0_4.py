@@ -415,14 +415,27 @@ def test_contacts_and_rangefinder_cover_0_4_roles_and_ramps():
     assert seam_hits[0]["depth"] == pytest.approx(0.1, abs=1e-6)
 
 
-def test_0_4_mismatch_against_0_3_realization():
+def test_0_4_mismatch_against_0_3_realization(tmp_path: Path):
     document, digest = _load_fixture("coaming-and-thresholds.json")
+    # Custom root without a matching 0.4 realization remains strictly refused.
     with pytest.raises(realization.SpecMismatch):
         realization.translate(
             document,
             sha256=digest,
             world_id=document["id"],
             content_version=document["content_version"],
+            root=tmp_path,
+        )
+    # Explicit 0.3 realization cannot be bypassed by declaring format 0.4.
+    drift = copy.deepcopy(document)
+    drift["id"] = "hallway-corner"
+    drift["content_version"] = "0.3.0"
+    with pytest.raises(realization.SpecMismatch):
+        realization.translate(
+            drift,
+            sha256=digest,
+            world_id="hallway-corner",
+            content_version="0.3.0",
         )
 
 
@@ -3108,3 +3121,234 @@ def test_supported_handles_huge_int_without_repr_limit(tmp_path: Path):
         bad_ext[section][key] = val
         with pytest.raises(realization.Unsupported, match=key):
             realization.supported(spec, bad_ext)
+
+
+RELEASED_04_DIR = FIXTURES_04 / "released"
+RELEASED_04_WORLDS = (
+    "floor-uneven/0.1.0/world.json",
+    "hallway-open/0.3.0/world.json",
+    "hallway-open/0.4.0/world.json",
+    "hallway-open/0.5.0/world.json",
+    "hallway-open/0.6.0/world.json",
+    "hallway-open/0.7.0/world.json",
+    "hallway-open/0.8.0/world.json",
+    "ramp-ada/0.1.0/world.json",
+    "ramp-industrial/0.1.0/world.json",
+    "stairs-straight/0.1.0/world.json",
+)
+
+
+def _load_released_04(rel_path: str) -> tuple[dict, str]:
+    raw = (RELEASED_04_DIR / rel_path).read_bytes()
+    return json.loads(raw), hashlib.sha256(raw).hexdigest()
+
+
+def test_default_realization_matches_shipped_files_and_copies():
+    shipped = realization.load_realizations()
+    assert shipped, "expected shipped realization files"
+    for item in shipped:
+        expected = {
+            k: v
+            for k, v in item.items()
+            if k not in {"world_id", "world_version", "world_format", "_path"}
+        }
+        assert expected == realization.DEFAULT_REALIZATION_SETTINGS
+
+    first = realization.default_realization("phase-c-demo", "0.1.0")
+    assert first["world_id"] == "phase-c-demo"
+    assert first["world_version"] == "0.1.0"
+    assert first["world_format"] == realization.FORMAT_04
+    assert "_path" not in first
+    first["physics"]["gravity"][2] = 0.0
+    second = realization.default_realization("phase-c-demo", "0.1.0")
+    assert second["physics"]["gravity"] == [0.0, 0.0, -9.81]
+
+
+def test_released_04_fixtures_match_provenance():
+    provenance = json.loads((RELEASED_04_DIR / "PROVENANCE.json").read_text("utf-8"))
+    assert provenance["repository"] == "Living-Proof-Labs/livingproof-worlds"
+    assert provenance["tag"] == "v2.5.0"
+    assert provenance["commit"] == "80352f1df2f71225f90e17a214c6c5b2f001bc19"
+    assert sorted(provenance["files"]) == sorted(RELEASED_04_WORLDS)
+    for rel_path, expected_sha in provenance["files"].items():
+        raw = (RELEASED_04_DIR / rel_path).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == expected_sha, rel_path
+
+
+@pytest.mark.parametrize("rel_path", RELEASED_04_WORLDS)
+def test_released_04_world_translates_and_sets_up_without_per_version_file(
+    rel_path: str,
+):
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    document, digest = _load_released_04(rel_path)
+    ext = realization.accept(
+        document,
+        sha256=digest,
+        world_id=document["id"],
+        content_version=document["content_version"],
+    )
+    assert ext == realization.default_realization(
+        document["id"], document["content_version"], world_format=realization.FORMAT_04
+    )
+    sdf = realization.translate(
+        document,
+        sha256=digest,
+        world_id=document["id"],
+        content_version=document["content_version"],
+    )
+    world = ET.fromstring(sdf).find("world")
+    assert world is not None
+    assert world.attrib["name"] == document["id"]
+    models = {model.attrib["name"] for model in world.findall("model")}
+    for geom in document["geometry"]:
+        assert geom["name"] in models
+
+    start_names = [None] + [t["start"] for t in document.get("traversals", [])]
+    for start_name in start_names:
+        cfg = {
+            "trial": "probe",
+            "world": {"spec": document, "sha256": digest},
+            "robot": None,
+        }
+        if start_name is not None:
+            cfg["start"] = start_name
+        simulator = GazeboSimulator()
+        simulator.setup(cfg)
+        (obs0,) = simulator.run({"name": "probe", "steps": 0})
+        assert obs0.step == 0
+        assert obs0.time_s == 0.0
+        expected_pos = realization.probe_start(document, ext, start=start_name)
+        assert obs0.values["base_pose"]["position"] == pytest.approx(
+            expected_pos, abs=1e-9
+        )
+
+
+@pytest.mark.parametrize("rel_path", RELEASED_04_WORLDS)
+def test_released_04_world_passes_sdf_check_and_steps_in_gazebo(
+    rel_path: str, tmp_path: Path
+):
+    import shutil
+
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    if shutil.which("gz") is None:
+        pytest.skip("Gazebo CLI is not installed in this environment")
+    document, digest = _load_released_04(rel_path)
+    sdf = realization.translate(
+        document,
+        sha256=digest,
+        world_id=document["id"],
+        content_version=document["content_version"],
+    )
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text(sdf, encoding="utf-8")
+    checked = realization.sdf_check(sdf_path)
+    assert checked["status"] == "PASS", (rel_path, checked)
+
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    start_name = (
+        document["traversals"][0]["start"] if document.get("traversals") else None
+    )
+    cfg = {
+        "trial": "probe",
+        "world": {"spec": document, "sha256": digest},
+        "robot": None,
+    }
+    if start_name is not None:
+        cfg["start"] = start_name
+    simulator = GazeboSimulator()
+    simulator.setup(cfg)
+    samples = simulator.run({"name": "probe", "steps": 5})
+    simulator.stop()
+    assert len(samples) == 6
+    for obs in samples:
+        assert all(math.isfinite(v) for v in obs.values["base_pose"]["position"])
+
+
+def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
+    tmp_path: Path,
+):
+    document, digest = _load_fixture("coaming-and-thresholds.json")
+    future = copy.deepcopy(document)
+    future["id"] = "phase-c-future-world"
+    future["content_version"] = "0.1.0"
+    ext = realization.accept(
+        future,
+        sha256=digest,
+        world_id="phase-c-future-world",
+        content_version="0.1.0",
+        root=Path(str(realization.REALIZATIONS)),
+    )
+    assert ext["world_id"] == "phase-c-future-world"
+    assert ext["world_version"] == "0.1.0"
+    assert ext["world_format"] == realization.FORMAT_04
+
+    # Caller/document identity mismatch stays refused.
+    with pytest.raises(realization.SpecMismatch):
+        realization.accept(
+            future,
+            sha256=digest,
+            world_id="other-world",
+            content_version="0.1.0",
+        )
+    with pytest.raises(realization.SpecMismatch):
+        realization.accept(
+            future,
+            sha256=digest,
+            world_id="phase-c-future-world",
+            content_version="0.2.0",
+        )
+
+    # Blank or whitespace-padded identities stay refused.
+    for bad_id, bad_ver in (
+        ("", "0.1.0"),
+        ("   ", "0.1.0"),
+        (" phase-c-future-world", "0.1.0"),
+        ("phase-c-future-world", " 0.1.0"),
+        ("phase-c-future-world", ""),
+    ):
+        bad_doc = copy.deepcopy(future)
+        bad_doc["id"] = bad_id
+        bad_doc["content_version"] = bad_ver
+        with pytest.raises(realization.SpecMismatch):
+            realization.accept(
+                bad_doc,
+                sha256=digest,
+                world_id=bad_id,
+                content_version=bad_ver,
+            )
+
+    # Explicit 0.1 realizations cannot be bypassed by declaring format 0.4.
+    for pinned_id, pinned_ver in (("hallway-open", "0.1.0"), ("hallway-open", "0.2.0")):
+        drift = copy.deepcopy(future)
+        drift["id"] = pinned_id
+        drift["content_version"] = pinned_ver
+        with pytest.raises(realization.SpecMismatch):
+            realization.accept(
+                drift,
+                sha256=digest,
+                world_id=pinned_id,
+                content_version=pinned_ver,
+            )
+
+    # Non-0.4 unknown specs stay refused.
+    non_04 = copy.deepcopy(future)
+    non_04["format"] = "livingproof-world/0.3"
+    with pytest.raises(realization.SpecMismatch):
+        realization.accept(
+            non_04,
+            sha256=digest,
+            world_id="phase-c-future-world",
+            content_version="0.1.0",
+        )
+
+    # Custom root without matching realization stays refused even for 0.4.
+    with pytest.raises(realization.SpecMismatch):
+        realization.accept(
+            future,
+            sha256=digest,
+            world_id="phase-c-future-world",
+            content_version="0.1.0",
+            root=tmp_path,
+        )

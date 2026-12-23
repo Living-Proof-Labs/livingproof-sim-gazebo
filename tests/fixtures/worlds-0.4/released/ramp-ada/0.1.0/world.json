@@ -1,0 +1,316 @@
+{
+  "format": "livingproof-world/0.4",
+  "id": "ramp-ada",
+  "content_version": "0.1.0",
+  "title": "ADA 1:12 ramp with raised landing",
+  "description": "Straight 1.50 m wide walled corridor, 8.00 m long, with a 3.60 m pitched ramp at 1:12 slope (4.76 deg, 8.33% grade) rising to a raised top landing, with explicit ascent and descent traversals.",
+  "specification": {
+    "repository": "Living-Proof-Labs/robot-capability-specs",
+    "path": "specs/worlds/README.md",
+    "tag": "v5.4.8",
+    "commit": "224e71b04ac93c467d0604180e0a5be2572c1ebf",
+    "document_revision": "0.5.0",
+    "world_contract_revision": "0.5.0"
+  },
+  "units": "m",
+  "frame": {
+    "handedness": "right",
+    "origin": "centre of the floor top surface",
+    "axes": {
+      "x": "along the passage from bottom/entrance to top/exit",
+      "y": "across the passage",
+      "z": "up"
+    },
+    "pose": "position (x, y, z) plus yaw in degrees, positive about +z"
+  },
+  "dimensions": {
+    "clear_width": 1.5,
+    "wall_height": 2.5,
+    "wall_thickness": 0.15,
+    "floor_thickness": 0.1
+  },
+  "geometry": [
+    {
+      "name": "floor",
+      "type": "box",
+      "role": "floor",
+      "centre": [
+        0,
+        0,
+        -0.05
+      ],
+      "size": [
+        8,
+        1.8,
+        0.1
+      ]
+    },
+    {
+      "name": "wall-left",
+      "type": "box",
+      "role": "wall",
+      "centre": [
+        0,
+        0.825,
+        1.25
+      ],
+      "size": [
+        8,
+        0.15,
+        2.5
+      ]
+    },
+    {
+      "name": "wall-right",
+      "type": "box",
+      "role": "wall",
+      "centre": [
+        0,
+        -0.825,
+        1.25
+      ],
+      "size": [
+        8,
+        0.15,
+        2.5
+      ]
+    },
+    {
+      "name": "ramp-ada",
+      "type": "box",
+      "role": "ramp",
+      "centre": [
+        0,
+        0,
+        0.159447321
+      ],
+      "size": [
+        3.6,
+        1.5,
+        0.02
+      ],
+      "axis": "x",
+      "pitch_deg": 4.763641690726177
+    },
+    {
+      "name": "landing-top",
+      "type": "box",
+      "role": "step",
+      "centre": [
+        2.8973065,
+        0,
+        0.1594475
+      ],
+      "size": [
+        2.205387,
+        1.5,
+        0.318895
+      ]
+    }
+  ],
+  "places": [
+    {
+      "name": "end-bottom",
+      "type": "segment",
+      "points": [
+        [
+          -4,
+          -0.75,
+          0
+        ],
+        [
+          -4,
+          0.75,
+          0
+        ]
+      ],
+      "reference": [
+        -4,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "end-top",
+      "type": "segment",
+      "points": [
+        [
+          4,
+          -0.75,
+          0.318895
+        ],
+        [
+          4,
+          0.75,
+          0.318895
+        ]
+      ],
+      "reference": [
+        4,
+        0,
+        0.318895
+      ]
+    },
+    {
+      "name": "landing",
+      "type": "region",
+      "x": [
+        2,
+        3.9
+      ],
+      "y": [
+        -0.75,
+        0.75
+      ],
+      "z": 0.318895
+    },
+    {
+      "name": "route-up",
+      "type": "polyline",
+      "points": [
+        [
+          -4,
+          0,
+          0
+        ],
+        [
+          -1.794613,
+          0,
+          0
+        ],
+        [
+          -1.794613,
+          0,
+          0.019931
+        ],
+        [
+          1.794613,
+          0,
+          0.318895
+        ],
+        [
+          4,
+          0,
+          0.318895
+        ]
+      ]
+    },
+    {
+      "name": "route-down",
+      "type": "polyline",
+      "points": [
+        [
+          4,
+          0,
+          0.318895
+        ],
+        [
+          1.794613,
+          0,
+          0.318895
+        ],
+        [
+          -1.794613,
+          0,
+          0.019931
+        ],
+        [
+          -1.794613,
+          0,
+          0
+        ],
+        [
+          -4,
+          0,
+          0
+        ]
+      ]
+    },
+    {
+      "name": "spawn-bottom",
+      "type": "pose",
+      "position": [
+        -3.5,
+        0,
+        0
+      ],
+      "yaw_deg": 0
+    },
+    {
+      "name": "spawn-top",
+      "type": "pose",
+      "position": [
+        3.5,
+        0,
+        0.318895
+      ],
+      "yaw_deg": 180
+    }
+  ],
+  "boundaries": {
+    "vertices": [
+      [
+        -4,
+        -0.75
+      ],
+      [
+        4,
+        -0.75
+      ],
+      [
+        4,
+        0.75
+      ],
+      [
+        -4,
+        0.75
+      ]
+    ],
+    "edges": [
+      {
+        "name": "wall-right",
+        "kind": "wall"
+      },
+      {
+        "name": "end-top",
+        "kind": "floor-edge"
+      },
+      {
+        "name": "wall-left",
+        "kind": "wall"
+      },
+      {
+        "name": "end-bottom",
+        "kind": "floor-edge"
+      }
+    ]
+  },
+  "tolerances": {
+    "distance_m": 0.01,
+    "angle_deg": 0.5
+  },
+  "provenance": {
+    "authors": [
+      "Living Proof Labs contributors"
+    ],
+    "method": "Authored by hand in livingproof-world/0.4 for robot-capability-specs #224. Pitched ramp box meeting a raised step landing. No third-party assets.",
+    "assets": []
+  },
+  "license": "Apache-2.0",
+  "traversals": [
+    {
+      "name": "ascent",
+      "from": "end-bottom",
+      "start": "spawn-bottom",
+      "route": "route-up",
+      "finish": "end-top"
+    },
+    {
+      "name": "descent",
+      "from": "end-top",
+      "start": "spawn-top",
+      "route": "route-down",
+      "finish": "end-bottom"
+    }
+  ]
+}

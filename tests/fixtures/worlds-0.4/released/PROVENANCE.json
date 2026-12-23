@@ -1,0 +1,18 @@
+{
+  "repository": "Living-Proof-Labs/livingproof-worlds",
+  "tag": "v2.5.0",
+  "commit": "80352f1df2f71225f90e17a214c6c5b2f001bc19",
+  "source_dir": "worlds",
+  "files": {
+    "floor-uneven/0.1.0/world.json": "35cd16f890ab07b7b7d2618d5953ac5a590412a1dbf575041fcd044a9cd03acd",
+    "hallway-open/0.3.0/world.json": "8b24a67d30434cbc678fbe364e724ced2a4220e10959d247fcceb9b39bf82b6f",
+    "hallway-open/0.4.0/world.json": "782fb939e656f619012b87da570959cabc4213049dde19f7922baa7f1db5bb6a",
+    "hallway-open/0.5.0/world.json": "1ffb8a79a2044a1c6a05d80fab9e1c4ff9e39434cfc88659b0330826d805d11a",
+    "hallway-open/0.6.0/world.json": "33503a70babe0caa9da55ba6ea775fd4bfbb637b83401cf2dea18cb438bec496",
+    "hallway-open/0.7.0/world.json": "1cc23d09bab3230c3b0bd9f222e29ada4869a8deb989473cf9dd0db0435a4140",
+    "hallway-open/0.8.0/world.json": "a2c9566d85c699af2d522105c8115f2d041421adb33e489cffa724371838d864",
+    "ramp-ada/0.1.0/world.json": "7c8dc6e97b0141d2dfda849da1bfa27bc8b51f3e553f75be5d2c7ea3173e0fe3",
+    "ramp-industrial/0.1.0/world.json": "fe842601ef7c7bc26960df426887d49094a421e09d2a8200b567ffbe3b4055ff",
+    "stairs-straight/0.1.0/world.json": "22f11828e9a2b0213062af698de1e4abf798bb21bf6a7aa06a73d419861d44ed"
+  }
+}
