@@ -145,7 +145,7 @@ jobs:
       - name: Assemble and upload the single Gazebo system-test report
         id: report
         if: ${{ !cancelled() && steps.results.outputs.artifact-id != '' }}
-        uses: Living-Proof-Labs/report-action@7225c74bb63d727bb4eed8a3e93c7ad60e356e84 # v1.10.9
+        uses: Living-Proof-Labs/report-action@67efa3fc2f5e8b48eb3f2acf6635acc8eebf385c # v1.10.10
         with:
           target: ${{ github.repository }}#${{ steps.results.outputs.artifact-id }}
           output: ${{ runner.temp }}/livingproof-report
