@@ -153,12 +153,16 @@ class SpecMismatch(Exception):
         self.received = received
         super().__init__(
             "world spec does not match this Gazebo realization, so Gazebo was not "
-            f"started: expected id {expected['id']!r}, version {expected['version']!r}, "
-            f"format {expected['format']!r}; received id {received['id']!r}, "
-            f"version {received['version']!r}, format {received['format']!r}. "
+            f"started: expected id {_safe_repr(expected['id'])}, "
+            f"version {_safe_repr(expected['version'])}, "
+            f"format {_safe_repr(expected['format'])}; "
+            f"received id {_safe_repr(received['id'])}, "
+            f"version {_safe_repr(received['version'])}, "
+            f"format {_safe_repr(received['format'])}. "
             "Pass the parsed world document, the SHA-256 of those bytes, and the same "
-            f"world id and content version. Example: translate(document, sha256=digest, "
-            f"world_id={expected['id']!r}, content_version={expected['version']!r})."
+            "world id and content version. Example: translate(document, sha256=digest, "
+            f"world_id={_safe_repr(expected['id'])}, "
+            f"content_version={_safe_repr(expected['version'])})."
         )
 
 
@@ -258,7 +262,11 @@ def default_realization(
 
 
 def _valid_identity_token(value) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and all(not ch.isspace() and ch.isprintable() for ch in value)
+    )
 
 
 def accept(
@@ -310,12 +318,17 @@ def accept(
     ):
         return default_realization(world_id, content_version, world_format=FORMAT_04)
     expected = _declared_expected(declared, world_id, content_version, received)
-    # When the request names a spec the document itself does not, report the
-    # request. Otherwise report the document, which is the spec that arrived.
-    if (world_id, content_version) != (received["id"], received["version"]) and not any(
-        item.get("world_id") == world_id
-        and item.get("world_version") == content_version
-        for item in declared
+    # When the request names a spec the document itself does not, and expected
+    # resolved to a declared realization rather than falling back to the request,
+    # report the request. Otherwise report the document, which is the spec that arrived.
+    if (
+        (world_id, content_version) != (received["id"], received["version"])
+        and (expected["id"], expected["version"]) != (world_id, content_version)
+        and not any(
+            item.get("world_id") == world_id
+            and item.get("world_version") == content_version
+            for item in declared
+        )
     ):
         received = _identity(world_id, content_version, received["format"])
     raise SpecMismatch(expected, received)
