@@ -909,13 +909,13 @@ def supported(world: dict, extension: dict) -> None:
                     "collision boundary (must be 0)",
                 )
     step = extension["physics"].get("max_step_size")
-    if not _number(step) or step <= 0:
+    if not _finite_number(step) or step <= 0:
         raise Unsupported(fid, ver, f"extension physics.max_step_size {step!r}")
     gravity = extension["physics"].get("gravity")
     if not (
         isinstance(gravity, list)
         and len(gravity) == 3
-        and all(_number(v) for v in gravity)
+        and all(_finite_number(v) for v in gravity)
     ):
         raise Unsupported(fid, ver, f"extension physics.gravity {gravity!r}")
     if extension["physics"].get("engine") not in ENGINES:
@@ -924,7 +924,7 @@ def supported(world: dict, extension: dict) -> None:
         )
     for key in ("radius", "density", "mu", "effort_limit", "max_speed"):
         value = extension["probe"].get(key)
-        if not _number(value) or value < 0:
+        if not _finite_number(value) or value < 0:
             raise Unsupported(fid, ver, f"extension probe.{key} {value!r}")
 
 
@@ -943,9 +943,9 @@ def _boundaries_problem(value) -> str | None:
         if not (
             isinstance(vertex, list)
             and len(vertex) == 2
-            and all(_number(n) for n in vertex)
+            and all(_finite_number(n) for n in vertex)
         ):
-            return f"boundaries vertices[{index}] must be a list of 2 numbers"
+            return f"boundaries vertices[{index}] must be a list of 2 finite numbers"
     if len(edges) != len(vertices):
         return "boundaries must have one edge per vertex"
     for index, edge in enumerate(edges):

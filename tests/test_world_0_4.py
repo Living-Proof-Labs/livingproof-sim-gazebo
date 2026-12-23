@@ -2006,3 +2006,61 @@ def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path:
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
         else:
             sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+
+
+@pytest.mark.parametrize(
+    ("mutator", "match"),
+    [
+        (
+            lambda doc, _ext: doc.update(
+                {
+                    "boundaries": {
+                        "vertices": [[0.0, 0.0], [math.nan, 0.0], [1.0, 1.0]],
+                        "edges": [
+                            {"name": "a", "kind": "wall"},
+                            {"name": "b", "kind": "wall"},
+                            {"name": "c", "kind": "floor-edge"},
+                        ],
+                    }
+                }
+            ),
+            "finite numbers",
+        ),
+        (
+            lambda doc, _ext: doc.update(
+                {
+                    "boundaries": {
+                        "vertices": [[0.0, 0.0], [1.0, math.inf], [1.0, 1.0]],
+                        "edges": [
+                            {"name": "a", "kind": "wall"},
+                            {"name": "b", "kind": "wall"},
+                            {"name": "c", "kind": "floor-edge"},
+                        ],
+                    }
+                }
+            ),
+            "finite numbers",
+        ),
+        (
+            lambda _doc, ext: ext["physics"].update({"max_step_size": math.inf}),
+            "physics.max_step_size",
+        ),
+        (
+            lambda _doc, ext: ext["physics"].update({"gravity": [0.0, 0.0, math.nan]}),
+            "physics.gravity",
+        ),
+        (
+            lambda _doc, ext: ext["probe"].update({"max_speed": math.inf}),
+            "probe.max_speed",
+        ),
+    ],
+)
+def test_non_finite_boundaries_and_extension_values_raise_unsupported(
+    tmp_path: Path, mutator, match: str
+):
+    document, _ = _load_fixture("obstacles.json")
+    document = copy.deepcopy(document)
+    ext = copy.deepcopy(_write_realization(tmp_path, document))
+    mutator(document, ext)
+    with pytest.raises(realization.Unsupported, match=match):
+        realization.supported(document, ext)

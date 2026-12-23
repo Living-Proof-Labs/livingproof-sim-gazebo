@@ -48,7 +48,7 @@ def test_0_2_0_builds_the_same_sdf_as_0_1_0():
         ),
         (
             lambda b: b["vertices"][0].append(0.0),
-            "vertices[0] must be a list of 2 numbers",
+            "vertices[0] must be a list of 2 finite numbers",
         ),
         (lambda b: b["edges"].pop(), "one edge per vertex"),
         (lambda b: b["edges"][1].update(kind="door"), "edges[1] kind must be one of"),
