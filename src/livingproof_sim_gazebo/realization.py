@@ -25,6 +25,7 @@ SUPPORTED_FORMAT = "livingproof-world/0.1"
 FORMAT_04 = "livingproof-world/0.4"
 SUPPORTED_FORMATS = (SUPPORTED_FORMAT, "livingproof-world/0.3", FORMAT_04)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+IDENTITY_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 _EPS = 1e-6  # floor-contact tolerance for rounded authoring coordinates
 _BOUND_EPS = 1e-9  # wall_height and zero-pitch tolerance matching livingproof-worlds
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
@@ -262,11 +263,7 @@ def default_realization(
 
 
 def _valid_identity_token(value) -> bool:
-    return (
-        isinstance(value, str)
-        and bool(value)
-        and all(not ch.isspace() and ch.isprintable() for ch in value)
-    )
+    return isinstance(value, str) and IDENTITY_TOKEN.fullmatch(value) is not None
 
 
 def accept(
@@ -319,17 +316,12 @@ def accept(
         return default_realization(world_id, content_version, world_format=FORMAT_04)
     expected = _declared_expected(declared, world_id, content_version, received)
     # When the request names a spec the document itself does not, and expected
-    # resolved to a declared realization rather than falling back to the request,
-    # report the request. Otherwise report the document, which is the spec that arrived.
-    if (
-        (world_id, content_version) != (received["id"], received["version"])
-        and (expected["id"], expected["version"]) != (world_id, content_version)
-        and not any(
-            item.get("world_id") == world_id
-            and item.get("world_version") == content_version
-            for item in declared
-        )
-    ):
+    # resolved to the document's declared realization, report the request.
+    # Otherwise report the document, which is the spec that arrived.
+    if (world_id, content_version) != (received["id"], received["version"]) and (
+        expected["id"],
+        expected["version"],
+    ) == (received["id"], received["version"]):
         received = _identity(world_id, content_version, received["format"])
     raise SpecMismatch(expected, received)
 
