@@ -54,7 +54,7 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@b9bf3a65df2edfc8431492a0cb486e61b234a8f3 # v1.3.21
+      - uses: Living-Proof-Labs/pypi-action/.github/actions/dispatch-pypi@4897f7d5d774ea2b04b699b3ef89c17b020e1657 # v1.4.0
         with:
           source-event: split-release
           tag: ${{ needs.identify.outputs.tag }}
