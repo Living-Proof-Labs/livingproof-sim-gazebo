@@ -296,10 +296,14 @@ def _geom_spec(
     # Match livingproof-sim-mujoco (#406 / PR #412): world geoms carry bits 0 and 1
     # (contype=3, conaffinity=3) and robot geoms with contype="0" conaffinity="0"
     # are given conaffinity=2, so supported primitives collide with the world iff
-    # 0/0 or sharing bit 0 or bit 1, while <self_collide>false</self_collide>
-    # prevents robot self-collision. Disjoint non-zero masks stay non-collidable.
-    collidable = (contype == 0 and conaffinity == 0) or bool(
-        (contype | conaffinity) & 3
+    # 0/0, sharing bit 0 or bit 1, or referenced by an external <contact><pair>
+    # (which overrides bitmask filtering in MuJoCo), while
+    # <self_collide>false</self_collide> prevents robot self-collision.
+    # Disjoint non-zero masks without an external <pair> stay non-collidable.
+    collidable = (
+        (pair_attrs is not None)
+        or (contype == 0 and conaffinity == 0)
+        or bool((contype | conaffinity) & 3)
     )
     if not collidable:
         return False, "", None

@@ -841,14 +841,17 @@ def test_translate_robot_escapes_parent_child_and_disambiguates_fixed_joints(tmp
     <body name="base&amp;1" pos="0 0 0.5">
       <freejoint/>
       <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
-      <body name="b" pos="0 0 -0.1">
-        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
-      </body>
       <body name="child&lt;2" pos="0 0.1 -0.1">
         <joint name="fixed_base&amp;1_b" type="hinge" axis="0 1 0" range="-1 1"/>
         <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
       </body>
+      <body name="b" pos="0 0 -0.1">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+      </body>
       <body name="fixed&amp;3" pos="0 -0.1 -0.1">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+      </body>
+      <body name="fixed_base&amp;1_fixed&amp;3" pos="0 -0.2 -0.1">
         <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
       </body>
     </body>
@@ -878,16 +881,23 @@ def test_translate_robot_escapes_parent_child_and_disambiguates_fixed_joints(tmp
     link_names = {el.get("name") for el in sdf_root.findall("link")}
     joint_elements = sdf_root.findall("joint")
     joint_names = [el.get("name") for el in joint_elements]
-    assert len(joint_names) == len(set(joint_names)) == 3
+    assert len(joint_names) == len(set(joint_names)) == 4
     assert link_names.isdisjoint(joint_names)
+    assert set(joint_names) == {
+        "fixed_base&1_b",
+        "fixed_base&1_b__joint",
+        "fixed_base&1_fixed&3__joint",
+        "fixed_base&1_fixed_base&1_fixed&3",
+    }
     pairs = {(el.findtext("parent"), el.findtext("child")) for el in joint_elements}
     assert pairs == {
-        ("base&1", "b"),
         ("base&1", "child<2"),
+        ("base&1", "b"),
         ("base&1", "fixed&3"),
+        ("base&1", "fixed_base&1_fixed&3"),
     }
     assert translated.joints[0]["name"] == "fixed_base&1_b"
-    assert translated.joints[0]["sdf_name"] == "fixed_base&1_b__joint"
+    assert translated.joints[0]["sdf_name"] == "fixed_base&1_b"
 
 
 def test_translate_robot_disambiguates_fallback_geom_names(tmp_path):
@@ -899,7 +909,10 @@ def test_translate_robot_disambiguates_fallback_geom_names(tmp_path):
       <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
       <geom type="sphere" size="0.1"/>
       <geom name="pelvis_geom_0" type="box" size="0.1 0.1 0.1"/>
-      <geom name="pelvis_geom_1" type="sphere" size="0.05"/>
+      <body name="child" pos="0 0 -0.1">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+        <geom name="pelvis_geom_1" type="mesh" mesh="dummy"/>
+      </body>
     </body>
   </worldbody>
 </mujoco>
@@ -921,18 +934,19 @@ def test_translate_robot_disambiguates_fallback_geom_names(tmp_path):
     )
 
     collider_names = [c["name"] for c in translated.colliders]
-    assert collider_names == ["pelvis_geom_2", "pelvis_geom_0", "pelvis_geom_1"]
+    assert collider_names == ["pelvis_geom_2", "pelvis_geom_0"]
     sdf_root = ET.fromstring(translated.sdf)
     col_names = [el.get("name") for el in sdf_root.findall(".//collision")]
     vis_names = [el.get("name") for el in sdf_root.findall(".//visual")]
-    assert len(col_names) == len(set(col_names)) == 3
+    assert len(col_names) == len(set(col_names)) == 2
     assert set(vis_names) == set(col_names)
 
 
 def test_translate_robot_skips_unsupported_fromto_and_disjoint_masks(tmp_path):
-    """Only capsule/cylinder fromto and world-matching/0-0 masks emit collisions."""
+    """Only capsule/cylinder fromto and world-matching/0-0/paired masks emit collisions."""
     xml = """<mujoco model="parity_bot">
   <worldbody>
+    <geom name="floor" type="plane" size="0 0 0.01"/>
     <body name="base" pos="0 0 0.5">
       <freejoint/>
       <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
@@ -943,13 +957,21 @@ def test_translate_robot_skips_unsupported_fromto_and_disjoint_masks(tmp_path):
       <geom name="ft_sph" type="sphere" size="0.03" fromto="0 0 0 0 0 0.2"/>
       <geom name="ft_pln" type="plane" size="0.03 0.04" fromto="0 0 0 0 0 0.2"/>
       <geom name="m_zero" type="sphere" size="0.03" contype="0" conaffinity="0"/>
+      <geom name="m_ct0" type="sphere" size="0.03" contype="1" conaffinity="0"/>
       <geom name="m_bit0" type="sphere" size="0.03" contype="0" conaffinity="1"/>
       <geom name="m_bit1" type="sphere" size="0.03" contype="2" conaffinity="0"/>
+      <geom name="m_ca1" type="sphere" size="0.03" contype="0" conaffinity="2"/>
       <geom name="m_disjoint_ct" type="sphere" size="0.03" contype="4" conaffinity="0"/>
       <geom name="m_disjoint_ca" type="sphere" size="0.03" contype="0" conaffinity="4"/>
+      <geom name="m_disjoint_paired" type="sphere" size="0.03" contype="4" conaffinity="0"/>
+      <geom name="m_neg_disjoint" type="sphere" size="0.03" contype="-4" conaffinity="0"/>
+      <geom name="m_neg_all" type="sphere" size="0.03" contype="-1" conaffinity="0"/>
       <geom name="m_default" type="sphere" size="0.03"/>
     </body>
   </worldbody>
+  <contact>
+    <pair name="paired_floor" geom1="m_disjoint_paired" geom2="floor" friction="0.4 0.35"/>
+  </contact>
 </mujoco>
 """
     xml_path = tmp_path / "parity_bot.xml"
@@ -972,7 +994,19 @@ def test_translate_robot_skips_unsupported_fromto_and_disjoint_masks(tmp_path):
         "ft_cap",
         "ft_cyl",
         "m_zero",
+        "m_ct0",
         "m_bit0",
         "m_bit1",
+        "m_ca1",
+        "m_disjoint_paired",
+        "m_neg_all",
         "m_default",
     ]
+    sdf_root = ET.fromstring(translated.sdf)
+    paired_col = next(
+        el
+        for el in sdf_root.findall(".//collision")
+        if el.get("name") == "m_disjoint_paired"
+    )
+    assert float(paired_col.findtext(".//ode/mu")) == pytest.approx(0.4)
+    assert float(paired_col.findtext(".//ode/mu2")) == pytest.approx(0.35)
