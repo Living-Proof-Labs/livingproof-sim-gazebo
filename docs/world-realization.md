@@ -67,7 +67,9 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 - Stepped ramps (`role: "ramp"`, `type: "steps"`): expanded into `steps`
   equal axis-aligned box collisions and visuals inside a single static model
   named after the ramp (`collision` names `step-1` .. `step-N`).
-- Elevated `region` places with optional non-negative `z` (default `0.0`).
+- Elevated `region` places with optional `z` (`0 <= z < wall_height`, default
+  `0.0`); `pose`, `segment`, and `polyline` points/references also require
+  `0 <= z < wall_height`.
 - Contacts for every geometry item (including `threshold`, `coaming`,
   `obstacle`, `step`, pitched `ramp`, and stepped `ramp`) are reported in
   `values["contacts"]` under the geometry's declared `name`, keeping hazard
@@ -149,8 +151,10 @@ does not import that fixture.
 
 The probe is a sliding sphere: three prismatic joints and no rotation. Its
 radius, density, friction, and speed limit come from the realization. It starts
-at the spec place `spawn-centre`, one radius above the floor. Joint velocity
-commands drive it. It is not teleported.
+at the spec place `spawn-centre`, offset by one radius along the supporting
+surface normal (straight up on flat floors and stepped ramps, or perpendicular
+to the top face on a pitched ramp so there is no initial penetration). Joint
+velocity commands drive it. It is not teleported.
 
 Gazebo Sim 8 with dartsim cannot reset in-process. The reset check is a reload:
 one server reads the world and moves the probe, and a fresh server loads the

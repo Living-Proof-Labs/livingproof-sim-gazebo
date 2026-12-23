@@ -26,6 +26,7 @@ from livingproof_sim_gazebo.realization import (
     geometry_primitives,
     point_box_distance,
     ray_box_distance,
+    segment_box_distance,
 )
 
 
@@ -135,6 +136,187 @@ def compute_sensor_values(
     return out
 
 
+_CONTACT_TOL = 1e-6
+_BOX_EDGES = tuple(
+    (idx, idx ^ (1 << bit))
+    for idx in range(8)
+    for bit in range(3)
+    if (idx & (1 << bit)) == 0
+)
+
+
+def _dot(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+
+def _obb_box_contact_depth(
+    centre: tuple[float, float, float],
+    half_a: tuple[float, float, float],
+    quat_a: tuple[float, float, float, float],
+    box: dict[str, Any],
+    tol: float = _CONTACT_TOL,
+) -> float | None:
+    """Exact 15-axis Separating Axis Theorem contact depth for two oriented boxes."""
+    bc = box["centre"]
+    bsize = box["size"]
+    quat_b = box.get("quat", (1.0, 0.0, 0.0, 0.0))
+    half_b = (0.5 * float(bsize[0]), 0.5 * float(bsize[1]), 0.5 * float(bsize[2]))
+    axes_a = (
+        quat_rotate(quat_a, (1.0, 0.0, 0.0)),
+        quat_rotate(quat_a, (0.0, 1.0, 0.0)),
+        quat_rotate(quat_a, (0.0, 0.0, 1.0)),
+    )
+    axes_b = (
+        quat_rotate(quat_b, (1.0, 0.0, 0.0)),
+        quat_rotate(quat_b, (0.0, 1.0, 0.0)),
+        quat_rotate(quat_b, (0.0, 0.0, 1.0)),
+    )
+    delta = (
+        float(bc[0]) - centre[0],
+        float(bc[1]) - centre[1],
+        float(bc[2]) - centre[2],
+    )
+    candidates: list[tuple[float, float, float]] = [*axes_a, *axes_b]
+    for ua in axes_a:
+        for ub in axes_b:
+            cross = _cross(ua, ub)
+            norm = math.sqrt(_dot(cross, cross))
+            if norm > 1e-9:
+                candidates.append((cross[0] / norm, cross[1] / norm, cross[2] / norm))
+    best_gap: float | None = None
+    for axis in candidates:
+        ra = sum(half_a[i] * abs(_dot(axes_a[i], axis)) for i in range(3))
+        rb = sum(half_b[i] * abs(_dot(axes_b[i], axis)) for i in range(3))
+        gap = abs(_dot(delta, axis)) - (ra + rb)
+        if gap > tol:
+            return None
+        if best_gap is None or gap > best_gap:
+            best_gap = gap
+    assert best_gap is not None
+    return max(0.0, -best_gap)
+
+
+def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    pts = sorted(set(points))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(
+        o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
+    ) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _origin_to_convex_2d_distance(points: list[tuple[float, float]]) -> float:
+    hull = _convex_hull_2d(points)
+    if len(hull) == 1:
+        return math.hypot(hull[0][0], hull[0][1])
+    if len(hull) >= 3 and all(
+        hull[i][0] * hull[(i + 1) % len(hull)][1]
+        - hull[i][1] * hull[(i + 1) % len(hull)][0]
+        >= 0.0
+        for i in range(len(hull))
+    ):
+        return 0.0
+    best_sq = math.inf
+    edges = (
+        [(hull[0], hull[1])]
+        if len(hull) == 2
+        else [(hull[i], hull[(i + 1) % len(hull)]) for i in range(len(hull))]
+    )
+    for a, b in edges:
+        dx = b[0] - a[0]
+        dy = b[1] - a[1]
+        denom = dx * dx + dy * dy
+        t = (
+            0.0
+            if denom <= 1e-30
+            else max(0.0, min(1.0, -(a[0] * dx + a[1] * dy) / denom))
+        )
+        px = a[0] + t * dx
+        py = a[1] + t * dy
+        sq = px * px + py * py
+        best_sq = min(best_sq, sq)
+    return math.sqrt(best_sq)
+
+
+def _slab_projection_points(
+    corners: list[tuple[float, float, float]], half_z: float
+) -> list[tuple[float, float]]:
+    pts = [(c[0], c[1]) for c in corners if -half_z <= c[2] <= half_z]
+    for i, j in _BOX_EDGES:
+        ca, cb = corners[i], corners[j]
+        dz = cb[2] - ca[2]
+        if abs(dz) <= 1e-15:
+            continue
+        for plane in (-half_z, half_z):
+            t = (plane - ca[2]) / dz
+            if 0.0 < t < 1.0:
+                pts.append((ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1])))
+    return pts
+
+
+def _cylinder_box_contact_depth(
+    centre: tuple[float, float, float],
+    radius: float,
+    half_len: float,
+    quat: tuple[float, float, float, float],
+    box: dict[str, Any],
+    tol: float = _CONTACT_TOL,
+) -> float | None:
+    """Exact cylinder-vs-OBB contact test with positive penetration depth."""
+    bc = box["centre"]
+    bsize = box["size"]
+    bquat = box.get("quat", (1.0, 0.0, 0.0, 0.0))
+    hb = (0.5 * float(bsize[0]), 0.5 * float(bsize[1]), 0.5 * float(bsize[2]))
+    inv_c = quat_conj(quat)
+    corners: list[tuple[float, float, float]] = []
+    for mask in range(8):
+        local = (
+            hb[0] if (mask & 1) else -hb[0],
+            hb[1] if (mask & 2) else -hb[1],
+            hb[2] if (mask & 4) else -hb[2],
+        )
+        off = quat_rotate(bquat, local)
+        rel_world = (
+            float(bc[0]) + off[0] - centre[0],
+            float(bc[1]) + off[1] - centre[1],
+            float(bc[2]) + off[2] - centre[2],
+        )
+        corners.append(quat_rotate(inv_c, rel_world))
+    z_min = min(c[2] for c in corners)
+    z_max = max(c[2] for c in corners)
+    if z_min > half_len + tol or z_max < -half_len - tol:
+        return None
+    slab_pts = _slab_projection_points(corners, half_len)
+    if slab_pts:
+        dist_2d = _origin_to_convex_2d_distance(slab_pts)
+        if dist_2d > radius + tol:
+            return None
+        if dist_2d >= radius:
+            return 0.0
+        return max(0.0, min(radius - dist_2d, half_len - z_min, z_max + half_len))
+    tol_pts = _slab_projection_points(corners, half_len + tol)
+    if not tol_pts:
+        return None
+    dist_2d = _origin_to_convex_2d_distance(tol_pts)
+    rad_gap = max(dist_2d - radius, 0.0)
+    z_gap = max(z_min - half_len, -half_len - z_max, 0.0)
+    return 0.0 if math.hypot(rad_gap, z_gap) <= tol else None
+
+
 def compute_collider_contacts(
     colliders: list[dict[str, Any]],
     link_states: dict[str, dict[str, Any]],
@@ -154,40 +336,42 @@ def compute_collider_contacts(
         gquat = quat_normalize(quat_mul(lquat, tuple(col["local_quat"])))
         shape = col["shape"]
         params = col["params"]
-        if shape == "sphere":
-            radius = float(params["radius"])
-            sample_points = [centre]
-        elif shape in ("capsule", "cylinder"):
-            radius = float(params["radius"])
-            half_len = 0.5 * float(params["length"])
-            axis = quat_rotate(gquat, (0.0, 0.0, half_len))
-            sample_points = [
-                centre,
-                (centre[0] + axis[0], centre[1] + axis[1], centre[2] + axis[2]),
-                (centre[0] - axis[0], centre[1] - axis[1], centre[2] - axis[2]),
-            ]
-        elif shape == "box":
-            sx, sy, sz = params["size"]
-            radius = 0.0
-            sample_points = [centre]
-            for dx in (-0.5 * sx, 0.5 * sx):
-                for dy in (-0.5 * sy, 0.5 * sy):
-                    for dz in (-0.5 * sz, 0.5 * sz):
-                        rot = quat_rotate(gquat, (dx, dy, dz))
-                        sample_points.append(
-                            (centre[0] + rot[0], centre[1] + rot[1], centre[2] + rot[2])
-                        )
-        else:
+        if shape not in ("sphere", "capsule", "cylinder", "box"):
             continue
 
         for geom_name, prims in by_geometry:
             best_depth: float | None = None
             for prim in prims:
-                for pt in sample_points:
-                    dist = point_box_distance(pt, prim)
-                    depth = radius - dist
-                    if depth >= -1e-6 and (best_depth is None or depth > best_depth):
-                        best_depth = depth
+                if shape == "sphere":
+                    depth = float(params["radius"]) - point_box_distance(centre, prim)
+                    hit_depth = max(0.0, depth) if depth >= -_CONTACT_TOL else None
+                elif shape == "capsule":
+                    half_len = 0.5 * float(params["length"])
+                    axis = quat_rotate(gquat, (0.0, 0.0, half_len))
+                    p0 = (centre[0] - axis[0], centre[1] - axis[1], centre[2] - axis[2])
+                    p1 = (centre[0] + axis[0], centre[1] + axis[1], centre[2] + axis[2])
+                    depth = float(params["radius"]) - segment_box_distance(p0, p1, prim)
+                    hit_depth = max(0.0, depth) if depth >= -_CONTACT_TOL else None
+                elif shape == "cylinder":
+                    hit_depth = _cylinder_box_contact_depth(
+                        centre,
+                        float(params["radius"]),
+                        0.5 * float(params["length"]),
+                        gquat,
+                        prim,
+                    )
+                else:
+                    sx, sy, sz = params["size"]
+                    hit_depth = _obb_box_contact_depth(
+                        centre,
+                        (0.5 * float(sx), 0.5 * float(sy), 0.5 * float(sz)),
+                        gquat,
+                        prim,
+                    )
+                if hit_depth is not None and (
+                    best_depth is None or hit_depth > best_depth
+                ):
+                    best_depth = hit_depth
             if best_depth is not None:
                 geom_a, geom_b = sorted((col["name"], geom_name))
                 found.append(

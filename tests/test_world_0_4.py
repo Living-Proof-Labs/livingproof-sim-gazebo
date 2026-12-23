@@ -613,6 +613,60 @@ def test_0_4_mismatch_against_0_3_realization():
             lambda d: d.pop("traversals"),
             "traversals must be a non-empty list",
         ),
+        (
+            "stairs-and-landing.json",
+            lambda d: d.update(places="bad"),
+            "places must be a list",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "spawn-north").update(
+                position=[0.0, 2.5, 2.5]
+            ),
+            "must be below wall_height",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "end-west")["points"][
+                0
+            ].__setitem__(2, -0.05),
+            "points[0] z must be >= 0",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "end-west")["points"][
+                1
+            ].__setitem__(2, 2.5),
+            "must be below wall_height",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "end-west")[
+                "reference"
+            ].__setitem__(2, -0.01),
+            "reference z must be >= 0",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "end-west")[
+                "reference"
+            ].__setitem__(2, 2.5),
+            "must be below wall_height",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "route-forward")[
+                "points"
+            ][1].__setitem__(2, -0.05),
+            "points[1] z must be >= 0",
+        ),
+        (
+            "stairs-and-landing.json",
+            lambda d: next(p for p in d["places"] if p["name"] == "route-forward")[
+                "points"
+            ][1].__setitem__(2, 2.5),
+            "must be below wall_height",
+        ),
     ],
 )
 def test_invalid_0_4_specs_raise_unsupported(
@@ -800,3 +854,445 @@ def test_0_4_probe_contacts_and_steps_in_gazebo(tmp_path: Path, monkeypatch):
         }
         assert expected_geom in contact_names, (fixture_name, contact_names)
         assert not any(n.startswith(f"{expected_geom}-step-") for n in contact_names)
+
+
+def test_segment_box_distance_exact_against_sampling():
+    import random
+
+    rng = random.Random(220)
+    ramp_doc, _ = _load_fixture("pitched-ramp.json")
+    ramp = next(g for g in ramp_doc["geometry"] if g["name"] == "ramp-1")
+    ramp_prim = realization.geometry_primitives([ramp])[0]
+    box_prim = realization.geometry_primitives(
+        [
+            {
+                "name": "thin-threshold",
+                "type": "box",
+                "role": "threshold",
+                "centre": [0.0, 0.0, 0.02],
+                "size": [0.02, 1.0, 0.04],
+            }
+        ]
+    )[0]
+
+    # Degenerate zero-length segment matches point_box_distance.
+    pt = (0.3, -0.2, 0.5)
+    assert realization.segment_box_distance(pt, pt, ramp_prim) == pytest.approx(
+        realization.point_box_distance(pt, ramp_prim), abs=1e-12
+    )
+    # Segment cutting cleanly through a thin threshold between endpoints gives 0.0.
+    assert realization.segment_box_distance(
+        (-0.5, 0.0, 0.02), (0.5, 0.0, 0.02), box_prim
+    ) == pytest.approx(0.0, abs=1e-12)
+    # Random sweep against dense sampling on oriented box.
+    for _ in range(40):
+        p0 = tuple(rng.uniform(-1.5, 1.5) for _ in range(3))
+        p1 = tuple(rng.uniform(-1.5, 1.5) for _ in range(3))
+        exact = realization.segment_box_distance(p0, p1, ramp_prim)
+        sampled = min(
+            realization.point_box_distance(
+                tuple(p0[i] + (k / 200) * (p1[i] - p0[i]) for i in range(3)),
+                ramp_prim,
+            )
+            for k in range(201)
+        )
+        assert exact <= sampled + 1e-12
+        assert sampled - exact <= 0.03
+
+
+def test_exact_collider_contacts_catch_thin_thresholds_and_edge_crossings():
+    thin = [
+        {
+            "name": "threshold-thin",
+            "type": "box",
+            "role": "threshold",
+            "centre": [0.0, 0.0, 0.02],
+            "size": [0.01, 1.0, 0.04],
+        }
+    ]
+    st_horizontal = {
+        "base": {
+            "pos": [0.0, 0.0, 0.02],
+            "quat": _quat_from_rpy(0.0, math.pi / 2.0, 0.0),  # z-axis -> +x
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+    }
+    # Shift along x by 0.25 so the thin threshold sits halfway between centre (0.25) and -axis (-0.25).
+    st_straddle = {
+        "base": {
+            **st_horizontal["base"],
+            "pos": [0.25, 0.0, 0.02],
+        }
+    }
+    cap = [
+        {
+            "name": "leg",
+            "link": "base",
+            "shape": "capsule",
+            "params": {"radius": 0.03, "length": 1.0},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    cap_hits = compute_collider_contacts(cap, st_straddle, thin)
+    assert cap_hits == [
+        {"geom_a": "leg", "geom_b": "threshold-thin", "depth": pytest.approx(0.03)}
+    ]
+
+    cyl = [{**cap[0], "name": "roller", "shape": "cylinder"}]
+    cyl_hits = compute_collider_contacts(cyl, st_straddle, thin)
+    assert cyl_hits == [
+        {"geom_a": "roller", "geom_b": "threshold-thin", "depth": pytest.approx(0.03)}
+    ]
+
+    # Upright cylinder endcap sits 0.003 m below floor vs 0.01 m above capsule cap range.
+    floor = [
+        {
+            "name": "floor",
+            "type": "box",
+            "role": "floor",
+            "centre": [0.0, 0.0, -0.05],
+            "size": [4.0, 4.0, 0.1],
+        }
+    ]
+    upright_cyl = [
+        {
+            "name": "foot-cyl",
+            "link": "base",
+            "shape": "cylinder",
+            "params": {"radius": 0.05, "length": 0.2},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    upright_hit = compute_collider_contacts(
+        upright_cyl,
+        {
+            "base": {
+                **st_horizontal["base"],
+                "pos": [0.0, 0.0, 0.097],
+                "quat": [1.0, 0.0, 0.0, 0.0],
+            }
+        },
+        floor,
+    )
+    assert upright_hit == [
+        {"geom_a": "floor", "geom_b": "foot-cyl", "depth": pytest.approx(0.003)}
+    ]
+    # Point at rim radius 0.04 and z=0.005 above flat top cap is inside a sphere cap
+    # (sqrt(0.04^2 + 0.005^2) = 0.0403 < 0.05) but strictly outside the flat cylinder.
+    small_box = [
+        {
+            "name": "above-cap",
+            "type": "box",
+            "role": "obstacle",
+            "centre": [0.04, 0.0, 0.205],
+            "size": [0.002, 0.002, 0.002],
+        }
+    ]
+    assert (
+        compute_collider_contacts(
+            upright_cyl,
+            {
+                "base": {
+                    **st_horizontal["base"],
+                    "pos": [0.0, 0.0, 0.1],
+                    "quat": [1.0, 0.0, 0.0, 0.0],
+                }
+            },
+            small_box,
+        )
+        == []
+    )
+
+    # Box collider straddling a thin threshold strictly between corners and centre.
+    box_col = [
+        {
+            "name": "chassis",
+            "link": "base",
+            "shape": "box",
+            "params": {"size": [1.0, 0.4, 0.4]},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    box_hits = compute_collider_contacts(
+        box_col,
+        {
+            "base": {
+                **st_horizontal["base"],
+                "pos": [0.25, 0.0, 0.02],
+                "quat": [1.0, 0.0, 0.0, 0.0],
+            }
+        },
+        thin,
+    )
+    assert len(box_hits) == 1
+    assert box_hits[0]["geom_a"] == "chassis"
+    assert box_hits[0]["geom_b"] == "threshold-thin"
+    assert box_hits[0]["depth"] == pytest.approx(0.22, abs=1e-6)
+
+    # Rotated box crossing a thin bar edge-to-edge (all corners outside the bar).
+    thin_bar = [
+        {
+            "name": "bar",
+            "type": "box",
+            "role": "obstacle",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [0.02, 0.02, 2.0],
+        }
+    ]
+    tilted_box = [
+        {
+            "name": "beam",
+            "link": "base",
+            "shape": "box",
+            "params": {"size": [2.0, 0.1, 0.1]},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    edge_hits = compute_collider_contacts(
+        tilted_box,
+        {
+            "base": {
+                **st_horizontal["base"],
+                "pos": [0.0, 0.059, 0.0],
+                "quat": _quat_from_rpy(math.pi / 4.0, 0.0, 0.0),
+            }
+        },
+        thin_bar,
+    )
+    assert len(edge_hits) == 1
+    assert edge_hits[0]["geom_a"] == "bar" and edge_hits[0]["geom_b"] == "beam"
+    assert edge_hits[0]["depth"] > 0.0
+
+    # Clearly separated rotated box vs pitched ramp returns no contact.
+    ramp_doc, _ = _load_fixture("pitched-ramp.json")
+    ramp = next(g for g in ramp_doc["geometry"] if g["name"] == "ramp-1")
+    assert (
+        compute_collider_contacts(
+            box_col,
+            {
+                "base": {
+                    **st_horizontal["base"],
+                    "pos": [0.0, 0.0, 1.5],
+                    "quat": [1.0, 0.0, 0.0, 0.0],
+                }
+            },
+            [ramp],
+        )
+        == []
+    )
+
+
+def test_0_3_non_list_places_raises_unsupported():
+    raw_03 = (CORNER_03 / "world.json").read_bytes()
+    doc_03 = json.loads(raw_03)
+    digest_03 = hashlib.sha256(raw_03).hexdigest()
+    doc_03["places"] = "not-a-list"
+    with pytest.raises(realization.Unsupported) as raised:
+        realization.translate(
+            doc_03,
+            sha256=digest_03,
+            world_id=doc_03["id"],
+            content_version=doc_03["content_version"],
+        )
+    assert "places must be a list" in raised.value.feature
+
+
+def test_probe_start_uses_surface_normal_on_pitched_ramp():
+    ext = {"probe": {"radius": 0.1}}
+    ramp_45 = {
+        "name": "steep",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    theta = math.radians(45.0)
+    top_pt = [
+        -0.05 * math.sin(theta),
+        0.0,
+        0.5 + 0.05 * math.cos(theta),
+    ]
+    world_on_ramp = {
+        "geometry": [ramp_45],
+        "places": [
+            {"name": "spawn-centre", "type": "pose", "position": top_pt, "yaw_deg": 0.0}
+        ],
+    }
+    start = realization.probe_start(world_on_ramp, ext)
+    prim = realization.geometry_primitives([ramp_45])[0]
+    assert start == pytest.approx(
+        [
+            top_pt[0] - 0.1 * math.sin(theta),
+            top_pt[1],
+            top_pt[2] + 0.1 * math.cos(theta),
+        ],
+        abs=1e-12,
+    )
+    assert realization.point_box_distance(start, prim) == pytest.approx(0.1, abs=1e-12)
+
+    # Point on pitched-ramp.json ramp-1 top plane sits tangent at exact radius 0.1.
+    ramp_doc, _ = _load_fixture("pitched-ramp.json")
+    ramp = next(g for g in ramp_doc["geometry"] if g["name"] == "ramp-1")
+    rtheta = math.radians(ramp["pitch_deg"])
+    rtop = [
+        0.0,
+        ramp["centre"][1] - 0.5 * ramp["size"][2] * math.sin(rtheta),
+        ramp["centre"][2] + 0.5 * ramp["size"][2] * math.cos(rtheta),
+    ]
+    doc_ramp = copy.deepcopy(ramp_doc)
+    doc_ramp["places"].append(
+        {"name": "spawn-centre", "type": "pose", "position": rtop, "yaw_deg": 0.0}
+    )
+    rstart = realization.probe_start(doc_ramp, ext)
+    assert realization.point_box_distance(
+        rstart, realization.geometry_primitives([ramp])[0]
+    ) == pytest.approx(0.1, abs=1e-12)
+
+    # Point below a pitched ramp stays purely vertical (no spurious normal shift).
+    world_below = {
+        "geometry": [ramp_45],
+        "places": [
+            {
+                "name": "spawn-centre",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            }
+        ],
+    }
+    assert realization.probe_start(world_below, ext) == pytest.approx([0.0, 0.0, 0.1])
+
+
+def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Quat:
+        def w(self):
+            return 1.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Pose:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def pos(self):
+            return _Vec(*self._xyz)
+
+        def rot(self):
+            return _Quat()
+
+    class _Box:
+        def min(self):
+            return _Vec(-0.5, -0.5, -0.5)
+
+        def max(self):
+            return _Vec(0.5, 0.5, 0.5)
+
+    class _Link:
+        def __init__(self, info):
+            self._info = info
+
+        def axis_aligned_box(self, _ecm):
+            return _Box()
+
+        def world_pose(self, _ecm):
+            return self._info
+
+    class _Model:
+        def __init__(self, links):
+            self._links = links
+
+        def link_by_name(self, _ecm, name):
+            return self._links[name]
+
+    class _World:
+        def __init__(self, models):
+            self._models = models
+
+        def model_by_name(self, _ecm, name):
+            return self._models.get(name)
+
+        def gravity(self, _ecm):
+            return _Vec(0.0, 0.0, -9.81)
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = object
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = object
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = object
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    import livingproof_sim_gazebo._world_worker as worker
+
+    missing_pose_world = _World(
+        {
+            "floor": {"link": _Pose((0.0, 0.0, 0.0))},
+            "places": {"spawn-west": None},
+        }
+    )
+    assert worker.read_back(missing_pose_world, None, ["floor"], ["spawn-west"]) is None
+
+    complete_world = _World(
+        {
+            "floor": {"link": _Pose((0.0, 0.0, 0.0))},
+            "places": {"spawn-west": _Pose((1.0, 2.0, 0.0))},
+            "probe": {"ball": _Pose((1.0, 2.0, 0.1))},
+        }
+    )
+    without_probe = worker.read_back(
+        complete_world, None, ["floor"], ["spawn-west"], include_probe=False
+    )
+    assert without_probe is not None and "probe" not in without_probe
+    with_probe = worker.read_back(
+        complete_world, None, ["floor"], ["spawn-west"], include_probe=True
+    )
+    assert with_probe is not None and with_probe["probe"] == [1.0, 2.0, 0.1]

@@ -24,7 +24,8 @@ SUPPORTED_FORMAT = "livingproof-world/0.1"
 FORMAT_04 = "livingproof-world/0.4"
 SUPPORTED_FORMATS = (SUPPORTED_FORMAT, "livingproof-world/0.3", FORMAT_04)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_EPS = 1e-6
+_EPS = 1e-6  # floor-contact tolerance for rounded authoring coordinates
+_BOUND_EPS = 1e-9  # wall_height and zero-pitch tolerance matching livingproof-worlds
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
 BASE_ROLES = ("floor", "wall")
 RAISED_ROLES = ("threshold", "coaming", "obstacle", "step")
@@ -479,6 +480,77 @@ def point_box_distance(
     )
 
 
+def _point_aabb_sq_distance(
+    point: tuple[float, float, float], half: tuple[float, float, float]
+) -> float:
+    return sum(max(-half[i] - point[i], 0.0, point[i] - half[i]) ** 2 for i in range(3))
+
+
+def segment_box_distance(
+    p0: tuple[float, float, float] | list[float],
+    p1: tuple[float, float, float] | list[float],
+    box: dict,
+) -> float:
+    """Exact Euclidean distance from segment p0..p1 to a solid oriented box (0 if touching)."""
+    centre = box["centre"]
+    size = box["size"]
+    quat = box.get("quat", _IDENTITY_QUAT)
+    a = (
+        float(p0[0]) - float(centre[0]),
+        float(p0[1]) - float(centre[1]),
+        float(p0[2]) - float(centre[2]),
+    )
+    b = (
+        float(p1[0]) - float(centre[0]),
+        float(p1[1]) - float(centre[1]),
+        float(p1[2]) - float(centre[2]),
+    )
+    if quat != _IDENTITY_QUAT:
+        inv = _quat_conj(quat)
+        a = _quat_rotate(inv, a)
+        b = _quat_rotate(inv, b)
+    d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
+
+    # f(t) = sum_i max(0, |a_i + t*d_i| - half_i)^2 is piecewise quadratic on [0, 1].
+    breakpoints = {0.0, 1.0}
+    for i in range(3):
+        if abs(d[i]) <= 1e-15:
+            continue
+        for bound in (-half[i], half[i]):
+            t = (bound - a[i]) / d[i]
+            if 0.0 < t < 1.0:
+                breakpoints.add(t)
+    ts = sorted(breakpoints)
+    best_sq = min(
+        _point_aabb_sq_distance(a, half),
+        _point_aabb_sq_distance(b, half),
+    )
+    for idx in range(len(ts) - 1):
+        t0, t1 = ts[idx], ts[idx + 1]
+        mid = 0.5 * (t0 + t1)
+        q2 = 0.0
+        q1 = 0.0
+        for i in range(3):
+            val = a[i] + mid * d[i]
+            if val < -half[i]:
+                u = a[i] + half[i]
+            elif val > half[i]:
+                u = a[i] - half[i]
+            else:
+                continue
+            q2 += d[i] * d[i]
+            q1 += 2.0 * d[i] * u
+        if q2 > 1e-30:
+            t_star = max(t0, min(t1, -q1 / (2.0 * q2)))
+        else:
+            t_star = mid
+        pt = (a[0] + t_star * d[0], a[1] + t_star * d[1], a[2] + t_star * d[2])
+        sq = _point_aabb_sq_distance(pt, half)
+        best_sq = min(best_sq, sq)
+    return math.sqrt(best_sq)
+
+
 def ray_box_distance(
     origin: tuple[float, float, float],
     direction: tuple[float, float, float],
@@ -550,7 +622,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                     f"geometry {name!r} ({role}) must stand on the floor "
                     f"(bottom at z = 0, got {bottom!r})"
                 )
-            if top >= wall_height - 1e-9:
+            if top >= wall_height - _BOUND_EPS:
                 return (
                     f"geometry {name!r} ({role}) top z = {top!r} must be below "
                     f"wall_height {wall_height!r}"
@@ -572,14 +644,14 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         pitch_deg = geometry.get("pitch_deg")
         if (
             not _finite_number(pitch_deg)
-            or abs(float(pitch_deg)) <= 1e-9
+            or abs(float(pitch_deg)) <= _BOUND_EPS
             or abs(float(pitch_deg)) > 45.0
         ):
             return f"geometry {name!r} pitch_deg {pitch_deg!r}"
         zs = [corner[2] for corner in pitched_ramp_corners(geometry)]
         if min(zs) < -_EPS:
             return f"geometry {name!r} (ramp) extends below floor (min z = {min(zs)!r})"
-        if max(zs) >= wall_height - 1e-9:
+        if max(zs) >= wall_height - _BOUND_EPS:
             return (
                 f"geometry {name!r} (ramp) top z = {max(zs)!r} must be below "
                 f"wall_height {wall_height!r}"
@@ -609,7 +681,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 f"geometry {name!r} (ramp) must stand on the floor "
                 f"(bottom at z = 0, got {bottom!r})"
             )
-        if top >= wall_height - 1e-9:
+        if top >= wall_height - _BOUND_EPS:
             return (
                 f"geometry {name!r} (ramp) top z = {top!r} must be below "
                 f"wall_height {wall_height!r}"
@@ -627,6 +699,14 @@ def _interval_problem(value, label: str) -> str | None:
         return f"{label} must be a list of 2 finite numbers"
     if float(value[0]) >= float(value[1]):
         return f"{label} must be strictly increasing"
+    return None
+
+
+def _place_z_problem(value: float, label: str, wall_height: float) -> str | None:
+    if value < 0.0:
+        return f"{label} z must be >= 0"
+    if value >= wall_height - _BOUND_EPS:
+        return f"{label} z {value!r} must be below wall_height {wall_height!r}"
     return None
 
 
@@ -660,15 +740,17 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
                 if (
                     not _finite_number(z_val)
                     or float(z_val) < 0.0
-                    or float(z_val) >= wall_height - 1e-9
+                    or float(z_val) >= wall_height - _BOUND_EPS
                 ):
                     return f"place {name!r} z {z_val!r}"
         elif kind == "pose":
-            problem = _vec3_problem(place.get("position"), f"place {name!r} position")
+            problem = _vec3_problem(
+                place.get("position"), f"place {name!r} position"
+            ) or _place_z_problem(
+                float(place["position"][2]), f"place {name!r} position", wall_height
+            )
             if problem:
                 return problem
-            if float(place["position"][2]) < 0.0:
-                return f"place {name!r} position z must be >= 0"
             if not _finite_number(place.get("yaw_deg")):
                 return f"place {name!r} yaw_deg {place.get('yaw_deg')!r}"
         elif kind == "segment":
@@ -676,10 +758,18 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
             if not isinstance(pts, list) or len(pts) != 2:
                 return f"place {name!r} points must have 2 points"
             for idx, pt in enumerate(pts):
-                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
+                problem = _vec3_problem(
+                    pt, f"place {name!r} points[{idx}]"
+                ) or _place_z_problem(
+                    float(pt[2]), f"place {name!r} points[{idx}]", wall_height
+                )
                 if problem:
                     return problem
-            problem = _vec3_problem(place.get("reference"), f"place {name!r} reference")
+            problem = _vec3_problem(
+                place.get("reference"), f"place {name!r} reference"
+            ) or _place_z_problem(
+                float(place["reference"][2]), f"place {name!r} reference", wall_height
+            )
             if problem:
                 return problem
         elif kind == "polyline":
@@ -687,7 +777,11 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
             if not isinstance(pts, list) or len(pts) < 2:
                 return f"place {name!r} points must have at least 2 points"
             for idx, pt in enumerate(pts):
-                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
+                problem = _vec3_problem(
+                    pt, f"place {name!r} points[{idx}]"
+                ) or _place_z_problem(
+                    float(pt[2]), f"place {name!r} points[{idx}]", wall_height
+                )
                 if problem:
                     return problem
     return None
@@ -847,9 +941,12 @@ def _traversals_problem(world: dict) -> str | None:
     traversals = world.get("traversals")
     if not isinstance(traversals, list) or not traversals:
         return "traversals must be a non-empty list"
+    raw_places = world.get("places", [])
+    if not isinstance(raw_places, list):
+        return "places must be a list"
     places = {
         place.get("name")
-        for place in world.get("places", [])
+        for place in raw_places
         if isinstance(place, dict) and isinstance(place.get("name"), str)
     }
     seen_names: set[str] = set()
@@ -1165,21 +1262,54 @@ def boxes_reached(
     return sorted(hit)
 
 
+def _surface_normal_at(
+    point: list[float] | tuple[float, float, float], geometry: list[dict]
+) -> tuple[float, float, float]:
+    """Upward unit normal of the supporting pitched ramp top face at ``point``, else +z."""
+    best_dist: float | None = None
+    best_normal = (0.0, 0.0, 1.0)
+    for item in geometry:
+        if not is_pitched_ramp(item):
+            continue
+        local_size, _, quat = pitched_ramp_box(item)
+        centre = item["centre"]
+        rel = (
+            float(point[0]) - float(centre[0]),
+            float(point[1]) - float(centre[1]),
+            float(point[2]) - float(centre[2]),
+        )
+        rel = _quat_rotate(_quat_conj(quat), rel)
+        hx, hy, hz = (0.5 * float(v) for v in local_size)
+        if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
+            continue
+        gap = abs(rel[2] - hz)
+        if gap <= 1e-3 and (best_dist is None or gap < best_dist):
+            best_dist = gap
+            normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
+            if normal[2] < 0.0:
+                normal = (-normal[0], -normal[1], -normal[2])
+            best_normal = normal
+    return best_normal
+
+
 def probe_start(world: dict, extension: dict) -> list[float]:
     """Sphere centre at the spec's spawn-centre, lifted by the realization radius.
 
-    The place is on the floor. The sphere centre sits one radius above that point
-    so the probe starts in contact with the floor rather than inside it.
+    Offsets straight up on flat floors and stepped ramps, or along the outward
+    top-face normal when ``spawn-centre`` lies on a pitched ramp, so the probe
+    starts tangent to the supporting surface rather than penetrating it.
     """
     poses = [place for place in world["places"] if place["type"] == "pose"]
     centre = next(
         (place["position"] for place in poses if place["name"] == "spawn-centre"),
         poses[0]["position"] if poses else [0.0, 0.0, 0.0],
     )
+    radius = float(extension["probe"]["radius"])
+    normal = _surface_normal_at(centre, world.get("geometry", []))
     return [
-        float(centre[0]),
-        float(centre[1]),
-        float(centre[2]) + extension["probe"]["radius"],
+        float(centre[0]) + radius * normal[0],
+        float(centre[1]) + radius * normal[1],
+        float(centre[2]) + radius * normal[2],
     ]
 
 
