@@ -47,6 +47,33 @@ checked for shape and place references and builds nothing extra. Missing or
 malformed `traversals`, or `traversals` declared on a `livingproof-world/0.1`
 spec, raise `UNSUPPORTED`.
 
+### `livingproof-world/0.4` geometry roles and elevated places
+
+`realization.py` accepts `livingproof-world/0.4` specs when a matching
+`*.gazebo.json` realization declares `world_format: "livingproof-world/0.4"`.
+No `0.4` worlds are released yet in `livingproof-worlds`, so no default `0.4`
+realization file is bundled until those worlds exist.
+
+Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
+
+- Raised axis-aligned box roles standing on `z = 0` below `wall_height`:
+  `threshold`, `coaming`, `obstacle`, and `step`.
+- Pitched ramps (`role: "ramp"`, `type: "box"`): `size` is
+  `[length, width, thickness]` along the ramp's own frame (`length` along
+  `axis`), pitched by `pitch_deg` (`0 < |pitch_deg| <= 45`) so positive
+  `pitch_deg` raises the `+axis` end. Translated as an oriented static box
+  (`roll = +pitch_deg` for `axis: "y"` with swapped `x`/`y` local box size;
+  `pitch = -pitch_deg` for `axis: "x"`).
+- Stepped ramps (`role: "ramp"`, `type: "steps"`): expanded into `steps`
+  equal axis-aligned box collisions and visuals inside a single static model
+  named after the ramp (`collision` names `step-1` .. `step-N`).
+- Elevated `region` places with optional non-negative `z` (default `0.0`).
+- Contacts for every geometry item (including `threshold`, `coaming`,
+  `obstacle`, `step`, pitched `ramp`, and stepped `ramp`) are reported in
+  `values["contacts"]` under the geometry's declared `name`, keeping hazard
+  and ramp contacts distinguishable from `wall` and `floor` contacts within
+  the `livingproof-sim` `values.schema.json` contract.
+
 ## Refusal before Gazebo starts
 
 If the document's id, content version, or format does not match the realization,
@@ -73,13 +100,18 @@ with the same shape of example. Gazebo is not started in that case either.
 
 `translate` returns SDF 1.9 for a spec this realization can map.
 
-- Each geometry box becomes a static model with the same name. The model pose
-  is the box centre. The collision and visual box size is the declared size,
-  copied verbatim.
+- Each box geometry (`floor`, `wall`, `threshold`, `coaming`, `obstacle`,
+  `step`) becomes a static model with the same name. The model pose is the box
+  centre. The collision and visual box size is the declared size, copied
+  verbatim.
+- Pitched ramps become rotated static box models matching the `0.4` corner
+  convention; stepped ramps become static models with one box collision and
+  visual per step inside link `link`.
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name. Each segment or polyline
   point `i` becomes `<place>--<i>`. A region becomes `<place>--min` and
-  `<place>--max`.
+  `<place>--max` at the region's `z` (default `0.0`), with a visual slab at
+  `z + 0.0006`.
 - The world SDF has no robot and no probe. A probe is added only when a check
   asks for one.
 - `gz sdf -k` must accept the SDF. The test suite runs that check.

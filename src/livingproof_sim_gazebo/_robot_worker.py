@@ -22,6 +22,11 @@ from livingproof_sim_gazebo.mjcf_to_sdf import (
     quat_normalize,
     quat_rotate,
 )
+from livingproof_sim_gazebo.realization import (
+    geometry_primitives,
+    point_box_distance,
+    ray_box_distance,
+)
 
 
 def _cross(
@@ -48,38 +53,6 @@ def compute_actuator_force(
         raw = kp * (u - float(position)) - kv * float(velocity)
     f_lo, f_hi = actuator["forcerange"]
     return max(float(f_lo), min(float(f_hi), raw))
-
-
-def _ray_aabb_distance(
-    origin: tuple[float, float, float],
-    direction: tuple[float, float, float],
-    box: dict[str, Any],
-) -> float | None:
-    """Return the nearest non-negative ray hit distance against an axis-aligned box."""
-    tmin = -math.inf
-    tmax = math.inf
-    centre = box["centre"]
-    size = box["size"]
-    for i in range(3):
-        lo = float(centre[i]) - 0.5 * float(size[i])
-        hi = float(centre[i]) + 0.5 * float(size[i])
-        d = direction[i]
-        o = origin[i]
-        if abs(d) < 1e-12:
-            if o < lo or o > hi:
-                return None
-            continue
-        t1 = (lo - o) / d
-        t2 = (hi - o) / d
-        if t1 > t2:
-            t1, t2 = t2, t1
-        tmin = max(tmin, t1)
-        tmax = min(tmax, t2)
-        if tmin > tmax:
-            return None
-    if tmax < 0.0:
-        return None
-    return max(tmin, 0.0)
 
 
 def compute_sensor_values(
@@ -112,6 +85,7 @@ def compute_sensor_values(
         linvel = (lvel[0] + vel_off[0], lvel[1] + vel_off[1], lvel[2] + vel_off[2])
         return pos, quat, linvel, lang, lacc
 
+    primitives = geometry_primitives(list(geometry)) if geometry else []
     out: dict[str, list[float]] = {}
     for spec in sensors:
         pos, quat, linvel, angvel, linacc = _frame_state(spec)
@@ -149,8 +123,8 @@ def compute_sensor_values(
         elif stype == "rangefinder":
             direction = quat_rotate(quat, (0.0, 0.0, 1.0))
             best: float | None = None
-            for box in geometry:
-                hit = _ray_aabb_distance(pos, direction, box)
+            for box in primitives:
+                hit = ray_box_distance(pos, direction, box)
                 if hit is not None and (best is None or hit < best):
                     best = hit
             cutoff = spec.get("cutoff")
@@ -161,22 +135,13 @@ def compute_sensor_values(
     return out
 
 
-def _point_aabb_distance(
-    point: tuple[float, float, float], box: dict[str, Any]
-) -> float:
-    lo = [box["centre"][i] - box["size"][i] * 0.5 for i in range(3)]
-    hi = [box["centre"][i] + box["size"][i] * 0.5 for i in range(3)]
-    return math.sqrt(
-        sum(max(lo[i] - point[i], 0.0, point[i] - hi[i]) ** 2 for i in range(3))
-    )
-
-
 def compute_collider_contacts(
     colliders: list[dict[str, Any]],
     link_states: dict[str, dict[str, Any]],
     geometry: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Compute robot-collider vs world-box contacts from link world poses."""
+    """Compute robot-collider vs world-geometry contacts from link world poses."""
+    by_geometry = [(item["name"], geometry_primitives([item])) for item in geometry]
     found: list[dict[str, Any]] = []
     for col in colliders:
         st = link_states.get(col["link"])
@@ -215,15 +180,16 @@ def compute_collider_contacts(
         else:
             continue
 
-        for box in geometry:
+        for geom_name, prims in by_geometry:
             best_depth: float | None = None
-            for pt in sample_points:
-                dist = _point_aabb_distance(pt, box)
-                depth = radius - dist
-                if depth >= -1e-6 and (best_depth is None or depth > best_depth):
-                    best_depth = depth
+            for prim in prims:
+                for pt in sample_points:
+                    dist = point_box_distance(pt, prim)
+                    depth = radius - dist
+                    if depth >= -1e-6 and (best_depth is None or depth > best_depth):
+                        best_depth = depth
             if best_depth is not None:
-                geom_a, geom_b = sorted((col["name"], box["name"]))
+                geom_a, geom_b = sorted((col["name"], geom_name))
                 found.append(
                     {"geom_a": geom_a, "geom_b": geom_b, "depth": max(0.0, best_depth)}
                 )

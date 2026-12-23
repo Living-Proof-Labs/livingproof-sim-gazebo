@@ -410,7 +410,9 @@ def _find_body(root: ET.Element, name: str) -> ET.Element | None:
 def translate_robot(
     robot_model: dict[str, Any],
     *,
-    start_pose: tuple[float, float, float] | None = None,
+    start_pose: tuple[float, float, float]
+    | tuple[float, float, float, float]
+    | None = None,
 ) -> TranslatedRobot:
     """Validate and translate robot_model (MJCF) into SDF 1.9 XML + metadata."""
     fmt = robot_model.get("format")
@@ -814,8 +816,12 @@ def translate_robot(
                 cursor += 1
 
     if start_pose is not None:
-        sx, sy, syaw_deg = start_pose
-        base_pos = (float(sx), float(sy), base_pos[2])
+        if len(start_pose) == 4:
+            sx, sy, sz, syaw_deg = start_pose
+        else:
+            sx, sy, syaw_deg = start_pose
+            sz = 0.0
+        base_pos = (float(sx), float(sy), base_pos[2] + float(sz))
         base_quat = quat_normalize(
             quat_mul(quat_from_yaw(math.radians(float(syaw_deg))), base_quat)
         )
