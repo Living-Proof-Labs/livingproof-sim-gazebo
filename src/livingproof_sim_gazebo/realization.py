@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
@@ -635,6 +636,119 @@ def point_box_distance(
     return _point_aabb_distance(rel, half)
 
 
+def _quat_rotate_exact(
+    q: tuple[Fraction, Fraction, Fraction, Fraction],
+    v: tuple[Fraction, Fraction, Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    w, x, y, z = q
+    vx, vy, vz = v
+    tx = 2 * (y * vz - z * vy)
+    ty = 2 * (z * vx - x * vz)
+    tz = 2 * (x * vy - y * vx)
+    return (
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    )
+
+
+def _segment_aabb_distance_exact(
+    a: tuple[Fraction, Fraction, Fraction],
+    b: tuple[Fraction, Fraction, Fraction],
+    half: tuple[Fraction, Fraction, Fraction],
+) -> float:
+    d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+
+    def excess(t: Fraction) -> tuple[Fraction, Fraction, Fraction]:
+        out = []
+        for i in range(3):
+            over = abs(a[i] + t * d[i]) - half[i]
+            out.append(over if over > 0 else Fraction(0))
+        return (out[0], out[1], out[2])
+
+    def dist_sq(e: tuple[Fraction, Fraction, Fraction]) -> Fraction:
+        return e[0] * e[0] + e[1] * e[1] + e[2] * e[2]
+
+    breakpoints: set[Fraction] = {Fraction(0), Fraction(1)}
+    for i in range(3):
+        if d[i] == 0:
+            continue
+        for bound in (-half[i], half[i]):
+            t = (bound - a[i]) / d[i]
+            if 0 < t < 1:
+                breakpoints.add(t)
+    ts = sorted(breakpoints)
+    best_e = excess(Fraction(0))
+    best_sq = dist_sq(best_e)
+    cand_e = excess(Fraction(1))
+    cand_sq = dist_sq(cand_e)
+    if cand_sq < best_sq:
+        best_e, best_sq = cand_e, cand_sq
+    for idx in range(len(ts) - 1):
+        t0, t1 = ts[idx], ts[idx + 1]
+        mid = (t0 + t1) / 2
+        q2 = Fraction(0)
+        q1_half = Fraction(0)
+        for i in range(3):
+            val = a[i] + mid * d[i]
+            if val < -half[i]:
+                u0 = a[i] + t0 * d[i] + half[i]
+            elif val > half[i]:
+                u0 = a[i] + t0 * d[i] - half[i]
+            else:
+                continue
+            q2 += d[i] * d[i]
+            q1_half += u0 * d[i]
+        if q2 > 0:
+            dt = -q1_half / q2
+            span = t1 - t0
+            if dt < 0:
+                t_star = t0
+            elif dt > span:
+                t_star = t1
+            else:
+                t_star = t0 + dt
+        else:
+            t_star = mid
+        e = excess(t_star)
+        sq = dist_sq(e)
+        if sq < best_sq:
+            best_e, best_sq = e, sq
+    try:
+        return math.hypot(float(best_e[0]), float(best_e[1]), float(best_e[2]))
+    except OverflowError:
+        return math.inf
+
+
+def _segment_box_distance_exact(
+    p0: tuple[float, float, float] | list[float],
+    p1: tuple[float, float, float] | list[float],
+    centre: tuple[float, float, float] | list[float],
+    size: tuple[float, float, float] | list[float],
+    quat: tuple[float, float, float, float],
+) -> float:
+    a = (
+        Fraction(float(p0[0])) - Fraction(float(centre[0])),
+        Fraction(float(p0[1])) - Fraction(float(centre[1])),
+        Fraction(float(p0[2])) - Fraction(float(centre[2])),
+    )
+    b = (
+        Fraction(float(p1[0])) - Fraction(float(centre[0])),
+        Fraction(float(p1[1])) - Fraction(float(centre[1])),
+        Fraction(float(p1[2])) - Fraction(float(centre[2])),
+    )
+    if quat != _IDENTITY_QUAT:
+        inv_f = tuple(Fraction(float(v)) for v in _quat_conj(quat))
+        a = _quat_rotate_exact(inv_f, a)
+        b = _quat_rotate_exact(inv_f, b)
+    half = (
+        Fraction(float(size[0])) / 2,
+        Fraction(float(size[1])) / 2,
+        Fraction(float(size[2])) / 2,
+    )
+    return _segment_aabb_distance_exact(a, b, half)
+
+
 def segment_box_distance(
     p0: tuple[float, float, float] | list[float],
     p1: tuple[float, float, float] | list[float],
@@ -644,6 +758,8 @@ def segment_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
+    if not all(math.isfinite(float(v)) for v in (*p0, *p1, *centre, *size, *quat)):
+        return math.nan
     a = (
         float(p0[0]) - float(centre[0]),
         float(p0[1]) - float(centre[1]),
@@ -654,12 +770,18 @@ def segment_box_distance(
         float(p1[1]) - float(centre[1]),
         float(p1[2]) - float(centre[2]),
     )
+    if not all(math.isfinite(v) for v in (*a, *b)):
+        return _segment_box_distance_exact(p0, p1, centre, size, quat)
     if quat != _IDENTITY_QUAT:
         inv = _quat_conj(quat)
         a = _quat_rotate(inv, a)
         b = _quat_rotate(inv, b)
     d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
     half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
+    if not all(math.isfinite(v) for v in (*a, *b, *d, *half)) or (
+        max(abs(v) for v in (*a, *b, *half)) > 1e6
+    ):
+        return _segment_box_distance_exact(p0, p1, centre, size, quat)
 
     # f(t) = sum_i max(0, |a_i + t*d_i| - half_i)^2 is piecewise quadratic on [0, 1].
     breakpoints = {0.0, 1.0}
@@ -667,7 +789,10 @@ def segment_box_distance(
         if abs(d[i]) <= 1e-15:
             continue
         for bound in (-half[i], half[i]):
-            t = (bound - a[i]) / d[i]
+            num = bound - a[i]
+            if not math.isfinite(num):
+                return _segment_box_distance_exact(p0, p1, centre, size, quat)
+            t = num / d[i]
             if 0.0 < t < 1.0:
                 breakpoints.add(t)
     ts = sorted(breakpoints)
@@ -687,6 +812,8 @@ def segment_box_distance(
                 u = a[i] - half[i]
             else:
                 continue
+            if not math.isfinite(u):
+                return _segment_box_distance_exact(p0, p1, centre, size, quat)
             active.append((u, d[i]))
         scale = max((max(abs(u), abs(di)) for u, di in active), default=0.0)
         if scale > 0.0:
@@ -701,6 +828,8 @@ def segment_box_distance(
         else:
             t_star = mid
         pt = (a[0] + t_star * d[0], a[1] + t_star * d[1], a[2] + t_star * d[2])
+        if not all(math.isfinite(v) for v in pt):
+            return _segment_box_distance_exact(p0, p1, centre, size, quat)
         best = min(best, _point_aabb_distance(pt, half))
     return best
 
@@ -714,16 +843,22 @@ def ray_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
+    if not all(
+        math.isfinite(float(v)) for v in (*origin, *direction, *centre, *size, *quat)
+    ):
+        return None
     rel_o = (
         float(origin[0]) - float(centre[0]),
         float(origin[1]) - float(centre[1]),
         float(origin[2]) - float(centre[2]),
     )
-    rel_d = direction
+    rel_d = (float(direction[0]), float(direction[1]), float(direction[2]))
     if quat != _IDENTITY_QUAT:
         inv = _quat_conj(quat)
         rel_o = _quat_rotate(inv, rel_o)
-        rel_d = _quat_rotate(inv, direction)
+        rel_d = _quat_rotate(inv, rel_d)
+    if not all(math.isfinite(v) for v in (*rel_o, *rel_d)):
+        return None
     tmin = -math.inf
     tmax = math.inf
     for i in range(3):
@@ -860,7 +995,15 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             return f"geometry {name!r} uphill {uphill!r}"
         origin = geometry["centre"]
         axis_idx = _axis_index(geometry)
+        run = float(geometry["size"][axis_idx]) / int(geometry["steps"])
+        tol = 1e-6 * run
+        decl_lo = float(origin[axis_idx]) - 0.5 * float(geometry["size"][axis_idx])
+        decl_hi = float(origin[axis_idx]) + 0.5 * float(geometry["size"][axis_idx])
         prev_centre: float | None = None
+        prev_lo: float | None = None
+        prev_hi: float | None = None
+        min_lo = math.inf
+        max_hi = -math.inf
         for step in stepped_ramp_steps(geometry):
             offsets = (step["centre"][i] - float(origin[i]) for i in range(3))
             if not all(
@@ -869,7 +1012,25 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 return f"geometry {name!r} (ramp) steps overflow or underflow floats"
             if prev_centre is not None and step["centre"][axis_idx] == prev_centre:
                 return f"geometry {name!r} (ramp) steps collapse in floating point"
+            lo = step["centre"][axis_idx] - 0.5 * step["size"][axis_idx]
+            hi = step["centre"][axis_idx] + 0.5 * step["size"][axis_idx]
+            if not (math.isfinite(lo) and math.isfinite(hi)):
+                return f"geometry {name!r} (ramp) steps overflow or underflow floats"
+            if prev_hi is not None and prev_lo is not None:
+                gap = (
+                    abs(lo - prev_hi)
+                    if geometry["uphill"] == "+"
+                    else abs(hi - prev_lo)
+                )
+                if gap > tol:
+                    return f"geometry {name!r} (ramp) steps overlap or separate in floating point"
             prev_centre = step["centre"][axis_idx]
+            prev_lo = lo
+            prev_hi = hi
+            min_lo = min(min_lo, lo)
+            max_hi = max(max_hi, hi)
+        if abs(min_lo - decl_lo) > tol or abs(max_hi - decl_hi) > tol:
+            return f"geometry {name!r} (ramp) steps exceed declared bounds in floating point"
         bottom = float(geometry["centre"][2]) - 0.5 * float(geometry["size"][2])
         top = float(geometry["centre"][2]) + 0.5 * float(geometry["size"][2])
         if abs(bottom) > _EPS:
@@ -1364,6 +1525,8 @@ def to_sdf(
                 provenance, ensure_ascii=True, separators=(",", ":"), sort_keys=True
             )
             .replace("--", "\\u002d\\u002d")
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
             .replace("\x7f", "\\u007f")
         )
         out.append(f"    <!-- livingproof:world {provenance_json} -->")
