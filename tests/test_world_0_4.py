@@ -2100,7 +2100,9 @@ def test_non_finite_boundaries_and_extension_values_raise_unsupported(
 
 def test_finite_number_handles_overflowing_integers(tmp_path: Path):
     huge = 10**400
+    neg_huge = -(10**400)
     assert realization._finite_number(huge) is False
+    assert realization._finite_number(neg_huge) is False
     document, _ = _load_fixture("obstacles.json")
     first_geom = document["geometry"][0]["name"]
     cases = [
@@ -2109,7 +2111,11 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
             f"geometry {first_geom!r} centre",
         ),
         (
-            lambda d, _e: d["boundaries"]["vertices"][0].__setitem__(0, huge),
+            lambda d, _e: d["geometry"][0]["size"].__setitem__(0, huge),
+            f"geometry {first_geom!r} size",
+        ),
+        (
+            lambda d, _e: d["boundaries"]["vertices"][0].__setitem__(0, neg_huge),
             "boundaries vertices",
         ),
         (
@@ -2120,9 +2126,56 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
         ),
         (
             lambda d, _e: next(p for p in d["places"] if p["type"] == "pose").update(
-                {"yaw_deg": huge}
+                {"yaw_deg": neg_huge}
             ),
             "yaw_deg",
+        ),
+        (
+            lambda d, _e: next(p for p in d["places"] if p["type"] == "region").update(
+                {"x": [0.0, huge]}
+            ),
+            "x must be a list of 2 finite numbers",
+        ),
+        (
+            lambda d, _e: next(p for p in d["places"] if p["type"] == "segment")[
+                "points"
+            ][0].__setitem__(0, huge),
+            "points\\[0\\] must be a list of 3 finite numbers",
+        ),
+        (
+            lambda d, _e: next(p for p in d["places"] if p["type"] == "polyline")[
+                "points"
+            ][0].__setitem__(1, neg_huge),
+            "points\\[0\\] must be a list of 3 finite numbers",
+        ),
+        (
+            lambda d, _e: d["geometry"].append(
+                {
+                    "name": "ramp-ovf",
+                    "type": "box",
+                    "role": "ramp",
+                    "centre": [0.0, 0.0, 0.5],
+                    "size": [1.0, 1.0, 0.1],
+                    "axis": "x",
+                    "pitch_deg": huge,
+                }
+            ),
+            "pitch_deg",
+        ),
+        (
+            lambda d, _e: d["geometry"].append(
+                {
+                    "name": "steps-ovf",
+                    "type": "steps",
+                    "role": "ramp",
+                    "centre": [0.0, 0.0, 0.15],
+                    "size": [1.0, 1.0, 0.3],
+                    "axis": "x",
+                    "steps": huge,
+                    "uphill": "+",
+                }
+            ),
+            "steps",
         ),
         (
             lambda _d, e: e["physics"].update({"max_step_size": huge}),
@@ -2135,6 +2188,10 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
         (
             lambda _d, e: e["probe"].update({"radius": huge}),
             "probe.radius",
+        ),
+        (
+            lambda _d, e: e["probe"].update({"density": huge}),
+            "probe.density",
         ),
     ]
     for mutator, match in cases:
@@ -2160,12 +2217,28 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
             "is duplicated",
         ),
         (
+            lambda d: d["geometry"].append(
+                {
+                    "name": "probe",
+                    "type": "box",
+                    "role": "wall",
+                    "centre": [0.0, 0.0, 0.5],
+                    "size": [0.1, 0.1, 1.0],
+                }
+            ),
+            "reserved for Gazebo models",
+        ),
+        (
             lambda d: d["geometry"][0]["centre"].__setitem__(0, math.nan),
-            "must be a list of 3 finite numbers",
+            "centre must be a list of 3 finite numbers",
+        ),
+        (
+            lambda d: d["geometry"][0]["centre"].__setitem__(0, True),
+            "centre must be a list of 3 finite numbers",
         ),
         (
             lambda d: d["geometry"][0].pop("centre"),
-            "must be a list of 3 finite numbers",
+            "centre must be a list of 3 finite numbers",
         ),
         (
             lambda d: d["geometry"][0]["size"].__setitem__(1, 0.0),
@@ -2173,7 +2246,7 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
         ),
         (
             lambda d: d["geometry"][0]["size"].__setitem__(2, math.inf),
-            "must be a list of 3 finite numbers",
+            "size must be a list of 3 finite numbers",
         ),
         (lambda d: d.pop("places"), "places must be a list"),
         (lambda d: d.update({"places": []}), "places must be a non-empty list"),
@@ -2187,10 +2260,75 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
             "is duplicated",
         ),
         (
+            lambda d: d["places"].append({"name": "u-list", "type": []}),
+            "place 'u-list' type \\[\\]",
+        ),
+        (
+            lambda d: d["places"].append({"name": "u-dict", "type": {}}),
+            "place 'u-dict' type \\{\\}",
+        ),
+        (
             lambda d: d["places"].append(
                 {"name": "bad-region", "type": "region", "x": [2.0, 1.0], "y": [0, 1]}
             ),
             "strictly increasing",
+        ),
+        (
+            lambda d: d["places"].append(
+                {"name": "eq-region", "type": "region", "x": [1.0, 1.0], "y": [0, 1]}
+            ),
+            "strictly increasing",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "span-region",
+                    "type": "region",
+                    "x": [-1e308, 1e308],
+                    "y": [0, 1],
+                }
+            ),
+            "finite span and centre",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "ctr-region",
+                    "type": "region",
+                    "x": [1e308, 1.5e308],
+                    "y": [0, 1],
+                }
+            ),
+            "finite span and centre",
+        ),
+        (
+            lambda d: d["places"].append(
+                {"name": "no-y-region", "type": "region", "x": [0.0, 1.0]}
+            ),
+            "y must be a list of 2 finite numbers",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "bool-region",
+                    "type": "region",
+                    "x": [False, 1.0],
+                    "y": [0, 1],
+                }
+            ),
+            "x must be a list of 2 finite numbers",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "z-region",
+                    "type": "region",
+                    "x": [0.0, 1.0],
+                    "y": [0.0, 1.0],
+                    "z": 0.0,
+                }
+            ),
+            "field 'z'",
         ),
         (
             lambda d: d["places"].append(
@@ -2201,7 +2339,7 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
                     "yaw_deg": 0.0,
                 }
             ),
-            "must be a list of 3 finite numbers",
+            "position must be a list of 3 finite numbers",
         ),
         (
             lambda d: d["places"].append(
@@ -2234,7 +2372,7 @@ def test_finite_number_handles_overflowing_integers(tmp_path: Path):
                     "reference": [0.0, math.inf, 0.0],
                 }
             ),
-            "must be a list of 3 finite numbers",
+            "reference must be a list of 3 finite numbers",
         ),
         (
             lambda d: d["places"].append(
@@ -2264,6 +2402,26 @@ def test_0_1_and_0_3_geometry_and_place_validation_parity(
     mutator(doc)
     with pytest.raises(realization.Unsupported, match=match):
         realization.supported(doc, ext)
+
+
+def test_0_4_unhashable_place_type_and_extreme_region_interval(tmp_path: Path):
+    document, _ = _load_fixture("obstacles.json")
+    ext = _write_realization(tmp_path, document)
+    for place in (
+        {"name": "u-list", "type": []},
+        {"name": "u-dict", "type": {}},
+    ):
+        doc_copy = copy.deepcopy(document)
+        doc_copy["places"].append(place)
+        with pytest.raises(realization.Unsupported, match="type"):
+            realization.supported(doc_copy, ext)
+    for x_interval in ([-1e308, 1e308], [1e308, 1.5e308]):
+        doc_copy = copy.deepcopy(document)
+        doc_copy["places"].append(
+            {"name": "huge-region", "type": "region", "x": x_interval, "y": [0.0, 1.0]}
+        )
+        with pytest.raises(realization.Unsupported, match="finite span and centre"):
+            realization.supported(doc_copy, ext)
 
 
 def test_duplicate_place_name_with_mixed_types_checked_before_traversals(
@@ -2308,15 +2466,40 @@ def test_duplicate_place_name_with_mixed_types_checked_before_traversals(
         realization.supported(doc_04, ext_04)
 
 
-def test_probe_radius_and_density_must_be_strictly_positive(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("radius", "density", "match"),
+    [
+        (0.0, 1000.0, r"probe\.radius"),
+        (-0.0, 1000.0, r"probe\.radius"),
+        (-0.1, 1000.0, r"probe\.radius"),
+        (True, 1000.0, r"probe\.radius"),
+        (0.1, 0.0, r"probe\.density"),
+        (0.1, -0.0, r"probe\.density"),
+        (0.1, -1.0, r"probe\.density"),
+        (0.1, False, r"probe\.density"),
+        (1e-120, 1.0, "finite positive mass and inertia"),
+        (1e-65, 1.0, "finite positive mass and inertia"),
+        (0.1, 1e-322, "finite positive mass and inertia"),
+        (1e62, 1.0, "finite positive mass and inertia"),
+        (1e100, 1e100, "finite positive mass and inertia"),
+        (1e103, 1.0, "finite positive mass and inertia"),
+        (10**200, 1.0, "finite positive mass and inertia"),
+    ],
+)
+def test_probe_radius_and_density_produce_finite_positive_mass_and_inertia(
+    tmp_path: Path, radius, density, match: str
+):
     document, _ = _load_fixture("obstacles.json")
-    base_ext = _write_realization(tmp_path, document)
-    for key in ("radius", "density"):
-        ext = copy.deepcopy(base_ext)
-        ext["probe"][key] = 0.0
-        with pytest.raises(realization.Unsupported, match=f"probe\\.{key}"):
-            realization.supported(document, ext)
-    ext_zero_allowed = copy.deepcopy(base_ext)
+    ext = copy.deepcopy(_write_realization(tmp_path, document))
+    ext["probe"]["radius"] = radius
+    ext["probe"]["density"] = density
+    with pytest.raises(realization.Unsupported, match=match):
+        realization.to_sdf(document, ext, probe=[0.0, 0.0, 0.5])
+
+
+def test_probe_zero_friction_effort_and_speed_remain_allowed(tmp_path: Path):
+    document, _ = _load_fixture("obstacles.json")
+    ext = copy.deepcopy(_write_realization(tmp_path, document))
     for key in ("mu", "effort_limit", "max_speed"):
-        ext_zero_allowed["probe"][key] = 0.0
-    realization.supported(document, ext_zero_allowed)
+        ext["probe"][key] = 0.0
+    realization.supported(document, ext)

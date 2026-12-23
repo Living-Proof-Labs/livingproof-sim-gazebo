@@ -289,6 +289,29 @@ def _finite_number(value) -> bool:
         return False
 
 
+def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
+    """Return finite positive ``(mass, inertia)`` for a probe sphere, else ``None``."""
+    try:
+        radius = float(radius_raw)
+        density = float(density_raw)
+        mass = density * 4.0 / 3.0 * math.pi * (radius**3)
+        inertia = 0.4 * mass * radius * radius
+    except OverflowError:
+        return None
+    if not (
+        math.isfinite(radius)
+        and radius > 0.0
+        and math.isfinite(density)
+        and density > 0.0
+        and math.isfinite(mass)
+        and mass > 0.0
+        and math.isfinite(inertia)
+        and inertia > 0.0
+    ):
+        return None
+    return mass, inertia
+
+
 def _vec3_problem(value, label: str, *, positive: bool = False) -> str | None:
     if (
         not isinstance(value, list)
@@ -684,7 +707,12 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         if geometry.get("axis") not in ("x", "y"):
             return f"geometry {name!r} axis {geometry.get('axis')!r}"
         steps = geometry.get("steps")
-        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 2:
+        if (
+            isinstance(steps, bool)
+            or not isinstance(steps, int)
+            or not _finite_number(steps)
+            or steps < 2
+        ):
             return f"geometry {name!r} steps {steps!r}"
         if geometry.get("uphill") not in ("+", "-"):
             return f"geometry {name!r} uphill {geometry.get('uphill')!r}"
@@ -711,8 +739,11 @@ def _interval_problem(value, label: str) -> str | None:
         or not all(_finite_number(item) for item in value)
     ):
         return f"{label} must be a list of 2 finite numbers"
-    if float(value[0]) >= float(value[1]):
+    lo, hi = float(value[0]), float(value[1])
+    if lo >= hi:
         return f"{label} must be strictly increasing"
+    if not (math.isfinite(hi - lo) and math.isfinite(lo + hi)):
+        return f"{label} must have finite span and centre"
     return None
 
 
@@ -745,9 +776,9 @@ def _places_problem(
             return f"place name {name!r} is duplicated"
         seen_names.add(name)
         kind = place.get("type")
-        allowed = key_map.get(kind)
-        if allowed is None:
+        if not isinstance(kind, str) or kind not in key_map:
             return f"place {name!r} type {kind!r}"
+        allowed = key_map[kind]
         for key in sorted(set(place) - allowed):
             return f"place {name!r} field {key!r}"
         if kind == "region":
@@ -975,6 +1006,16 @@ def supported(world: dict, extension: dict) -> None:
         value = extension["probe"].get(key)
         if not _finite_number(value) or value <= 0:
             raise Unsupported(fid, ver, f"extension probe.{key} {value!r}")
+    if (
+        _probe_mass_inertia(extension["probe"]["radius"], extension["probe"]["density"])
+        is None
+    ):
+        raise Unsupported(
+            fid,
+            ver,
+            "extension probe.radius and probe.density must produce finite positive "
+            "mass and inertia",
+        )
     for key in ("mu", "effort_limit", "max_speed"):
         value = extension["probe"].get(key)
         if not _finite_number(value) or value < 0:
@@ -1219,8 +1260,9 @@ def to_sdf(
     if probe is not None:
         probe_values = extension["probe"]
         radius = probe_values["radius"]
-        mass = probe_values["density"] * 4 / 3 * math.pi * radius**3
-        inertia = 0.4 * mass * radius * radius
+        probe_inertia = _probe_mass_inertia(radius, probe_values["density"])
+        assert probe_inertia is not None
+        mass, inertia = probe_inertia
         small = (
             "<inertial><mass>0.01</mass><inertia><ixx>1e-5</ixx><iyy>1e-5</iyy>"
             "<izz>1e-5</izz></inertia></inertial>"
