@@ -1582,12 +1582,13 @@ def test_simulator_install_validates_spec_and_extension_before_use(
         if place.get("name") == "spawn-west":
             place["position"] = [0.0, 0.0, "bad"]
     sim = GazeboSimulator()
-    with pytest.raises(realization.Unsupported):
+    with pytest.raises(realization.Unsupported) as exc:
         sim._install(
             (bad_start_spec, valid["id"], valid["content_version"], digest),
             None,
             "spawn-west",
         )
+    assert "spawn-west" in exc.value.feature
 
     bad_ramp_spec = copy.deepcopy(valid)
     bad_ramp_spec["geometry"].insert(
@@ -1601,21 +1602,23 @@ def test_simulator_install_validates_spec_and_extension_before_use(
             "axis": "z",
         },
     )
-    with pytest.raises(realization.Unsupported):
+    with pytest.raises(realization.Unsupported) as exc:
         sim._install(
             (bad_ramp_spec, valid["id"], valid["content_version"], digest),
             None,
             None,
         )
+    assert "bad-ramp" in exc.value.feature
 
     bad_places_spec = copy.deepcopy(valid)
     bad_places_spec["places"] = "not-a-list"
-    with pytest.raises(realization.Unsupported):
+    with pytest.raises(realization.Unsupported) as exc:
         sim._install(
             (bad_places_spec, valid["id"], valid["content_version"], digest),
             None,
             None,
         )
+    assert "places" in exc.value.feature
 
     bad_ext = copy.deepcopy(base_ext)
     bad_ext["physics"]["max_step_size"] = "not-a-number"
@@ -1624,17 +1627,24 @@ def test_simulator_install_validates_spec_and_extension_before_use(
         "accept",
         lambda *_args, **_kwargs: copy.deepcopy(bad_ext),
     )
-    with pytest.raises(realization.Unsupported):
+    with pytest.raises(realization.Unsupported) as exc:
         sim._install(
             (valid, valid["id"], valid["content_version"], digest),
             None,
             None,
         )
+    assert "max_step_size" in exc.value.feature
 
 
 def test_cylinder_box_skew_rim_edge_depth_matches_mtd():
     """Skew wheel-vs-threshold contacts report tight MTD, not >10x-32x overestimates."""
-    from livingproof_sim_gazebo._robot_worker import _cylinder_box_contact_depth
+    from livingproof_sim_gazebo._robot_worker import (
+        _cross,
+        _cylinder_box_contact_depth,
+        _cylinder_box_penetration,
+        _dot,
+        _min_pen_on_circle,
+    )
     from livingproof_sim_gazebo.mjcf_to_sdf import quat_conj, quat_mul, quat_rotate
 
     threshold = {
@@ -1654,7 +1664,7 @@ def test_cylinder_box_skew_rim_edge_depth_matches_mtd():
         assert depth is not None
         assert 0.0 < depth <= expected_max, (yaw_deg, depth)
 
-    # Verify against a 2,000-direction Fibonacci sphere on random overlapping pairs.
+    # Verify the |normal[2]| cusp cut catches narrow minima on edge circles.
     import random
 
     def _rand_quat(rng: random.Random) -> tuple[float, float, float, float]:
@@ -1675,6 +1685,51 @@ def test_cylinder_box_skew_rim_edge_depth_matches_mtd():
             theta = ga * idx
             pts.append((rad * math.cos(theta), rad * math.sin(theta), z))
         return pts
+
+    # Dense great-circle check on random tilted edge circles, including the cusp angle.
+    cusp_rng = random.Random(999)
+    for _ in range(600):
+        bq = _rand_quat(cusp_rng)
+        ba = tuple(
+            quat_rotate(bq, e)
+            for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        )
+        hb = (
+            cusp_rng.uniform(0.01, 0.25),
+            cusp_rng.uniform(0.01, 0.25),
+            cusp_rng.uniform(0.01, 0.25),
+        )
+        bc_c = (
+            cusp_rng.uniform(-0.12, 0.12),
+            cusp_rng.uniform(-0.12, 0.12),
+            cusp_rng.uniform(-0.12, 0.12),
+        )
+        r = cusp_rng.uniform(0.03, 0.15)
+        hl = cusp_rng.uniform(0.01, 0.15)
+        edge = ba[0]
+        ref = (0.0, 0.0, 1.0) if abs(edge[2]) < 0.9 else (1.0, 0.0, 0.0)
+        v1 = _cross(edge, ref)
+        v1_norm = math.sqrt(_dot(v1, v1))
+        v1 = (v1[0] / v1_norm, v1[1] / v1_norm, v1[2] / v1_norm)
+        v2 = _cross(edge, v1)
+        got = _min_pen_on_circle(v1, v2, bc_c, ba, hb, r, hl)
+        cusp = math.atan2(v2[2], v1[2]) % math.pi
+        dense = min(
+            _cylinder_box_penetration(
+                (
+                    math.cos(th) * v1[0] + math.sin(th) * v2[0],
+                    math.cos(th) * v1[1] + math.sin(th) * v2[1],
+                    math.cos(th) * v1[2] + math.sin(th) * v2[2],
+                ),
+                bc_c,
+                ba,
+                hb,
+                r,
+                hl,
+            )
+            for th in (cusp, *(math.pi * j / 360.0 for j in range(360)))
+        )
+        assert got <= dense + 1e-6, (got, dense)
 
     sphere = _fib_sphere(2000)
     rng = random.Random(220)
@@ -1737,6 +1792,19 @@ def test_traversals_validate_place_types_and_distinct_endpoints(tmp_path: Path):
     with pytest.raises(realization.Unsupported, match="distinct"):
         realization.supported(same_endpoints, ext)
 
+    corner_raw = (CORNER_03 / "world.json").read_bytes()
+    spec_03 = json.loads(corner_raw)
+    ext_03 = realization.accept(
+        spec_03,
+        sha256=hashlib.sha256(corner_raw).hexdigest(),
+        world_id=spec_03["id"],
+        content_version=spec_03["content_version"],
+    )
+    bad_03 = copy.deepcopy(spec_03)
+    bad_03["traversals"][0]["start"] = "route-forward"
+    with pytest.raises(realization.Unsupported, match="must have type 'pose'"):
+        realization.supported(bad_03, ext_03)
+
 
 def test_reserved_model_names_rejected(tmp_path: Path):
     """World geometry cannot collide with injected SDF model names."""
@@ -1767,9 +1835,14 @@ def test_reserved_model_names_rejected(tmp_path: Path):
     with pytest.raises(realization.Unsupported, match="reserved"):
         realization.supported(bad_01, ext_01)
 
+    unhashable_01 = copy.deepcopy(spec_01)
+    unhashable_01["geometry"][1]["name"] = ["probe"]
+    with pytest.raises(realization.Unsupported):
+        realization.supported(unhashable_01, ext_01)
+
 
 def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path: Path):
-    """Targeted y-axis probe control reads sample['y'], not sample['x']."""
+    """Targeted y-axis probe control reads sample['y'], x reads 'x', bad raises."""
     import sys
     import types
 
@@ -1807,7 +1880,7 @@ def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path:
             pass
 
         def world_pose(self, _ecm):
-            return _Pose((0.0, 1.95, 0.1))
+            return _Pose((0.25, 1.95, 0.1))
 
         def world_linear_velocity(self, _ecm):
             return _Vec(0.0, 0.0, 0.0)
@@ -1842,7 +1915,7 @@ def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path:
                 def __init__(self, iterations):
                     self.iterations = iterations
 
-            # First post populates sample (x=0.0, y=1.95); next pre computes velocity.
+            # First post populates sample (x=0.25, y=1.95); next pre computes velocity.
             callbacks["post"](_Info(1), None)
             callbacks["pre"](_Info(2), None)
 
@@ -1892,31 +1965,42 @@ def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path:
 
     sdf_path = tmp_path / "world.sdf"
     sdf_path.write_text("<sdf/>", encoding="utf-8")
-    scenario = {
-        "world": "test",
-        "models": [],
-        "markers": [],
-        "dt": 0.01,
-        "stride": 1,
-        "run": {
-            "axis": "y",
-            "target": 2.0,
-            "speed": 1.0,
-            "settle": 0.0,
-            "seconds": 0.1,
-        },
-    }
-    monkeypatch.setattr(
-        sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
-    )
     prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
     try:
         import livingproof_sim_gazebo._world_worker as worker
 
-        worker.main()
-        # With x=0.0, y=1.95, target=2.0 along y: 10.0 * (2.0 - 1.95) == 0.5 (not 1.0).
+        def _run_case(axis: str, target: float) -> None:
+            velocities.clear()
+            callbacks.clear()
+            scenario = {
+                "world": "test",
+                "models": [],
+                "markers": [],
+                "dt": 0.01,
+                "stride": 1,
+                "run": {
+                    "axis": axis,
+                    "target": target,
+                    "speed": 1.0,
+                    "settle": 0.0,
+                    "seconds": 0.1,
+                },
+            }
+            monkeypatch.setattr(
+                sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
+            )
+            worker.main()
+
+        _run_case("y", 2.0)
         assert velocities["probe-x"] == [0.0]
         assert velocities["probe-y"] == [pytest.approx(0.5, abs=1e-9)]
+
+        _run_case("x", 0.30)
+        assert velocities["probe-x"] == [pytest.approx(0.5, abs=1e-9)]
+        assert velocities["probe-y"] == [0.0]
+
+        with pytest.raises(ValueError, match="unsupported probe run axis"):
+            _run_case("z", 1.0)
     finally:
         if prev_worker is None:
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)

@@ -846,12 +846,14 @@ def supported(world: dict, extension: dict) -> None:
             raise Unsupported(fid, ver, problem)
     else:
         for geometry in world["geometry"]:
-            if geometry.get("name") in RESERVED_MODEL_NAMES:
+            geom_name = geometry.get("name")
+            if not isinstance(geom_name, str) or not geom_name:
+                raise Unsupported(fid, ver, "geometry name must be a non-empty string")
+            if geom_name in RESERVED_MODEL_NAMES:
                 raise Unsupported(
                     fid,
                     ver,
-                    f"geometry name {geometry.get('name')!r} is reserved for "
-                    "Gazebo models",
+                    f"geometry name {geom_name!r} is reserved for Gazebo models",
                 )
             if geometry.get("type") != "box":
                 raise Unsupported(

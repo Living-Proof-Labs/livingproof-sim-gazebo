@@ -319,13 +319,16 @@ def _min_pen_on_circle(
         )
         return _cylinder_box_penetration(normal, bc_c, box_axes_c, hb, radius, half_len)
 
-    # Split [0, pi] where any abs() argument changes sign so each arc is smooth.
+    # Split [0, pi] at every abs() sign change and at the |normal[2]| extremum
+    # (the sharp hypot(nx, ny) cusp / peak-curvature point) so each arc is smooth.
     cuts = [0.0, math.pi]
     for vec in (*box_axes_c, (0.0, 0.0, 1.0), bc_c):
         a = _dot(vec, v1)
         b = _dot(vec, v2)
         if abs(a) > 1e-12 or abs(b) > 1e-12:
             cuts.append(math.atan2(-a, b) % math.pi)
+    if abs(v1[2]) > 1e-12 or abs(v2[2]) > 1e-12:
+        cuts.append(math.atan2(v2[2], v1[2]) % math.pi)
     cuts.sort()
     samples: list[float] = []
     for idx in range(len(cuts) - 1):
@@ -462,6 +465,8 @@ def _cylinder_box_contact_depth(
                 best,
                 _min_pen_on_circle(v1, v2, bc_c, box_axes_c, hb, radius, half_len),
             )
+            if best < -tol:
+                return None
         # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
         seen_azimuths: list[tuple[float, float]] = []
         for corner in corners:
@@ -469,7 +474,7 @@ def _cylinder_box_contact_depth(
             if rho <= 1e-12:
                 continue
             rx, ry = corner[0] / rho, corner[1] / rho
-            if rx < -1e-12 or (abs(rx) <= 1e-12 and ry < 0.0):
+            if rx < -1e-9 or (abs(rx) <= 1e-9 and ry < 0.0):
                 rx, ry = -rx, -ry
             if any(
                 abs(rx - ox) < 1e-9 and abs(ry - oy) < 1e-9 for ox, oy in seen_azimuths
@@ -488,8 +493,8 @@ def _cylinder_box_contact_depth(
                     half_len,
                 ),
             )
-        if best < -tol:
-            return None
+            if best < -tol:
+                return None
         return max(0.0, best)
     tol_pts = _slab_projection_points(corners, half_len + tol)
     if not tol_pts:
