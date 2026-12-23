@@ -832,3 +832,147 @@ def test_translate_robot_honors_contact_pair_for_zero_contype_conaffinity_geoms(
         assert float(collisions_by_name[name].findtext(".//ode/mu2")) == pytest.approx(
             1.0
         )
+
+
+def test_translate_robot_escapes_parent_child_and_disambiguates_fixed_joints(tmp_path):
+    """Link names with XML characters escape cleanly and fixed joints stay unique."""
+    xml = """<mujoco model="xml_escape_bot">
+  <worldbody>
+    <body name="base&amp;1" pos="0 0 0.5">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
+      <body name="b" pos="0 0 -0.1">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+      </body>
+      <body name="child&lt;2" pos="0 0.1 -0.1">
+        <joint name="fixed_base&amp;1_b" type="hinge" axis="0 1 0" range="-1 1"/>
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+      </body>
+      <body name="fixed&amp;3" pos="0 -0.1 -0.1">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="act" joint="fixed_base&amp;1_b" kp="10"/>
+  </actuator>
+</mujoco>
+"""
+    xml_path = tmp_path / "xml_escape_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "base&1",
+            "keyframe": None,
+            "actuators": ["act"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+
+    sdf_root = ET.fromstring(translated.sdf)
+    link_names = {el.get("name") for el in sdf_root.findall("link")}
+    joint_elements = sdf_root.findall("joint")
+    joint_names = [el.get("name") for el in joint_elements]
+    assert len(joint_names) == len(set(joint_names)) == 3
+    assert link_names.isdisjoint(joint_names)
+    pairs = {(el.findtext("parent"), el.findtext("child")) for el in joint_elements}
+    assert pairs == {
+        ("base&1", "b"),
+        ("base&1", "child<2"),
+        ("base&1", "fixed&3"),
+    }
+    assert translated.joints[0]["name"] == "fixed_base&1_b"
+    assert translated.joints[0]["sdf_name"] == "fixed_base&1_b__joint"
+
+
+def test_translate_robot_disambiguates_fallback_geom_names(tmp_path):
+    """Unnamed primitive geoms never collide with explicit <link>_geom_<idx> names."""
+    xml = """<mujoco model="fallback_bot">
+  <worldbody>
+    <body name="pelvis" pos="0 0 0.5">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
+      <geom type="sphere" size="0.1"/>
+      <geom name="pelvis_geom_0" type="box" size="0.1 0.1 0.1"/>
+      <geom name="pelvis_geom_1" type="sphere" size="0.05"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    xml_path = tmp_path / "fallback_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "pelvis",
+            "keyframe": None,
+            "actuators": [],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+
+    collider_names = [c["name"] for c in translated.colliders]
+    assert collider_names == ["pelvis_geom_2", "pelvis_geom_0", "pelvis_geom_1"]
+    sdf_root = ET.fromstring(translated.sdf)
+    col_names = [el.get("name") for el in sdf_root.findall(".//collision")]
+    vis_names = [el.get("name") for el in sdf_root.findall(".//visual")]
+    assert len(col_names) == len(set(col_names)) == 3
+    assert set(vis_names) == set(col_names)
+
+
+def test_translate_robot_skips_unsupported_fromto_and_disjoint_masks(tmp_path):
+    """Only capsule/cylinder fromto and world-matching/0-0 masks emit collisions."""
+    xml = """<mujoco model="parity_bot">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="5.0" diaginertia="0.05 0.05 0.05"/>
+      <geom name="ft_cap" type="capsule" size="0.03" fromto="0 0 0 0 0 0.2"/>
+      <geom name="ft_cyl" type="cylinder" size="0.03" fromto="0 0 0 0 0 0.2"/>
+      <geom name="ft_box" type="box" size="0.03 0.04" fromto="0 0 0 0 0 0.2"/>
+      <geom name="ft_ell" type="ellipsoid" size="0.03 0.04" fromto="0 0 0 0 0 0.2"/>
+      <geom name="ft_sph" type="sphere" size="0.03" fromto="0 0 0 0 0 0.2"/>
+      <geom name="ft_pln" type="plane" size="0.03 0.04" fromto="0 0 0 0 0 0.2"/>
+      <geom name="m_zero" type="sphere" size="0.03" contype="0" conaffinity="0"/>
+      <geom name="m_bit0" type="sphere" size="0.03" contype="0" conaffinity="1"/>
+      <geom name="m_bit1" type="sphere" size="0.03" contype="2" conaffinity="0"/>
+      <geom name="m_disjoint_ct" type="sphere" size="0.03" contype="4" conaffinity="0"/>
+      <geom name="m_disjoint_ca" type="sphere" size="0.03" contype="0" conaffinity="4"/>
+      <geom name="m_default" type="sphere" size="0.03"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    xml_path = tmp_path / "parity_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": [],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+
+    assert [c["name"] for c in translated.colliders] == [
+        "ft_cap",
+        "ft_cyl",
+        "m_zero",
+        "m_bit0",
+        "m_bit1",
+        "m_default",
+    ]

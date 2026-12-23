@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr
 
 from livingproof_sim import ContractValidationError
@@ -290,16 +291,23 @@ def _geom_spec(
     gtype = attrs.get("type", "sphere")
     if gtype == "mesh":
         return False, "", None
-    # Preserve integer mask validation even though 0/0 primitives now collide with the world.
-    int(attrs.get("contype", "1"))
-    int(attrs.get("conaffinity", "1"))
-    # Match livingproof-sim-mujoco (#406 / PR #412): opt supported primitive robot
-    # geoms (including contype="0" conaffinity="0") into world collisions without
-    # enabling robot self-collision (<self_collide>false</self_collide>).
-    collidable = True
+    contype = int(attrs.get("contype", "1"))
+    conaffinity = int(attrs.get("conaffinity", "1"))
+    # Match livingproof-sim-mujoco (#406 / PR #412): world geoms carry bits 0 and 1
+    # (contype=3, conaffinity=3) and robot geoms with contype="0" conaffinity="0"
+    # are given conaffinity=2, so supported primitives collide with the world iff
+    # 0/0 or sharing bit 0 or bit 1, while <self_collide>false</self_collide>
+    # prevents robot self-collision. Disjoint non-zero masks stay non-collidable.
+    collidable = (contype == 0 and conaffinity == 0) or bool(
+        (contype | conaffinity) & 3
+    )
+    if not collidable:
+        return False, "", None
     name = attrs.get("name") or fallback_name
 
     if "fromto" in attrs:
+        if gtype not in ("capsule", "cylinder"):
+            return False, "", None
         x1, y1, z1, x2, y2, z2 = _floats(attrs["fromto"], 6)
         pos = ((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5)
         dx, dy, dz = x2 - x1, y2 - y1, z2 - z1
@@ -307,8 +315,6 @@ def _geom_spec(
         quat = _quat_from_z_to((dx, dy, dz))
         sizes = _floats(attrs.get("size"))
         radius = sizes[0] if sizes else 0.01
-        if gtype not in ("capsule", "cylinder"):
-            gtype = "capsule"
     else:
         pos_l = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
         pos = (pos_l[0], pos_l[1], pos_l[2])
@@ -466,6 +472,7 @@ def translate_robot(
     all_link_names = {b.get("name") for b in base_el.iter("body") if b.get("name")}
     used_sdf_joint_names: set[str] = set()
     robot_geom_names = {g.get("name") for g in base_el.iter("geom") if g.get("name")}
+    used_geom_names: set[str] = set(robot_geom_names)
     external_pair_overrides = _collect_external_pair_overrides(
         root, defaults, robot_geom_names
     )
@@ -547,8 +554,15 @@ def translate_robot(
         collision_parts: list[str] = []
         visual_parts: list[str] = []
         for idx, geom_el in enumerate(body_el.findall("geom")):
-            fallback = f"{name}_geom_{idx}"
             gname = geom_el.get("name")
+            if gname:
+                fallback = gname
+            else:
+                suffix = idx
+                fallback = f"{name}_geom_{suffix}"
+                while fallback in used_geom_names:
+                    suffix += 1
+                    fallback = f"{name}_geom_{suffix}"
             pair_attrs = external_pair_overrides.get(gname) if gname else None
             collidable, col_xml, meta = _geom_spec(
                 geom_el,
@@ -559,6 +573,7 @@ def translate_robot(
                 pair_attrs=pair_attrs,
             )
             if collidable and col_xml and meta is not None:
+                used_geom_names.add(meta["name"])
                 collision_parts.append(col_xml)
                 colliders.append({"link": name, **meta})
                 vis_xml = col_xml.replace("<collision ", "<visual ", 1).replace(
@@ -581,9 +596,17 @@ def translate_robot(
 
         child_joints = [c for c in body_el if c.tag in ("freejoint", "joint")]
         if not child_joints and parent_name is not None:
+            sdf_fixed_name = f"fixed_{parent_name}_{name}"
+            while (
+                sdf_fixed_name in all_link_names
+                or sdf_fixed_name in used_sdf_joint_names
+            ):
+                sdf_fixed_name = f"{sdf_fixed_name}__joint"
+            used_sdf_joint_names.add(sdf_fixed_name)
             joints_xml.append(
-                f'      <joint name={quoteattr(f"fixed_{parent_name}_{name}")} type="fixed">'
-                f"<parent>{parent_name}</parent><child>{name}</child></joint>"
+                f'      <joint name={quoteattr(sdf_fixed_name)} type="fixed">'
+                f"<parent>{xml_escape(parent_name)}</parent>"
+                f"<child>{xml_escape(name)}</child></joint>"
             )
 
         for j_el in child_joints:
@@ -631,7 +654,8 @@ def translate_robot(
             used_sdf_joint_names.add(sdf_jname)
             joints_xml.append(
                 f"      <joint name={quoteattr(sdf_jname)} type={quoteattr(sdf_jtype)}>"
-                f"<parent>{parent_name}</parent><child>{name}</child>"
+                f"<parent>{xml_escape(parent_name)}</parent>"
+                f"<child>{xml_escape(name)}</child>"
                 f"<pose relative_to={quoteattr(name)}>"
                 f"{jpos[0]!r} {jpos[1]!r} {jpos[2]!r} 0 0 0</pose>"
                 f"<axis><xyz expressed_in={quoteattr(name)}>"

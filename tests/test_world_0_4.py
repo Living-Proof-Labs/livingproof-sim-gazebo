@@ -4290,3 +4290,84 @@ def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):
             for c in obs.values["contacts"]
         }
         assert expected_geom in contact_names, (fixture_name, contact_names)
+
+
+def test_distance_overflow_stepped_ramp_collapse_and_exact_str_checks():
+    far_box = {"centre": [1e200, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
+    dist = realization.point_box_distance([0.0, 0.0, 0.0], far_box)
+    assert math.isfinite(dist) and dist == pytest.approx(1e200)
+    seg_dist = realization.segment_box_distance(
+        [0.0, 0.0, 0.0], [0.0, 1e200, 0.0], far_box
+    )
+    assert math.isfinite(seg_dist) and seg_dist == pytest.approx(1e200)
+    assert (
+        realization.boxes_reached(
+            [{"x": 0.0, "y": 0.0, "z": 0.0}],
+            {"far": {"min": [1e200 - 0.5, -0.5, -0.5], "max": [1e200 + 0.5, 0.5, 0.5]}},
+            0.1,
+            0.01,
+        )
+        == []
+    )
+
+    doc, _ = _load_fixture("stairs-and-landing.json")
+    ext = realization.default_realization(doc["id"], doc["content_version"])
+
+    collapsed = copy.deepcopy(doc)
+    collapsed["geometry"].append(
+        {
+            "name": "collapsed-ramp",
+            "type": "steps",
+            "role": "ramp",
+            "centre": [1e16, 0.0, 0.1],
+            "size": [1.0, 1.0, 0.2],
+            "axis": "x",
+            "steps": 2,
+            "uphill": "+",
+        }
+    )
+    with pytest.raises(realization.Unsupported, match="collapse"):
+        realization.supported(collapsed, ext)
+
+    class AlwaysEqualStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    bad_place_name = copy.deepcopy(doc)
+    bad_place_name["places"][0]["name"] = AlwaysEqualStr(doc["places"][0]["name"])
+    with pytest.raises(realization.Unsupported, match="place name"):
+        realization.supported(bad_place_name, ext)
+
+    bad_place_type = copy.deepcopy(doc)
+    bad_place_type["places"][0]["type"] = AlwaysEqualStr(doc["places"][0]["type"])
+    with pytest.raises(realization.Unsupported, match="type"):
+        realization.supported(bad_place_type, ext)
+
+    bad_boundary = copy.deepcopy(doc)
+    bad_boundary["boundaries"] = {
+        "vertices": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+        "edges": [
+            {"name": "e0", "kind": AlwaysEqualStr("wall")},
+            {"name": "e1", "kind": "wall"},
+            {"name": "e2", "kind": "floor-edge"},
+        ],
+    }
+    with pytest.raises(realization.Unsupported, match="kind"):
+        realization.supported(bad_boundary, ext)
+
+    bad_traversal = copy.deepcopy(doc)
+    bad_traversal["traversals"][0]["name"] = AlwaysEqualStr(
+        doc["traversals"][0]["name"]
+    )
+    with pytest.raises(realization.Unsupported, match="name"):
+        realization.supported(bad_traversal, ext)
+
+    bad_trav_ref = copy.deepcopy(doc)
+    bad_trav_ref["traversals"][0]["start"] = AlwaysEqualStr(
+        doc["traversals"][0]["start"]
+    )
+    with pytest.raises(realization.Unsupported, match="start"):
+        realization.supported(bad_trav_ref, ext)
