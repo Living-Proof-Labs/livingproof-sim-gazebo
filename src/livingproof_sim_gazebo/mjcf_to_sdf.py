@@ -290,9 +290,12 @@ def _geom_spec(
     gtype = attrs.get("type", "sphere")
     if gtype == "mesh":
         return False, "", None
-    contype = int(attrs.get("contype", "1"))
-    conaffinity = int(attrs.get("conaffinity", "1"))
-    collidable = (contype != 0) or (conaffinity != 0) or (pair_attrs is not None)
+    int(attrs.get("contype", "1"))
+    int(attrs.get("conaffinity", "1"))
+    # Match livingproof-sim-mujoco (#406 / PR #412): opt supported primitive robot
+    # geoms (including contype="0" conaffinity="0") into world collisions without
+    # enabling robot self-collision (<self_collide>false</self_collide>).
+    collidable = True
     name = attrs.get("name") or fallback_name
 
     if "fromto" in attrs:
@@ -372,11 +375,12 @@ def _collect_external_pair_overrides(
 ) -> dict[str, dict[str, str]]:
     """Return robot geom name -> merged <pair> attributes for pairs with non-robot geoms.
 
-    In MJCF, geoms with contype="0" conaffinity="0" still collide with the world
-    (for example a worldbody "floor" plane) when explicitly listed in a
-    <contact><pair geom1="..." geom2="..."/> element. Pairs between two robot
-    geoms are self-collision pairs (ignored because <self_collide> is false) and
-    must not turn body geoms into world colliders.
+    Supported primitive robot geoms (including contype="0" conaffinity="0") are
+    opted into world collisions with <self_collide>false</self_collide> to match
+    livingproof-sim-mujoco. External <contact><pair geom1="..." geom2="..."/>
+    entries (for example G1 feet against a worldbody "floor" plane) still supply
+    contact overrides such as friction. Pairs between two robot geoms are
+    self-collision pairs and must not override world-contact attributes.
     """
     overrides: dict[str, dict[str, str]] = {}
     for contact_block in root.findall("contact"):

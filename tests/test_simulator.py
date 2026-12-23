@@ -437,3 +437,77 @@ def test_identical_spec_twice_gives_identical_observations(config):
         runs.append(simulator.run({"name": "probe", "steps": 5}))
         simulator.stop()
     assert runs[0] == runs[1]
+
+
+@gazebo
+def test_robot_geoms_with_zero_masks_collide_with_world_without_self_collision(
+    tmp_path, world_0_2
+):
+    """Robot geoms with contype/conaffinity 0/0 collide with world without self-collision."""
+    xml = """<mujoco model="zero-mask-bot">
+  <compiler angle="radian"/>
+  <default>
+    <geom contype="0" conaffinity="0"/>
+  </default>
+  <worldbody>
+    <body name="trunk" pos="0 0.652 0.15">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
+      <geom name="torso" type="box" size="0.1 0.1 0.1"/>
+      <geom name="overlap" type="box" size="0.1 0.1 0.1"/>
+      <site name="imu" pos="0 0 0"/>
+      <body name="arm" pos="0 0 0">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="arm_joint" type="hinge" axis="0 1 0" damping="1.0" range="-1 1"/>
+        <geom name="arm_box" type="box" size="0.08 0.08 0.08"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="arm_act" joint="arm_joint" kp="5" forcerange="-5 5" inheritrange="1"/>
+  </actuator>
+  <sensor>
+    <velocimeter site="imu" name="local_linvel"/>
+  </sensor>
+</mujoco>
+"""
+    xml_path = tmp_path / "zero_mask.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    robot_model = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": digest,
+        "base_body": "trunk",
+        "keyframe": None,
+        "actuators": ["arm_act"],
+        "sensors": ["local_linvel"],
+        "control_dt_s": 0.02,
+    }
+    simulator = GazeboSimulator()
+    simulator.setup(
+        {
+            "trial": "zero-mask-parity",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "zero-mask",
+            "robot_model": robot_model,
+        }
+    )
+    robot = _FakeRobot(robot_model, targets={"arm_act": 0.0})
+    observations = simulator.run_with_robot(
+        {"name": "zero-mask-parity", "steps": 15}, robot
+    )
+    simulator.stop()
+
+    assert len(observations) == 16
+    # Overlapping 0/0 geoms must rest on the floor without falling through (free fall
+    # over 0.3 s would reach z ~= -0.29 m) or exploding from self-collision.
+    final_z = observations[-1].values["base_pose"]["position"][2]
+    assert 0.05 <= final_z <= 0.25
+    all_contacts = [c for obs in observations for c in obs.values["contacts"]]
+    assert any("wall-left" in (c["geom_a"], c["geom_b"]) for c in all_contacts), (
+        "Expected 0/0 robot geom to record wall-left contact"
+    )
+    assert any("floor" in (c["geom_a"], c["geom_b"]) for c in all_contacts), (
+        "Expected 0/0 robot geom to record floor contact"
+    )
