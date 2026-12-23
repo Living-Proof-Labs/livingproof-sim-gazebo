@@ -236,7 +236,11 @@ class GazeboSimulator:
             control_dt_s = float(raw_control_dt_s)
             period_steps = _period_steps(control_dt_s, timestep)
             sdf = realization.to_sdf(
-                spec, extension, probe=None, robot_sdf=translated.sdf
+                spec,
+                extension,
+                probe=None,
+                robot_sdf=translated.sdf,
+                sha256=digest,
             )
             probe_start = [0.0, 0.0, 0.0]
         else:
@@ -244,7 +248,7 @@ class GazeboSimulator:
             control_dt_s = DEFAULT_CONTROL_DT_S
             period_steps = _period_steps(control_dt_s, timestep)
             probe_start = realization.probe_start(spec, extension, start=start)
-            sdf = realization.to_sdf(spec, extension, probe=probe_start)
+            sdf = realization.to_sdf(spec, extension, probe=probe_start, sha256=digest)
 
         self._world = world_req
         self._extension = extension
