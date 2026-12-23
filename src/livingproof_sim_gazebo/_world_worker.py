@@ -101,25 +101,30 @@ def read_back(world, ecm, names, markers, *, include_probe: bool = True):
     return read
 
 
-def _step_count(seconds: float, dt: float, label: str) -> int:
-    if not _finite_number(seconds) or not _finite_number(dt):
-        raise ValueError(
-            f"{label} duration {seconds!r} s and dt {dt!r} s must be finite numbers."
-        )
-    if seconds < 0.0 or dt <= 0.0:
-        raise ValueError(
-            f"{label} duration {seconds!r} s and dt {dt!r} s must satisfy "
-            "duration >= 0 and dt > 0."
-        )
+def _step_count(
+    seconds: float, dt: float, label: str, *, extra_seconds: float = 0.0
+) -> int:
+    for name, value in (("duration", seconds), ("extra duration", extra_seconds)):
+        if not _finite_number(value):
+            raise ValueError(f"{label} {name} {value!r} s must be a finite number.")
+        if value < 0.0:
+            raise ValueError(f"{label} {name} {value!r} s must be >= 0.")
+    if not _finite_number(dt):
+        raise ValueError(f"{label} dt {dt!r} s must be a finite number.")
+    if dt <= 0.0:
+        raise ValueError(f"{label} dt {dt!r} s must be > 0.")
+    total = seconds + extra_seconds
+    if not _finite_number(total):
+        raise ValueError(f"{label} total duration {total!r} s must be a finite number.")
     try:
-        ratio = seconds / dt
+        ratio = total / dt
     except (OverflowError, ZeroDivisionError) as exc:
         raise ValueError(
-            f"{label} duration {seconds!r} s is not a finite multiple of dt {dt!r} s."
+            f"{label} duration {total!r} s is not a finite multiple of dt {dt!r} s."
         ) from exc
     if not math.isfinite(ratio):
         raise ValueError(
-            f"{label} duration {seconds!r} s is not a finite multiple of dt {dt!r} s."
+            f"{label} duration {total!r} s is not a finite multiple of dt {dt!r} s."
         )
     return round(ratio)
 
@@ -194,7 +199,10 @@ def main():
         5
         if not run
         else _step_count(
-            run["settle"] + run.get("seconds", 0.0), scenario["dt"], "probe run"
+            run["settle"],
+            scenario["dt"],
+            "probe run",
+            extra_seconds=run.get("seconds", 0.0),
         )
     )
     fixture = TestFixture(str(path))
@@ -280,7 +288,8 @@ def main():
     fixture.on_pre_update(pre)
     fixture.on_post_update(post)
     fixture.finalize()
-    fixture.server().run(True, steps, False)
+    if steps:  # run(..., 0, ...) would run forever
+        fixture.server().run(True, steps, False)
     if not run:
         if state["read"] is None:
             raise RuntimeError("loaded world returned no bounding boxes")

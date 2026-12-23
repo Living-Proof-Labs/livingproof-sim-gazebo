@@ -510,14 +510,14 @@ def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
 
 
 def _period_steps(control_dt_s: float, timestep: float) -> int:
-    try:
-        finite_inputs = math.isfinite(control_dt_s) and math.isfinite(timestep)
-    except (OverflowError, TypeError) as exc:
+    if not realization._finite_number(control_dt_s) or not realization._finite_number(
+        timestep
+    ):
         raise ValueError(
             f"control period {control_dt_s} s and realized timestep {timestep} s "
             "must be finite positive numbers."
-        ) from exc
-    if not finite_inputs or control_dt_s <= 0.0 or timestep <= 0.0:
+        )
+    if control_dt_s <= 0.0 or timestep <= 0.0:
         raise ValueError(
             f"control period {control_dt_s} s and realized timestep {timestep} s "
             "must be finite positive numbers."
