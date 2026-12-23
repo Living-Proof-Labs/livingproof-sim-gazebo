@@ -4084,6 +4084,110 @@ def test_always_equal_str_cannot_bypass_format_or_units():
         realization.supported(int_doc, int_ext)
 
 
+def test_supported_refuses_subclass_names_missing_identity_and_subclass_zero():
+    class NeverEqualStr(str):
+        def __eq__(self, other: object) -> bool:
+            return False
+
+        def __hash__(self) -> int:
+            return id(self)
+
+    class AlwaysEqualStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    class EvilZero(int):
+        def __eq__(self, other: object) -> bool:
+            return other == 0
+
+        def __ne__(self, other: object) -> bool:
+            return other != 0
+
+        def __float__(self) -> float:
+            return 0.01
+
+    doc_01 = {
+        "format": realization.SUPPORTED_FORMAT,
+        "id": "hallway-open",
+        "content_version": "0.1.0",
+        "units": "m",
+        "geometry": [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [4.0, 2.0, 0.1],
+            }
+        ],
+        "places": [
+            {
+                "name": "spawn",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            }
+        ],
+    }
+    ext_01 = realization.default_realization(
+        "hallway-open", "0.1.0", world_format=realization.SUPPORTED_FORMAT
+    )
+    realization.supported(doc_01, ext_01)
+
+    q_doc = copy.deepcopy(doc_01)
+    q_doc["id"] = "?"
+    q_literal_ext = copy.deepcopy(ext_01)
+    q_literal_ext["world_id"] = "?"
+    realization.supported(q_doc, q_literal_ext)
+
+    for bad_name in (NeverEqualStr("floor"), AlwaysEqualStr("not-reserved")):
+        bad_doc = copy.deepcopy(doc_01)
+        bad_doc["geometry"].append(
+            {
+                "name": bad_name,
+                "type": "box",
+                "role": "wall",
+                "centre": [0.0, 1.0, 0.5],
+                "size": [4.0, 0.1, 1.0],
+            }
+        )
+        with pytest.raises(
+            realization.Unsupported, match="geometry name must be a non-empty string"
+        ):
+            realization.supported(bad_doc, ext_01)
+
+    doc_04, _ = _load_fixture("coaming-and-thresholds.json")
+    ext_04 = realization.default_realization(
+        doc_04["id"], doc_04["content_version"], world_format=realization.FORMAT_04
+    )
+    bad_04 = copy.deepcopy(doc_04)
+    bad_04["geometry"][0]["name"] = NeverEqualStr("floor")
+    with pytest.raises(
+        realization.Unsupported, match="geometry name must be a non-empty string"
+    ):
+        realization.supported(bad_04, ext_04)
+
+    for missing_key, ext_key in (
+        ("id", "world_id"),
+        ("content_version", "world_version"),
+    ):
+        missing_doc = copy.deepcopy(doc_01)
+        del missing_doc[missing_key]
+        q_ext = copy.deepcopy(ext_01)
+        q_ext[ext_key] = "?"
+        with pytest.raises(realization.Unsupported, match="non-empty strings"):
+            realization.supported(missing_doc, q_ext)
+
+    for field in ("min_depth", "soft_cfm"):
+        evil_ext = copy.deepcopy(ext_01)
+        evil_ext["surface"][field] = EvilZero(0)
+        with pytest.raises(realization.Unsupported, match=f"surface.{field}"):
+            realization.supported(doc_01, evil_ext)
+
+
 def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
     from livingproof_sim_gazebo.simulator import GazeboSimulator

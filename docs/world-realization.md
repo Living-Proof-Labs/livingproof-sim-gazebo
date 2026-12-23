@@ -128,7 +128,8 @@ with the same shape of example. Gazebo is not started in that case either.
 - Pitched ramps become rotated static box models matching the `0.4` corner
   convention (all corner coordinates must remain finite); stepped ramps become
   static models with one box collision and visual per step inside link `link`
-  (all step centres, sizes, and offsets must remain finite).
+  (all step centres, sizes, and offsets must remain finite, and all step sizes
+  must remain positive).
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name (with `/` replaced by `--`).
   Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes
