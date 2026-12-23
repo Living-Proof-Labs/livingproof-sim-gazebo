@@ -12,9 +12,38 @@ from gz.msgs10.contacts_pb2 import Contacts
 from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
 from gz.transport13 import Node
 
+from livingproof_sim_gazebo.realization import _quat_rotate
+
 
 def vec(v):
     return [v.x(), v.y(), v.z()]
+
+
+def quat_list(pose):
+    q = pose.rot()
+    return [q.w(), q.x(), q.y(), q.z()]
+
+
+def world_aabb(local_box, pose):
+    """Transform all 8 corners of a link-frame AABB into the world frame.
+
+    Avoids gz-sim8's transformAxisAlignedBox, which transforms only Min and Max
+    and under-reports rotated box extents.
+    """
+    lo, hi = vec(local_box.min()), vec(local_box.max())
+    pos = vec(pose.pos())
+    quat = tuple(quat_list(pose))
+    corners = [
+        tuple(pos[i] + off[i] for i in range(3))
+        for x in (lo[0], hi[0])
+        for y in (lo[1], hi[1])
+        for z in (lo[2], hi[2])
+        for off in [_quat_rotate(quat, (x, y, z))]
+    ]
+    return {
+        "min": [min(c[i] for c in corners) for i in range(3)],
+        "max": [max(c[i] for c in corners) for i in range(3)],
+    }
 
 
 def rotation_deg(pose):
@@ -31,21 +60,18 @@ def yaw_deg(pose):
     )
 
 
-def quat_list(pose):
-    q = pose.rot()
-    return [q.w(), q.x(), q.y(), q.z()]
-
-
 def read_back(world, ecm, names, markers):
     """World boxes, rotations, place poses and probe centre, or None until boxes exist."""
     boxes, rot, quats = {}, {}, {}
     for n in names:
         link = Link(Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link"))
-        box = link.world_axis_aligned_box(ecm)
-        if box is None:
+        local_box = link.axis_aligned_box(ecm)
+        if local_box is None:
             return None
         pose = link.world_pose(ecm)
-        boxes[n] = {"min": vec(box.min()), "max": vec(box.max())}
+        if pose is None:
+            return None
+        boxes[n] = world_aabb(local_box, pose)
         rot[n] = rotation_deg(pose)
         quats[n] = quat_list(pose)
     places = {}
@@ -194,11 +220,13 @@ def main():
                 link = Link(
                     Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
                 )
-                box = link.world_axis_aligned_box(ecm)
-                if box is None:
+                local_box = link.axis_aligned_box(ecm)
+                if local_box is None:
                     return
                 pose = link.world_pose(ecm)
-                boxes[n] = {"min": vec(box.min()), "max": vec(box.max())}
+                if pose is None:
+                    return
+                boxes[n] = world_aabb(local_box, pose)
                 rot[n] = rotation_deg(pose)
                 quats[n] = quat_list(pose)
             places = {}
