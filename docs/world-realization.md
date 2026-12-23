@@ -116,9 +116,11 @@ with the same shape of example. Gazebo is not started in that case either.
 
 `translate` returns SDF 1.9 for a spec this realization can map.
 
-- A `<!-- livingproof:world {...} -->` XML comment inside `<world>` records
-  `world_id`, `world_version`, `world_format`, and (when supplied via
-  `translate` or `sha256=`) `sha256` as JSON with any `--` escaped.
+- For `livingproof-world/0.4` specs, a `<!-- livingproof:world {...} -->` XML
+  comment inside `<world>` records `world_id`, `world_version`, `world_format`,
+  and (when supplied via `translate` or `sha256=`) `sha256` as JSON with any
+  `--` and `DEL` (`\u007f`) escaped. Legacy `0.1`/`0.3` SDF output omits the
+  comment so existing realizations stay byte-identical.
 - Each box geometry (`floor`, `wall`, `threshold`, `coaming`, `obstacle`,
   `step`) becomes a static model with the same name. The model pose is the box
   centre. The collision and visual box size is the declared size, copied
@@ -128,11 +130,11 @@ with the same shape of example. Gazebo is not started in that case either.
   static models with one box collision and visual per step inside link `link`
   (all step centres, sizes, and offsets must remain finite).
 - Places become marker links in a static, collision-free `places` model. A
-  pose or a segment reference keeps the place name. Each segment or polyline
-  point `i` becomes `<place>--<i>`. A region becomes `<place>--min` and
-  `<place>--max` at the region's `z` (default `0.0`), with a visual slab
-  `region-visual--<place>` at `z + 0.0006`. Generated link names inside
-  `places` must be unique.
+  pose or a segment reference keeps the place name (with `/` replaced by `--`).
+  Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes
+  `<place>--min` and `<place>--max` at the region's `z` (default `0.0`), with a
+  visual slab `region-visual--<place>` at `z + 0.0006`. Generated link names
+  inside `places` must be unique.
 - The world SDF has no robot and no probe. A probe is added only when a check
   asks for one.
 - `gz sdf -k` must accept the SDF. The test suite runs that check.

@@ -3890,6 +3890,29 @@ def test_geometry_bounds_overflow_and_max_ramp_steps_refused():
         with pytest.raises(realization.Unsupported, match="steps"):
             realization.supported(bad_count, ext_steps)
 
+    # Stepped ramp subnormal underflow rejected (run/rise rounds to 0.0).
+    subnormal = copy.deepcopy(steps_doc)
+    stepped_sub = next(g for g in subnormal["geometry"] if g["role"] == "ramp")
+    stepped_sub["size"] = [1.0, 5e-324, 0.3]
+    stepped_sub["steps"] = 2
+    with pytest.raises(realization.Unsupported, match="underflow"):
+        realization.supported(subnormal, ext_steps)
+
+    # int subclass overriding comparisons cannot bypass MAX_RAMP_STEPS.
+    class EvilInt(int):
+        def __lt__(self, other: object) -> bool:
+            return False
+
+        def __gt__(self, other: object) -> bool:
+            return False
+
+    evil_steps = copy.deepcopy(steps_doc)
+    next(g for g in evil_steps["geometry"] if g["role"] == "ramp")["steps"] = EvilInt(
+        realization.MAX_RAMP_STEPS + 1
+    )
+    with pytest.raises(realization.Unsupported, match="steps"):
+        realization.supported(evil_steps, ext_steps)
+
     max_ok = copy.deepcopy(steps_doc)
     stepped_ok = next(g for g in max_ok["geometry"] if g["role"] == "ramp")
     stepped_ok["steps"] = realization.MAX_RAMP_STEPS
@@ -3947,18 +3970,35 @@ def test_sdf_records_world_provenance_comment(tmp_path: Path):
         "world_version": doc["content_version"],
         "world_format": doc["format"],
     }
+    cam_sdf = realization.to_sdf(doc, ext, cameras='<model name="cam"/>')
+    assert cam_sdf.index("<gravity>") < cam_sdf.index("gz-sim-sensors-system")
     with pytest.raises(realization.SpecError):
         realization.to_sdf(doc, ext, sha256="not-a-sha")
 
-    # "--" in world_id is JSON-escaped so the XML comment remains well-formed.
+    # "--" and DEL in world_id are JSON-escaped inside the provenance comment.
     dash_doc = copy.deepcopy(doc)
-    dash_doc["id"] = "ramp--edge-case"
+    dash_doc["id"] = "ramp--edge\x7fcase"
     dash_ext = realization.default_realization(
         dash_doc["id"], dash_doc["content_version"], world_format=realization.FORMAT_04
     )
     dash_sdf = realization.to_sdf(dash_doc, dash_ext, sha256=digest)
+    raw_comment = re.findall(r"<!-- livingproof:world (\{.*?\}) -->", dash_sdf)
+    assert len(raw_comment) == 1
+    assert "\x7f" not in raw_comment[0]
+    assert "\\u007f" in raw_comment[0]
     ET.fromstring(dash_sdf)
-    assert extract_provenance(dash_sdf)["world_id"] == "ramp--edge-case"
+    assert json.loads(raw_comment[0])["world_id"] == "ramp--edge\x7fcase"
+
+    # Legacy 0.1 worlds keep byte-identical SDF (no provenance comment) and Sensors order.
+    open_doc = json.loads((OPEN_01 / "world.json").read_text(encoding="utf-8"))
+    open_ext = realization.default_realization(
+        open_doc["id"],
+        open_doc["content_version"],
+        world_format=realization.SUPPORTED_FORMAT,
+    )
+    open_sdf = realization.to_sdf(open_doc, open_ext, cameras='<model name="cam"/>')
+    assert "livingproof:world" not in open_sdf
+    assert open_sdf.index("<gravity>") < open_sdf.index("gz-sim-sensors-system")
 
 
 def test_always_equal_str_cannot_bypass_format_or_units():
@@ -3993,6 +4033,55 @@ def test_always_equal_str_cannot_bypass_format_or_units():
         )
     with pytest.raises(realization.Unsupported, match="units"):
         realization.supported({**doc, "units": AlwaysEqualStr("cm")}, ext)
+
+    # str subclasses cannot bypass role, type, axis, uphill, engine, or sha256.
+    bad_role = copy.deepcopy(doc)
+    bad_role["geometry"][0]["role"] = AlwaysEqualStr("kerb")
+    with pytest.raises(realization.Unsupported, match="role"):
+        realization.supported(bad_role, ext)
+
+    bad_type = copy.deepcopy(doc)
+    bad_type["geometry"][0]["type"] = AlwaysEqualStr("mesh")
+    with pytest.raises(realization.Unsupported, match="type"):
+        realization.supported(bad_type, ext)
+
+    steps_doc, _ = _load_fixture("stepped-ramp.json")
+    steps_ext = realization.default_realization(
+        steps_doc["id"],
+        steps_doc["content_version"],
+        world_format=realization.FORMAT_04,
+    )
+    bad_axis = copy.deepcopy(steps_doc)
+    next(g for g in bad_axis["geometry"] if g["role"] == "ramp")["axis"] = (
+        AlwaysEqualStr("z")
+    )
+    with pytest.raises(realization.Unsupported, match="axis"):
+        realization.supported(bad_axis, steps_ext)
+
+    bad_uphill = copy.deepcopy(steps_doc)
+    next(g for g in bad_uphill["geometry"] if g["role"] == "ramp")["uphill"] = (
+        AlwaysEqualStr("?")
+    )
+    with pytest.raises(realization.Unsupported, match="uphill"):
+        realization.supported(bad_uphill, steps_ext)
+
+    bad_engine_ext = copy.deepcopy(ext)
+    bad_engine_ext["physics"]["engine"] = AlwaysEqualStr("bullet")
+    with pytest.raises(realization.Unsupported, match="physics engine"):
+        realization.supported(doc, bad_engine_ext)
+
+    class DigestSubclass(str):
+        pass
+
+    with pytest.raises(realization.SpecError):
+        realization.to_sdf(doc, ext, sha256=DigestSubclass(digest))
+
+    int_doc = {**doc, "id": 123}
+    int_ext = realization.default_realization(
+        123, doc["content_version"], world_format=realization.FORMAT_04
+    )
+    with pytest.raises(realization.Unsupported, match="non-empty strings"):
+        realization.supported(int_doc, int_ext)
 
 
 def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):

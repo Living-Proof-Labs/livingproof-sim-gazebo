@@ -181,7 +181,7 @@ def _identity(world_id, version, world_format) -> dict:
 
 
 def _require_sha256(digest: str) -> None:
-    if not isinstance(digest, str) or SHA256.fullmatch(digest) is None:
+    if type(digest) is not str or SHA256.fullmatch(digest) is None:
         raise SpecError(
             "sha256 must be the 64-character lowercase hexadecimal digest of the "
             f"world spec bytes. Received {digest!r}. "
@@ -756,14 +756,14 @@ def _box_bounds_problem(centre, size, label: str) -> str | None:
 
 def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None:
     name = geometry.get("name")
-    if not isinstance(name, str) or not name:
+    if type(name) is not str or not name:
         return "geometry name must be a non-empty string"
     role = geometry.get("role")
-    if role not in WORLD_04_ROLES:
+    if type(role) is not str or role not in WORLD_04_ROLES:
         return f"geometry {name!r} role {role!r}"
     gtype = geometry.get("type")
     if role in BASE_ROLES or role in RAISED_ROLES:
-        if gtype != "box":
+        if type(gtype) is not str or gtype != "box":
             return f"geometry {name!r} type {gtype!r}"
         for key in sorted(set(geometry) - GEOMETRY_KEYS):
             return f"geometry {name!r} field {key!r}"
@@ -793,7 +793,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 )
         return None
     # role == "ramp"
-    if gtype == "box":
+    if type(gtype) is str and gtype == "box":
         for key in sorted(set(geometry) - PITCHED_RAMP_KEYS):
             return f"geometry {name!r} field {key!r}"
         problem = _vec3_problem(
@@ -803,8 +803,9 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         )
         if problem:
             return problem
-        if geometry.get("axis") not in ("x", "y"):
-            return f"geometry {name!r} axis {geometry.get('axis')!r}"
+        axis = geometry.get("axis")
+        if type(axis) is not str or axis not in ("x", "y"):
+            return f"geometry {name!r} axis {axis!r}"
         pitch_deg = geometry.get("pitch_deg")
         if (
             not _finite_number(pitch_deg)
@@ -824,7 +825,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 f"wall_height {wall_height!r}"
             )
         return None
-    if gtype == "steps":
+    if type(gtype) is str and gtype == "steps":
         for key in sorted(set(geometry) - STEPPED_RAMP_KEYS):
             return f"geometry {name!r} field {key!r}"
         problem = (
@@ -838,26 +839,27 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         )
         if problem:
             return problem
-        if geometry.get("axis") not in ("x", "y"):
-            return f"geometry {name!r} axis {geometry.get('axis')!r}"
+        axis = geometry.get("axis")
+        if type(axis) is not str or axis not in ("x", "y"):
+            return f"geometry {name!r} axis {axis!r}"
         steps = geometry.get("steps")
         if (
-            isinstance(steps, bool)
-            or not isinstance(steps, int)
+            type(steps) is not int
             or not _finite_number(steps)
             or steps < 2
             or steps > MAX_RAMP_STEPS
         ):
             return f"geometry {name!r} steps {_safe_repr(steps)}"
-        if geometry.get("uphill") not in ("+", "-"):
-            return f"geometry {name!r} uphill {geometry.get('uphill')!r}"
+        uphill = geometry.get("uphill")
+        if type(uphill) is not str or uphill not in ("+", "-"):
+            return f"geometry {name!r} uphill {uphill!r}"
         origin = geometry["centre"]
         for step in stepped_ramp_steps(geometry):
             offsets = (step["centre"][i] - float(origin[i]) for i in range(3))
             if not all(
                 math.isfinite(val) for val in (*step["centre"], *step["size"], *offsets)
-            ):
-                return f"geometry {name!r} (ramp) steps overflow finite floats"
+            ) or not all(val > 0.0 for val in step["size"]):
+                return f"geometry {name!r} (ramp) steps overflow or underflow floats"
         bottom = float(geometry["centre"][2]) - 0.5 * float(geometry["size"][2])
         top = float(geometry["centre"][2]) + 0.5 * float(geometry["size"][2])
         if abs(bottom) > _EPS:
@@ -1081,17 +1083,19 @@ def supported(world: dict, extension: dict) -> None:
                 raise Unsupported(fid, ver, problem)
             geom_name = geometry["name"]
             seen_names.add(geom_name)
-            if geometry.get("type") != "box":
+            geom_type = geometry.get("type")
+            if type(geom_type) is not str or geom_type != "box":
                 raise Unsupported(
                     fid,
                     ver,
-                    f"geometry {geom_name!r} type {geometry.get('type')!r}",
+                    f"geometry {geom_name!r} type {geom_type!r}",
                 )
-            if geometry.get("role") not in BASE_ROLES:
+            geom_role = geometry.get("role")
+            if type(geom_role) is not str or geom_role not in BASE_ROLES:
                 raise Unsupported(
                     fid,
                     ver,
-                    f"geometry {geom_name!r} role {geometry.get('role')!r}",
+                    f"geometry {geom_name!r} role {geom_role!r}",
                 )
             for key in sorted(set(geometry) - GEOMETRY_KEYS):
                 raise Unsupported(fid, ver, f"geometry {geom_name!r} field {key!r}")
@@ -1126,6 +1130,10 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(
             fid, ver, "extension written for another world, version, or format"
         )
+    if type(fid) is not str or not fid or type(ver) is not str or not ver:
+        raise Unsupported(
+            fid, ver, "world id and content_version must be non-empty strings"
+        )
     for section in ("physics", "surface", "probe"):
         values = extension.get(section)
         if not isinstance(values, dict):
@@ -1157,10 +1165,9 @@ def supported(world: dict, extension: dict) -> None:
         and all(_finite_number(v) for v in gravity)
     ):
         raise Unsupported(fid, ver, f"extension physics.gravity {_safe_repr(gravity)}")
-    if extension["physics"].get("engine") not in ENGINES:
-        raise Unsupported(
-            fid, ver, f"physics engine {extension['physics'].get('engine')!r}"
-        )
+    engine = extension["physics"].get("engine")
+    if type(engine) is not str or engine not in ENGINES:
+        raise Unsupported(fid, ver, f"physics engine {engine!r}")
     for key in ("mu", "mu2", "kp", "kd", "max_vel"):
         value = extension["surface"].get(key)
         if not _finite_number(value) or value < 0:
@@ -1312,16 +1319,6 @@ def to_sdf(
     if sha256 is not None:
         _require_sha256(sha256)
     supported(world, extension)
-    provenance = {
-        "world_id": world["id"],
-        "world_version": world["content_version"],
-        "world_format": world["format"],
-    }
-    if sha256 is not None:
-        provenance["sha256"] = sha256
-    provenance_json = json.dumps(
-        provenance, ensure_ascii=True, separators=(",", ":"), sort_keys=True
-    ).replace("--", "\\u002d\\u002d")
     physics, surface_values = extension["physics"], extension["surface"]
     surface = (
         f"<surface><friction><ode><mu>{surface_values['mu']}</mu>"
@@ -1336,8 +1333,26 @@ def to_sdf(
         '<?xml version="1.0" ?>',
         '<sdf version="1.9">',
         f"  <world name={quoteattr(world['id'])}>",
-        f"    <!-- livingproof:world {provenance_json} -->",
-        f"    <gravity>{_v(physics['gravity'])}</gravity>",
+    ]
+    if world["format"] == FORMAT_04:
+        provenance = {
+            "world_id": world["id"],
+            "world_version": world["content_version"],
+            "world_format": world["format"],
+        }
+        if sha256 is not None:
+            provenance["sha256"] = sha256
+        provenance_json = (
+            json.dumps(
+                provenance, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+            )
+            .replace("--", "\\u002d\\u002d")
+            .replace("\x7f", "\\u007f")
+        )
+        out.append(f"    <!-- livingproof:world {provenance_json} -->")
+    gravity_line = f"    <gravity>{_v(physics['gravity'])}</gravity>"
+    out += [
+        gravity_line,
         (
             '    <physics name="fixed" type="ignored">'
             f"<max_step_size>{physics['max_step_size']}</max_step_size>"
@@ -1489,7 +1504,7 @@ def to_sdf(
         out.append(robot_sdf)
     if cameras:
         out.insert(
-            4,
+            out.index(gravity_line) + 1,
             '    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">'
             "<render_engine>ogre2</render_engine></plugin>",
         )
