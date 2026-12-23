@@ -943,8 +943,10 @@ def test_exact_collider_contacts_catch_thin_thresholds_and_edge_crossings():
 
     cyl = [{**cap[0], "name": "roller", "shape": "cylinder"}]
     cyl_hits = compute_collider_contacts(cyl, st_straddle, thin)
+    # Roller (r=0.03, z in [-0.01, 0.05]) encloses threshold-thin (z in [0.0, 0.04]):
+    # true minimum translation depth along +/-z is 0.02 + 0.03 = 0.05 m.
     assert cyl_hits == [
-        {"geom_a": "roller", "geom_b": "threshold-thin", "depth": pytest.approx(0.03)}
+        {"geom_a": "roller", "geom_b": "threshold-thin", "depth": pytest.approx(0.05)}
     ]
 
     # Upright cylinder endcap sits 0.003 m below floor vs 0.01 m above capsule cap range.
@@ -1034,40 +1036,70 @@ def test_exact_collider_contacts_catch_thin_thresholds_and_edge_crossings():
     assert box_hits[0]["geom_b"] == "threshold-thin"
     assert box_hits[0]["depth"] == pytest.approx(0.22, abs=1e-6)
 
-    # Rotated box crossing a thin bar edge-to-edge (all corners outside the bar).
-    thin_bar = [
-        {
-            "name": "bar",
-            "type": "box",
-            "role": "obstacle",
-            "centre": [0.0, 0.0, 0.0],
-            "size": [0.02, 0.02, 2.0],
-        }
-    ]
-    tilted_box = [
-        {
-            "name": "beam",
-            "link": "base",
-            "shape": "box",
-            "params": {"size": [2.0, 0.1, 0.1]},
-            "local_pos": [0.0, 0.0, 0.0],
-            "local_quat": [1.0, 0.0, 0.0, 0.0],
-        }
-    ]
-    edge_hits = compute_collider_contacts(
-        tilted_box,
-        {
-            "base": {
-                **st_horizontal["base"],
-                "pos": [0.0, 0.059, 0.0],
-                "quat": _quat_from_rpy(math.pi / 4.0, 0.0, 0.0),
-            }
-        },
-        thin_bar,
+    # True skew edge-vs-edge SAT pair: all 6 face axes overlap (asserted below)
+    # while the cross product of the two long axes separates or sets exact depth.
+    from livingproof_sim_gazebo._robot_worker import (
+        _cylinder_box_contact_depth,
+        _obb_box_contact_depth,
     )
-    assert len(edge_hits) == 1
-    assert edge_hits[0]["geom_a"] == "bar" and edge_hits[0]["geom_b"] == "beam"
-    assert edge_hits[0]["depth"] > 0.0
+
+    skew_box = {
+        "name": "skew",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [1.0, 1.0, 0.2],
+        "quat": _quat_from_rpy(0.0, 0.0, math.pi / 4.0),
+    }
+    ha = (0.5, 0.5, 0.1)
+    qa = _quat_from_rpy(math.pi / 4.0, 0.0, 0.0)
+    edge_box_b = {
+        "name": "edge-b",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 0.2, 0.2],
+        "quat": _quat_from_rpy(0.0, math.radians(35.0), math.radians(40.0)),
+    }
+    qa_skew = _quat_from_rpy(math.radians(30.0), 0.0, math.radians(-35.0))
+    axes_a = [
+        quat_rotate(qa_skew, e)
+        for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    ]
+    axes_b = [
+        quat_rotate(edge_box_b["quat"], e)
+        for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    ]
+    ua, ub = axes_a[0], axes_b[0]
+    cross = (
+        ua[1] * ub[2] - ua[2] * ub[1],
+        ua[2] * ub[0] - ua[0] * ub[2],
+        ua[0] * ub[1] - ua[1] * ub[0],
+    )
+    cnorm = math.sqrt(sum(c * c for c in cross))
+    cunit = tuple(c / cnorm for c in cross)
+    ext_a = sum(
+        0.1 * abs(sum(axes_a[k][i] * cunit[i] for i in range(3))) for k in (1, 2)
+    )
+    ext_b = sum(
+        0.1 * abs(sum(axes_b[k][i] * cunit[i] for i in range(3))) for k in (1, 2)
+    )
+    sep_shift = ext_a + ext_b + 0.01
+    hit_shift = ext_a + ext_b - 0.01
+    sep_pos = tuple(sep_shift * c for c in cunit)
+    # Confirm all 6 face normals still overlap at the separating position.
+    ha_skew = (1.0, 0.1, 0.1)
+    for ax in axes_a + axes_b:
+        ra = sum(
+            ha_skew[k] * abs(sum(axes_a[k][i] * ax[i] for i in range(3)))
+            for k in range(3)
+        )
+        rb = sum(
+            ha_skew[k] * abs(sum(axes_b[k][i] * ax[i] for i in range(3)))
+            for k in range(3)
+        )
+        assert abs(sum(sep_pos[i] * ax[i] for i in range(3))) - (ra + rb) < -0.1
+    assert _obb_box_contact_depth(sep_pos, ha_skew, qa_skew, edge_box_b) is None
+    skew_depth = _obb_box_contact_depth(
+        tuple(hit_shift * c for c in cunit), ha_skew, qa_skew, edge_box_b
+    )
+    assert skew_depth == pytest.approx(0.01, abs=1e-6)
 
     # Clearly separated rotated box vs pitched ramp returns no contact.
     ramp_doc, _ = _load_fixture("pitched-ramp.json")
@@ -1085,6 +1117,116 @@ def test_exact_collider_contacts_catch_thin_thresholds_and_edge_crossings():
             [ramp],
         )
         == []
+    )
+    # Keep unused variables exercised via helper sanity check (containment in OBB).
+    assert _obb_box_contact_depth((0.0, 0.0, 0.0), ha, qa, skew_box) is not None
+
+    # Tilted cylinder resting on flat floor with exact 0.001 m vertical penetration.
+    big_floor = {
+        "name": "big-floor",
+        "centre": [0.0, 0.0, -0.5],
+        "size": [10.0, 10.0, 1.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    for deg in (1.0, 5.0, 15.0, 45.0):
+        rad = math.radians(deg)
+        half_z = 0.05 * math.sin(rad) + 0.2 * math.cos(rad)
+        d = _cylinder_box_contact_depth(
+            (0.0, 0.0, half_z - 0.001),
+            0.05,
+            0.2,
+            _quat_from_rpy(0.0, rad, 0.0),
+            big_floor,
+        )
+        assert d == pytest.approx(0.001, abs=1e-6), deg
+
+    # Upright cylinder touching pitched ramp with exact 0.001 m normal penetration.
+    for deg in (4.763641690726177, 15.0, 30.0, 45.0):
+        rad = math.radians(deg)
+        normal = (-math.sin(rad), 0.0, math.cos(rad))
+        rq = _quat_from_rpy(0.0, -rad, 0.0)
+        ramp_box = {
+            "name": "slope",
+            "centre": [0.0, 0.0, -0.5 * math.cos(rad)],
+            "size": [10.0, 10.0, 1.0],
+            "quat": rq,
+        }
+        cyl_ext = 0.1 * abs(normal[0]) + 0.2 * abs(normal[2])
+        # Centre offset along ramp normal from ramp centre by (0.5 + cyl_ext - 0.001).
+        cpos = tuple(
+            ramp_box["centre"][i] + (0.5 + cyl_ext - 0.001) * normal[i]
+            for i in range(3)
+        )
+        d = _cylinder_box_contact_depth(cpos, 0.1, 0.2, (1.0, 0.0, 0.0, 0.0), ramp_box)
+        assert d == pytest.approx(0.001, abs=1e-6), deg
+
+    # Cylinder containment inside larger boxes matches true minimum translation depth.
+    for bsize, expected_depth in (
+        ([2.0, 2.0, 2.0], 1.1),
+        ([0.4, 0.4, 2.0], 0.3),
+        ([0.25, 0.25, 0.45], 0.225),
+    ):
+        d = _cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            0.1,
+            0.2,
+            (1.0, 0.0, 0.0, 0.0),
+            {"centre": [0.0, 0.0, 0.0], "size": bsize, "quat": (1.0, 0.0, 0.0, 0.0)},
+        )
+        assert d == pytest.approx(expected_depth, abs=1e-6)
+
+    # Small box completely inside cylinder around its axis.
+    small_inside = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [0.04, 0.04, 0.04],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.1, 0.2, (1.0, 0.0, 0.0, 0.0), small_inside
+    ) == pytest.approx(0.12, abs=1e-6)
+
+    # Degenerate zero-length cylinder (flat disk).
+    disk_floor = {
+        "centre": [0.0, 0.0, -0.5],
+        "size": [2.0, 2.0, 1.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.1, 0.0, (1.0, 0.0, 0.0, 0.0), disk_floor
+    ) == pytest.approx(0.0, abs=1e-6)
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, -0.01), 0.1, 0.0, (1.0, 0.0, 0.0, 0.0), disk_floor
+    ) == pytest.approx(0.01, abs=1e-6)
+    assert (
+        _cylinder_box_contact_depth(
+            (0.0, 0.0, 0.5e-6), 0.1, 0.0, (1.0, 0.0, 0.0, 0.0), disk_floor
+        )
+        == 0.0
+    )
+    assert (
+        _cylinder_box_contact_depth(
+            (0.0, 0.0, 2e-6), 0.1, 0.0, (1.0, 0.0, 0.0, 0.0), disk_floor
+        )
+        is None
+    )
+
+    # Rotated 45 deg corner penetrating cylinder curved barrel radially by 0.005 m.
+    corner_box = {
+        "centre": [0.095 + 0.1 * math.sqrt(2.0), 0.0, 0.0],
+        "size": [0.2, 0.2, 0.1],
+        "quat": _quat_from_rpy(0.0, 0.0, math.pi / 4.0),
+    }
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.1, 0.2, (1.0, 0.0, 0.0, 0.0), corner_box
+    ) == pytest.approx(0.005, abs=1e-6)
+
+
+def test_place_z_problem_boundaries():
+    assert realization._place_z_problem(0.0, "p", 2.5) is None
+    assert realization._place_z_problem(2.5 - 1e-6, "p", 2.5) is None
+    assert realization._place_z_problem(-1e-10, "p", 2.5) == "p z must be >= 0"
+    assert "must be below wall_height" in (
+        realization._place_z_problem(2.5 - 1e-10, "p", 2.5) or ""
     )
 
 
@@ -1138,6 +1280,50 @@ def test_probe_start_uses_surface_normal_on_pitched_ramp():
     )
     assert realization.point_box_distance(start, prim) == pytest.approx(0.1, abs=1e-12)
 
+    # Negative pitch on both x and y axes tilts normal toward +x / +y respectively.
+    neg_x = {**ramp_45, "name": "neg-x", "pitch_deg": -20.0}
+    tx = math.radians(-20.0)
+    nx_top = [-0.05 * math.sin(tx), 0.0, 0.5 + 0.05 * math.cos(tx)]
+    nx_start = realization.probe_start(
+        {
+            "geometry": [neg_x],
+            "places": [
+                {
+                    "name": "spawn-centre",
+                    "type": "pose",
+                    "position": nx_top,
+                    "yaw_deg": 0.0,
+                }
+            ],
+        },
+        ext,
+    )
+    assert nx_start[0] > nx_top[0]
+    assert realization.point_box_distance(
+        nx_start, realization.geometry_primitives([neg_x])[0]
+    ) == pytest.approx(0.1, abs=1e-12)
+
+    neg_y = {**ramp_45, "name": "neg-y", "axis": "y", "pitch_deg": -20.0}
+    ny_top = [0.0, -0.05 * math.sin(tx), 0.5 + 0.05 * math.cos(tx)]
+    ny_start = realization.probe_start(
+        {
+            "geometry": [neg_y],
+            "places": [
+                {
+                    "name": "spawn-centre",
+                    "type": "pose",
+                    "position": ny_top,
+                    "yaw_deg": 0.0,
+                }
+            ],
+        },
+        ext,
+    )
+    assert ny_start[1] > ny_top[1]
+    assert realization.point_box_distance(
+        ny_start, realization.geometry_primitives([neg_y])[0]
+    ) == pytest.approx(0.1, abs=1e-12)
+
     # Point on pitched-ramp.json ramp-1 top plane sits tangent at exact radius 0.1.
     ramp_doc, _ = _load_fixture("pitched-ramp.json")
     ramp = next(g for g in ramp_doc["geometry"] if g["name"] == "ramp-1")
@@ -1169,6 +1355,76 @@ def test_probe_start_uses_surface_normal_on_pitched_ramp():
         ],
     }
     assert realization.probe_start(world_below, ext) == pytest.approx([0.0, 0.0, 0.1])
+
+    # Flat-floor / pitched-ramp foot junction lifts vertically instead of sinking into floor.
+    low_edge_ramp = {
+        "name": "steep-foot",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5 * math.sin(theta) - 0.05 * math.cos(theta)],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    foot_pt = [-0.5 * math.cos(theta) - 0.05 * math.sin(theta), 0.0, 0.0]
+    floor_geom = {
+        "name": "floor",
+        "type": "box",
+        "role": "floor",
+        "centre": [0.0, 0.0, -0.05],
+        "size": [4.0, 4.0, 0.1],
+    }
+    junction_start = realization.probe_start(
+        {
+            "geometry": [floor_geom, low_edge_ramp],
+            "places": [
+                {
+                    "name": "spawn-centre",
+                    "type": "pose",
+                    "position": foot_pt,
+                    "yaw_deg": 0.0,
+                }
+            ],
+        },
+        ext,
+    )
+    assert junction_start == pytest.approx([foot_pt[0], foot_pt[1], 0.1], abs=1e-12)
+
+    # Adjacent pitched ramps meeting at a crest choose +z (greatest clearance over both faces).
+    ramp_left = {
+        "name": "ramp-left",
+        "type": "box",
+        "role": "ramp",
+        "centre": [-0.5 * math.cos(theta) + 0.05 * math.sin(theta), 0.0, 0.5],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    ramp_right = {
+        "name": "ramp-right",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.5 * math.cos(theta) - 0.05 * math.sin(theta), 0.0, 0.5],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": -45.0,
+    }
+    crest = [0.0, 0.0, 0.5 + 0.5 * math.sin(theta) + 0.05 * math.cos(theta)]
+    crest_start = realization.probe_start(
+        {
+            "geometry": [ramp_left, ramp_right],
+            "places": [
+                {
+                    "name": "spawn-centre",
+                    "type": "pose",
+                    "position": crest,
+                    "yaw_deg": 0.0,
+                }
+            ],
+        },
+        ext,
+    )
+    assert crest_start == pytest.approx([crest[0], crest[1], crest[2] + 0.1], abs=1e-12)
 
 
 def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
@@ -1270,29 +1526,38 @@ def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
         ("gz.transport13", gz_transport),
     ):
         monkeypatch.setitem(sys.modules, mod_name, mod)
-    sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
-    import livingproof_sim_gazebo._world_worker as worker
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    try:
+        import livingproof_sim_gazebo._world_worker as worker
 
-    missing_pose_world = _World(
-        {
-            "floor": {"link": _Pose((0.0, 0.0, 0.0))},
-            "places": {"spawn-west": None},
-        }
-    )
-    assert worker.read_back(missing_pose_world, None, ["floor"], ["spawn-west"]) is None
+        missing_pose_world = _World(
+            {
+                "floor": {"link": _Pose((0.0, 0.0, 0.0))},
+                "places": {"spawn-west": None},
+            }
+        )
+        assert (
+            worker.read_back(missing_pose_world, None, ["floor"], ["spawn-west"])
+            is None
+        )
 
-    complete_world = _World(
-        {
-            "floor": {"link": _Pose((0.0, 0.0, 0.0))},
-            "places": {"spawn-west": _Pose((1.0, 2.0, 0.0))},
-            "probe": {"ball": _Pose((1.0, 2.0, 0.1))},
-        }
-    )
-    without_probe = worker.read_back(
-        complete_world, None, ["floor"], ["spawn-west"], include_probe=False
-    )
-    assert without_probe is not None and "probe" not in without_probe
-    with_probe = worker.read_back(
-        complete_world, None, ["floor"], ["spawn-west"], include_probe=True
-    )
-    assert with_probe is not None and with_probe["probe"] == [1.0, 2.0, 0.1]
+        complete_world = _World(
+            {
+                "floor": {"link": _Pose((0.0, 0.0, 0.0))},
+                "places": {"spawn-west": _Pose((1.0, 2.0, 0.0))},
+                "probe": {"ball": _Pose((1.0, 2.0, 0.1))},
+            }
+        )
+        without_probe = worker.read_back(
+            complete_world, None, ["floor"], ["spawn-west"], include_probe=False
+        )
+        assert without_probe is not None and "probe" not in without_probe
+        with_probe = worker.read_back(
+            complete_world, None, ["floor"], ["spawn-west"], include_probe=True
+        )
+        assert with_probe is not None and with_probe["probe"] == [1.0, 2.0, 0.1]
+    finally:
+        if prev_worker is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker

@@ -152,9 +152,11 @@ does not import that fixture.
 The probe is a sliding sphere: three prismatic joints and no rotation. Its
 radius, density, friction, and speed limit come from the realization. It starts
 at the spec place `spawn-centre`, offset by one radius along the supporting
-surface normal (straight up on flat floors and stepped ramps, or perpendicular
-to the top face on a pitched ramp so there is no initial penetration). Joint
-velocity commands drive it. It is not teleported.
+surface normal (straight up on flat floors, stepped ramps, and flat-to-ramp
+junctions, or perpendicular to the top face when `spawn-centre` lies solely on
+a pitched ramp so there is no initial penetration; at a ramp-to-ramp seam the
+candidate normal with greatest clearance is chosen). Joint velocity commands
+drive it. It is not teleported.
 
 Gazebo Sim 8 with dartsim cannot reset in-process. The reset check is a reload:
 one server reads the world and moves the probe, and a fresh server loads the

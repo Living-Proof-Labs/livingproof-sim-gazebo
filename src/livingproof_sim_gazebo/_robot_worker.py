@@ -156,7 +156,11 @@ def _obb_box_contact_depth(
     box: dict[str, Any],
     tol: float = _CONTACT_TOL,
 ) -> float | None:
-    """Exact 15-axis Separating Axis Theorem contact depth for two oriented boxes."""
+    """15-axis Separating Axis Theorem contact depth for two oriented boxes.
+
+    Per-axis tolerance ``tol`` yields exact overlap detection for ``depth > 0``
+    and a conservative ``<= sqrt(3) * tol`` near-touch band in 3D corners.
+    """
     bc = box["centre"]
     bsize = box["size"]
     quat_b = box.get("quat", (1.0, 0.0, 0.0, 0.0))
@@ -219,18 +223,21 @@ def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, floa
     return lower[:-1] + upper[:-1]
 
 
-def _origin_to_convex_2d_distance(points: list[tuple[float, float]]) -> float:
+def _closest_point_on_convex_2d_to_origin(
+    points: list[tuple[float, float]],
+) -> tuple[float, float]:
     hull = _convex_hull_2d(points)
     if len(hull) == 1:
-        return math.hypot(hull[0][0], hull[0][1])
+        return hull[0]
     if len(hull) >= 3 and all(
         hull[i][0] * hull[(i + 1) % len(hull)][1]
         - hull[i][1] * hull[(i + 1) % len(hull)][0]
         >= 0.0
         for i in range(len(hull))
     ):
-        return 0.0
+        return (0.0, 0.0)
     best_sq = math.inf
+    best_pt = hull[0]
     edges = (
         [(hull[0], hull[1])]
         if len(hull) == 2
@@ -248,8 +255,10 @@ def _origin_to_convex_2d_distance(points: list[tuple[float, float]]) -> float:
         px = a[0] + t * dx
         py = a[1] + t * dy
         sq = px * px + py * py
-        best_sq = min(best_sq, sq)
-    return math.sqrt(best_sq)
+        if sq < best_sq:
+            best_sq = sq
+            best_pt = (px, py)
+    return best_pt
 
 
 def _slab_projection_points(
@@ -276,12 +285,33 @@ def _cylinder_box_contact_depth(
     box: dict[str, Any],
     tol: float = _CONTACT_TOL,
 ) -> float | None:
-    """Exact cylinder-vs-OBB contact test with positive penetration depth."""
+    """Cylinder-vs-OBB contact test with separating-axis penetration depth.
+
+    Intersection is exact at ``tol = 0`` (the endcap ``tol`` band is a
+    conservative ``<= sqrt(2) * tol`` bound). Reported depth is the minimum
+    penetration across the cylinder axis, the three box face normals, and (when
+    the origin lies outside the projected slab hull) the nearest radial axis
+    against the full 3D box — exact for flat face and containment contacts, and
+    an upper bound on skew rim-vs-edge contacts.
+    """
     bc = box["centre"]
     bsize = box["size"]
     bquat = box.get("quat", (1.0, 0.0, 0.0, 0.0))
     hb = (0.5 * float(bsize[0]), 0.5 * float(bsize[1]), 0.5 * float(bsize[2]))
     inv_c = quat_conj(quat)
+    bc_c = quat_rotate(
+        inv_c,
+        (
+            float(bc[0]) - centre[0],
+            float(bc[1]) - centre[1],
+            float(bc[2]) - centre[2],
+        ),
+    )
+    box_axes_c = (
+        quat_rotate(inv_c, quat_rotate(bquat, (1.0, 0.0, 0.0))),
+        quat_rotate(inv_c, quat_rotate(bquat, (0.0, 1.0, 0.0))),
+        quat_rotate(inv_c, quat_rotate(bquat, (0.0, 0.0, 1.0))),
+    )
     corners: list[tuple[float, float, float]] = []
     for mask in range(8):
         local = (
@@ -302,16 +332,27 @@ def _cylinder_box_contact_depth(
         return None
     slab_pts = _slab_projection_points(corners, half_len)
     if slab_pts:
-        dist_2d = _origin_to_convex_2d_distance(slab_pts)
+        closest_2d = _closest_point_on_convex_2d_to_origin(slab_pts)
+        dist_2d = math.hypot(closest_2d[0], closest_2d[1])
         if dist_2d > radius + tol:
             return None
         if dist_2d >= radius:
             return 0.0
-        return max(0.0, min(radius - dist_2d, half_len - z_min, z_max + half_len))
+        # Minimum penetration over guaranteed-separating 3D support axes.
+        depths = [min(half_len - z_min, z_max + half_len)]
+        for k, axis in enumerate(box_axes_c):
+            cyl_ext = radius * math.hypot(axis[0], axis[1]) + half_len * abs(axis[2])
+            depths.append(hb[k] + cyl_ext - abs(_dot(bc_c, axis)))
+        if dist_2d > 1e-12:
+            rad_axis = (closest_2d[0] / dist_2d, closest_2d[1] / dist_2d, 0.0)
+            box_ext = sum(hb[k] * abs(_dot(box_axes_c[k], rad_axis)) for k in range(3))
+            depths.append(radius + box_ext - abs(_dot(bc_c, rad_axis)))
+        return max(0.0, min(depths))
     tol_pts = _slab_projection_points(corners, half_len + tol)
     if not tol_pts:
         return None
-    dist_2d = _origin_to_convex_2d_distance(tol_pts)
+    closest_2d = _closest_point_on_convex_2d_to_origin(tol_pts)
+    dist_2d = math.hypot(closest_2d[0], closest_2d[1])
     rad_gap = max(dist_2d - radius, 0.0)
     z_gap = max(z_min - half_len, -half_len - z_max, 0.0)
     return 0.0 if math.hypot(rad_gap, z_gap) <= tol else None

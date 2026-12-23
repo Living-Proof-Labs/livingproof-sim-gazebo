@@ -1263,31 +1263,64 @@ def boxes_reached(
 
 
 def _surface_normal_at(
-    point: list[float] | tuple[float, float, float], geometry: list[dict]
+    point: list[float] | tuple[float, float, float],
+    geometry: list[dict],
+    radius: float,
 ) -> tuple[float, float, float]:
-    """Upward unit normal of the supporting pitched ramp top face at ``point``, else +z."""
-    best_dist: float | None = None
-    best_normal = (0.0, 0.0, 1.0)
+    """Upward unit normal for the supporting surface at ``point``, else +z.
+
+    Flat tops (floor, threshold, coaming, obstacle, step, stepped ramp) take
+    priority over pitched ramps so a probe spawned at a ramp-floor or
+    ramp-landing junction lifts vertically rather than sinking into the flat
+    surface. When multiple pitched ramps support ``point``, selects the
+    candidate normal (including +z) with greatest minimum clearance across all
+    world geometry.
+    """
+    candidates: list[tuple[float, float, float]] = []
     for item in geometry:
-        if not is_pitched_ramp(item):
-            continue
-        local_size, _, quat = pitched_ramp_box(item)
-        centre = item["centre"]
-        rel = (
-            float(point[0]) - float(centre[0]),
-            float(point[1]) - float(centre[1]),
-            float(point[2]) - float(centre[2]),
+        if is_pitched_ramp(item):
+            local_size, _, quat = pitched_ramp_box(item)
+            centre = item["centre"]
+            rel = (
+                float(point[0]) - float(centre[0]),
+                float(point[1]) - float(centre[1]),
+                float(point[2]) - float(centre[2]),
+            )
+            rel = _quat_rotate(_quat_conj(quat), rel)
+            hx, hy, hz = (0.5 * float(v) for v in local_size)
+            if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
+                continue
+            if abs(rel[2] - hz) <= 1e-3:
+                normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
+                if normal[2] < 0.0:
+                    normal = (-normal[0], -normal[1], -normal[2])
+                candidates.append(normal)
+        else:
+            for prim in geometry_primitives([item]):
+                centre = prim["centre"]
+                hx, hy, hz = (0.5 * float(v) for v in prim["size"])
+                if (
+                    abs(float(point[0]) - centre[0]) <= hx + _EPS
+                    and abs(float(point[1]) - centre[1]) <= hy + _EPS
+                    and abs(float(point[2]) - (centre[2] + hz)) <= 1e-3
+                ):
+                    return (0.0, 0.0, 1.0)
+    if not candidates:
+        return (0.0, 0.0, 1.0)
+    if len(candidates) == 1:
+        return candidates[0]
+    primitives = geometry_primitives(geometry)
+    best_normal = (0.0, 0.0, 1.0)
+    best_clearance = -math.inf
+    for normal in [(0.0, 0.0, 1.0), *candidates]:
+        probe_pos = (
+            float(point[0]) + radius * normal[0],
+            float(point[1]) + radius * normal[1],
+            float(point[2]) + radius * normal[2],
         )
-        rel = _quat_rotate(_quat_conj(quat), rel)
-        hx, hy, hz = (0.5 * float(v) for v in local_size)
-        if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
-            continue
-        gap = abs(rel[2] - hz)
-        if gap <= 1e-3 and (best_dist is None or gap < best_dist):
-            best_dist = gap
-            normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
-            if normal[2] < 0.0:
-                normal = (-normal[0], -normal[1], -normal[2])
+        clearance = min(point_box_distance(probe_pos, prim) for prim in primitives)
+        if clearance > best_clearance + 1e-12:
+            best_clearance = clearance
             best_normal = normal
     return best_normal
 
@@ -1295,9 +1328,10 @@ def _surface_normal_at(
 def probe_start(world: dict, extension: dict) -> list[float]:
     """Sphere centre at the spec's spawn-centre, lifted by the realization radius.
 
-    Offsets straight up on flat floors and stepped ramps, or along the outward
-    top-face normal when ``spawn-centre`` lies on a pitched ramp, so the probe
-    starts tangent to the supporting surface rather than penetrating it.
+    Offsets straight up on flat floors, stepped ramps, and flat-to-ramp
+    junctions, or along the outward top-face normal when ``spawn-centre`` lies
+    solely on a pitched ramp, so the probe starts tangent to the supporting
+    surface rather than penetrating it.
     """
     poses = [place for place in world["places"] if place["type"] == "pose"]
     centre = next(
@@ -1305,7 +1339,7 @@ def probe_start(world: dict, extension: dict) -> list[float]:
         poses[0]["position"] if poses else [0.0, 0.0, 0.0],
     )
     radius = float(extension["probe"]["radius"])
-    normal = _surface_normal_at(centre, world.get("geometry", []))
+    normal = _surface_normal_at(centre, world.get("geometry", []), radius)
     return [
         float(centre[0]) + radius * normal[0],
         float(centre[1]) + radius * normal[1],
