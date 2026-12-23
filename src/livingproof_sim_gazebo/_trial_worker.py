@@ -9,10 +9,34 @@ from pathlib import Path
 import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
+from livingproof_sim_gazebo.realization import MAX_UINT64, _safe_repr
+
+
+def _total_steps(periods, period_steps) -> int:
+    if isinstance(periods, bool) or not isinstance(periods, int) or periods < 0:
+        raise ValueError(
+            f"trial periods {_safe_repr(periods)} must be a non-negative integer."
+        )
+    if (
+        isinstance(period_steps, bool)
+        or not isinstance(period_steps, int)
+        or period_steps < 1
+        or period_steps > MAX_UINT64
+    ):
+        raise ValueError(
+            f"trial period_steps {_safe_repr(period_steps)} must be an integer in "
+            f"[1, {MAX_UINT64}]."
+        )
+    total = periods * period_steps
+    if total > MAX_UINT64:
+        raise ValueError(f"trial total steps exceeds uint64 limit ({MAX_UINT64}).")
+    return total
+
 
 def main():
     path, request = Path(sys.argv[1]), json.loads(sys.argv[2])
-    periods, period_steps = int(request["periods"]), int(request["period_steps"])
+    periods, period_steps = request["periods"], request["period_steps"]
+    total_steps = _total_steps(periods, period_steps)
     fixture = TestFixture(str(path))
     samples = []
 
@@ -32,7 +56,8 @@ def main():
 
     fixture.on_post_update(post)
     fixture.finalize()
-    fixture.server().run(True, periods * period_steps, False)
+    if total_steps:  # run(..., 0, ...) would run forever
+        fixture.server().run(True, total_steps, False)
     print(json.dumps({"samples": samples}))
 
 

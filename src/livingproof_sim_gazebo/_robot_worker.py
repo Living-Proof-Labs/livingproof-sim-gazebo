@@ -23,6 +23,8 @@ from livingproof_sim_gazebo.mjcf_to_sdf import (
     quat_rotate,
 )
 from livingproof_sim_gazebo.realization import (
+    MAX_UINT64,
+    _safe_repr,
     geometry_primitives,
     point_box_distance,
     ray_box_distance,
@@ -592,8 +594,16 @@ def step_control_period(
     targets: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Advance Gazebo by one control period and verify that the step actually advanced."""
-    if period_steps < 1:
-        raise RuntimeError(f"period_steps must be >= 1, got {period_steps!r}")
+    if (
+        isinstance(period_steps, bool)
+        or not isinstance(period_steps, int)
+        or period_steps < 1
+        or period_steps > MAX_UINT64
+    ):
+        raise RuntimeError(
+            f"period_steps must be an integer in [1, {MAX_UINT64}], "
+            f"got {_safe_repr(period_steps)}"
+        )
     if targets:
         state["targets"] = {k: float(v) for k, v in targets.items()}
         state["has_targets"] = True
@@ -993,7 +1003,17 @@ def main() -> None:
     colliders_meta: list[dict[str, Any]] = meta["colliders"]
     geometry: list[dict[str, Any]] = meta["geometry"]
     gravity = tuple(float(g) for g in meta["gravity"])
-    period_steps = int(meta["period_steps"])
+    period_steps = meta["period_steps"]
+    if (
+        isinstance(period_steps, bool)
+        or not isinstance(period_steps, int)
+        or period_steps < 1
+        or period_steps > MAX_UINT64
+    ):
+        raise ValueError(
+            f"period_steps must be an integer in [1, {MAX_UINT64}], "
+            f"got {_safe_repr(period_steps)}"
+        )
     initial_joint_positions: dict[str, float] = meta["initial_joint_positions"]
 
     needed_links = {base_body}
