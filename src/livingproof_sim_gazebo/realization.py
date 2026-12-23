@@ -281,7 +281,35 @@ def _number(value) -> bool:
 
 
 def _finite_number(value) -> bool:
-    return _number(value) and math.isfinite(value)
+    if not _number(value):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
+    """Return finite positive ``(mass, inertia)`` for a probe sphere, else ``None``."""
+    try:
+        radius = float(radius_raw)
+        density = float(density_raw)
+        mass = density * 4.0 / 3.0 * math.pi * (radius**3)
+        inertia = 0.4 * mass * radius * radius
+    except OverflowError:
+        return None
+    if not (
+        math.isfinite(radius)
+        and radius > 0.0
+        and math.isfinite(density)
+        and density > 0.0
+        and math.isfinite(mass)
+        and mass > 0.0
+        and math.isfinite(inertia)
+        and inertia > 0.0
+    ):
+        return None
+    return mass, inertia
 
 
 def _vec3_problem(value, label: str, *, positive: bool = False) -> str | None:
@@ -679,7 +707,12 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         if geometry.get("axis") not in ("x", "y"):
             return f"geometry {name!r} axis {geometry.get('axis')!r}"
         steps = geometry.get("steps")
-        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 2:
+        if (
+            isinstance(steps, bool)
+            or not isinstance(steps, int)
+            or not _finite_number(steps)
+            or steps < 2
+        ):
             return f"geometry {name!r} steps {steps!r}"
         if geometry.get("uphill") not in ("+", "-"):
             return f"geometry {name!r} uphill {geometry.get('uphill')!r}"
@@ -706,8 +739,11 @@ def _interval_problem(value, label: str) -> str | None:
         or not all(_finite_number(item) for item in value)
     ):
         return f"{label} must be a list of 2 finite numbers"
-    if float(value[0]) >= float(value[1]):
+    lo, hi = float(value[0]), float(value[1])
+    if lo >= hi:
         return f"{label} must be strictly increasing"
+    if not (math.isfinite(hi - lo) and math.isfinite(lo + hi)):
+        return f"{label} must have finite span and centre"
     return None
 
 
@@ -719,9 +755,16 @@ def _place_z_problem(value: float, label: str, wall_height: float) -> str | None
     return None
 
 
-def _world_04_places_problem(places, wall_height: float) -> str | None:
-    if not isinstance(places, list) or not places:
+def _places_problem(
+    places, *, allow_z: bool = False, wall_height: float | None = None
+) -> str | None:
+    if not isinstance(places, list):
+        return "places must be a list"
+    if not places:
         return "places must be a non-empty list"
+    if allow_z and wall_height is None:
+        raise ValueError("wall_height is required when allow_z is True")
+    key_map = WORLD_04_PLACE_KEYS if allow_z else PLACE_KEYS
     seen_names: set[str] = set()
     for place in places:
         if not isinstance(place, dict):
@@ -733,9 +776,9 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
             return f"place name {name!r} is duplicated"
         seen_names.add(name)
         kind = place.get("type")
-        allowed = WORLD_04_PLACE_KEYS.get(kind)
-        if allowed is None:
+        if not isinstance(kind, str) or kind not in key_map:
             return f"place {name!r} type {kind!r}"
+        allowed = key_map[kind]
         for key in sorted(set(place) - allowed):
             return f"place {name!r} field {key!r}"
         if kind == "region":
@@ -744,7 +787,8 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
             ) or _interval_problem(place.get("y"), f"place {name!r} y")
             if problem:
                 return problem
-            if "z" in place:
+            if allow_z and "z" in place:
+                assert wall_height is not None
                 z_val = place["z"]
                 if (
                     not _finite_number(z_val)
@@ -753,13 +797,16 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
                 ):
                     return f"place {name!r} z {z_val!r}"
         elif kind == "pose":
-            problem = _vec3_problem(
-                place.get("position"), f"place {name!r} position"
-            ) or _place_z_problem(
-                float(place["position"][2]), f"place {name!r} position", wall_height
-            )
+            problem = _vec3_problem(place.get("position"), f"place {name!r} position")
             if problem:
                 return problem
+            if allow_z:
+                assert wall_height is not None
+                problem = _place_z_problem(
+                    float(place["position"][2]), f"place {name!r} position", wall_height
+                )
+                if problem:
+                    return problem
             if not _finite_number(place.get("yaw_deg")):
                 return f"place {name!r} yaw_deg {place.get('yaw_deg')!r}"
         elif kind == "segment":
@@ -767,33 +814,48 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
             if not isinstance(pts, list) or len(pts) != 2:
                 return f"place {name!r} points must have 2 points"
             for idx, pt in enumerate(pts):
-                problem = _vec3_problem(
-                    pt, f"place {name!r} points[{idx}]"
-                ) or _place_z_problem(
-                    float(pt[2]), f"place {name!r} points[{idx}]", wall_height
+                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
+                if problem:
+                    return problem
+                if allow_z:
+                    assert wall_height is not None
+                    problem = _place_z_problem(
+                        float(pt[2]), f"place {name!r} points[{idx}]", wall_height
+                    )
+                    if problem:
+                        return problem
+            problem = _vec3_problem(place.get("reference"), f"place {name!r} reference")
+            if problem:
+                return problem
+            if allow_z:
+                assert wall_height is not None
+                problem = _place_z_problem(
+                    float(place["reference"][2]),
+                    f"place {name!r} reference",
+                    wall_height,
                 )
                 if problem:
                     return problem
-            problem = _vec3_problem(
-                place.get("reference"), f"place {name!r} reference"
-            ) or _place_z_problem(
-                float(place["reference"][2]), f"place {name!r} reference", wall_height
-            )
-            if problem:
-                return problem
         elif kind == "polyline":
             pts = place.get("points")
             if not isinstance(pts, list) or len(pts) < 2:
                 return f"place {name!r} points must have at least 2 points"
             for idx, pt in enumerate(pts):
-                problem = _vec3_problem(
-                    pt, f"place {name!r} points[{idx}]"
-                ) or _place_z_problem(
-                    float(pt[2]), f"place {name!r} points[{idx}]", wall_height
-                )
+                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
                 if problem:
                     return problem
+                if allow_z:
+                    assert wall_height is not None
+                    problem = _place_z_problem(
+                        float(pt[2]), f"place {name!r} points[{idx}]", wall_height
+                    )
+                    if problem:
+                        return problem
     return None
+
+
+def _world_04_places_problem(places, wall_height: float) -> str | None:
+    return _places_problem(places, allow_z=True, wall_height=wall_height)
 
 
 def supported(world: dict, extension: dict) -> None:
@@ -808,11 +870,7 @@ def supported(world: dict, extension: dict) -> None:
         problem = _boundaries_problem(world["boundaries"])
         if problem:
             raise Unsupported(fid, ver, problem)
-    if world_format in ("livingproof-world/0.3", FORMAT_04):
-        problem = _traversals_problem(world)
-        if problem:
-            raise Unsupported(fid, ver, problem)
-    elif "traversals" in world:
+    if world_format == SUPPORTED_FORMAT and "traversals" in world:
         raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
     if world.get("units") != "m":
         raise Unsupported(fid, ver, f"units {world.get('units')!r}")
@@ -844,8 +902,17 @@ def supported(world: dict, extension: dict) -> None:
         problem = _world_04_places_problem(world.get("places"), float(wall_height))
         if problem:
             raise Unsupported(fid, ver, problem)
+        problem = _traversals_problem(world)
+        if problem:
+            raise Unsupported(fid, ver, problem)
     else:
-        for geometry in world["geometry"]:
+        geometries = world.get("geometry")
+        if not isinstance(geometries, list) or not geometries:
+            raise Unsupported(fid, ver, "geometry must be a non-empty list")
+        seen_names = set()
+        for geometry in geometries:
+            if not isinstance(geometry, dict):
+                raise Unsupported(fid, ver, "geometry item must be an object")
             geom_name = geometry.get("name")
             if not isinstance(geom_name, str) or not geom_name:
                 raise Unsupported(fid, ver, "geometry name must be a non-empty string")
@@ -855,32 +922,39 @@ def supported(world: dict, extension: dict) -> None:
                     ver,
                     f"geometry name {geom_name!r} is reserved for Gazebo models",
                 )
+            if geom_name in seen_names:
+                raise Unsupported(
+                    fid, ver, f"geometry name {geom_name!r} is duplicated"
+                )
+            seen_names.add(geom_name)
             if geometry.get("type") != "box":
                 raise Unsupported(
                     fid,
                     ver,
-                    f"geometry {geometry.get('name')!r} type {geometry.get('type')!r}",
+                    f"geometry {geom_name!r} type {geometry.get('type')!r}",
                 )
             if geometry.get("role") not in BASE_ROLES:
                 raise Unsupported(
                     fid,
                     ver,
-                    f"geometry {geometry.get('name')!r} role {geometry.get('role')!r}",
+                    f"geometry {geom_name!r} role {geometry.get('role')!r}",
                 )
             for key in sorted(set(geometry) - GEOMETRY_KEYS):
-                raise Unsupported(
-                    fid, ver, f"geometry {geometry.get('name')!r} field {key!r}"
-                )
-        for place in world["places"]:
-            allowed = PLACE_KEYS.get(place.get("type"))
-            if allowed is None:
-                raise Unsupported(
-                    fid, ver, f"place {place.get('name')!r} type {place.get('type')!r}"
-                )
-            for key in sorted(set(place) - allowed):
-                raise Unsupported(
-                    fid, ver, f"place {place.get('name')!r} field {key!r}"
-                )
+                raise Unsupported(fid, ver, f"geometry {geom_name!r} field {key!r}")
+            problem = _vec3_problem(
+                geometry.get("centre"), f"geometry {geom_name!r} centre"
+            ) or _vec3_problem(
+                geometry.get("size"), f"geometry {geom_name!r} size", positive=True
+            )
+            if problem:
+                raise Unsupported(fid, ver, problem)
+        problem = _places_problem(world.get("places"), allow_z=False)
+        if problem:
+            raise Unsupported(fid, ver, problem)
+        if world_format == "livingproof-world/0.3":
+            problem = _traversals_problem(world)
+            if problem:
+                raise Unsupported(fid, ver, problem)
     for key in sorted(set(extension) - EXTENSION_KEYS[""] - {"_path"}):
         raise Unsupported(fid, ver, f"extension field {key!r}")
     if (
@@ -928,7 +1002,21 @@ def supported(world: dict, extension: dict) -> None:
         value = extension["surface"].get(key)
         if not _finite_number(value) or value < 0:
             raise Unsupported(fid, ver, f"extension surface.{key} {value!r}")
-    for key in ("radius", "density", "mu", "effort_limit", "max_speed"):
+    for key in ("radius", "density"):
+        value = extension["probe"].get(key)
+        if not _finite_number(value) or value <= 0:
+            raise Unsupported(fid, ver, f"extension probe.{key} {value!r}")
+    if (
+        _probe_mass_inertia(extension["probe"]["radius"], extension["probe"]["density"])
+        is None
+    ):
+        raise Unsupported(
+            fid,
+            ver,
+            "extension probe.radius and probe.density must produce finite positive "
+            "mass and inertia",
+        )
+    for key in ("mu", "effort_limit", "max_speed"):
         value = extension["probe"].get(key)
         if not _finite_number(value) or value < 0:
             raise Unsupported(fid, ver, f"extension probe.{key} {value!r}")
@@ -1172,8 +1260,9 @@ def to_sdf(
     if probe is not None:
         probe_values = extension["probe"]
         radius = probe_values["radius"]
-        mass = probe_values["density"] * 4 / 3 * math.pi * radius**3
-        inertia = 0.4 * mass * radius * radius
+        probe_inertia = _probe_mass_inertia(radius, probe_values["density"])
+        assert probe_inertia is not None
+        mass, inertia = probe_inertia
         small = (
             "<inertial><mass>0.01</mass><inertia><ixx>1e-5</ixx><iyy>1e-5</iyy>"
             "<izz>1e-5</izz></inertia></inertial>"
