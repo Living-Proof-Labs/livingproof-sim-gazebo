@@ -290,6 +290,7 @@ def _geom_spec(
     gtype = attrs.get("type", "sphere")
     if gtype == "mesh":
         return False, "", None
+    # Preserve integer mask validation even though 0/0 primitives now collide with the world.
     int(attrs.get("contype", "1"))
     int(attrs.get("conaffinity", "1"))
     # Match livingproof-sim-mujoco (#406 / PR #412): opt supported primitive robot

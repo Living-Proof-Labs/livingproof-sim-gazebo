@@ -504,10 +504,10 @@ def test_robot_geoms_with_zero_masks_collide_with_world_without_self_collision(
     # over 0.3 s would reach z ~= -0.29 m) or exploding from self-collision.
     final_z = observations[-1].values["base_pose"]["position"][2]
     assert 0.05 <= final_z <= 0.25
-    all_contacts = [c for obs in observations for c in obs.values["contacts"]]
-    assert any("wall-left" in (c["geom_a"], c["geom_b"]) for c in all_contacts), (
-        "Expected 0/0 robot geom to record wall-left contact"
+    stepped_contacts = [c for obs in observations[1:] for c in obs.values["contacts"]]
+    assert any("wall-left" in (c["geom_a"], c["geom_b"]) for c in stepped_contacts), (
+        "Expected 0/0 robot geom to record wall-left contact after stepping"
     )
-    assert any("floor" in (c["geom_a"], c["geom_b"]) for c in all_contacts), (
-        "Expected 0/0 robot geom to record floor contact"
+    assert any("floor" in (c["geom_a"], c["geom_b"]) for c in stepped_contacts), (
+        "Expected 0/0 robot geom to record floor contact after stepping"
     )
