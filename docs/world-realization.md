@@ -78,7 +78,9 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   `pitch = -pitch_deg` for `axis: "x"`).
 - Stepped ramps (`role: "ramp"`, `type: "steps"`): expanded into `steps`
   equal axis-aligned box collisions and visuals inside a single static model
-  named after the ramp (`collision` names `step-1` .. `step-N`).
+  named after the ramp (`collision` names `step-1` .. `step-N`). `steps` is
+  capped at `MAX_RAMP_STEPS` (`1024`), a defensive simulator bound tighter than
+  `world-0.4.schema.json`, which sets no `maximum`.
 - Elevated `region` places with optional `z` (`0 <= z < wall_height`, default
   `0.0`); `pose`, `segment`, and `polyline` points/references also require
   `0 <= z < wall_height`.
@@ -114,18 +116,23 @@ with the same shape of example. Gazebo is not started in that case either.
 
 `translate` returns SDF 1.9 for a spec this realization can map.
 
+- A `<!-- livingproof:world {...} -->` XML comment inside `<world>` records
+  `world_id`, `world_version`, `world_format`, and (when supplied via
+  `translate` or `sha256=`) `sha256` as JSON with any `--` escaped.
 - Each box geometry (`floor`, `wall`, `threshold`, `coaming`, `obstacle`,
   `step`) becomes a static model with the same name. The model pose is the box
   centre. The collision and visual box size is the declared size, copied
-  verbatim.
+  verbatim. Box bounds (`centre +/- size / 2`) and spans must remain finite.
 - Pitched ramps become rotated static box models matching the `0.4` corner
-  convention; stepped ramps become static models with one box collision and
-  visual per step inside link `link`.
+  convention (all corner coordinates must remain finite); stepped ramps become
+  static models with one box collision and visual per step inside link `link`
+  (all step centres, sizes, and offsets must remain finite).
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name. Each segment or polyline
   point `i` becomes `<place>--<i>`. A region becomes `<place>--min` and
-  `<place>--max` at the region's `z` (default `0.0`), with a visual slab at
-  `z + 0.0006`.
+  `<place>--max` at the region's `z` (default `0.0`), with a visual slab
+  `region-visual--<place>` at `z + 0.0006`. Generated link names inside
+  `places` must be unique.
 - The world SDF has no robot and no probe. A probe is added only when a check
   asks for one.
 - `gz sdf -k` must accept the SDF. The test suite runs that check.

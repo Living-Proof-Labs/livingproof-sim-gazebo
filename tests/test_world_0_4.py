@@ -815,9 +815,22 @@ def test_0_4_probe_contacts_and_steps_in_gazebo(tmp_path: Path, monkeypatch):
     theta = math.radians(ramp["pitch_deg"])
     ramp_top_y = ramp["centre"][1] - 0.5 * ramp["size"][2] * math.sin(theta)
     ramp_top_z = ramp["centre"][2] + 0.5 * ramp["size"][2] * math.cos(theta)
+    decline_doc, _ = _load_fixture("ramp-decline.json")
+    decline = next(g for g in decline_doc["geometry"] if g["name"] == "ramp-down-1")
+    decline_theta = math.radians(decline["pitch_deg"])
+    decline_top_x = decline["centre"][0] - 0.5 * decline["size"][2] * math.sin(
+        decline_theta
+    )
+    decline_top_z = decline["centre"][2] + 0.5 * decline["size"][2] * math.cos(
+        decline_theta
+    )
     cases = [
         ("coaming-and-thresholds.json", [-2.0, 0.0, 0.3], "coaming-1"),
+        ("coaming-and-thresholds.json", [-1.2, 0.0, 0.05], "threshold-1"),
+        ("obstacles.json", [-1.8, 0.4, 0.4], "crate-1"),
+        ("stairs-and-landing.json", [0.0, 2.38, 0.51], "landing-1"),
         ("pitched-ramp.json", [0.0, ramp_top_y, ramp_top_z], "ramp-1"),
+        ("ramp-decline.json", [decline_top_x, 0.0, decline_top_z], "ramp-down-1"),
         ("stepped-ramp.json", [0.0, 1.85, 0.255], "ramp-steps-1"),
     ]
     orig_accept = realization.accept
@@ -3247,25 +3260,28 @@ def test_released_04_world_passes_sdf_check_and_steps_in_gazebo(
     assert checked["status"] == "PASS", (rel_path, checked)
 
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
-    start_name = (
-        document["traversals"][0]["start"] if document.get("traversals") else None
+    start_names = (
+        list(dict.fromkeys(t["start"] for t in document["traversals"]))
+        if document.get("traversals")
+        else [None]
     )
-    cfg = {
-        "trial": "probe",
-        "world": {"spec": document, "sha256": digest},
-        "robot": None,
-    }
-    if start_name is not None:
-        cfg["start"] = start_name
-    simulator = GazeboSimulator()
-    try:
-        simulator.setup(cfg)
-        samples = simulator.run({"name": "probe", "steps": 5})
-    finally:
-        simulator.stop()
-    assert len(samples) == 6
-    for obs in samples:
-        assert all(math.isfinite(v) for v in obs.values["base_pose"]["position"])
+    for start_name in start_names:
+        cfg = {
+            "trial": "probe",
+            "world": {"spec": document, "sha256": digest},
+            "robot": None,
+        }
+        if start_name is not None:
+            cfg["start"] = start_name
+        simulator = GazeboSimulator()
+        try:
+            simulator.setup(cfg)
+            samples = simulator.run({"name": "probe", "steps": 5})
+        finally:
+            simulator.stop()
+        assert len(samples) == 6
+        for obs in samples:
+            assert all(math.isfinite(v) for v in obs.values["base_pose"]["position"])
 
 
 def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
@@ -3809,3 +3825,275 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
         match="extension written for another world, version, or format",
     ):
         realization.supported(evil_doc, evil_ext)
+
+
+def test_geometry_bounds_overflow_and_max_ramp_steps_refused():
+    # Base/raised box horizontal overflow on 0.4.
+    coaming_doc, _ = _load_fixture("coaming-and-thresholds.json")
+    ext_04 = realization.default_realization(
+        coaming_doc["id"],
+        coaming_doc["content_version"],
+        world_format=realization.FORMAT_04,
+    )
+    bad_box = copy.deepcopy(coaming_doc)
+    bad_box["geometry"][0]["centre"] = [1.7e308, 0.0, 0.1]
+    bad_box["geometry"][0]["size"] = [1.7e308, 0.5, 0.2]
+    with pytest.raises(realization.Unsupported, match="overflow finite floats"):
+        realization.supported(bad_box, ext_04)
+
+    # Box horizontal overflow on 0.1.
+    open_doc = json.loads((OPEN_01 / "world.json").read_text(encoding="utf-8"))
+    ext_01 = realization.default_realization(
+        open_doc["id"],
+        open_doc["content_version"],
+        world_format=realization.SUPPORTED_FORMAT,
+    )
+    bad_01 = copy.deepcopy(open_doc)
+    bad_01["geometry"][0]["centre"] = [1.7e308, 0.0, -0.05]
+    bad_01["geometry"][0]["size"] = [1.7e308, 2.0, 0.1]
+    with pytest.raises(realization.Unsupported, match="overflow finite floats"):
+        realization.supported(bad_01, ext_01)
+
+    # Pitched ramp horizontal corner overflow.
+    ramp_doc, _ = _load_fixture("pitched-ramp.json")
+    ext_ramp = realization.default_realization(
+        ramp_doc["id"],
+        ramp_doc["content_version"],
+        world_format=realization.FORMAT_04,
+    )
+    bad_pitched = copy.deepcopy(ramp_doc)
+    ramp = next(g for g in bad_pitched["geometry"] if g["role"] == "ramp")
+    ramp["centre"] = [1.7e308, 0.0, ramp["centre"][2]]
+    ramp["size"] = [1.0, 1.7e308, ramp["size"][2]]
+    with pytest.raises(realization.Unsupported, match="corners overflow finite floats"):
+        realization.supported(bad_pitched, ext_ramp)
+
+    # Stepped ramp horizontal overflow.
+    steps_doc, _ = _load_fixture("stepped-ramp.json")
+    ext_steps = realization.default_realization(
+        steps_doc["id"],
+        steps_doc["content_version"],
+        world_format=realization.FORMAT_04,
+    )
+    bad_step_pos = copy.deepcopy(steps_doc)
+    stepped = next(g for g in bad_step_pos["geometry"] if g["role"] == "ramp")
+    stepped["centre"] = [0.0, 1.7e308, 0.15]
+    stepped["size"] = [1.0, 1.7e308, 0.3]
+    with pytest.raises(realization.Unsupported, match="overflow finite floats"):
+        realization.supported(bad_step_pos, ext_steps)
+
+    # Stepped ramp unbounded steps count rejected; exact MAX_RAMP_STEPS accepted.
+    for too_many in (realization.MAX_RAMP_STEPS + 1, 10**12):
+        bad_count = copy.deepcopy(steps_doc)
+        stepped = next(g for g in bad_count["geometry"] if g["role"] == "ramp")
+        stepped["steps"] = too_many
+        with pytest.raises(realization.Unsupported, match="steps"):
+            realization.supported(bad_count, ext_steps)
+
+    max_ok = copy.deepcopy(steps_doc)
+    stepped_ok = next(g for g in max_ok["geometry"] if g["role"] == "ramp")
+    stepped_ok["steps"] = realization.MAX_RAMP_STEPS
+    sdf = realization.to_sdf(max_ok, ext_steps)
+    assert f'name="step-{realization.MAX_RAMP_STEPS}"' in sdf
+
+
+def test_duplicate_place_link_names_refused():
+    doc, _ = _load_fixture("stairs-and-landing.json")
+    ext = realization.default_realization(
+        doc["id"], doc["content_version"], world_format=realization.FORMAT_04
+    )
+    region = next(p for p in doc["places"] if p["type"] == "region")
+    polyline = next(p for p in doc["places"] if p["type"] == "polyline")
+    for colliding_name in (
+        f"region-visual--{region['name']}",
+        f"{region['name']}--min",
+        f"{polyline['name']}--0",
+    ):
+        bad = copy.deepcopy(doc)
+        bad["places"].append(
+            {
+                "name": colliding_name,
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            }
+        )
+        with pytest.raises(realization.Unsupported, match="place link name"):
+            realization.supported(bad, ext)
+
+
+def test_sdf_records_world_provenance_comment(tmp_path: Path):
+    import re
+
+    def extract_provenance(sdf: str) -> dict:
+        matches = re.findall(r"<!-- livingproof:world (\{.*?\}) -->", sdf)
+        assert len(matches) == 1, matches
+        return json.loads(matches[0])
+
+    doc, digest = _load_fixture("pitched-ramp.json")
+    sdf = _translate_04(tmp_path, doc, digest)
+    assert extract_provenance(sdf) == {
+        "world_id": doc["id"],
+        "world_version": doc["content_version"],
+        "world_format": doc["format"],
+        "sha256": digest,
+    }
+    ext = realization.default_realization(
+        doc["id"], doc["content_version"], world_format=realization.FORMAT_04
+    )
+    direct = realization.to_sdf(doc, ext)
+    assert extract_provenance(direct) == {
+        "world_id": doc["id"],
+        "world_version": doc["content_version"],
+        "world_format": doc["format"],
+    }
+    with pytest.raises(realization.SpecError):
+        realization.to_sdf(doc, ext, sha256="not-a-sha")
+
+    # "--" in world_id is JSON-escaped so the XML comment remains well-formed.
+    dash_doc = copy.deepcopy(doc)
+    dash_doc["id"] = "ramp--edge-case"
+    dash_ext = realization.default_realization(
+        dash_doc["id"], dash_doc["content_version"], world_format=realization.FORMAT_04
+    )
+    dash_sdf = realization.to_sdf(dash_doc, dash_ext, sha256=digest)
+    ET.fromstring(dash_sdf)
+    assert extract_provenance(dash_sdf)["world_id"] == "ramp--edge-case"
+
+
+def test_always_equal_str_cannot_bypass_format_or_units():
+    class AlwaysEqualStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    doc, _ = _load_fixture("coaming-and-thresholds.json")
+    raw = json.dumps(doc).encode("utf-8")
+    digest = hashlib.sha256(raw).hexdigest()
+
+    bad_format_doc = copy.deepcopy(doc)
+    bad_format_doc["id"] = "synthetic-always-equal-format"
+    bad_format_doc["format"] = AlwaysEqualStr("livingproof-world/0.5")
+    with pytest.raises(realization.SpecMismatch):
+        realization.accept(
+            bad_format_doc,
+            sha256=digest,
+            world_id="synthetic-always-equal-format",
+            content_version=bad_format_doc["content_version"],
+        )
+
+    ext = realization.default_realization(
+        doc["id"], doc["content_version"], world_format=realization.FORMAT_04
+    )
+    with pytest.raises(realization.Unsupported, match="world format"):
+        realization.supported(
+            {**doc, "format": AlwaysEqualStr("livingproof-world/0.5")}, ext
+        )
+    with pytest.raises(realization.Unsupported, match="units"):
+        realization.supported({**doc, "units": AlwaysEqualStr("cm")}, ext)
+
+
+def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    mjcf = """<mujoco model="drop-bot">
+      <compiler angle="radian"/>
+      <worldbody>
+        <body name="base" pos="0 0 0.055">
+          <freejoint name="root"/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+          <geom name="body" type="sphere" size="0.05" contype="0" conaffinity="1"/>
+          <site name="imu" pos="0 0 0"/>
+          <body name="nub" pos="0 0 0.02">
+            <inertial pos="0 0 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
+            <joint name="j" type="hinge" axis="0 1 0" range="-0.5 0.5"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <position name="a" joint="j" kp="5" forcerange="-2 2" inheritrange="1"/>
+      </actuator>
+      <sensor>
+        <gyro site="imu" name="gyro"/>
+      </sensor>
+    </mujoco>"""
+    xml_path = tmp_path / "drop_bot.xml"
+    xml_path.write_text(mjcf, encoding="utf-8")
+    robot_cfg = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": ["a"],
+        "sensors": ["gyro"],
+        "control_dt_s": 0.02,
+    }
+
+    class _ModelRef:
+        def to_config(self):
+            return copy.deepcopy(robot_cfg)
+
+    class _HoldRobot:
+        def model(self):
+            return _ModelRef()
+
+        def control(self, sensors, command):
+            return {"a": 0.0}
+
+    orig_accept = realization.accept
+
+    def accept_from_tmp(document, *, sha256, world_id, content_version, root=tmp_path):
+        return orig_accept(
+            document,
+            sha256=sha256,
+            world_id=world_id,
+            content_version=content_version,
+            root=tmp_path,
+        )
+
+    monkeypatch.setattr(realization, "accept", accept_from_tmp)
+    cases = [
+        ("stairs-and-landing.json", "spawn-north", None, "landing-1"),
+        ("obstacles.json", "spawn-crate", [-1.8, 0.4, 0.4], "crate-1"),
+    ]
+    for fixture_name, start_name, custom_pos, expected_geom in cases:
+        document, _ = _load_fixture(fixture_name)
+        document = copy.deepcopy(document)
+        if custom_pos is not None:
+            document["places"].append(
+                {
+                    "name": start_name,
+                    "type": "pose",
+                    "position": custom_pos,
+                    "yaw_deg": 0.0,
+                }
+            )
+        digest = hashlib.sha256(json.dumps(document).encode("utf-8")).hexdigest()
+        _write_realization(tmp_path, document)
+        sim = GazeboSimulator()
+        try:
+            sim.setup(
+                {
+                    "trial": "drop-04",
+                    "world": {"spec": document, "sha256": digest},
+                    "robot": "drop-bot",
+                    "robot_model": robot_cfg,
+                    "start": start_name,
+                }
+            )
+            observations = sim.run_with_robot(
+                {"name": "drop-04", "steps": 6}, _HoldRobot()
+            )
+        finally:
+            sim.stop()
+        assert len(observations) == 7
+        contact_names = {
+            c["geom_a"] if c["geom_b"] == "body" else c["geom_b"]
+            for obs in observations[1:]
+            for c in obs.values["contacts"]
+        }
+        assert expected_geom in contact_names, (fixture_name, contact_names)
