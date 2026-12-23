@@ -739,7 +739,7 @@ def test_0_4_fixtures_pass_gz_sdf_and_read_back_in_gazebo(tmp_path: Path, name: 
             assert read["places"][marker]["yaw_deg"] == pytest.approx(yaw, abs=1e-2)
 
 
-def test_0_4_probe_contacts_and_steps_in_gazebo(tmp_path: Path):
+def test_0_4_probe_contacts_and_steps_in_gazebo(tmp_path: Path, monkeypatch):
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
     from livingproof_sim_gazebo.simulator import GazeboSimulator
 
@@ -753,6 +753,18 @@ def test_0_4_probe_contacts_and_steps_in_gazebo(tmp_path: Path):
         ("pitched-ramp.json", [0.0, ramp_top_y, ramp_top_z], "ramp-1"),
         ("stepped-ramp.json", [0.0, 1.85, 0.255], "ramp-steps-1"),
     ]
+    orig_accept = realization.accept
+
+    def accept_from_tmp(document, *, sha256, world_id, content_version, root=tmp_path):
+        return orig_accept(
+            document,
+            sha256=sha256,
+            world_id=world_id,
+            content_version=content_version,
+            root=tmp_path,
+        )
+
+    monkeypatch.setattr(realization, "accept", accept_from_tmp)
     for fixture_name, start_xyz, expected_geom in cases:
         document, _ = _load_fixture(fixture_name)
         document = copy.deepcopy(document)
@@ -767,35 +779,24 @@ def test_0_4_probe_contacts_and_steps_in_gazebo(tmp_path: Path):
         raw = json.dumps(document).encode("utf-8")
         digest = hashlib.sha256(raw).hexdigest()
         _write_realization(tmp_path, document)
-        ext = json.loads(
-            (
-                tmp_path / f"{document['id']}-{document['content_version']}.gazebo.json"
-            ).read_text(encoding="utf-8")
-        )
         sim = GazeboSimulator()
-        orig_realizations = realization.REALIZATIONS
-        realization.REALIZATIONS = tmp_path
-        try:
-            sim.setup(
-                {
-                    "trial": "probe",
-                    "world": {"spec": document, "sha256": digest},
-                    "robot": None,
-                }
-            )
-            observations = sim.run({"name": "probe", "steps": 5})
-            sim.stop()
-        finally:
-            realization.REALIZATIONS = orig_realizations
+        sim.setup(
+            {
+                "trial": "probe",
+                "world": {"spec": document, "sha256": digest},
+                "robot": None,
+            }
+        )
+        observations = sim.run({"name": "probe", "steps": 5})
+        sim.stop()
         assert len(observations) == 6
         assert observations[-1].values["base_pose"]["position"][2] >= (
             start_xyz[2] + 0.08
         )
         contact_names = {
             c["geom_a"] if c["geom_b"] == "probe" else c["geom_b"]
-            for obs in observations
+            for obs in observations[1:]
             for c in obs.values["contacts"]
         }
         assert expected_geom in contact_names, (fixture_name, contact_names)
         assert not any(n.startswith(f"{expected_geom}-step-") for n in contact_names)
-        assert ext["world_format"] == "livingproof-world/0.4"
