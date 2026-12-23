@@ -3342,6 +3342,27 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
         ("phase-c-future-world", "0.1\x000"),
         ("phase\u00a0c-future-world", "0.1.0"),
         ("phase\x85c-future-world", "0.1.0"),
+        ("phase-c-future-world\n", "0.1.0"),
+        ("phase-ce\u0301", "0.1.0"),
+        ("phase\u034fworld", "0.1.0"),
+        ("phase\u2800world", "0.1.0"),
+        ("phase\u3164world", "0.1.0"),
+        ("phase\u115fworld", "0.1.0"),
+        ("phase\uffa0world", "0.1.0"),
+        ("phase/world", "0.1.0"),
+        ("phase\\world", "0.1.0"),
+        ("phase<world>", "0.1.0"),
+        ("phase&world", "0.1.0"),
+        ('phase"world', "0.1.0"),
+        ("phase'world", "0.1.0"),
+        ("phase:world", "0.1.0"),
+        (".phase", "0.1.0"),
+        ("..", "0.1.0"),
+        ("-phase", "0.1.0"),
+        ("_phase", "0.1.0"),
+        ("+phase", "0.1.0"),
+        ("a" * 129, "0.1.0"),
+        ("phase-c-future-world", "0.1.0" + "a" * 124),
     ):
         bad_doc = copy.deepcopy(future)
         bad_doc["id"] = bad_id
@@ -3353,6 +3374,23 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
                 world_id=bad_id,
                 content_version=bad_ver,
             )
+
+    # Valid ASCII slugs, semver prerelease/build tags, and boundary length (128) succeed.
+    for good_id, good_ver in (
+        ("a" * 128, "0.1.0"),
+        ("PhaseC_World-2", "0.1.0-alpha.1+build.42"),
+    ):
+        good_doc = copy.deepcopy(future)
+        good_doc["id"] = good_id
+        good_doc["content_version"] = good_ver
+        accepted = realization.accept(
+            good_doc,
+            sha256=digest,
+            world_id=good_id,
+            content_version=good_ver,
+        )
+        assert accepted["world_id"] == good_id
+        assert accepted["world_version"] == good_ver
 
     # Non-string, unhashable, and huge-int identities are refused cleanly without
     # TypeError or Python's 4300-digit integer repr ValueError.
@@ -3434,3 +3472,109 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
             content_version="0.1.0",
             root=tmp_path,
         )
+
+
+def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
+    document, digest = _load_fixture("coaming-and-thresholds.json")
+    doc = copy.deepcopy(document)
+    doc["id"] = "doc-world"
+    doc["content_version"] = "0.2.0"
+
+    def write_realization(root: Path, filename: str, world_id: str, version: str):
+        root.mkdir(parents=True, exist_ok=True)
+        payload = realization.default_realization(
+            world_id, version, world_format=realization.FORMAT_04
+        )
+        (root / filename).write_text(json.dumps(payload), encoding="utf-8")
+
+    # Case (d): single declared realization matches neither request nor doc;
+    # received preserves the document identity instead of rewriting to request.
+    single_root = tmp_path / "single"
+    write_realization(single_root, "only.gazebo.json", "declared-only", "0.1.0")
+    with pytest.raises(realization.SpecMismatch) as raised_d:
+        realization.accept(
+            doc,
+            sha256=digest,
+            world_id="requested-world",
+            content_version="0.9.0",
+            root=single_root,
+        )
+    assert raised_d.value.expected == {
+        "id": "declared-only",
+        "version": "0.1.0",
+        "format": realization.FORMAT_04,
+    }
+    assert raised_d.value.received == {
+        "id": "doc-world",
+        "version": "0.2.0",
+        "format": realization.FORMAT_04,
+    }
+
+    # Case (b): single declared realization matches the document, request differs;
+    # received reports the mismatched request identity.
+    doc_match_root = tmp_path / "doc-match"
+    write_realization(doc_match_root, "doc.gazebo.json", "doc-world", "0.2.0")
+    with pytest.raises(realization.SpecMismatch) as raised_b:
+        realization.accept(
+            doc,
+            sha256=digest,
+            world_id="requested-world",
+            content_version="0.9.0",
+            root=doc_match_root,
+        )
+    assert raised_b.value.expected == {
+        "id": "doc-world",
+        "version": "0.2.0",
+        "format": realization.FORMAT_04,
+    }
+    assert raised_b.value.received == {
+        "id": "requested-world",
+        "version": "0.9.0",
+        "format": realization.FORMAT_04,
+    }
+
+    # Case (e): duplicate realizations declared for the requested identity.
+    dup_req_root = tmp_path / "dup-req"
+    write_realization(dup_req_root, "a.gazebo.json", "requested-world", "0.9.0")
+    write_realization(dup_req_root, "b.gazebo.json", "requested-world", "0.9.0")
+    with pytest.raises(realization.SpecMismatch) as raised_e:
+        realization.accept(
+            doc,
+            sha256=digest,
+            world_id="requested-world",
+            content_version="0.9.0",
+            root=dup_req_root,
+        )
+    assert raised_e.value.expected == {
+        "id": "requested-world",
+        "version": "0.9.0",
+        "format": None,
+    }
+    assert raised_e.value.received == {
+        "id": "doc-world",
+        "version": "0.2.0",
+        "format": realization.FORMAT_04,
+    }
+
+    # Case (f): duplicate realizations declared for the document identity, none for request.
+    dup_doc_root = tmp_path / "dup-doc"
+    write_realization(dup_doc_root, "a.gazebo.json", "doc-world", "0.2.0")
+    write_realization(dup_doc_root, "b.gazebo.json", "doc-world", "0.2.0")
+    with pytest.raises(realization.SpecMismatch) as raised_f:
+        realization.accept(
+            doc,
+            sha256=digest,
+            world_id="requested-world",
+            content_version="0.9.0",
+            root=dup_doc_root,
+        )
+    assert raised_f.value.expected == {
+        "id": "requested-world",
+        "version": "0.9.0",
+        "format": None,
+    }
+    assert raised_f.value.received == {
+        "id": "doc-world",
+        "version": "0.2.0",
+        "format": realization.FORMAT_04,
+    }
