@@ -600,10 +600,14 @@ def step_control_period(
     state["error"] = None
     state["snapshot"] = None
     state["step_updates"] = 0
+    state["target_updates"] = period_steps
     start_iterations = int(state.get("iterations", 0))
     start_sim_time_s = state.get("sim_time_s")
 
-    ran = server.run(True, period_steps, False)
+    try:
+        ran = server.run(True, period_steps, False)
+    finally:
+        state["target_updates"] = None
 
     if state["error"] is not None:
         raise RuntimeError(str(state["error"]))
@@ -865,6 +869,103 @@ def configure_transport_env() -> None:
     os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{os.getpid()}")
 
 
+def make_post_update(
+    *,
+    resolve_entities: Any,
+    state: dict[str, Any],
+    base_body: str,
+    joints_meta: list[dict[str, Any]],
+    sensors_meta: list[dict[str, Any]],
+    colliders_meta: list[dict[str, Any]],
+    geometry: list[dict[str, Any]],
+    gravity: tuple[float, float, float],
+    initial_joint_positions: dict[str, float],
+) -> Any:
+    """Build the Gazebo post-update callback.
+
+    Validates link pose and joint finiteness on every non-paused physics substep,
+    and evaluates velocities, sensors, and contacts only when the control-period
+    snapshot is due (``target_updates is None`` or ``next_updates >= target_updates``).
+    """
+
+    def post(info: Any, ecm: Any) -> None:
+        if state["error"] is not None:
+            return
+        try:
+            resolve_entities(ecm)
+            if getattr(info, "paused", False):
+                return
+            next_updates = int(state.get("step_updates", 0)) + 1
+            target_updates = state.get("target_updates")
+            capture = target_updates is None or next_updates >= int(target_updates)
+            link_states: dict[str, dict[str, Any]] = {}
+            for lname, link in state["links"].items():
+                pose = link.world_pose(ecm)
+                if pose is None:
+                    raise RuntimeError(f"link pose unavailable for {lname!r}")
+                pos = [
+                    float(pose.pos().x()),
+                    float(pose.pos().y()),
+                    float(pose.pos().z()),
+                ]
+                rot = pose.rot()
+                quat = [float(rot.w()), float(rot.x()), float(rot.y()), float(rot.z())]
+                if not all(math.isfinite(v) for v in (*pos, *quat)):
+                    raise RuntimeError(f"non-finite pose on link {lname!r}")
+                if capture:
+                    linvel = _vec3(link.world_linear_velocity(ecm))
+                    angvel = _vec3(link.world_angular_velocity(ecm))
+                    linacc = _vec3(link.world_linear_acceleration(ecm))
+                    if not all(math.isfinite(v) for v in (*linvel, *angvel, *linacc)):
+                        raise RuntimeError(f"non-finite kinematics on link {lname!r}")
+                    link_states[lname] = {
+                        "pos": pos,
+                        "quat": quat,
+                        "linvel": linvel,
+                        "angvel": angvel,
+                        "linacc": linacc,
+                    }
+            joint_values: dict[str, dict[str, float]] = {}
+            for j in joints_meta:
+                jname = j["name"]
+                joint = state["joints"][jname]
+                pos_list = joint.position(ecm)
+                vel_list = joint.velocity(ecm)
+                q = (
+                    float(pos_list[0])
+                    if pos_list
+                    else float(initial_joint_positions.get(jname, 0.0))
+                )
+                qd = float(vel_list[0]) if vel_list else 0.0
+                if not (math.isfinite(q) and math.isfinite(qd)):
+                    raise RuntimeError(f"non-finite joint state on {jname!r}")
+                if capture:
+                    joint_values[jname] = {"position": q, "velocity": qd}
+            if capture:
+                base = link_states[base_body]
+                state["snapshot"] = {
+                    "sensors": compute_sensor_values(
+                        sensors_meta, link_states, gravity, geometry
+                    ),
+                    "joints": joint_values,
+                    "base_pose": {"position": base["pos"], "quaternion": base["quat"]},
+                    "contacts": compute_collider_contacts(
+                        colliders_meta, link_states, geometry
+                    ),
+                }
+            state["step_updates"] = next_updates
+            if hasattr(info, "iterations"):
+                state["iterations"] = int(info.iterations)
+            sim_time_s = _sim_time_seconds(info)
+            if sim_time_s is not None:
+                state["sim_time_s"] = sim_time_s
+        except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
+            if state["error"] is None:
+                state["error"] = f"{type(exc).__name__}: {exc}"
+
+    return post
+
+
 def main() -> None:
     sdf_path = Path(sys.argv[1])
     meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
@@ -913,6 +1014,7 @@ def main() -> None:
         "iterations": 0,
         "sim_time_s": None,
         "step_updates": 0,
+        "target_updates": None,
         "links": {},
         "joints": {},
     }
@@ -939,6 +1041,8 @@ def main() -> None:
             state["joints"][jname] = joint
 
     def pre(info: Any, ecm: Any) -> None:
+        if state["error"] is not None:
+            return
         try:
             _resolve_entities(ecm)
             if not state["initialized"]:
@@ -966,68 +1070,20 @@ def main() -> None:
                 tau = compute_actuator_force(act, target, q, qd)
                 joint.set_force(ecm, [tau])
         except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
-            state["error"] = f"{type(exc).__name__}: {exc}"
+            if state["error"] is None:
+                state["error"] = f"{type(exc).__name__}: {exc}"
 
-    def post(info: Any, ecm: Any) -> None:
-        try:
-            _resolve_entities(ecm)
-            if getattr(info, "paused", False):
-                return
-            link_states: dict[str, dict[str, Any]] = {}
-            for lname, link in state["links"].items():
-                pose = link.world_pose(ecm)
-                if pose is None:
-                    raise RuntimeError(f"link pose unavailable for {lname!r}")
-                pos = [
-                    float(pose.pos().x()),
-                    float(pose.pos().y()),
-                    float(pose.pos().z()),
-                ]
-                rot = pose.rot()
-                quat = [float(rot.w()), float(rot.x()), float(rot.y()), float(rot.z())]
-                if not all(math.isfinite(v) for v in (*pos, *quat)):
-                    raise RuntimeError(f"non-finite pose on link {lname!r}")
-                link_states[lname] = {
-                    "pos": pos,
-                    "quat": quat,
-                    "linvel": _vec3(link.world_linear_velocity(ecm)),
-                    "angvel": _vec3(link.world_angular_velocity(ecm)),
-                    "linacc": _vec3(link.world_linear_acceleration(ecm)),
-                }
-            joint_values: dict[str, dict[str, float]] = {}
-            for j in joints_meta:
-                jname = j["name"]
-                joint = state["joints"][jname]
-                pos_list = joint.position(ecm)
-                vel_list = joint.velocity(ecm)
-                q = (
-                    float(pos_list[0])
-                    if pos_list
-                    else float(initial_joint_positions.get(jname, 0.0))
-                )
-                qd = float(vel_list[0]) if vel_list else 0.0
-                if not (math.isfinite(q) and math.isfinite(qd)):
-                    raise RuntimeError(f"non-finite joint state on {jname!r}")
-                joint_values[jname] = {"position": q, "velocity": qd}
-            base = link_states[base_body]
-            state["snapshot"] = {
-                "sensors": compute_sensor_values(
-                    sensors_meta, link_states, gravity, geometry
-                ),
-                "joints": joint_values,
-                "base_pose": {"position": base["pos"], "quaternion": base["quat"]},
-                "contacts": compute_collider_contacts(
-                    colliders_meta, link_states, geometry
-                ),
-            }
-            state["step_updates"] = int(state.get("step_updates", 0)) + 1
-            if hasattr(info, "iterations"):
-                state["iterations"] = int(info.iterations)
-            sim_time_s = _sim_time_seconds(info)
-            if sim_time_s is not None:
-                state["sim_time_s"] = sim_time_s
-        except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
-            state["error"] = f"{type(exc).__name__}: {exc}"
+    post = make_post_update(
+        resolve_entities=_resolve_entities,
+        state=state,
+        base_body=base_body,
+        joints_meta=joints_meta,
+        sensors_meta=sensors_meta,
+        colliders_meta=colliders_meta,
+        geometry=geometry,
+        gravity=gravity,
+        initial_joint_positions=initial_joint_positions,
+    )
 
     fixture.on_pre_update(pre)
     fixture.on_post_update(post)
