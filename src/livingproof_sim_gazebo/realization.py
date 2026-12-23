@@ -17,18 +17,30 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from xml.sax.saxutils import escape, quoteattr
+from xml.sax.saxutils import quoteattr
 
 REALIZATIONS = Path(__file__).parent / "realizations"
 SUPPORTED_FORMAT = "livingproof-world/0.1"
-SUPPORTED_FORMATS = (SUPPORTED_FORMAT, "livingproof-world/0.3")
+FORMAT_04 = "livingproof-world/0.4"
+SUPPORTED_FORMATS = (SUPPORTED_FORMAT, "livingproof-world/0.3", FORMAT_04)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_EPS = 1e-6
+_IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
+BASE_ROLES = ("floor", "wall")
+RAISED_ROLES = ("threshold", "coaming", "obstacle", "step")
+WORLD_04_ROLES = (*BASE_ROLES, *RAISED_ROLES, "ramp")
 GEOMETRY_KEYS = {"name", "type", "role", "centre", "size"}
+PITCHED_RAMP_KEYS = GEOMETRY_KEYS | {"axis", "pitch_deg"}
+STEPPED_RAMP_KEYS = GEOMETRY_KEYS | {"axis", "steps", "uphill"}
 PLACE_KEYS = {
     "segment": {"name", "type", "points", "reference"},
     "region": {"name", "type", "x", "y"},
     "polyline": {"name", "type", "points"},
     "pose": {"name", "type", "position", "yaw_deg"},
+}
+WORLD_04_PLACE_KEYS = {
+    **PLACE_KEYS,
+    "region": {"name", "type", "x", "y", "z"},
 }
 TRAVERSAL_KEYS = {"name", "from", "start", "route", "finish"}
 TRAVERSAL_PLACE_FIELDS = ("from", "start", "route", "finish")
@@ -56,6 +68,15 @@ WORLD_KEYS = {
     "traversals",
 }
 BOUNDARY_KINDS = ("wall", "floor-edge")
+ROLE_COLOURS = {
+    "floor": "0.80 0.82 0.85 1",
+    "wall": "0.45 0.50 0.58 1",
+    "threshold": "0.88 0.62 0.15 1",
+    "coaming": "0.78 0.42 0.10 1",
+    "obstacle": "0.80 0.30 0.45 1",
+    "step": "0.30 0.55 0.82 1",
+    "ramp": "0.18 0.66 0.60 1",
+}
 # Allowlist for *.gazebo.json. ZERO_ONLY keys would move the collision boundary.
 EXTENSION_KEYS = {
     "": {
@@ -249,6 +270,429 @@ def _number(value) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _finite_number(value) -> bool:
+    return _number(value) and math.isfinite(value)
+
+
+def _vec3_problem(value, label: str, *, positive: bool = False) -> str | None:
+    if (
+        not isinstance(value, list)
+        or len(value) != 3
+        or not all(_finite_number(item) for item in value)
+    ):
+        return f"{label} must be a list of 3 finite numbers"
+    if positive and any(item <= 0 for item in value):
+        return f"{label} values must be positive"
+    return None
+
+
+def is_pitched_ramp(geometry: dict) -> bool:
+    return geometry.get("role") == "ramp" and geometry.get("type") == "box"
+
+
+def is_stepped_ramp(geometry: dict) -> bool:
+    return geometry.get("role") == "ramp" and geometry.get("type") == "steps"
+
+
+def _axis_index(geometry: dict) -> int:
+    return 0 if geometry["axis"] == "x" else 1
+
+
+def _quat_conj(
+    q: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    return (q[0], -q[1], -q[2], -q[3])
+
+
+def _quat_from_axis_angle(
+    axis: tuple[float, float, float], angle_rad: float
+) -> tuple[float, float, float, float]:
+    ax, ay, az = axis
+    norm = math.sqrt(ax * ax + ay * ay + az * az)
+    if norm < 1e-12:
+        return _IDENTITY_QUAT
+    half = 0.5 * angle_rad
+    s = math.sin(half) / norm
+    return (math.cos(half), ax * s, ay * s, az * s)
+
+
+def _quat_rotate(
+    q: tuple[float, float, float, float], v: tuple[float, float, float]
+) -> tuple[float, float, float]:
+    w, x, y, z = q
+    vx, vy, vz = v
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return (
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    )
+
+
+def pitched_ramp_box(
+    geometry: dict,
+) -> tuple[list[float], tuple[float, float, float], tuple[float, float, float, float]]:
+    """Return ``(local_size, rpy, quat)`` matching livingproof-world/0.4 pitched ramps.
+
+    In livingproof-world/0.4, ``size`` is ``[length, width, thickness]`` in the ramp's
+    own frame where ``length`` runs along ``axis`` and positive ``pitch_deg`` raises
+    the ``+axis`` end. SDF applies ``R = Rz(yaw) * Ry(pitch) * Rx(roll)``.
+    """
+    length, width, thickness = (float(v) for v in geometry["size"])
+    theta = math.radians(float(geometry["pitch_deg"]))
+    if geometry["axis"] == "x":
+        return (
+            [length, width, thickness],
+            (0.0, -theta, 0.0),
+            _quat_from_axis_angle((0.0, 1.0, 0.0), -theta),
+        )
+    return (
+        [width, length, thickness],
+        (theta, 0.0, 0.0),
+        _quat_from_axis_angle((1.0, 0.0, 0.0), theta),
+    )
+
+
+def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
+    """Eight world-frame corners of a pitched ramp box."""
+    local_size, _, quat = pitched_ramp_box(geometry)
+    centre = geometry["centre"]
+    hx, hy, hz = (0.5 * v for v in local_size)
+    corners: list[tuple[float, float, float]] = []
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            for sz in (-1.0, 1.0):
+                off = _quat_rotate(quat, (sx * hx, sy * hy, sz * hz))
+                corners.append(
+                    (
+                        float(centre[0]) + off[0],
+                        float(centre[1]) + off[1],
+                        float(centre[2]) + off[2],
+                    )
+                )
+    return corners
+
+
+def stepped_ramp_steps(geometry: dict) -> list[dict]:
+    """Expand a stepped ramp into its equal axis-aligned step boxes (low to high)."""
+    axis = _axis_index(geometry)
+    count = int(geometry["steps"])
+    centre_in = geometry["centre"]
+    size_in = geometry["size"]
+    run = float(size_in[axis]) / count
+    rise = float(size_in[2]) / count
+    base = float(centre_in[2]) - float(size_in[2]) / 2.0
+    sign = 1.0 if geometry["uphill"] == "+" else -1.0
+    start = float(centre_in[axis]) - sign * float(size_in[axis]) / 2.0
+    boxes = []
+    for k in range(count):
+        lo, hi = sorted((start + sign * k * run, start + sign * (k + 1) * run))
+        height = (k + 1) * rise
+        centre = [0.0, 0.0, base + height / 2.0]
+        size = [0.0, 0.0, height]
+        centre[axis], size[axis] = (lo + hi) / 2.0, run
+        centre[1 - axis], size[1 - axis] = (
+            float(centre_in[1 - axis]),
+            float(size_in[1 - axis]),
+        )
+        boxes.append(
+            {
+                "name": f"{geometry['name']}-step-{k + 1}",
+                "collision_name": f"step-{k + 1}",
+                "centre": centre,
+                "size": size,
+            }
+        )
+    return boxes
+
+
+def geometry_primitives(geometry: list[dict]) -> list[dict]:
+    """Expand world geometry items into solid oriented-box primitives.
+
+    Each primitive keeps the declared world geometry ``name`` so contact reports
+    always match the world document verbatim (including stepped ramp sub-boxes).
+    """
+    primitives: list[dict] = []
+    for item in geometry:
+        name = item["name"]
+        role = item.get("role", "wall")
+        if is_pitched_ramp(item):
+            local_size, rpy, quat = pitched_ramp_box(item)
+            primitives.append(
+                {
+                    "name": name,
+                    "collision_name": "collision",
+                    "role": role,
+                    "centre": [float(v) for v in item["centre"]],
+                    "size": local_size,
+                    "rpy": rpy,
+                    "quat": quat,
+                }
+            )
+        elif is_stepped_ramp(item):
+            for step in stepped_ramp_steps(item):
+                primitives.append(
+                    {
+                        "name": name,
+                        "collision_name": step["collision_name"],
+                        "role": role,
+                        "centre": step["centre"],
+                        "size": step["size"],
+                        "rpy": (0.0, 0.0, 0.0),
+                        "quat": _IDENTITY_QUAT,
+                    }
+                )
+        else:
+            primitives.append(
+                {
+                    "name": name,
+                    "collision_name": "collision",
+                    "role": role,
+                    "centre": [float(v) for v in item["centre"]],
+                    "size": [float(v) for v in item["size"]],
+                    "rpy": (0.0, 0.0, 0.0),
+                    "quat": _IDENTITY_QUAT,
+                }
+            )
+    return primitives
+
+
+def point_box_distance(
+    point: tuple[float, float, float] | list[float], box: dict
+) -> float:
+    """Euclidean distance from a world-frame point to a solid oriented box (0 inside)."""
+    centre = box["centre"]
+    size = box["size"]
+    quat = box.get("quat", _IDENTITY_QUAT)
+    rel = (
+        float(point[0]) - float(centre[0]),
+        float(point[1]) - float(centre[1]),
+        float(point[2]) - float(centre[2]),
+    )
+    if quat != _IDENTITY_QUAT:
+        rel = _quat_rotate(_quat_conj(quat), rel)
+    half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
+    return math.sqrt(
+        sum(max(-half[i] - rel[i], 0.0, rel[i] - half[i]) ** 2 for i in range(3))
+    )
+
+
+def ray_box_distance(
+    origin: tuple[float, float, float],
+    direction: tuple[float, float, float],
+    box: dict,
+) -> float | None:
+    """Nearest non-negative ray hit distance against a solid oriented box."""
+    centre = box["centre"]
+    size = box["size"]
+    quat = box.get("quat", _IDENTITY_QUAT)
+    rel_o = (
+        float(origin[0]) - float(centre[0]),
+        float(origin[1]) - float(centre[1]),
+        float(origin[2]) - float(centre[2]),
+    )
+    rel_d = direction
+    if quat != _IDENTITY_QUAT:
+        inv = _quat_conj(quat)
+        rel_o = _quat_rotate(inv, rel_o)
+        rel_d = _quat_rotate(inv, direction)
+    tmin = -math.inf
+    tmax = math.inf
+    for i in range(3):
+        half = 0.5 * float(size[i])
+        lo, hi = -half, half
+        d = rel_d[i]
+        o = rel_o[i]
+        if abs(d) < 1e-12:
+            if o < lo or o > hi:
+                return None
+            continue
+        t1 = (lo - o) / d
+        t2 = (hi - o) / d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = max(tmin, t1)
+        tmax = min(tmax, t2)
+        if tmin > tmax:
+            return None
+    if tmax < 0.0:
+        return None
+    return max(tmin, 0.0)
+
+
+def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None:
+    name = geometry.get("name")
+    if not isinstance(name, str) or not name:
+        return "geometry name must be a non-empty string"
+    role = geometry.get("role")
+    if role not in WORLD_04_ROLES:
+        return f"geometry {name!r} role {role!r}"
+    gtype = geometry.get("type")
+    if role in BASE_ROLES or role in RAISED_ROLES:
+        if gtype != "box":
+            return f"geometry {name!r} type {gtype!r}"
+        for key in sorted(set(geometry) - GEOMETRY_KEYS):
+            return f"geometry {name!r} field {key!r}"
+        problem = _vec3_problem(
+            geometry.get("centre"), f"geometry {name!r} centre"
+        ) or _vec3_problem(
+            geometry.get("size"), f"geometry {name!r} size", positive=True
+        )
+        if problem:
+            return problem
+        if role in RAISED_ROLES:
+            bottom = float(geometry["centre"][2]) - 0.5 * float(geometry["size"][2])
+            top = float(geometry["centre"][2]) + 0.5 * float(geometry["size"][2])
+            if abs(bottom) > _EPS:
+                return (
+                    f"geometry {name!r} ({role}) must stand on the floor "
+                    f"(bottom at z = 0, got {bottom!r})"
+                )
+            if top >= wall_height - 1e-9:
+                return (
+                    f"geometry {name!r} ({role}) top z = {top!r} must be below "
+                    f"wall_height {wall_height!r}"
+                )
+        return None
+    # role == "ramp"
+    if gtype == "box":
+        for key in sorted(set(geometry) - PITCHED_RAMP_KEYS):
+            return f"geometry {name!r} field {key!r}"
+        problem = _vec3_problem(
+            geometry.get("centre"), f"geometry {name!r} centre"
+        ) or _vec3_problem(
+            geometry.get("size"), f"geometry {name!r} size", positive=True
+        )
+        if problem:
+            return problem
+        if geometry.get("axis") not in ("x", "y"):
+            return f"geometry {name!r} axis {geometry.get('axis')!r}"
+        pitch_deg = geometry.get("pitch_deg")
+        if (
+            not _finite_number(pitch_deg)
+            or abs(float(pitch_deg)) <= 1e-9
+            or abs(float(pitch_deg)) > 45.0
+        ):
+            return f"geometry {name!r} pitch_deg {pitch_deg!r}"
+        zs = [corner[2] for corner in pitched_ramp_corners(geometry)]
+        if min(zs) < -_EPS:
+            return f"geometry {name!r} (ramp) extends below floor (min z = {min(zs)!r})"
+        if max(zs) >= wall_height - 1e-9:
+            return (
+                f"geometry {name!r} (ramp) top z = {max(zs)!r} must be below "
+                f"wall_height {wall_height!r}"
+            )
+        return None
+    if gtype == "steps":
+        for key in sorted(set(geometry) - STEPPED_RAMP_KEYS):
+            return f"geometry {name!r} field {key!r}"
+        problem = _vec3_problem(
+            geometry.get("centre"), f"geometry {name!r} centre"
+        ) or _vec3_problem(
+            geometry.get("size"), f"geometry {name!r} size", positive=True
+        )
+        if problem:
+            return problem
+        if geometry.get("axis") not in ("x", "y"):
+            return f"geometry {name!r} axis {geometry.get('axis')!r}"
+        steps = geometry.get("steps")
+        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 2:
+            return f"geometry {name!r} steps {steps!r}"
+        if geometry.get("uphill") not in ("+", "-"):
+            return f"geometry {name!r} uphill {geometry.get('uphill')!r}"
+        bottom = float(geometry["centre"][2]) - 0.5 * float(geometry["size"][2])
+        top = float(geometry["centre"][2]) + 0.5 * float(geometry["size"][2])
+        if abs(bottom) > _EPS:
+            return (
+                f"geometry {name!r} (ramp) must stand on the floor "
+                f"(bottom at z = 0, got {bottom!r})"
+            )
+        if top >= wall_height - 1e-9:
+            return (
+                f"geometry {name!r} (ramp) top z = {top!r} must be below "
+                f"wall_height {wall_height!r}"
+            )
+        return None
+    return f"geometry {name!r} type {gtype!r}"
+
+
+def _interval_problem(value, label: str) -> str | None:
+    if (
+        not isinstance(value, list)
+        or len(value) != 2
+        or not all(_finite_number(item) for item in value)
+    ):
+        return f"{label} must be a list of 2 finite numbers"
+    if float(value[0]) >= float(value[1]):
+        return f"{label} must be strictly increasing"
+    return None
+
+
+def _world_04_places_problem(places, wall_height: float) -> str | None:
+    if not isinstance(places, list) or not places:
+        return "places must be a non-empty list"
+    seen_names: set[str] = set()
+    for place in places:
+        if not isinstance(place, dict):
+            return "place item must be an object"
+        name = place.get("name")
+        if not isinstance(name, str) or not name:
+            return "place name must be a non-empty string"
+        if name in seen_names:
+            return f"place name {name!r} is duplicated"
+        seen_names.add(name)
+        kind = place.get("type")
+        allowed = WORLD_04_PLACE_KEYS.get(kind)
+        if allowed is None:
+            return f"place {name!r} type {kind!r}"
+        for key in sorted(set(place) - allowed):
+            return f"place {name!r} field {key!r}"
+        if kind == "region":
+            problem = _interval_problem(
+                place.get("x"), f"place {name!r} x"
+            ) or _interval_problem(place.get("y"), f"place {name!r} y")
+            if problem:
+                return problem
+            if "z" in place:
+                z_val = place["z"]
+                if (
+                    not _finite_number(z_val)
+                    or float(z_val) < 0.0
+                    or float(z_val) >= wall_height - 1e-9
+                ):
+                    return f"place {name!r} z {z_val!r}"
+        elif kind == "pose":
+            problem = _vec3_problem(place.get("position"), f"place {name!r} position")
+            if problem:
+                return problem
+            if float(place["position"][2]) < 0.0:
+                return f"place {name!r} position z must be >= 0"
+            if not _finite_number(place.get("yaw_deg")):
+                return f"place {name!r} yaw_deg {place.get('yaw_deg')!r}"
+        elif kind == "segment":
+            pts = place.get("points")
+            if not isinstance(pts, list) or len(pts) != 2:
+                return f"place {name!r} points must have 2 points"
+            for idx, pt in enumerate(pts):
+                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
+                if problem:
+                    return problem
+            problem = _vec3_problem(place.get("reference"), f"place {name!r} reference")
+            if problem:
+                return problem
+        elif kind == "polyline":
+            pts = place.get("points")
+            if not isinstance(pts, list) or len(pts) < 2:
+                return f"place {name!r} points must have at least 2 points"
+            for idx, pt in enumerate(pts):
+                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
+                if problem:
+                    return problem
+    return None
+
+
 def supported(world: dict, extension: dict) -> None:
     """Raise Unsupported for the first declared feature that cannot be mapped."""
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
@@ -261,7 +705,7 @@ def supported(world: dict, extension: dict) -> None:
         problem = _boundaries_problem(world["boundaries"])
         if problem:
             raise Unsupported(fid, ver, problem)
-    if world_format == "livingproof-world/0.3":
+    if world_format in ("livingproof-world/0.3", FORMAT_04):
         problem = _traversals_problem(world)
         if problem:
             raise Unsupported(fid, ver, problem)
@@ -269,31 +713,58 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
     if world.get("units") != "m":
         raise Unsupported(fid, ver, f"units {world.get('units')!r}")
-    for geometry in world["geometry"]:
-        if geometry.get("type") != "box":
-            raise Unsupported(
-                fid,
-                ver,
-                f"geometry {geometry.get('name')!r} type {geometry.get('type')!r}",
-            )
-        if geometry.get("role") not in ("floor", "wall"):
-            raise Unsupported(
-                fid,
-                ver,
-                f"geometry {geometry.get('name')!r} role {geometry.get('role')!r}",
-            )
-        for key in sorted(set(geometry) - GEOMETRY_KEYS):
-            raise Unsupported(
-                fid, ver, f"geometry {geometry.get('name')!r} field {key!r}"
-            )
-    for place in world["places"]:
-        allowed = PLACE_KEYS.get(place.get("type"))
-        if allowed is None:
-            raise Unsupported(
-                fid, ver, f"place {place.get('name')!r} type {place.get('type')!r}"
-            )
-        for key in sorted(set(place) - allowed):
-            raise Unsupported(fid, ver, f"place {place.get('name')!r} field {key!r}")
+    if world_format == FORMAT_04:
+        dimensions = world.get("dimensions")
+        wall_height = (
+            dimensions.get("wall_height") if isinstance(dimensions, dict) else None
+        )
+        if not _finite_number(wall_height) or float(wall_height) <= 0.0:
+            raise Unsupported(fid, ver, f"dimensions.wall_height {wall_height!r}")
+        geometries = world.get("geometry")
+        if not isinstance(geometries, list) or not geometries:
+            raise Unsupported(fid, ver, "geometry must be a non-empty list")
+        seen_names: set[str] = set()
+        for geometry in geometries:
+            if not isinstance(geometry, dict):
+                raise Unsupported(fid, ver, "geometry item must be an object")
+            problem = _world_04_geometry_problem(geometry, float(wall_height))
+            if problem:
+                raise Unsupported(fid, ver, problem)
+            name = geometry["name"]
+            if name in seen_names:
+                raise Unsupported(fid, ver, f"geometry name {name!r} is duplicated")
+            seen_names.add(name)
+        problem = _world_04_places_problem(world.get("places"), float(wall_height))
+        if problem:
+            raise Unsupported(fid, ver, problem)
+    else:
+        for geometry in world["geometry"]:
+            if geometry.get("type") != "box":
+                raise Unsupported(
+                    fid,
+                    ver,
+                    f"geometry {geometry.get('name')!r} type {geometry.get('type')!r}",
+                )
+            if geometry.get("role") not in BASE_ROLES:
+                raise Unsupported(
+                    fid,
+                    ver,
+                    f"geometry {geometry.get('name')!r} role {geometry.get('role')!r}",
+                )
+            for key in sorted(set(geometry) - GEOMETRY_KEYS):
+                raise Unsupported(
+                    fid, ver, f"geometry {geometry.get('name')!r} field {key!r}"
+                )
+        for place in world["places"]:
+            allowed = PLACE_KEYS.get(place.get("type"))
+            if allowed is None:
+                raise Unsupported(
+                    fid, ver, f"place {place.get('name')!r} type {place.get('type')!r}"
+                )
+            for key in sorted(set(place) - allowed):
+                raise Unsupported(
+                    fid, ver, f"place {place.get('name')!r} field {key!r}"
+                )
     for key in sorted(set(extension) - EXTENSION_KEYS[""] - {"_path"}):
         raise Unsupported(fid, ver, f"extension field {key!r}")
     if (
@@ -413,6 +884,10 @@ def _pose(xyz, yaw_deg=0.0) -> str:
     return f"{_v(xyz)} 0 0 {math.radians(yaw_deg)!r}"
 
 
+def _pose_rpy(xyz, rpy: tuple[float, float, float]) -> str:
+    return f"{_v(xyz)} {rpy[0]!r} {rpy[1]!r} {rpy[2]!r}"
+
+
 def place_points(world: dict) -> list[tuple[str, list[float], float | None]]:
     """(marker name, xyz, yaw or None) for every named place."""
     out = []
@@ -430,8 +905,9 @@ def place_points(world: dict) -> list[tuple[str, list[float], float | None]]:
         elif kind == "pose":
             out.append((name, place["position"], float(place["yaw_deg"])))
         elif kind == "region":
-            out.append((f"{name}/min", [place["x"][0], place["y"][0], 0.0], None))
-            out.append((f"{name}/max", [place["x"][1], place["y"][1], 0.0], None))
+            z = float(place.get("z", 0.0))
+            out.append((f"{name}/min", [place["x"][0], place["y"][0], z], None))
+            out.append((f"{name}/max", [place["x"][1], place["y"][1], z], None))
     return out
 
 
@@ -458,7 +934,6 @@ def to_sdf(
         f"<soft_cfm>{surface_values['soft_cfm']}</soft_cfm></ode>"
         "</contact></surface>"
     )
-    colours = {"floor": "0.80 0.82 0.85 1", "wall": "0.45 0.50 0.58 1"}
     out = [
         '<?xml version="1.0" ?>',
         '<sdf version="1.9">',
@@ -489,16 +964,50 @@ def to_sdf(
         ),
     ]
     for geometry in world["geometry"]:
-        box = f"<geometry><box><size>{_v(geometry['size'])}</size></box></geometry>"
-        out.append(
-            f"    <model name={quoteattr(geometry['name'])}><static>true</static>"
-            f'<pose>{_pose(geometry["centre"])}</pose><link name="link">'
-            f'<collision name="collision">{box}{surface}</collision>'
-            f'<visual name="visual">{box}<material><diffuse>'
-            f"{colours[geometry['role']]}</diffuse>"
-            f"<ambient>{colours[geometry['role']]}</ambient></material></visual>"
-            "</link></model>"
-        )
+        colour = ROLE_COLOURS[geometry["role"]]
+        if is_pitched_ramp(geometry):
+            local_size, rpy, _ = pitched_ramp_box(geometry)
+            box = f"<geometry><box><size>{_v(local_size)}</size></box></geometry>"
+            out.append(
+                f"    <model name={quoteattr(geometry['name'])}><static>true</static>"
+                f'<pose>{_pose_rpy(geometry["centre"], rpy)}</pose><link name="link">'
+                f'<collision name="collision">{box}{surface}</collision>'
+                f'<visual name="visual">{box}<material><diffuse>'
+                f"{colour}</diffuse><ambient>{colour}</ambient></material></visual>"
+                "</link></model>"
+            )
+        elif is_stepped_ramp(geometry):
+            origin = geometry["centre"]
+            parts = []
+            for step in stepped_ramp_steps(geometry):
+                offset = [step["centre"][i] - origin[i] for i in range(3)]
+                box = f"<geometry><box><size>{_v(step['size'])}</size></box></geometry>"
+                cname = quoteattr(step["collision_name"])
+                vname = quoteattr(f"visual-{step['collision_name']}")
+                parts.append(
+                    f"<collision name={cname}><pose>{_pose(offset)}</pose>"
+                    f"{box}{surface}</collision>"
+                    f"<visual name={vname}><pose>{_pose(offset)}</pose>"
+                    f"{box}<material><diffuse>{colour}</diffuse>"
+                    f"<ambient>{colour}</ambient></material></visual>"
+                )
+            out.append(
+                f"    <model name={quoteattr(geometry['name'])}><static>true</static>"
+                f'<pose>{_pose(origin)}</pose><link name="link">'
+                + "".join(parts)
+                + "</link></model>"
+            )
+        else:
+            box = f"<geometry><box><size>{_v(geometry['size'])}</size></box></geometry>"
+            out.append(
+                f"    <model name={quoteattr(geometry['name'])}><static>true</static>"
+                f'<pose>{_pose(geometry["centre"])}</pose><link name="link">'
+                f'<collision name="collision">{box}{surface}</collision>'
+                f'<visual name="visual">{box}<material><diffuse>'
+                f"{colour}</diffuse>"
+                f"<ambient>{colour}</ambient></material></visual>"
+                "</link></model>"
+            )
     out.append('    <model name="places"><static>true</static>')
     for marker, xyz, yaw in place_points(world):
         size = "0.24 0.06 0.01" if yaw is not None else "0.04 0.04 0.01"
@@ -510,18 +1019,17 @@ def to_sdf(
             f"<material><diffuse>{rgba}</diffuse><ambient>{rgba}</ambient></material>"
             "</visual></link>"
         )
-    region = next(
-        (place for place in world["places"] if place["type"] == "region"), None
-    )
-    if region:
+    for region in world["places"]:
+        if region["type"] != "region":
+            continue
         centre = [
             (region["x"][0] + region["x"][1]) / 2,
             (region["y"][0] + region["y"][1]) / 2,
-            0.0006,
+            float(region.get("z", 0.0)) + 0.0006,
         ]
         size = [region["x"][1] - region["x"][0], region["y"][1] - region["y"][0], 0.001]
         out.append(
-            f'      <link name="region-visual--{escape(region["name"])}">'
+            f"      <link name={quoteattr(f'region-visual--{region["name"]}')}>"
             f"<pose>{_pose(centre)}</pose>"
             f'<visual name="v"><geometry><box><size>{_v(size)}</size></box></geometry>'
             "<material><diffuse>0.1 0.6 0.5 1</diffuse><ambient>0.1 0.6 0.5 1</ambient>"

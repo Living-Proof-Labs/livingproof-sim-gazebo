@@ -1,0 +1,341 @@
+{
+  "format": "livingproof-world/0.4",
+  "id": "corner-ramp-decline",
+  "content_version": "0.3.0",
+  "title": "Corner hallway",
+  "description": "Test fixture: One physical corner hallway, open at west and north ends, with explicit forward and reverse traversals and declared trial boundaries. Floor and wall geometry is unchanged from 0.1.0.",
+  "specification": {
+    "repository": "Living-Proof-Labs/robot-capability-specs",
+    "path": "specs/worlds/README.md",
+    "document_revision": "0.5.0",
+    "world_contract_revision": "0.5.0",
+    "tag": "v4.1.0",
+    "commit": "65962aaeae90b74f0857023ac19ef2696f529b18"
+  },
+  "units": "m",
+  "frame": {
+    "handedness": "right",
+    "origin": "centre of the corner square, on the floor top surface",
+    "axes": {
+      "x": "east",
+      "y": "north",
+      "z": "up"
+    },
+    "pose": "position (x, y, z) plus yaw in degrees, positive about +z"
+  },
+  "dimensions": {
+    "clear_width": 1.5,
+    "wall_height": 2.5,
+    "wall_thickness": 0.15,
+    "floor_thickness": 0.1
+  },
+  "geometry": [
+    {
+      "name": "floor-first",
+      "type": "box",
+      "role": "floor",
+      "centre": [
+        -1.05,
+        0.0,
+        -0.05
+      ],
+      "size": [
+        3.9,
+        1.8,
+        0.1
+      ]
+    },
+    {
+      "name": "floor-second",
+      "type": "box",
+      "role": "floor",
+      "centre": [
+        0.0,
+        1.95,
+        -0.05
+      ],
+      "size": [
+        1.8,
+        2.1,
+        0.1
+      ]
+    },
+    {
+      "name": "wall-outer-first",
+      "type": "box",
+      "role": "wall",
+      "centre": [
+        -1.05,
+        -0.825,
+        1.25
+      ],
+      "size": [
+        3.9,
+        0.15,
+        2.5
+      ]
+    },
+    {
+      "name": "wall-outer-second",
+      "type": "box",
+      "role": "wall",
+      "centre": [
+        0.825,
+        1.125,
+        1.25
+      ],
+      "size": [
+        0.15,
+        3.75,
+        2.5
+      ]
+    },
+    {
+      "name": "wall-inner-first",
+      "type": "box",
+      "role": "wall",
+      "centre": [
+        -1.875,
+        0.825,
+        1.25
+      ],
+      "size": [
+        2.25,
+        0.15,
+        2.5
+      ]
+    },
+    {
+      "name": "wall-inner-second",
+      "type": "box",
+      "role": "wall",
+      "centre": [
+        -0.825,
+        1.95,
+        1.25
+      ],
+      "size": [
+        0.15,
+        2.1,
+        2.5
+      ]
+    },
+    {
+      "name": "ramp-down-1",
+      "type": "box",
+      "role": "ramp",
+      "centre": [
+        -1.6,
+        0.0,
+        0.138918903
+      ],
+      "size": [
+        1.6,
+        1.5,
+        0.08
+      ],
+      "axis": "x",
+      "pitch_deg": -7.125016348901798
+    }
+  ],
+  "places": [
+    {
+      "name": "end-west",
+      "type": "segment",
+      "points": [
+        [
+          -3.0,
+          -0.75,
+          0.0
+        ],
+        [
+          -3.0,
+          0.75,
+          0.0
+        ]
+      ],
+      "reference": [
+        -3.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "name": "end-north",
+      "type": "segment",
+      "points": [
+        [
+          -0.75,
+          3.0,
+          0.0
+        ],
+        [
+          0.75,
+          3.0,
+          0.0
+        ]
+      ],
+      "reference": [
+        0.0,
+        3.0,
+        0.0
+      ]
+    },
+    {
+      "name": "corner",
+      "type": "region",
+      "x": [
+        -0.75,
+        0.75
+      ],
+      "y": [
+        -0.75,
+        0.75
+      ]
+    },
+    {
+      "name": "route-forward",
+      "type": "polyline",
+      "points": [
+        [
+          -3.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          3.0,
+          0.0
+        ]
+      ]
+    },
+    {
+      "name": "spawn-west",
+      "type": "pose",
+      "position": [
+        -2.5,
+        0.0,
+        0.0
+      ],
+      "yaw_deg": 0.0
+    },
+    {
+      "name": "route-reverse",
+      "type": "polyline",
+      "points": [
+        [
+          0.0,
+          3.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          -3.0,
+          0.0,
+          0.0
+        ]
+      ]
+    },
+    {
+      "name": "spawn-north",
+      "type": "pose",
+      "position": [
+        0,
+        2.5,
+        0
+      ],
+      "yaw_deg": -90
+    }
+  ],
+  "boundaries": {
+    "vertices": [
+      [
+        -3.0,
+        -0.75
+      ],
+      [
+        0.75,
+        -0.75
+      ],
+      [
+        0.75,
+        3.0
+      ],
+      [
+        -0.75,
+        3.0
+      ],
+      [
+        -0.75,
+        0.75
+      ],
+      [
+        -3.0,
+        0.75
+      ]
+    ],
+    "edges": [
+      {
+        "name": "wall-outer-first",
+        "kind": "wall"
+      },
+      {
+        "name": "wall-outer-second",
+        "kind": "wall"
+      },
+      {
+        "name": "end-north",
+        "kind": "floor-edge"
+      },
+      {
+        "name": "wall-inner-second",
+        "kind": "wall"
+      },
+      {
+        "name": "wall-inner-first",
+        "kind": "wall"
+      },
+      {
+        "name": "end-west",
+        "kind": "floor-edge"
+      }
+    ]
+  },
+  "tolerances": {
+    "distance_m": 0.01,
+    "angle_deg": 0.5
+  },
+  "provenance": {
+    "authors": [
+      "Living Proof Labs contributors"
+    ],
+    "method": "Existing hallway-corner 0.1.0 geometry retained exactly; neutral named places and explicit traversals authored for livingproof-worlds #24. No third-party assets.",
+    "assets": []
+  },
+  "license": "Apache-2.0",
+  "traversals": [
+    {
+      "name": "forward",
+      "from": "end-west",
+      "start": "spawn-west",
+      "route": "route-forward",
+      "finish": "end-north"
+    },
+    {
+      "name": "reverse",
+      "from": "end-north",
+      "start": "spawn-north",
+      "route": "route-reverse",
+      "finish": "end-west"
+    }
+  ]
+}

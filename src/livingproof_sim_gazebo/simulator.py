@@ -467,7 +467,7 @@ def _check_robots_own_model(described: Any) -> None:
 
 def _start_pose(
     spec: dict[str, Any], start: str | None
-) -> tuple[float, float, float] | None:
+) -> tuple[float, float, float] | tuple[float, float, float, float] | None:
     if start is None:
         return None
     for place in spec.get("places", []):
@@ -477,7 +477,11 @@ def _start_pose(
                     f"world place {start!r} is not a pose place.", key="start"
                 )
             pos = place["position"]
-            return (float(pos[0]), float(pos[1]), float(place.get("yaw_deg", 0.0)))
+            z = float(pos[2])
+            yaw = float(place.get("yaw_deg", 0.0))
+            if z != 0.0:
+                return (float(pos[0]), float(pos[1]), z, yaw)
+            return (float(pos[0]), float(pos[1]), yaw)
     raise ContractValidationError(
         f"world {spec.get('id')!r} has no pose place named {start!r}.",
         key="start",
@@ -526,21 +530,24 @@ def _read_media_result(path: Path) -> dict[str, Any] | None:
 def _contacts(
     centre: list[float], radius: float, geometry: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Probe contacts with world boxes, from the sampled centre and the spec's boxes.
+    """Probe contacts with world geometry, from the sampled centre and world spec.
 
-    Depth is the sphere's penetration into the box (0 when only touching). The pair is sorted.
+    Depth is the sphere's penetration into the solid (0 when only touching). The pair is
+    sorted. Stepped ramps report the deepest contact under the ramp's declared name.
     """
     found = []
-    for box in geometry:
-        lo = [box["centre"][i] - box["size"][i] / 2 for i in range(3)]
-        hi = [box["centre"][i] + box["size"][i] / 2 for i in range(3)]
-        distance = math.sqrt(
-            sum(max(lo[i] - centre[i], 0.0, centre[i] - hi[i]) ** 2 for i in range(3))
-        )
-        depth = radius - distance
-        if depth >= -1e-6:
-            geom_a, geom_b = sorted((PROBE, box["name"]))
-            found.append({"geom_a": geom_a, "geom_b": geom_b, "depth": max(0.0, depth)})
+    for item in geometry:
+        best_depth: float | None = None
+        for prim in realization.geometry_primitives([item]):
+            distance = realization.point_box_distance(centre, prim)
+            depth = radius - distance
+            if depth >= -1e-6 and (best_depth is None or depth > best_depth):
+                best_depth = depth
+        if best_depth is not None:
+            geom_a, geom_b = sorted((PROBE, item["name"]))
+            found.append(
+                {"geom_a": geom_a, "geom_b": geom_b, "depth": max(0.0, best_depth)}
+            )
     found.sort(key=lambda item: (item["geom_a"], item["geom_b"]))
     return found
 

@@ -1,0 +1,15 @@
+{
+  "repository": "Living-Proof-Labs/livingproof-worlds",
+  "tag": "v2.3.0",
+  "commit": "5905f936efac3474f2476e0fc9079a5e0ca2bf88",
+  "feature_commit": "f1c66056fbe21f5a6099e04faa10d49104649083",
+  "source_dir": "tests/fixtures/worlds-0.4/valid",
+  "files": {
+    "coaming-and-thresholds.json": "ac48bafceacc3788eb81f76dca0e2d42f215de456b6247eb81104d0cd74706d7",
+    "obstacles.json": "517b44e577e9f6700d30b8a8f85afcc5006312ac479e243f54b35b52a11b650b",
+    "pitched-ramp.json": "68b2f4533e80e6bda53fcedbaff3467aa62031c69f8d2cef7dd844d4f8e693e3",
+    "ramp-decline.json": "c18eb5607c6da72ee799b452b890e454a1ba96a8a0fe6b1f382913bcffe1cf14",
+    "stairs-and-landing.json": "b3d2e01427f05948de34beb2e8c07320d2651341400ec2474fcfb1404eaad5c4",
+    "stepped-ramp.json": "6a46ef7e627fb8107c9153c9258e94e46608e736653e5941ab52c4c16aa1f704"
+  }
+}
