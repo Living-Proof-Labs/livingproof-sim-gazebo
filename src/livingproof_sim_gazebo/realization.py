@@ -609,6 +609,14 @@ def geometry_primitives(geometry: list[dict]) -> list[dict]:
     return primitives
 
 
+def _point_aabb_distance(
+    point: tuple[float, float, float], half: tuple[float, float, float]
+) -> float:
+    return math.hypot(
+        *(max(-half[i] - point[i], 0.0, point[i] - half[i]) for i in range(3))
+    )
+
+
 def point_box_distance(
     point: tuple[float, float, float] | list[float], box: dict
 ) -> float:
@@ -624,15 +632,7 @@ def point_box_distance(
     if quat != _IDENTITY_QUAT:
         rel = _quat_rotate(_quat_conj(quat), rel)
     half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
-    return math.sqrt(
-        sum(max(-half[i] - rel[i], 0.0, rel[i] - half[i]) ** 2 for i in range(3))
-    )
-
-
-def _point_aabb_sq_distance(
-    point: tuple[float, float, float], half: tuple[float, float, float]
-) -> float:
-    return sum(max(-half[i] - point[i], 0.0, point[i] - half[i]) ** 2 for i in range(3))
+    return _point_aabb_distance(rel, half)
 
 
 def segment_box_distance(
@@ -671,15 +671,14 @@ def segment_box_distance(
             if 0.0 < t < 1.0:
                 breakpoints.add(t)
     ts = sorted(breakpoints)
-    best_sq = min(
-        _point_aabb_sq_distance(a, half),
-        _point_aabb_sq_distance(b, half),
+    best = min(
+        _point_aabb_distance(a, half),
+        _point_aabb_distance(b, half),
     )
     for idx in range(len(ts) - 1):
         t0, t1 = ts[idx], ts[idx + 1]
         mid = 0.5 * (t0 + t1)
-        q2 = 0.0
-        q1 = 0.0
+        active: list[tuple[float, float]] = []
         for i in range(3):
             val = a[i] + mid * d[i]
             if val < -half[i]:
@@ -688,16 +687,22 @@ def segment_box_distance(
                 u = a[i] - half[i]
             else:
                 continue
-            q2 += d[i] * d[i]
-            q1 += 2.0 * d[i] * u
-        if q2 > 1e-30:
-            t_star = max(t0, min(t1, -q1 / (2.0 * q2)))
+            active.append((u, d[i]))
+        scale = max((max(abs(u), abs(di)) for u, di in active), default=0.0)
+        if scale > 0.0:
+            q2 = 0.0
+            q1 = 0.0
+            for u, di in active:
+                us = u / scale
+                ds = di / scale
+                q2 += ds * ds
+                q1 += 2.0 * ds * us
+            t_star = max(t0, min(t1, -q1 / (2.0 * q2))) if q2 > 0.0 else mid
         else:
             t_star = mid
         pt = (a[0] + t_star * d[0], a[1] + t_star * d[1], a[2] + t_star * d[2])
-        sq = _point_aabb_sq_distance(pt, half)
-        best_sq = min(best_sq, sq)
-    return math.sqrt(best_sq)
+        best = min(best, _point_aabb_distance(pt, half))
+    return best
 
 
 def ray_box_distance(
@@ -854,12 +859,17 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         if type(uphill) is not str or uphill not in ("+", "-"):
             return f"geometry {name!r} uphill {uphill!r}"
         origin = geometry["centre"]
+        axis_idx = _axis_index(geometry)
+        prev_centre: float | None = None
         for step in stepped_ramp_steps(geometry):
             offsets = (step["centre"][i] - float(origin[i]) for i in range(3))
             if not all(
                 math.isfinite(val) for val in (*step["centre"], *step["size"], *offsets)
             ) or not all(val > 0.0 for val in step["size"]):
                 return f"geometry {name!r} (ramp) steps overflow or underflow floats"
+            if prev_centre is not None and step["centre"][axis_idx] == prev_centre:
+                return f"geometry {name!r} (ramp) steps collapse in floating point"
+            prev_centre = step["centre"][axis_idx]
         bottom = float(geometry["centre"][2]) - 0.5 * float(geometry["size"][2])
         top = float(geometry["centre"][2]) + 0.5 * float(geometry["size"][2])
         if abs(bottom) > _EPS:
@@ -914,13 +924,13 @@ def _places_problem(
         if not isinstance(place, dict):
             return "place item must be an object"
         name = place.get("name")
-        if not isinstance(name, str) or not name:
+        if type(name) is not str or not name:
             return "place name must be a non-empty string"
         if name in seen_names:
             return f"place name {name!r} is duplicated"
         seen_names.add(name)
         kind = place.get("type")
-        if not isinstance(kind, str) or kind not in key_map:
+        if type(kind) is not str or kind not in key_map:
             return f"place {name!r} type {kind!r}"
         allowed = key_map[kind]
         for key in sorted(set(place) - allowed):
@@ -1222,9 +1232,9 @@ def _boundaries_problem(value) -> str | None:
     for index, edge in enumerate(edges):
         if not isinstance(edge, dict) or set(edge) != {"name", "kind"}:
             return f"boundaries edges[{index}] must have exactly name and kind"
-        if not isinstance(edge["name"], str) or not edge["name"]:
+        if type(edge["name"]) is not str or not edge["name"]:
             return f"boundaries edges[{index}] name must be a non-empty string"
-        if edge["kind"] not in BOUNDARY_KINDS:
+        if type(edge["kind"]) is not str or edge["kind"] not in BOUNDARY_KINDS:
             return f"boundaries edges[{index}] kind must be one of {BOUNDARY_KINDS}"
     return None
 
@@ -1240,7 +1250,7 @@ def _traversals_problem(world: dict) -> str | None:
     places = {
         place["name"]: place.get("type")
         for place in raw_places
-        if isinstance(place, dict) and isinstance(place.get("name"), str)
+        if isinstance(place, dict) and type(place.get("name")) is str
     }
     seen_names: set[str] = set()
     for index, item in enumerate(traversals):
@@ -1252,19 +1262,19 @@ def _traversals_problem(world: dict) -> str | None:
                 f"{', '.join(sorted(TRAVERSAL_KEYS))}"
             )
         name = item["name"]
-        if not isinstance(name, str) or not name:
+        if type(name) is not str or not name:
             return f"traversals[{index}].name must be a non-empty string"
         if name in seen_names:
             return f"traversals[{index}].name {name!r} is duplicated"
         seen_names.add(name)
         for field in TRAVERSAL_PLACE_FIELDS:
             target = item[field]
-            if not isinstance(target, str) or not target:
+            if type(target) is not str or not target:
                 return f"traversals[{index}].{field} must be a non-empty string"
             if target not in places:
                 return f"traversals[{index}].{field} names unknown place {target!r}"
             expected_type = TRAVERSAL_PLACE_TYPES[field]
-            if places[target] != expected_type:
+            if type(places[target]) is not str or places[target] != expected_type:
                 return (
                     f"traversals[{index}].{field} place {target!r} must have type "
                     f"{expected_type!r}"
@@ -1566,7 +1576,10 @@ def boxes_reached(
 ) -> list[str]:
     """Names of boxes whose surface the sphere came within ``tol`` of.
 
-    Uses the sampled probe centre and the loaded world's axis-aligned boxes.
+    Uses the sampled probe centre and the loaded world's axis-aligned boxes
+    (rotated pitched ramps therefore use their inflated ``world_aabb()`` bounds;
+    ``GazeboSimulator._contacts()`` and ``compute_collider_contacts()`` use exact
+    oriented boxes).
     """
     hit = set()
     for name, box in boxes.items():
@@ -1575,11 +1588,8 @@ def boxes_reached(
         lo, hi = box["min"], box["max"]
         for sample in samples:
             centre = (sample["x"], sample["y"], sample["z"])
-            distance = math.sqrt(
-                sum(
-                    max(lo[i] - centre[i], 0.0, centre[i] - hi[i]) ** 2
-                    for i in range(3)
-                )
+            distance = math.hypot(
+                *(max(lo[i] - centre[i], 0.0, centre[i] - hi[i]) for i in range(3))
             )
             if distance - radius <= tol:
                 hit.add(name)
