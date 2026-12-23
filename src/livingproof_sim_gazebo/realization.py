@@ -215,6 +215,23 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
     return loaded
 
 
+_EXACT_SCALAR_TYPES = (type(None), str, int, float, bool)
+
+
+def _same_value(left, right) -> bool:
+    return (
+        type(left) is type(right)
+        and type(left) in _EXACT_SCALAR_TYPES
+        and left == right
+    )
+
+
+def _same_identity(left: tuple, right: tuple) -> bool:
+    return len(left) == len(right) and all(
+        _same_value(a, b) for a, b in zip(left, right)
+    )
+
+
 def _declared_expected(
     declared: list[dict],
     world_id: str,
@@ -229,15 +246,15 @@ def _declared_expected(
     chosen = [
         item
         for item in declared
-        if item.get("world_id") == world_id
-        and item.get("world_version") == content_version
+        if _same_value(item.get("world_id"), world_id)
+        and _same_value(item.get("world_version"), content_version)
     ]
     if not chosen and received is not None:
         chosen = [
             item
             for item in declared
-            if item.get("world_id") == received["id"]
-            and item.get("world_version") == received["version"]
+            if _same_value(item.get("world_id"), received["id"])
+            and _same_value(item.get("world_version"), received["version"])
         ]
     if len(chosen) == 1:
         item = chosen[0]
@@ -263,7 +280,7 @@ def default_realization(
 
 
 def _valid_identity_token(value) -> bool:
-    return isinstance(value, str) and IDENTITY_TOKEN.fullmatch(value) is not None
+    return type(value) is str and IDENTITY_TOKEN.fullmatch(value) is not None
 
 
 def accept(
@@ -291,18 +308,27 @@ def accept(
     matches = [
         item
         for item in declared
-        if item.get("world_id") == world_id
-        and item.get("world_version") == content_version
-        and item.get("world_id") == received["id"]
-        and item.get("world_version") == received["version"]
-        and item.get("world_format") == received["format"]
-        and all(item.get(key) for key in ("world_id", "world_version", "world_format"))
+        if all(
+            type(item.get(key)) is str and item.get(key)
+            for key in ("world_id", "world_version", "world_format")
+        )
+        and _same_value(item.get("world_id"), world_id)
+        and _same_value(item.get("world_version"), content_version)
+        and _same_value(item.get("world_id"), received["id"])
+        and _same_value(item.get("world_version"), received["version"])
+        and _same_value(item.get("world_format"), received["format"])
     ]
     if len(matches) == 1:
         return matches[0]
     declared_for_request_or_doc = any(
-        (item.get("world_id"), item.get("world_version"))
-        in ((world_id, content_version), (received["id"], received["version"]))
+        _same_identity(
+            (item.get("world_id"), item.get("world_version")),
+            (world_id, content_version),
+        )
+        or _same_identity(
+            (item.get("world_id"), item.get("world_version")),
+            (received["id"], received["version"]),
+        )
         for item in declared
     )
     if (
@@ -311,17 +337,20 @@ def accept(
         and received["format"] == FORMAT_04
         and _valid_identity_token(world_id)
         and _valid_identity_token(content_version)
-        and (world_id, content_version) == (received["id"], received["version"])
+        and _same_identity(
+            (world_id, content_version), (received["id"], received["version"])
+        )
     ):
         return default_realization(world_id, content_version, world_format=FORMAT_04)
     expected = _declared_expected(declared, world_id, content_version, received)
     # When the request names a spec the document itself does not, and expected
     # resolved to the document's declared realization, report the request.
     # Otherwise report the document, which is the spec that arrived.
-    if (world_id, content_version) != (received["id"], received["version"]) and (
-        expected["id"],
-        expected["version"],
-    ) == (received["id"], received["version"]):
+    if not _same_identity(
+        (world_id, content_version), (received["id"], received["version"])
+    ) and _same_identity(
+        (expected["id"], expected["version"]), (received["id"], received["version"])
+    ):
         received = _identity(world_id, content_version, received["format"])
     raise SpecMismatch(expected, received)
 
@@ -1038,11 +1067,14 @@ def supported(world: dict, extension: dict) -> None:
                 raise Unsupported(fid, ver, problem)
     for key in sorted(set(extension) - EXTENSION_KEYS[""] - {"_path"}):
         raise Unsupported(fid, ver, f"extension field {key!r}")
-    if (
-        extension.get("world_id"),
-        extension.get("world_version"),
-        extension.get("world_format"),
-    ) != (fid, ver, world.get("format")):
+    if not _same_identity(
+        (
+            extension.get("world_id"),
+            extension.get("world_version"),
+            extension.get("world_format"),
+        ),
+        (fid, ver, world.get("format")),
+    ):
         raise Unsupported(
             fid, ver, "extension written for another world, version, or format"
         )

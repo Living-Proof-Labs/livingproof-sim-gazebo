@@ -7,7 +7,8 @@ does not download one.
 
 Gazebo-only settings live under `src/livingproof_sim_gazebo/realizations/`. Each
 `*.gazebo.json` file names the spec it builds with `world_id`, `world_version`,
-and `world_format`. Those three values are required and must be non-empty.
+and `world_format`. Those three values are required and must be non-empty
+strings.
 Geometry and named places come from the caller's document. The realization
 cannot replace them.
 
@@ -54,10 +55,13 @@ spec, raise `UNSUPPORTED`.
 `default_realization()` (using the same canonical `physics`, `surface`, and
 `probe` settings as the shipped `*.gazebo.json` files) when no explicit
 `*.gazebo.json` realization exists for the requested or document
-`(world_id, content_version)`, the caller passes matching ASCII `world_id` and `content_version` tokens
-(1–128 characters, starting with an ASCII letter or digit followed by ASCII
-letters, digits, `.`, `_`, `+`, or `-`), and the lookup uses the package's
-built-in `REALIZATIONS` directory. Upcoming
+`(world_id, content_version)`, the caller passes matching ASCII `world_id` and
+`content_version` tokens (1–128 characters, starting with an ASCII letter or
+digit followed by ASCII letters, digits, `.`, `_`, `+`, or `-`; the
+128-character limit is a defensive simulator bound tighter than
+`world-0.4.schema.json`, which sets no `maxLength`, while the character set is
+broader than the schema's `id` and `content_version` patterns), and the lookup
+uses the package's built-in `REALIZATIONS` directory. Upcoming
 `livingproof-world/0.4` worlds therefore work without per-version boilerplate.
 Explicit `*.gazebo.json` files still take precedence and cannot be bypassed by
 `0.4` format drift; custom `root` directories retain strict file-only matching.
