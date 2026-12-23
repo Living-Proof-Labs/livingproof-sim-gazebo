@@ -277,6 +277,91 @@ def _slab_projection_points(
     return pts
 
 
+def _cylinder_box_penetration(
+    normal: tuple[float, float, float],
+    bc_c: tuple[float, float, float],
+    box_axes_c: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ],
+    hb: tuple[float, float, float],
+    radius: float,
+    half_len: float,
+) -> float:
+    """Directional penetration depth along unit ``normal`` in cylinder frame."""
+    box_ext = sum(hb[k] * abs(_dot(box_axes_c[k], normal)) for k in range(3))
+    cyl_ext = radius * math.hypot(normal[0], normal[1]) + half_len * abs(normal[2])
+    return box_ext + cyl_ext - abs(_dot(bc_c, normal))
+
+
+def _min_pen_on_circle(
+    v1: tuple[float, float, float],
+    v2: tuple[float, float, float],
+    bc_c: tuple[float, float, float],
+    box_axes_c: tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+    ],
+    hb: tuple[float, float, float],
+    radius: float,
+    half_len: float,
+) -> float:
+    """Minimum directional penetration on the great circle from ``v1, v2``."""
+
+    def eval_angle(theta: float) -> float:
+        ct, st = math.cos(theta), math.sin(theta)
+        normal = (
+            ct * v1[0] + st * v2[0],
+            ct * v1[1] + st * v2[1],
+            ct * v1[2] + st * v2[2],
+        )
+        return _cylinder_box_penetration(normal, bc_c, box_axes_c, hb, radius, half_len)
+
+    # Split [0, pi] where any abs() argument changes sign so each arc is smooth.
+    cuts = [0.0, math.pi]
+    for vec in (*box_axes_c, (0.0, 0.0, 1.0), bc_c):
+        a = _dot(vec, v1)
+        b = _dot(vec, v2)
+        if abs(a) > 1e-12 or abs(b) > 1e-12:
+            cuts.append(math.atan2(-a, b) % math.pi)
+    cuts.sort()
+    samples: list[float] = []
+    for idx in range(len(cuts) - 1):
+        lo, hi = cuts[idx], cuts[idx + 1]
+        if hi - lo < 1e-12:
+            continue
+        for sub in range(4):
+            samples.append(lo + (hi - lo) * (sub / 4.0))
+    samples.append(math.pi)
+    vals = [(theta, eval_angle(theta)) for theta in samples]
+    best = min(val for _, val in vals)
+    phi = (math.sqrt(5.0) - 1.0) * 0.5
+    count = len(vals) - 1
+    for idx in range(count):
+        prev_val = vals[(idx - 1) % count][1]
+        cur_val = vals[idx][1]
+        next_val = vals[(idx + 1) % count][1]
+        if cur_val <= prev_val + 1e-12 and cur_val <= next_val + 1e-12:
+            a = vals[idx - 1][0] if idx > 0 else vals[-2][0] - math.pi
+            b = vals[idx + 1][0]
+            c = b - phi * (b - a)
+            d = a + phi * (b - a)
+            fc, fd = eval_angle(c), eval_angle(d)
+            for _ in range(24):
+                if fc < fd:
+                    b, d, fd = d, c, fc
+                    c = b - phi * (b - a)
+                    fc = eval_angle(c)
+                else:
+                    a, c, fc = c, d, fd
+                    d = a + phi * (b - a)
+                    fd = eval_angle(d)
+            best = min(best, fc, fd)
+    return best
+
+
 def _cylinder_box_contact_depth(
     centre: tuple[float, float, float],
     radius: float,
@@ -285,14 +370,13 @@ def _cylinder_box_contact_depth(
     box: dict[str, Any],
     tol: float = _CONTACT_TOL,
 ) -> float | None:
-    """Cylinder-vs-OBB contact test with separating-axis penetration depth.
+    """Cylinder-vs-OBB contact test with minimum translation penetration depth.
 
-    Intersection is exact at ``tol = 0`` (the endcap ``tol`` band is a
-    conservative ``<= sqrt(2) * tol`` bound). Reported depth is the minimum
-    penetration across the cylinder axis, the three box face normals, and (when
-    the origin lies outside the projected slab hull) the nearest radial axis
-    against the full 3D box — exact for flat face and containment contacts, and
-    an upper bound on skew rim-vs-edge contacts.
+    Checks exact slab intersection first, then minimizes directional penetration
+    over the cylinder axis, the three box face normals, the three edge-cross
+    radial axes, the projected radial axis, the great circles perpendicular to
+    each box edge (rim-vs-edge), and the unique box-corner azimuth great circles
+    (rim-vs-vertex).
     """
     bc = box["centre"]
     bsize = box["size"]
@@ -338,16 +422,75 @@ def _cylinder_box_contact_depth(
             return None
         if dist_2d >= radius:
             return 0.0
-        # Minimum penetration over guaranteed-separating 3D support axes.
-        depths = [min(half_len - z_min, z_max + half_len)]
-        for k, axis in enumerate(box_axes_c):
-            cyl_ext = radius * math.hypot(axis[0], axis[1]) + half_len * abs(axis[2])
-            depths.append(hb[k] + cyl_ext - abs(_dot(bc_c, axis)))
+        best = _cylinder_box_penetration(
+            (0.0, 0.0, 1.0), bc_c, box_axes_c, hb, radius, half_len
+        )
+        for axis in box_axes_c:
+            best = min(
+                best,
+                _cylinder_box_penetration(axis, bc_c, box_axes_c, hb, radius, half_len),
+            )
+            cross_norm = math.hypot(axis[0], axis[1])
+            if cross_norm > 1e-12:
+                best = min(
+                    best,
+                    _cylinder_box_penetration(
+                        (-axis[1] / cross_norm, axis[0] / cross_norm, 0.0),
+                        bc_c,
+                        box_axes_c,
+                        hb,
+                        radius,
+                        half_len,
+                    ),
+                )
         if dist_2d > 1e-12:
             rad_axis = (closest_2d[0] / dist_2d, closest_2d[1] / dist_2d, 0.0)
-            box_ext = sum(hb[k] * abs(_dot(box_axes_c[k], rad_axis)) for k in range(3))
-            depths.append(radius + box_ext - abs(_dot(bc_c, rad_axis)))
-        return max(0.0, min(depths))
+            best = min(
+                best,
+                _cylinder_box_penetration(
+                    rad_axis, bc_c, box_axes_c, hb, radius, half_len
+                ),
+            )
+        # Rim-vs-edge critical directions lie perpendicular to each box edge axis.
+        for edge in box_axes_c:
+            ref = (0.0, 0.0, 1.0) if abs(edge[2]) < 0.9 else (1.0, 0.0, 0.0)
+            v1 = _cross(edge, ref)
+            v1_norm = math.sqrt(_dot(v1, v1))
+            v1 = (v1[0] / v1_norm, v1[1] / v1_norm, v1[2] / v1_norm)
+            v2 = _cross(edge, v1)
+            best = min(
+                best,
+                _min_pen_on_circle(v1, v2, bc_c, box_axes_c, hb, radius, half_len),
+            )
+        # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
+        seen_azimuths: list[tuple[float, float]] = []
+        for corner in corners:
+            rho = math.hypot(corner[0], corner[1])
+            if rho <= 1e-12:
+                continue
+            rx, ry = corner[0] / rho, corner[1] / rho
+            if rx < -1e-12 or (abs(rx) <= 1e-12 and ry < 0.0):
+                rx, ry = -rx, -ry
+            if any(
+                abs(rx - ox) < 1e-9 and abs(ry - oy) < 1e-9 for ox, oy in seen_azimuths
+            ):
+                continue
+            seen_azimuths.append((rx, ry))
+            best = min(
+                best,
+                _min_pen_on_circle(
+                    (rx, ry, 0.0),
+                    (0.0, 0.0, 1.0),
+                    bc_c,
+                    box_axes_c,
+                    hb,
+                    radius,
+                    half_len,
+                ),
+            )
+        if best < -tol:
+            return None
+        return max(0.0, best)
     tol_pts = _slab_projection_points(corners, half_len + tol)
     if not tol_pts:
         return None

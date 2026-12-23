@@ -204,10 +204,11 @@ def main():
             if run.get("target") is None:
                 v = run["speed"]
             else:
-                x = state["samples"][-1]["x"] if state["samples"] else 0.0
+                coord = run["axis"]
+                pos = state["samples"][-1][coord] if state["samples"] else 0.0
                 v = max(
                     -abs(run["speed"]),
-                    min(abs(run["speed"]), 10.0 * (run["target"] - x)),
+                    min(abs(run["speed"]), 10.0 * (run["target"] - pos)),
                 )
             vx, vy = (v, 0.0) if run["axis"] == "x" else (0.0, v)
         Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [vx])

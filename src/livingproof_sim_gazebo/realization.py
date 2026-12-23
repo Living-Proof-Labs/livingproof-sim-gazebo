@@ -45,6 +45,15 @@ WORLD_04_PLACE_KEYS = {
 }
 TRAVERSAL_KEYS = {"name", "from", "start", "route", "finish"}
 TRAVERSAL_PLACE_FIELDS = ("from", "start", "route", "finish")
+TRAVERSAL_PLACE_TYPES = {
+    "from": "segment",
+    "start": "pose",
+    "route": "polyline",
+    "finish": "segment",
+}
+RESERVED_MODEL_NAMES = frozenset(
+    {"places", "probe", "robot", "livingproof_screencast_camera"}
+)
 WORLD_KEYS = {
     "format",
     "id",
@@ -825,6 +834,10 @@ def supported(world: dict, extension: dict) -> None:
             if problem:
                 raise Unsupported(fid, ver, problem)
             name = geometry["name"]
+            if name in RESERVED_MODEL_NAMES:
+                raise Unsupported(
+                    fid, ver, f"geometry name {name!r} is reserved for Gazebo models"
+                )
             if name in seen_names:
                 raise Unsupported(fid, ver, f"geometry name {name!r} is duplicated")
             seen_names.add(name)
@@ -833,6 +846,13 @@ def supported(world: dict, extension: dict) -> None:
             raise Unsupported(fid, ver, problem)
     else:
         for geometry in world["geometry"]:
+            if geometry.get("name") in RESERVED_MODEL_NAMES:
+                raise Unsupported(
+                    fid,
+                    ver,
+                    f"geometry name {geometry.get('name')!r} is reserved for "
+                    "Gazebo models",
+                )
             if geometry.get("type") != "box":
                 raise Unsupported(
                     fid,
@@ -945,7 +965,7 @@ def _traversals_problem(world: dict) -> str | None:
     if not isinstance(raw_places, list):
         return "places must be a list"
     places = {
-        place.get("name")
+        place["name"]: place.get("type")
         for place in raw_places
         if isinstance(place, dict) and isinstance(place.get("name"), str)
     }
@@ -970,6 +990,14 @@ def _traversals_problem(world: dict) -> str | None:
                 return f"traversals[{index}].{field} must be a non-empty string"
             if target not in places:
                 return f"traversals[{index}].{field} names unknown place {target!r}"
+            expected_type = TRAVERSAL_PLACE_TYPES[field]
+            if places[target] != expected_type:
+                return (
+                    f"traversals[{index}].{field} place {target!r} must have type "
+                    f"{expected_type!r}"
+                )
+        if item["from"] == item["finish"]:
+            return f"traversals[{index}] endpoints 'from' and 'finish' must be distinct"
     return None
 
 

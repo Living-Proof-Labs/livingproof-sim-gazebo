@@ -1561,3 +1561,364 @@ def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
         else:
             sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+
+
+def test_simulator_install_validates_spec_and_extension_before_use(
+    monkeypatch, tmp_path: Path
+):
+    """Malformed specs/extensions raise Unsupported before _start_pose/probe_start."""
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    valid, digest = _load_fixture("pitched-ramp.json")
+    base_ext = _write_realization(tmp_path, valid)
+    monkeypatch.setattr(
+        realization,
+        "accept",
+        lambda *_args, **_kwargs: copy.deepcopy(base_ext),
+    )
+
+    bad_start_spec = copy.deepcopy(valid)
+    for place in bad_start_spec["places"]:
+        if place.get("name") == "spawn-west":
+            place["position"] = [0.0, 0.0, "bad"]
+    sim = GazeboSimulator()
+    with pytest.raises(realization.Unsupported):
+        sim._install(
+            (bad_start_spec, valid["id"], valid["content_version"], digest),
+            None,
+            "spawn-west",
+        )
+
+    bad_ramp_spec = copy.deepcopy(valid)
+    bad_ramp_spec["geometry"].insert(
+        0,
+        {
+            "name": "bad-ramp",
+            "role": "ramp",
+            "type": "box",
+            "centre": [0.0, 0.0, 0.1],
+            "size": [1.0, 1.0, 0.1],
+            "axis": "z",
+        },
+    )
+    with pytest.raises(realization.Unsupported):
+        sim._install(
+            (bad_ramp_spec, valid["id"], valid["content_version"], digest),
+            None,
+            None,
+        )
+
+    bad_places_spec = copy.deepcopy(valid)
+    bad_places_spec["places"] = "not-a-list"
+    with pytest.raises(realization.Unsupported):
+        sim._install(
+            (bad_places_spec, valid["id"], valid["content_version"], digest),
+            None,
+            None,
+        )
+
+    bad_ext = copy.deepcopy(base_ext)
+    bad_ext["physics"]["max_step_size"] = "not-a-number"
+    monkeypatch.setattr(
+        realization,
+        "accept",
+        lambda *_args, **_kwargs: copy.deepcopy(bad_ext),
+    )
+    with pytest.raises(realization.Unsupported):
+        sim._install(
+            (valid, valid["id"], valid["content_version"], digest),
+            None,
+            None,
+        )
+
+
+def test_cylinder_box_skew_rim_edge_depth_matches_mtd():
+    """Skew wheel-vs-threshold contacts report tight MTD, not >10x-32x overestimates."""
+    from livingproof_sim_gazebo._robot_worker import _cylinder_box_contact_depth
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_conj, quat_mul, quat_rotate
+
+    threshold = {
+        "centre": [0.0, 0.0, 0.025],
+        "size": [0.1, 1.5, 0.05],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    for yaw_deg, cx, expected_max in (
+        (30.0, -0.120459, 0.001),
+        (15.0, -0.120922, 0.002),
+    ):
+        q = quat_mul(
+            _quat_from_rpy(0.0, 0.0, math.radians(yaw_deg)),
+            _quat_from_rpy(math.pi / 2.0, 0.0, 0.0),
+        )
+        depth = _cylinder_box_contact_depth((cx, 0.0, -cx), 0.1, 0.02, q, threshold)
+        assert depth is not None
+        assert 0.0 < depth <= expected_max, (yaw_deg, depth)
+
+    # Verify against a 2,000-direction Fibonacci sphere on random overlapping pairs.
+    import random
+
+    def _rand_quat(rng: random.Random) -> tuple[float, float, float, float]:
+        u1, u2, u3 = rng.random(), rng.random(), rng.random()
+        return (
+            math.sqrt(u1) * math.cos(2.0 * math.pi * u3),
+            math.sqrt(1.0 - u1) * math.sin(2.0 * math.pi * u2),
+            math.sqrt(1.0 - u1) * math.cos(2.0 * math.pi * u2),
+            math.sqrt(u1) * math.sin(2.0 * math.pi * u3),
+        )
+
+    def _fib_sphere(count: int) -> list[tuple[float, float, float]]:
+        ga = math.pi * (3.0 - math.sqrt(5.0))
+        pts = []
+        for idx in range(count):
+            z = 1.0 - 2.0 * (idx + 0.5) / count
+            rad = math.sqrt(max(0.0, 1.0 - z * z))
+            theta = ga * idx
+            pts.append((rad * math.cos(theta), rad * math.sin(theta), z))
+        return pts
+
+    sphere = _fib_sphere(2000)
+    rng = random.Random(220)
+    checked = 0
+    for _ in range(120):
+        cpos = (
+            rng.uniform(-0.12, 0.12),
+            rng.uniform(-0.12, 0.12),
+            rng.uniform(-0.12, 0.12),
+        )
+        r = rng.uniform(0.03, 0.15)
+        hl = rng.uniform(0.01, 0.15)
+        cq = _rand_quat(rng)
+        bpos = [rng.uniform(-0.12, 0.12) for _ in range(3)]
+        bsize = [rng.uniform(0.01, 0.25) for _ in range(3)]
+        bq = _rand_quat(rng)
+        box = {"centre": bpos, "size": bsize, "quat": bq}
+        depth = _cylinder_box_contact_depth(cpos, r, hl, cq, box)
+        if depth is None or depth <= 0.0:
+            continue
+        inv_c = quat_conj(cq)
+        bc_c = quat_rotate(
+            inv_c, (bpos[0] - cpos[0], bpos[1] - cpos[1], bpos[2] - cpos[2])
+        )
+        ba = tuple(
+            quat_rotate(inv_c, quat_rotate(bq, e))
+            for e in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+        )
+        hb = (0.5 * bsize[0], 0.5 * bsize[1], 0.5 * bsize[2])
+        best_fib = min(
+            sum(hb[k] * abs(sum(ba[k][j] * n[j] for j in range(3))) for k in range(3))
+            + r * math.hypot(n[0], n[1])
+            + hl * abs(n[2])
+            - abs(sum(bc_c[j] * n[j] for j in range(3)))
+            for n in sphere
+        )
+        assert depth <= best_fib + 1e-5, (depth, best_fib)
+        checked += 1
+    assert checked >= 20
+
+
+def test_traversals_validate_place_types_and_distinct_endpoints(tmp_path: Path):
+    """Traversals require matching place types and distinct from/finish endpoints."""
+    spec, _ = _load_fixture("pitched-ramp.json")
+    ext = _write_realization(tmp_path, spec)
+
+    for field, wrong_place, expected in (
+        ("from", "corner", "must have type 'segment'"),
+        ("finish", "spawn-west", "must have type 'segment'"),
+        ("start", "route-forward", "must have type 'pose'"),
+        ("route", "spawn-west", "must have type 'polyline'"),
+    ):
+        bad = copy.deepcopy(spec)
+        bad["traversals"][0][field] = wrong_place
+        with pytest.raises(realization.Unsupported, match=expected):
+            realization.supported(bad, ext)
+
+    same_endpoints = copy.deepcopy(spec)
+    same_endpoints["traversals"][0]["finish"] = same_endpoints["traversals"][0]["from"]
+    with pytest.raises(realization.Unsupported, match="distinct"):
+        realization.supported(same_endpoints, ext)
+
+
+def test_reserved_model_names_rejected(tmp_path: Path):
+    """World geometry cannot collide with injected SDF model names."""
+    from livingproof_sim_gazebo.mjcf_to_sdf import ROBOT_MODEL_NAME
+    from livingproof_sim_gazebo.screencast import CAMERA_MODEL
+
+    assert ROBOT_MODEL_NAME in realization.RESERVED_MODEL_NAMES
+    assert CAMERA_MODEL in realization.RESERVED_MODEL_NAMES
+
+    spec_04, _ = _load_fixture("obstacles.json")
+    ext_04 = _write_realization(tmp_path, spec_04)
+    for reserved in sorted(realization.RESERVED_MODEL_NAMES):
+        bad = copy.deepcopy(spec_04)
+        bad["geometry"][1]["name"] = reserved
+        with pytest.raises(realization.Unsupported, match="reserved"):
+            realization.supported(bad, ext_04)
+
+    open_raw = (OPEN_01 / "world.json").read_bytes()
+    spec_01 = json.loads(open_raw)
+    ext_01 = realization.accept(
+        spec_01,
+        sha256=hashlib.sha256(open_raw).hexdigest(),
+        world_id=spec_01["id"],
+        content_version=spec_01["content_version"],
+    )
+    bad_01 = copy.deepcopy(spec_01)
+    bad_01["geometry"][1]["name"] = "probe"
+    with pytest.raises(realization.Unsupported, match="reserved"):
+        realization.supported(bad_01, ext_01)
+
+
+def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path: Path):
+    """Targeted y-axis probe control reads sample['y'], not sample['x']."""
+    import sys
+    import types
+
+    velocities: dict[str, list[float]] = {}
+    callbacks: dict[str, object] = {}
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Pose:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def pos(self):
+            return _Vec(*self._xyz)
+
+    class _Link:
+        def __init__(self, _name):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def world_pose(self, _ecm):
+            return _Pose((0.0, 1.95, 0.1))
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _Joint:
+        def __init__(self, name):
+            self._name = name
+
+        def set_velocity(self, _ecm, value):
+            velocities[self._name] = list(value)
+
+    class _Model:
+        def __init__(self, name):
+            self._name = name
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Server:
+        def run(self, _blocking, _steps, _paused):
+            class _Info:
+                def __init__(self, iterations):
+                    self.iterations = iterations
+
+            # First post populates sample (x=0.0, y=1.95); next pre computes velocity.
+            callbacks["post"](_Info(1), None)
+            callbacks["pre"](_Info(2), None)
+
+    class _Fixture:
+        def __init__(self, _sdf):
+            pass
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, _cb):
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = _Joint
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    scenario = {
+        "world": "test",
+        "models": [],
+        "markers": [],
+        "dt": 0.01,
+        "stride": 1,
+        "run": {
+            "axis": "y",
+            "target": 2.0,
+            "speed": 1.0,
+            "settle": 0.0,
+            "seconds": 0.1,
+        },
+    }
+    monkeypatch.setattr(
+        sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
+    )
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    try:
+        import livingproof_sim_gazebo._world_worker as worker
+
+        worker.main()
+        # With x=0.0, y=1.95, target=2.0 along y: 10.0 * (2.0 - 1.95) == 0.5 (not 1.0).
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [pytest.approx(0.5, abs=1e-9)]
+    finally:
+        if prev_worker is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker

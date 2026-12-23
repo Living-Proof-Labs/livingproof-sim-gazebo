@@ -218,6 +218,7 @@ class GazeboSimulator:
         extension = realization.accept(
             spec, sha256=digest, world_id=world_id, content_version=world_version
         )
+        realization.supported(spec, extension)
         start_pose = _start_pose(spec, start)
         timestep = float(extension["physics"]["max_step_size"])
         gravity = tuple(float(v) for v in extension["physics"]["gravity"])
