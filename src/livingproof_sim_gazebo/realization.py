@@ -858,6 +858,17 @@ def _world_04_places_problem(places, wall_height: float) -> str | None:
     return _places_problem(places, allow_z=True, wall_height=wall_height)
 
 
+def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
+    name = geometry.get("name")
+    if not isinstance(name, str) or not name:
+        return "geometry name must be a non-empty string"
+    if name in RESERVED_MODEL_NAMES:
+        return f"geometry name {name!r} is reserved for Gazebo models"
+    if name in seen_names:
+        return f"geometry name {name!r} is duplicated"
+    return None
+
+
 def supported(world: dict, extension: dict) -> None:
     """Raise Unsupported for the first declared feature that cannot be mapped."""
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
@@ -888,17 +899,13 @@ def supported(world: dict, extension: dict) -> None:
         for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
+            problem = _geometry_name_problem(geometry, seen_names)
+            if problem:
+                raise Unsupported(fid, ver, problem)
+            seen_names.add(geometry["name"])
             problem = _world_04_geometry_problem(geometry, float(wall_height))
             if problem:
                 raise Unsupported(fid, ver, problem)
-            name = geometry["name"]
-            if name in RESERVED_MODEL_NAMES:
-                raise Unsupported(
-                    fid, ver, f"geometry name {name!r} is reserved for Gazebo models"
-                )
-            if name in seen_names:
-                raise Unsupported(fid, ver, f"geometry name {name!r} is duplicated")
-            seen_names.add(name)
         problem = _world_04_places_problem(world.get("places"), float(wall_height))
         if problem:
             raise Unsupported(fid, ver, problem)
@@ -913,19 +920,10 @@ def supported(world: dict, extension: dict) -> None:
         for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
-            geom_name = geometry.get("name")
-            if not isinstance(geom_name, str) or not geom_name:
-                raise Unsupported(fid, ver, "geometry name must be a non-empty string")
-            if geom_name in RESERVED_MODEL_NAMES:
-                raise Unsupported(
-                    fid,
-                    ver,
-                    f"geometry name {geom_name!r} is reserved for Gazebo models",
-                )
-            if geom_name in seen_names:
-                raise Unsupported(
-                    fid, ver, f"geometry name {geom_name!r} is duplicated"
-                )
+            problem = _geometry_name_problem(geometry, seen_names)
+            if problem:
+                raise Unsupported(fid, ver, problem)
+            geom_name = geometry["name"]
             seen_names.add(geom_name)
             if geometry.get("type") != "box":
                 raise Unsupported(
