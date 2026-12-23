@@ -231,7 +231,7 @@ def main():
         with lock:
             for c in msg.contact:
                 for col in (c.collision1.name, c.collision2.name):
-                    model = col.split("::")[0]
+                    model = col.rsplit("::", 2)[0]
                     if model != "probe":
                         contacts.add(model)
 

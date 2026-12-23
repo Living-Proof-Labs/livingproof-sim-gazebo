@@ -203,23 +203,31 @@ def _obb_box_contact_depth(
 
 
 def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    from fractions import Fraction
+
     pts = sorted(set(points))
     if len(pts) <= 2:
         return pts
+    use_exact = max(max(abs(x), abs(y)) for x, y in pts) > 1e150
 
     def cross(
         o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
-    ) -> float:
+    ) -> float | Fraction:
+        if use_exact:
+            ox, oy = Fraction(o[0]), Fraction(o[1])
+            return (Fraction(a[0]) - ox) * (Fraction(b[1]) - oy) - (
+                Fraction(a[1]) - oy
+            ) * (Fraction(b[0]) - ox)
         return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 
     lower: list[tuple[float, float]] = []
     for p in pts:
-        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0.0:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
             lower.pop()
         lower.append(p)
     upper: list[tuple[float, float]] = []
     for p in reversed(pts):
-        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0.0:
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
             upper.pop()
         upper.append(p)
     return lower[:-1] + upper[:-1]
@@ -228,23 +236,59 @@ def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, floa
 def _closest_point_on_convex_2d_to_origin(
     points: list[tuple[float, float]],
 ) -> tuple[float, float]:
+    from fractions import Fraction
+
     hull = _convex_hull_2d(points)
     if len(hull) == 1:
         return hull[0]
-    if len(hull) >= 3 and all(
-        hull[i][0] * hull[(i + 1) % len(hull)][1]
-        - hull[i][1] * hull[(i + 1) % len(hull)][0]
-        >= 0.0
-        for i in range(len(hull))
-    ):
-        return (0.0, 0.0)
-    best_sq = math.inf
-    best_pt = hull[0]
+    use_exact = max(max(abs(x), abs(y)) for x, y in hull) > 1e150
+    if len(hull) >= 3:
+        if use_exact:
+            fh = [(Fraction(x), Fraction(y)) for x, y in hull]
+            inside = all(
+                fh[i][0] * fh[(i + 1) % len(fh)][1]
+                - fh[i][1] * fh[(i + 1) % len(fh)][0]
+                >= 0
+                for i in range(len(fh))
+            )
+        else:
+            inside = all(
+                hull[i][0] * hull[(i + 1) % len(hull)][1]
+                - hull[i][1] * hull[(i + 1) % len(hull)][0]
+                >= 0.0
+                for i in range(len(hull))
+            )
+        if inside:
+            return (0.0, 0.0)
     edges = (
         [(hull[0], hull[1])]
         if len(hull) == 2
         else [(hull[i], hull[(i + 1) % len(hull)]) for i in range(len(hull))]
     )
+    if use_exact:
+        best_sq_exact: Fraction | None = None
+        best_pt_exact = (Fraction(hull[0][0]), Fraction(hull[0][1]))
+        for a, b in edges:
+            ax, ay = Fraction(a[0]), Fraction(a[1])
+            dx, dy = Fraction(b[0]) - ax, Fraction(b[1]) - ay
+            denom = dx * dx + dy * dy
+            if denom == 0:
+                t = Fraction(0)
+            else:
+                t = -(ax * dx + ay * dy) / denom
+                if t < 0:
+                    t = Fraction(0)
+                elif t > 1:
+                    t = Fraction(1)
+            px = ax + t * dx
+            py = ay + t * dy
+            sq = px * px + py * py
+            if best_sq_exact is None or sq < best_sq_exact:
+                best_sq_exact = sq
+                best_pt_exact = (px, py)
+        return (float(best_pt_exact[0]), float(best_pt_exact[1]))
+    best_dist = math.inf
+    best_pt = hull[0]
     for a, b in edges:
         dx = b[0] - a[0]
         dy = b[1] - a[1]
@@ -256,9 +300,9 @@ def _closest_point_on_convex_2d_to_origin(
         )
         px = a[0] + t * dx
         py = a[1] + t * dy
-        sq = px * px + py * py
-        if sq < best_sq:
-            best_sq = sq
+        dist = math.hypot(px, py)
+        if dist < best_dist:
+            best_dist = dist
             best_pt = (px, py)
     return best_pt
 
@@ -538,7 +582,12 @@ def compute_collider_contacts(
                     hit_depth = max(0.0, depth) if depth >= -_CONTACT_TOL else None
                 elif shape == "capsule":
                     half_len = 0.5 * float(params["length"])
-                    axis = quat_rotate(gquat, (0.0, 0.0, half_len))
+                    unit_axis = quat_rotate(gquat, (0.0, 0.0, 1.0))
+                    axis = (
+                        unit_axis[0] * half_len,
+                        unit_axis[1] * half_len,
+                        unit_axis[2] * half_len,
+                    )
                     p0 = (centre[0] - axis[0], centre[1] - axis[1], centre[2] - axis[2])
                     p1 = (centre[0] + axis[0], centre[1] + axis[1], centre[2] + axis[2])
                     depth = float(params["radius"]) - segment_box_distance(p0, p1, prim)

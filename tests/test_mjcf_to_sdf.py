@@ -1010,3 +1010,83 @@ def test_translate_robot_skips_unsupported_fromto_and_disjoint_masks(tmp_path):
     )
     assert float(paired_col.findtext(".//ode/mu")) == pytest.approx(0.4)
     assert float(paired_col.findtext(".//ode/mu2")) == pytest.approx(0.35)
+
+
+def test_translate_robot_inherits_ancestor_childclass(tmp_path):
+    """childclass on an ancestor body above base_body applies to contype/conaffinity."""
+    xml = """<mujoco model="ancestor_class_bot">
+  <default>
+    <default class="disj">
+      <geom contype="4" conaffinity="0"/>
+    </default>
+  </default>
+  <worldbody>
+    <body name="outer" childclass="disj">
+      <body name="base" pos="0 0 0.5">
+        <freejoint/>
+        <geom name="inherited_disjoint" type="sphere" size="0.03"/>
+        <geom name="explicit_world" type="sphere" size="0.03" contype="0" conaffinity="1"/>
+        <body name="child" pos="0 0 0.1">
+          <geom name="child_inherited_disjoint" type="sphere" size="0.03"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    xml_path = tmp_path / "ancestor_class_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": [],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+    assert [c["name"] for c in translated.colliders] == ["explicit_world"]
+
+
+@pytest.mark.parametrize(
+    "geom_xml",
+    [
+        '<geom name="z_cap" type="capsule" size="0.03" fromto="0 0 0 0 0 0" contype="0" conaffinity="0"/>',
+        '<geom name="z_cyl" type="cylinder" size="0.03" fromto="1 0 0 1 0 0" contype="0" conaffinity="0"/>',
+        '<geom name="z_sph" type="sphere" size="0" contype="0" conaffinity="0"/>',
+        '<geom name="n_box" type="box" size="0.05 -0.02 0.05" contype="0" conaffinity="0"/>',
+        '<geom name="n_cyl" type="cylinder" size="0.05 -0.1" contype="0" conaffinity="0"/>',
+        '<geom name="n_cap" type="capsule" size="0.05 0" contype="0" conaffinity="0"/>',
+    ],
+)
+def test_translate_robot_rejects_invalid_primitive_dimensions(tmp_path, geom_xml):
+    """Collidable primitive geoms with zero/negative size or zero-length fromto fail."""
+    xml = f"""<mujoco model="bad_geom_bot">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <freejoint/>
+      {geom_xml}
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    xml_path = tmp_path / "bad_geom_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="finite positive"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(xml_path),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": None,
+                "actuators": [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )

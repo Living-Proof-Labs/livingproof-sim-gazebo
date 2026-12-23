@@ -119,8 +119,8 @@ with the same shape of example. Gazebo is not started in that case either.
 - For `livingproof-world/0.4` specs, a `<!-- livingproof:world {...} -->` XML
   comment inside `<world>` records `world_id`, `world_version`, `world_format`,
   and (when supplied via `translate` or `sha256=`) `sha256` as JSON with any
-  `--` and `DEL` (`\u007f`) escaped. Legacy `0.1`/`0.3` SDF output omits the
-  comment so existing realizations stay byte-identical.
+  `--`, `<`, `>`, and `DEL` (`\u007f`) escaped. Legacy `0.1`/`0.3` SDF output
+  omits the comment so existing realizations stay byte-identical.
 - Each box geometry (`floor`, `wall`, `threshold`, `coaming`, `obstacle`,
   `step`) becomes a static model with the same name. The model pose is the box
   centre. The collision and visual box size is the declared size, copied
@@ -129,8 +129,9 @@ with the same shape of example. Gazebo is not started in that case either.
   convention (all corner coordinates must remain finite); stepped ramps become
   static models with one box collision and visual per step inside link `link`
   (all step centres, sizes, and offsets must remain finite, all step sizes must
-  remain positive, and consecutive step centres along the ramp axis must remain
-  distinct).
+  remain positive, consecutive step centres along the ramp axis must remain
+  distinct, and adjacent step bounds and overall span must match the declared
+  ramp bounds within `1e-6 * run`).
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name (with `/` replaced by `--`).
   Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes

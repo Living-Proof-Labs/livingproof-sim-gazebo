@@ -328,21 +328,49 @@ def _geom_spec(
         length = (2.0 * sizes[1]) if len(sizes) >= 2 else 0.02
 
     if gtype == "sphere":
+        if not math.isfinite(radius) or radius <= 0.0:
+            raise ValueError(
+                f"MJCF sphere geom {name!r} requires a finite positive radius, got {radius!r}."
+            )
         geom_xml = f"<geometry><sphere><radius>{radius!r}</radius></sphere></geometry>"
         params: dict[str, Any] = {"radius": radius}
     elif gtype == "box":
         if len(sizes) < 3:
             raise ValueError(f"MJCF box geom {name!r} requires 3 size values.")
         sx, sy, sz = 2.0 * sizes[0], 2.0 * sizes[1], 2.0 * sizes[2]
+        if not all(math.isfinite(v) and v > 0.0 for v in (sx, sy, sz)):
+            raise ValueError(
+                f"MJCF box geom {name!r} requires finite positive sizes, got {(sx, sy, sz)!r}."
+            )
         geom_xml = f"<geometry><box><size>{sx!r} {sy!r} {sz!r}</size></box></geometry>"
         params = {"size": [sx, sy, sz]}
     elif gtype == "cylinder":
+        if not (
+            math.isfinite(radius)
+            and radius > 0.0
+            and math.isfinite(length)
+            and length > 0.0
+        ):
+            raise ValueError(
+                f"MJCF cylinder geom {name!r} requires finite positive radius and length, "
+                f"got radius={radius!r}, length={length!r}."
+            )
         geom_xml = (
             f"<geometry><cylinder><radius>{radius!r}</radius>"
             f"<length>{length!r}</length></cylinder></geometry>"
         )
         params = {"radius": radius, "length": length}
     elif gtype == "capsule":
+        if not (
+            math.isfinite(radius)
+            and radius > 0.0
+            and math.isfinite(length)
+            and length > 0.0
+        ):
+            raise ValueError(
+                f"MJCF capsule geom {name!r} requires finite positive radius and length, "
+                f"got radius={radius!r}, length={length!r}."
+            )
         geom_xml = (
             f"<geometry><capsule><radius>{radius!r}</radius>"
             f"<length>{length!r}</length></capsule></geometry>"
@@ -412,14 +440,29 @@ def _collect_external_pair_overrides(
     return overrides
 
 
-def _find_body(root: ET.Element, name: str) -> ET.Element | None:
+def _find_body_with_class(root: ET.Element, name: str) -> tuple[ET.Element | None, str]:
     worldbody = root.find("worldbody")
     if worldbody is None:
-        return None
-    for body in worldbody.iter("body"):
-        if body.get("name") == name:
-            return body
-    return None
+        return None, ""
+
+    def search(
+        parent: ET.Element, inherited_class: str
+    ) -> tuple[ET.Element | None, str]:
+        for body in parent.findall("body"):
+            if body.get("name") == name:
+                return body, inherited_class
+            child_class = body.get("childclass") or inherited_class
+            found, found_class = search(body, child_class)
+            if found is not None:
+                return found, found_class
+        return None, ""
+
+    return search(worldbody, "")
+
+
+def _find_body(root: ET.Element, name: str) -> ET.Element | None:
+    body, _ = _find_body_with_class(root, name)
+    return body
 
 
 def translate_robot(
@@ -458,7 +501,7 @@ def translate_robot(
 
     defaults = _collect_defaults(root)
     base_name = robot_model["base_body"]
-    base_el = _find_body(root, base_name)
+    base_el, base_inherited_class = _find_body_with_class(root, base_name)
     if base_el is None:
         raise ContractValidationError(
             f"base_body {base_name!r} not found in MJCF {model_path}.",
@@ -687,7 +730,9 @@ def translate_robot(
         for sub_body in body_el.findall("body"):
             walk_body(sub_body, name, body_pos, body_quat, active_class, False)
 
-    walk_body(base_el, None, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), "", True)
+    walk_body(
+        base_el, None, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), base_inherited_class, True
+    )
 
     joints_by_name = {j["name"]: j for j in joints_meta}
     actuators_by_name: dict[str, dict[str, Any]] = {}

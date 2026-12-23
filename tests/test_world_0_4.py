@@ -4399,3 +4399,350 @@ def test_distance_overflow_stepped_ramp_collapse_and_exact_str_checks():
         realization.supported(bad_trav_ref, ext)
 
     assert realization._traversals_problem(bad_place_name) is not None
+
+
+def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
+    monkeypatch, tmp_path: Path, capsys
+):
+    from livingproof_sim_gazebo import _robot_worker, screencast
+
+    # 1. segment_box_distance overflow cases (including capsule contacts and pitched box).
+    unit_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    assert (
+        realization.segment_box_distance(
+            [-1e308, 0.0, 0.0], [1e308, 0.0, 0.0], unit_box
+        )
+        == 0.0
+    )
+    assert (
+        realization.segment_box_distance(
+            [-1e308, 2.0, 0.0], [1e308, 2.0, 0.0], unit_box
+        )
+        == 1.0
+    )
+    shifted_box = {
+        "centre": [-0.5e308, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    assert (
+        realization.segment_box_distance(
+            [-1e308, 2.0, 0.0], [1e308, 2.0, 0.0], shifted_box
+        )
+        == 1.0
+    )
+    half_angle = math.radians(45.0) * 0.5
+    pitched_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
+        "quat": (math.cos(half_angle), 0.0, math.sin(half_angle), 0.0),
+    }
+    assert (
+        realization.segment_box_distance(
+            [-0.8e308, 0.0, 0.8e308], [0.8e308, 0.0, -0.8e308], pitched_box
+        )
+        == 0.0
+    )
+    cap_half_angle = math.radians(90.0) * 0.5
+    cap_quat = (math.cos(cap_half_angle), 0.0, math.sin(cap_half_angle), 0.0)
+    cap_contacts = _robot_worker.compute_collider_contacts(
+        [
+            {
+                "name": "huge_cap",
+                "link": "base",
+                "shape": "capsule",
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": list(cap_quat),
+                "params": {"radius": 0.1, "length": 1.5e308},
+            }
+        ],
+        {
+            "base": {
+                "pos": [0.0, 0.0, 0.0],
+                "quat": [1.0, 0.0, 0.0, 0.0],
+            }
+        },
+        [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [10.0, 10.0, 0.1],
+            }
+        ],
+    )
+    assert cap_contacts == [
+        {"geom_a": "floor", "geom_b": "huge_cap", "depth": pytest.approx(0.1)}
+    ]
+
+    # 2. _convex_hull_2d and _closest_point_on_convex_2d_to_origin on huge boxes.
+    assert _robot_worker._closest_point_on_convex_2d_to_origin(
+        [(-1e200, 0.5), (1.5e200, 0.5)]
+    ) == pytest.approx((0.0, 0.5))
+    ang = math.radians(10.0)
+    ca, sa = math.cos(ang), math.sin(ang)
+    rot_square = [
+        (sx * 1e200 * ca - sy * 1e200 * sa, sx * 1e200 * sa + sy * 1e200 * ca)
+        for sx, sy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))
+    ]
+    assert len(_robot_worker._convex_hull_2d(rot_square)) == 4
+    assert _robot_worker._closest_point_on_convex_2d_to_origin(rot_square) == (
+        0.0,
+        0.0,
+    )
+    for huge_len in (1e160, 1e200, 1.5e308):
+        cyl_contacts = _robot_worker.compute_collider_contacts(
+            [
+                {
+                    "name": "wheel",
+                    "link": "base",
+                    "shape": "cylinder",
+                    "local_pos": [0.0, 0.0, 0.0],
+                    "local_quat": [1.0, 0.0, 0.0, 0.0],
+                    "params": {"radius": 0.1, "length": 0.6},
+                }
+            ],
+            {
+                "base": {
+                    "pos": [0.0, 1.05, -0.5],
+                    "quat": [1.0, 0.0, 0.0, 0.0],
+                }
+            },
+            [
+                {
+                    "name": "big",
+                    "type": "box",
+                    "role": "floor",
+                    "centre": [0.0, 0.0, -0.5],
+                    "size": [huge_len, 2.0, 1.0],
+                }
+            ],
+        )
+        assert cyl_contacts == [
+            {"geom_a": "big", "geom_b": "wheel", "depth": pytest.approx(0.05)}
+        ]
+
+    # 3. ray_box_distance returns None on non-finite ray or box values.
+    far_box = {
+        "centre": [5.0, 0.0, 0.0],
+        "size": [1.0, 1.0, 1.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    assert (
+        realization.ray_box_distance((0.0, 0.0, 0.0), (float("nan"), 0.0, 0.0), far_box)
+        is None
+    )
+    assert (
+        realization.ray_box_distance((float("inf"), 0.0, 0.0), (1.0, 0.0, 0.0), far_box)
+        is None
+    )
+    assert (
+        realization.ray_box_distance(
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            {**far_box, "centre": [float("nan"), 0.0, 0.0]},
+        )
+        is None
+    )
+
+    # 4. Stepped ramps with distinct centres that overlap or exceed bounds fail.
+    doc, digest = _load_fixture("stairs-and-landing.json")
+    ext = realization.default_realization(doc["id"], doc["content_version"])
+    for axis, centre, size, uphill in (
+        ("x", [1e10, 0.0, 0.5], [1e-5, 1.0, 1.0], "+"),
+        ("y", [0.0, 1e10, 0.5], [1.0, 1e-5, 1.0], "-"),
+    ):
+        bad_ramp = copy.deepcopy(doc)
+        bad_ramp["geometry"].append(
+            {
+                "name": "drift-ramp",
+                "type": "steps",
+                "role": "ramp",
+                "centre": centre,
+                "size": size,
+                "axis": axis,
+                "steps": 4,
+                "uphill": uphill,
+            }
+        )
+        with pytest.raises(realization.Unsupported, match="overlap|bounds"):
+            realization.supported(bad_ramp, ext)
+
+    # 5. Provenance JSON escapes < and > so </world> in id cannot break add_camera().
+    tag_doc = copy.deepcopy(doc)
+    tag_doc["id"] = "</world><injected>"
+    tag_ext = realization.default_realization(
+        tag_doc["id"], tag_doc["content_version"], world_format=realization.FORMAT_04
+    )
+    tag_sdf = realization.to_sdf(tag_doc, tag_ext, sha256=digest)
+    with_cam = screencast.add_camera(tag_sdf, (0.0, 0.0, 0.5), str(tmp_path / "frames"))
+    cam_root = ET.fromstring(with_cam)
+    assert any(
+        m.get("name") == "livingproof_screencast_camera"
+        for m in cam_root.findall("./world/model")
+    )
+    assert "\\u003c/world\\u003e" in tag_sdf
+
+    # 6. _world_worker preserves geometry names containing "::" via rsplit("::", 2)[0].
+    import sys
+    import types
+
+    captured_cb = {}
+
+    class _ContactEnd:
+        def __init__(self, name):
+            self.name = name
+
+    class _ContactItem:
+        def __init__(self, c1, c2):
+            self.collision1 = _ContactEnd(c1)
+            self.collision2 = _ContactEnd(c2)
+
+    class _ContactsMsg:
+        contact = (
+            _ContactItem("ramp::1::link::collision", "probe::ball::collision"),
+            _ContactItem("probe::1::link::collision", "probe::ball::collision"),
+            _ContactItem("floor::link::collision", "probe::ball::collision"),
+        )
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Pose:
+        def pos(self):
+            return _Vec(0.0, 0.0, 0.1)
+
+    class _Link:
+        def __init__(self, _name):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def world_pose(self, _ecm):
+            return _Pose()
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _Joint:
+        def __init__(self, _name):
+            pass
+
+        def set_velocity(self, _ecm, _value):
+            pass
+
+    class _Model:
+        def __init__(self, _name):
+            pass
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Server:
+        def run(self, _blocking, _steps, _paused):
+            captured_cb["on_contacts"](_ContactsMsg())
+
+    class _Fixture:
+        def __init__(self, _sdf):
+            pass
+
+        def on_pre_update(self, _cb):
+            pass
+
+        def on_post_update(self, _cb):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, cb):
+            captured_cb["on_contacts"] = cb
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = _Joint
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "_world_worker.py",
+            str(sdf_path),
+            json.dumps(
+                {
+                    "models": ["ramp::1", "probe::1", "floor"],
+                    "markers": [],
+                    "dt": 0.001,
+                    "run": {"settle": 0.001, "seconds": 0.0, "axis": None},
+                }
+            ),
+        ],
+    )
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    try:
+        import livingproof_sim_gazebo._world_worker as worker
+
+        worker.main()
+    finally:
+        sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        if prev_worker is not None:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["contacts"] == ["floor", "probe::1", "ramp::1"]
