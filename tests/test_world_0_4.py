@@ -2757,3 +2757,354 @@ def test_geometry_name_check_order_matches_across_formats(tmp_path: Path):
             realization.Unsupported, match="geometry name must be a non-empty string"
         ):
             realization.supported(bad_04, ext_04)
+
+
+def test_probe_start_and_simulator_setup_honor_explicit_start_place(
+    monkeypatch, tmp_path: Path
+):
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    stairs, digest = _load_fixture("stairs-and-landing.json")
+    ext = _write_realization(tmp_path, stairs)
+    ext["probe"]["radius"] = 0.1
+
+    # Default omits spawn-centre on stairs-and-landing -> falls back to first pose (spawn-west).
+    assert realization.probe_start(stairs, ext) == pytest.approx([-2.5, 0.0, 0.1])
+    # Explicit elevated pose lifts from that pose's height instead of falling back.
+    assert realization.probe_start(stairs, ext, start="spawn-north") == pytest.approx(
+        [0.0, 2.5, 0.61]
+    )
+
+    with pytest.raises(ValueError, match="no pose place named 'missing'"):
+        realization.probe_start(stairs, ext, start="missing")
+    with pytest.raises(ValueError, match="no pose place named 'landing'"):
+        realization.probe_start(stairs, ext, start="landing")
+
+    monkeypatch.setattr(
+        realization, "accept", lambda *_args, **_kwargs: copy.deepcopy(ext)
+    )
+    sim = GazeboSimulator()
+    sim.setup(
+        {
+            "trial": "probe-elevated",
+            "world": {
+                "spec": stairs,
+                "id": stairs["id"],
+                "version": stairs["content_version"],
+                "sha256": digest,
+            },
+            "robot": None,
+            "start": "spawn-north",
+        }
+    )
+    (obs0,) = sim.run({"steps": 0})
+    assert obs0.values["base_pose"]["position"] == pytest.approx([0.0, 2.5, 0.61])
+
+    # Explicit start on a pitched ramp lifts along that ramp's outward top-face normal.
+    ramp_doc, _ = _load_fixture("pitched-ramp.json")
+    ramp_ext = _write_realization(tmp_path, ramp_doc)
+    ramp_ext["probe"]["radius"] = 0.1
+    ramp_item = next(g for g in ramp_doc["geometry"] if g["role"] == "ramp")
+    _, _, quat = realization.pitched_ramp_box(ramp_item)
+    half_thick = 0.5 * ramp_item["size"][2]
+    top_pt = [
+        ramp_item["centre"][i] + off
+        for i, off in enumerate(quat_rotate(quat, (0.0, 0.0, half_thick)))
+    ]
+    normal = quat_rotate(quat, (0.0, 0.0, 1.0))
+    ramp_doc = copy.deepcopy(ramp_doc)
+    ramp_doc["places"].append(
+        {"name": "spawn-ramp", "type": "pose", "position": top_pt, "yaw_deg": 0.0}
+    )
+    expected = [top_pt[i] + 0.1 * normal[i] for i in range(3)]
+    assert realization.probe_start(ramp_doc, ramp_ext, start="spawn-ramp") == (
+        pytest.approx(expected, abs=1e-9)
+    )
+
+
+def test_control_dt_s_and_period_steps_bounds_and_relative_tolerance(
+    monkeypatch, tmp_path: Path
+):
+    from livingproof_sim_gazebo import mjcf_to_sdf
+    from livingproof_sim_gazebo.simulator import GazeboSimulator, _period_steps
+
+    assert _period_steps(1e-10, 5e-11) == 2
+    assert _period_steps(0.3, 0.1) == 3
+    assert _period_steps(0.02, 0.001) == 20
+    # Sub-nanosecond non-multiple must fail under relative tolerance.
+    with pytest.raises(ValueError, match="multiple"):
+        _period_steps(1.5e-9, 1e-9)
+    for dt_s, ts in (
+        (1e20, 1.0),
+        (1.0, 1e-20),
+        (10**5000, 0.001),
+        (0.02, 10**5000),
+    ):
+        with pytest.raises(ValueError, match="multiple|finite"):
+            _period_steps(dt_s, ts)
+
+    valid, digest = _load_fixture("obstacles.json")
+    ext = _write_realization(tmp_path, valid)
+    monkeypatch.setattr(
+        realization, "accept", lambda *_args, **_kwargs: copy.deepcopy(ext)
+    )
+    monkeypatch.setattr(
+        mjcf_to_sdf,
+        "translate_robot",
+        lambda *_args, **_kwargs: type("_T", (), {"sdf": "<model name='bot'/>"})(),
+    )
+    sim = GazeboSimulator()
+    for bad_dt in (10**400, 10**5000, 0.0, -0.01, float("inf"), True):
+        with pytest.raises(ValueError, match="finite"):
+            sim._install(
+                (valid, valid["id"], valid["content_version"], digest),
+                {"control_dt_s": bad_dt},
+                None,
+            )
+
+
+def test_simulator_run_rejects_uint64_step_overflow(monkeypatch, tmp_path: Path):
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    valid, digest = _load_fixture("obstacles.json")
+    ext = _write_realization(tmp_path, valid)
+    monkeypatch.setattr(
+        realization, "accept", lambda *_args, **_kwargs: copy.deepcopy(ext)
+    )
+    sim = GazeboSimulator()
+    sim.setup(
+        {
+            "trial": "bounds",
+            "world": {
+                "spec": valid,
+                "id": valid["id"],
+                "version": valid["content_version"],
+                "sha256": digest,
+            },
+            "robot": None,
+        }
+    )
+    with pytest.raises(ValueError, match="uint64"):
+        sim.run({"steps": realization.MAX_UINT64 + 1})
+    with pytest.raises(ValueError, match="uint64"):
+        sim.run({"steps": realization.MAX_UINT64})
+
+
+def test_trial_and_robot_workers_and_world_worker_uint64_and_safe_repr(
+    monkeypatch, tmp_path: Path, capsys
+):
+    import importlib
+    import sys
+    import types
+
+    from livingproof_sim_gazebo._robot_worker import step_control_period
+
+    huge = 10**5000
+    for bad_period_steps in (0, True, 1.5, realization.MAX_UINT64 + 1, huge):
+        with pytest.raises(RuntimeError, match="period_steps"):
+            step_control_period(object(), {}, bad_period_steps)  # type: ignore[arg-type]
+
+    server_calls: list[int] = []
+
+    class _Server:
+        def run(self, _blocking, steps, _paused):
+            server_calls.append(steps)
+
+    class _FailFixture:
+        def __init__(self, _sdf):
+            raise AssertionError("Gazebo TestFixture must not start on invalid steps")
+
+    class _StubFixture:
+        def __init__(self, _sdf):
+            pass
+
+        def on_pre_update(self, _cb):
+            pass
+
+        def on_post_update(self, _cb):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, _cb):
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    for attr in ("Joint", "Link", "Model", "World"):
+        setattr(gz_sim, attr, object)
+    gz_sim.TestFixture = _FailFixture
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+
+    # _world_worker uint64 + huge-int repr
+    prev_world = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    try:
+        w_worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        with pytest.raises(ValueError, match="uint64"):
+            w_worker._step_count(1e20, 1.0, "probe run")
+        with pytest.raises(ValueError, match="uint64"):
+            w_worker._step_count(1.0, 1e-20, "probe run")
+        with pytest.raises(ValueError, match="finite"):
+            w_worker._step_count(huge, 0.001, "probe run")
+    finally:
+        if prev_world is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_world
+
+    # _trial_worker validation + zero-step skip
+    prev_trial = sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+    try:
+        t_worker = importlib.import_module("livingproof_sim_gazebo._trial_worker")
+        assert t_worker._total_steps(0, 20) == 0
+        assert t_worker._total_steps(10, 20) == 200
+        for periods, psteps in (
+            (-1, 1),
+            (True, 1),
+            (1.5, 1),
+            (1, 0),
+            (1, True),
+            (1, 1.5),
+            (1, realization.MAX_UINT64 + 1),
+            (realization.MAX_UINT64, 2),
+            (huge, 1),
+            (1, huge),
+        ):
+            with pytest.raises(ValueError, match="integer|uint64"):
+                t_worker._total_steps(periods, psteps)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_trial_worker",
+                str(sdf_path),
+                json.dumps({"periods": realization.MAX_UINT64, "period_steps": 2}),
+            ],
+        )
+        with pytest.raises(ValueError, match="uint64"):
+            t_worker.main()
+        monkeypatch.setattr(t_worker, "TestFixture", _StubFixture)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_trial_worker",
+                str(sdf_path),
+                json.dumps({"periods": 0, "period_steps": 20}),
+            ],
+        )
+        t_worker.main()
+        assert server_calls == []
+        assert json.loads(capsys.readouterr().out) == {"samples": []}
+    finally:
+        if prev_trial is None:
+            sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._trial_worker"] = prev_trial
+
+    # _robot_worker.main rejects invalid period_steps before starting Gazebo
+    import livingproof_sim_gazebo._robot_worker as r_worker
+
+    meta_path = tmp_path / "meta.json"
+    for bad_period_steps in (0, True, 1.5, realization.MAX_UINT64 + 1):
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "model_name": "bot",
+                    "base_body": "base",
+                    "joints": [],
+                    "actuators": [],
+                    "sensors": [],
+                    "colliders": [],
+                    "geometry": [],
+                    "gravity": [0.0, 0.0, -9.81],
+                    "period_steps": bad_period_steps,
+                    "initial_joint_positions": {},
+                    "initial_link_states": {
+                        "base": {"pos": [0, 0, 0], "quat": [1, 0, 0, 0]}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_robot_worker", str(sdf_path), str(meta_path)]
+        )
+        with pytest.raises(ValueError, match="period_steps"):
+            r_worker.main()
+
+
+def test_supported_handles_huge_int_without_repr_limit(tmp_path: Path):
+    huge = 10**5000
+    spec, _ = _load_fixture("pitched-ramp.json")
+    ext = _write_realization(tmp_path, spec)
+
+    bad = copy.deepcopy(spec)
+    bad["dimensions"]["wall_height"] = huge
+    with pytest.raises(realization.Unsupported, match="wall_height"):
+        realization.supported(bad, ext)
+
+    bad = copy.deepcopy(spec)
+    ramp = next(g for g in bad["geometry"] if g["role"] == "ramp")
+    ramp["pitch_deg"] = huge
+    with pytest.raises(realization.Unsupported, match="pitch_deg"):
+        realization.supported(bad, ext)
+
+    stepped_spec, _ = _load_fixture("stepped-ramp.json")
+    stepped_ext = _write_realization(tmp_path, stepped_spec)
+    bad = copy.deepcopy(stepped_spec)
+    ramp = next(g for g in bad["geometry"] if g["role"] == "ramp")
+    ramp["steps"] = huge
+    with pytest.raises(realization.Unsupported, match="steps"):
+        realization.supported(bad, stepped_ext)
+
+    bad = copy.deepcopy(spec)
+    for place in bad["places"]:
+        if place["type"] == "pose":
+            place["yaw_deg"] = huge
+            break
+    with pytest.raises(realization.Unsupported, match="yaw_deg"):
+        realization.supported(bad, ext)
+
+    bad = copy.deepcopy(spec)
+    bad["places"].append(
+        {"name": "elev", "type": "region", "x": [0.0, 1.0], "y": [0.0, 1.0], "z": huge}
+    )
+    with pytest.raises(realization.Unsupported, match="z"):
+        realization.supported(bad, ext)
+
+    for section, key, val in (
+        ("surface", "min_depth", huge),
+        ("physics", "max_step_size", huge),
+        ("physics", "gravity", [0.0, 0.0, huge]),
+        ("surface", "mu", huge),
+        ("probe", "radius", huge),
+        ("probe", "mu", huge),
+    ):
+        bad_ext = copy.deepcopy(ext)
+        bad_ext[section][key] = val
+        with pytest.raises(realization.Unsupported, match=key):
+            realization.supported(spec, bad_ext)

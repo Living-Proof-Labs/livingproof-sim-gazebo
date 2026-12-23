@@ -224,7 +224,16 @@ class GazeboSimulator:
         gravity = tuple(float(v) for v in extension["physics"]["gravity"])
         if robot_model is not None:
             translated = mjcf_to_sdf.translate_robot(robot_model, start_pose=start_pose)
-            control_dt_s = float(robot_model["control_dt_s"])
+            raw_control_dt_s = robot_model["control_dt_s"]
+            if (
+                not realization._finite_number(raw_control_dt_s)
+                or raw_control_dt_s <= 0.0
+            ):
+                raise ValueError(
+                    f"control period {realization._safe_repr(raw_control_dt_s)} s "
+                    "must be a finite positive number."
+                )
+            control_dt_s = float(raw_control_dt_s)
             period_steps = _period_steps(control_dt_s, timestep)
             sdf = realization.to_sdf(
                 spec, extension, probe=None, robot_sdf=translated.sdf
@@ -234,7 +243,7 @@ class GazeboSimulator:
             translated = None
             control_dt_s = DEFAULT_CONTROL_DT_S
             period_steps = _period_steps(control_dt_s, timestep)
-            probe_start = realization.probe_start(spec, extension)
+            probe_start = realization.probe_start(spec, extension, start=start)
             sdf = realization.to_sdf(spec, extension, probe=probe_start)
 
         self._world = world_req
@@ -259,11 +268,14 @@ class GazeboSimulator:
         if not isinstance(trial, Mapping):
             raise TypeError("trial must be a mapping.")
         validate_trial(trial)
-        steps = trial.get("steps", DEFAULT_LOOP_STEPS)
-        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
-            raise ValueError("trial 'steps' must be a non-negative integer.")
+        steps = _validate_steps(trial.get("steps", DEFAULT_LOOP_STEPS))
         if self._translated is not None:
             return self._execute_robot(steps, {}, None, dict(trial))
+        if steps * self._period_steps > realization.MAX_UINT64:
+            raise ValueError(
+                "trial 'steps' times realized steps per control period exceeds uint64 "
+                f"limit ({realization.MAX_UINT64})."
+            )
         samples = _worker(self._sdf, steps, self._period_steps) if steps else []
         observations = []
         for step, position in enumerate([self._start_probe, *samples]):
@@ -296,9 +308,7 @@ class GazeboSimulator:
         if not isinstance(trial, Mapping):
             raise TypeError("trial must be a mapping.")
         validate_trial(trial)
-        steps = trial.get("steps", DEFAULT_LOOP_STEPS)
-        if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
-            raise ValueError("trial 'steps' must be a non-negative integer.")
+        steps = _validate_steps(trial.get("steps", DEFAULT_LOOP_STEPS))
         command = trial.get("command") or {}
         if not isinstance(command, Mapping):
             raise TypeError("trial 'command' must be a mapping.")
@@ -509,47 +519,63 @@ def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
     return spec, world_id, world_version, world["sha256"]
 
 
+def _validate_steps(steps: Any) -> int:
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+        raise ValueError("trial 'steps' must be a non-negative integer.")
+    if steps > realization.MAX_UINT64:
+        raise ValueError(
+            f"trial 'steps' {realization._safe_repr(steps)} exceeds uint64 limit "
+            f"({realization.MAX_UINT64})."
+        )
+    return steps
+
+
 def _period_steps(control_dt_s: float, timestep: float) -> int:
+    dt_text = realization._safe_repr(control_dt_s)
+    ts_text = realization._safe_repr(timestep)
     if not realization._finite_number(control_dt_s) or not realization._finite_number(
         timestep
     ):
         raise ValueError(
-            f"control period {control_dt_s} s and realized timestep {timestep} s "
+            f"control period {dt_text} s and realized timestep {ts_text} s "
             "must be finite positive numbers."
         )
     if control_dt_s <= 0.0 or timestep <= 0.0:
         raise ValueError(
-            f"control period {control_dt_s} s and realized timestep {timestep} s "
+            f"control period {dt_text} s and realized timestep {ts_text} s "
             "must be finite positive numbers."
         )
     try:
         ratio = control_dt_s / timestep
     except (OverflowError, ZeroDivisionError) as exc:
         raise ValueError(
-            f"control period {control_dt_s} s is not a finite positive multiple of "
-            f"the realized timestep {timestep} s."
+            f"control period {dt_text} s is not a finite positive multiple of "
+            f"the realized timestep {ts_text} s."
         ) from exc
     if not math.isfinite(ratio):
         raise ValueError(
-            f"control period {control_dt_s} s is not a finite positive multiple of "
-            f"the realized timestep {timestep} s."
+            f"control period {dt_text} s is not a finite positive multiple of "
+            f"the realized timestep {ts_text} s."
         )
     count = round(ratio)
+    if count < 1 or count > realization.MAX_UINT64:
+        raise ValueError(
+            f"control period {dt_text} s is not a uint64 positive multiple of "
+            f"the realized timestep {ts_text} s."
+        )
     try:
         reconstructed = count * timestep
     except OverflowError as exc:
         raise ValueError(
-            f"control period {control_dt_s} s is not a finite positive multiple of "
-            f"the realized timestep {timestep} s."
+            f"control period {dt_text} s is not a finite positive multiple of "
+            f"the realized timestep {ts_text} s."
         ) from exc
-    if (
-        count < 1
-        or not math.isfinite(reconstructed)
-        or abs(reconstructed - control_dt_s) > 1e-9
+    if not math.isfinite(reconstructed) or not math.isclose(
+        reconstructed, control_dt_s, rel_tol=1e-9, abs_tol=0.0
     ):
         raise ValueError(
-            f"control period {control_dt_s} s is not a positive multiple of the "
-            f"realized timestep {timestep} s."
+            f"control period {dt_text} s is not a positive multiple of the "
+            f"realized timestep {ts_text} s."
         )
     return count
 

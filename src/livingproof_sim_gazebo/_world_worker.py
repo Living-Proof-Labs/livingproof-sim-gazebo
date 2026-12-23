@@ -12,7 +12,12 @@ from gz.msgs10.contacts_pb2 import Contacts
 from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
 from gz.transport13 import Node
 
-from livingproof_sim_gazebo.realization import _finite_number, _quat_rotate
+from livingproof_sim_gazebo.realization import (
+    MAX_UINT64,
+    _finite_number,
+    _quat_rotate,
+    _safe_repr,
+)
 
 
 def vec(v):
@@ -106,27 +111,39 @@ def _step_count(
 ) -> int:
     for name, value in (("duration", seconds), ("extra duration", extra_seconds)):
         if not _finite_number(value):
-            raise ValueError(f"{label} {name} {value!r} s must be a finite number.")
+            raise ValueError(
+                f"{label} {name} {_safe_repr(value)} s must be a finite number."
+            )
         if value < 0.0:
-            raise ValueError(f"{label} {name} {value!r} s must be >= 0.")
+            raise ValueError(f"{label} {name} {_safe_repr(value)} s must be >= 0.")
     if not _finite_number(dt):
-        raise ValueError(f"{label} dt {dt!r} s must be a finite number.")
+        raise ValueError(f"{label} dt {_safe_repr(dt)} s must be a finite number.")
     if dt <= 0.0:
-        raise ValueError(f"{label} dt {dt!r} s must be > 0.")
+        raise ValueError(f"{label} dt {_safe_repr(dt)} s must be > 0.")
     total = seconds + extra_seconds
     if not _finite_number(total):
-        raise ValueError(f"{label} total duration {total!r} s must be a finite number.")
+        raise ValueError(
+            f"{label} total duration {_safe_repr(total)} s must be a finite number."
+        )
     try:
         ratio = total / dt
     except (OverflowError, ZeroDivisionError) as exc:
         raise ValueError(
-            f"{label} duration {total!r} s is not a finite multiple of dt {dt!r} s."
+            f"{label} duration {_safe_repr(total)} s is not a finite multiple of "
+            f"dt {_safe_repr(dt)} s."
         ) from exc
     if not math.isfinite(ratio):
         raise ValueError(
-            f"{label} duration {total!r} s is not a finite multiple of dt {dt!r} s."
+            f"{label} duration {_safe_repr(total)} s is not a finite multiple of "
+            f"dt {_safe_repr(dt)} s."
         )
-    return round(ratio)
+    count = round(ratio)
+    if count > MAX_UINT64:
+        raise ValueError(
+            f"{label} duration {_safe_repr(total)} s exceeds the uint64 step limit "
+            f"({MAX_UINT64}) for dt {_safe_repr(dt)} s."
+        )
+    return count
 
 
 def reset_main(path, scenario):

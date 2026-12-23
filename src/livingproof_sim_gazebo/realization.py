@@ -27,6 +27,7 @@ SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _EPS = 1e-6  # floor-contact tolerance for rounded authoring coordinates
 _BOUND_EPS = 1e-9  # wall_height and zero-pitch tolerance matching livingproof-worlds
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
+MAX_UINT64 = (1 << 64) - 1
 BASE_ROLES = ("floor", "wall")
 RAISED_ROLES = ("threshold", "coaming", "obstacle", "step")
 WORLD_04_ROLES = (*BASE_ROLES, *RAISED_ROLES, "ramp")
@@ -287,6 +288,16 @@ def _finite_number(value) -> bool:
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _safe_repr(value) -> str:
+    """Format ``value`` without hitting Python's integer string-length limit."""
+    try:
+        return repr(value)
+    except ValueError:
+        if isinstance(value, int):
+            return f"<int with {value.bit_length()} bits>"
+        return f"<{type(value).__name__}>"
 
 
 def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
@@ -684,7 +695,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or abs(float(pitch_deg)) <= _BOUND_EPS
             or abs(float(pitch_deg)) > 45.0
         ):
-            return f"geometry {name!r} pitch_deg {pitch_deg!r}"
+            return f"geometry {name!r} pitch_deg {_safe_repr(pitch_deg)}"
         zs = [corner[2] for corner in pitched_ramp_corners(geometry)]
         if min(zs) < -_EPS:
             return f"geometry {name!r} (ramp) extends below floor (min z = {min(zs)!r})"
@@ -713,7 +724,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or not _finite_number(steps)
             or steps < 2
         ):
-            return f"geometry {name!r} steps {steps!r}"
+            return f"geometry {name!r} steps {_safe_repr(steps)}"
         if geometry.get("uphill") not in ("+", "-"):
             return f"geometry {name!r} uphill {geometry.get('uphill')!r}"
         bottom = float(geometry["centre"][2]) - 0.5 * float(geometry["size"][2])
@@ -795,7 +806,7 @@ def _places_problem(
                     or float(z_val) < 0.0
                     or float(z_val) >= wall_height - _BOUND_EPS
                 ):
-                    return f"place {name!r} z {z_val!r}"
+                    return f"place {name!r} z {_safe_repr(z_val)}"
         elif kind == "pose":
             problem = _vec3_problem(place.get("position"), f"place {name!r} position")
             if problem:
@@ -808,7 +819,7 @@ def _places_problem(
                 if problem:
                     return problem
             if not _finite_number(place.get("yaw_deg")):
-                return f"place {name!r} yaw_deg {place.get('yaw_deg')!r}"
+                return f"place {name!r} yaw_deg {_safe_repr(place.get('yaw_deg'))}"
         elif kind == "segment":
             pts = place.get("points")
             if not isinstance(pts, list) or len(pts) != 2:
@@ -891,7 +902,9 @@ def supported(world: dict, extension: dict) -> None:
             dimensions.get("wall_height") if isinstance(dimensions, dict) else None
         )
         if not _finite_number(wall_height) or float(wall_height) <= 0.0:
-            raise Unsupported(fid, ver, f"dimensions.wall_height {wall_height!r}")
+            raise Unsupported(
+                fid, ver, f"dimensions.wall_height {_safe_repr(wall_height)}"
+            )
         geometries = world.get("geometry")
         if not isinstance(geometries, list) or not geometries:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
@@ -979,19 +992,21 @@ def supported(world: dict, extension: dict) -> None:
                 raise Unsupported(
                     fid,
                     ver,
-                    f"extension {section}.{key} = {values[key]!r} would move the "
+                    f"extension {section}.{key} = {_safe_repr(values[key])} would move the "
                     "collision boundary (must be 0)",
                 )
     step = extension["physics"].get("max_step_size")
     if not _finite_number(step) or step <= 0:
-        raise Unsupported(fid, ver, f"extension physics.max_step_size {step!r}")
+        raise Unsupported(
+            fid, ver, f"extension physics.max_step_size {_safe_repr(step)}"
+        )
     gravity = extension["physics"].get("gravity")
     if not (
         isinstance(gravity, list)
         and len(gravity) == 3
         and all(_finite_number(v) for v in gravity)
     ):
-        raise Unsupported(fid, ver, f"extension physics.gravity {gravity!r}")
+        raise Unsupported(fid, ver, f"extension physics.gravity {_safe_repr(gravity)}")
     if extension["physics"].get("engine") not in ENGINES:
         raise Unsupported(
             fid, ver, f"physics engine {extension['physics'].get('engine')!r}"
@@ -999,11 +1014,11 @@ def supported(world: dict, extension: dict) -> None:
     for key in ("mu", "mu2", "kp", "kd", "max_vel"):
         value = extension["surface"].get(key)
         if not _finite_number(value) or value < 0:
-            raise Unsupported(fid, ver, f"extension surface.{key} {value!r}")
+            raise Unsupported(fid, ver, f"extension surface.{key} {_safe_repr(value)}")
     for key in ("radius", "density"):
         value = extension["probe"].get(key)
         if not _finite_number(value) or value <= 0:
-            raise Unsupported(fid, ver, f"extension probe.{key} {value!r}")
+            raise Unsupported(fid, ver, f"extension probe.{key} {_safe_repr(value)}")
     if (
         _probe_mass_inertia(extension["probe"]["radius"], extension["probe"]["density"])
         is None
@@ -1017,7 +1032,7 @@ def supported(world: dict, extension: dict) -> None:
     for key in ("mu", "effort_limit", "max_speed"):
         value = extension["probe"].get(key)
         if not _finite_number(value) or value < 0:
-            raise Unsupported(fid, ver, f"extension probe.{key} {value!r}")
+            raise Unsupported(fid, ver, f"extension probe.{key} {_safe_repr(value)}")
 
 
 def _boundaries_problem(value) -> str | None:
@@ -1448,19 +1463,28 @@ def _surface_normal_at(
     return best_normal
 
 
-def probe_start(world: dict, extension: dict) -> list[float]:
-    """Sphere centre at the spec's spawn-centre, lifted by the realization radius.
+def probe_start(world: dict, extension: dict, start: str | None = None) -> list[float]:
+    """Sphere centre at ``start`` (or ``spawn-centre``), lifted by the realization radius.
 
     Offsets straight up on flat floors, stepped ramps, and flat-to-ramp
-    junctions, or along the outward top-face normal when ``spawn-centre`` lies
+    junctions, or along the outward top-face normal when the pose lies
     solely on a pitched ramp, so the probe starts tangent to the supporting
     surface rather than penetrating it.
     """
     poses = [place for place in world["places"] if place["type"] == "pose"]
-    centre = next(
-        (place["position"] for place in poses if place["name"] == "spawn-centre"),
-        poses[0]["position"] if poses else [0.0, 0.0, 0.0],
-    )
+    if start is not None:
+        centre = next(
+            (place["position"] for place in poses if place["name"] == start), None
+        )
+        if centre is None:
+            raise ValueError(
+                f"world {world.get('id')!r} has no pose place named {start!r}."
+            )
+    else:
+        centre = next(
+            (place["position"] for place in poses if place["name"] == "spawn-centre"),
+            poses[0]["position"] if poses else [0.0, 0.0, 0.0],
+        )
     radius = float(extension["probe"]["radius"])
     normal = _surface_normal_at(centre, world.get("geometry", []), radius)
     return [
