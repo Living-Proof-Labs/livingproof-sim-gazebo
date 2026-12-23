@@ -3489,7 +3489,9 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
     doc["id"] = "doc-world"
     doc["content_version"] = "0.2.0"
 
-    def write_realization(root: Path, filename: str, world_id: str, version: str):
+    def write_realization(
+        root: Path, filename: str, world_id: object, version: object
+    ):
         root.mkdir(parents=True, exist_ok=True)
         payload = realization.default_realization(
             world_id, version, world_format=realization.FORMAT_04
@@ -3681,6 +3683,8 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
                 content_version="0.1.0",
                 root=nonstr_root,
             )
+        assert type(raised_int.value.expected["id"]) is int
+        assert raised_int.value.expected["id"] == int_id
         assert type(raised_int.value.received["id"]) is int
         assert raised_int.value.received["id"] == int_id
 
@@ -3692,6 +3696,8 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
                 content_version="0.1.0",
                 root=nonstr_root,
             )
+        assert type(raised_bool_match.value.expected["id"]) is int
+        assert raised_bool_match.value.expected["id"] == int_id
         assert type(raised_bool_match.value.received["id"]) is bool
         assert raised_bool_match.value.received["id"] is bool_id
 
@@ -3707,6 +3713,23 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
         assert raised_bool_doc.value.expected["id"] == int_id
         assert type(raised_bool_doc.value.received["id"]) is bool
         assert raised_bool_doc.value.received["id"] is bool_id
+
+        # Dual direction: bool realization matches bool_doc while int_id is requested;
+        # expected keeps bool_id and received rewrites to int_id.
+        bool_root = tmp_path / f"bool-decl-{int_id}"
+        write_realization(bool_root, "bool.gazebo.json", bool_id, "0.1.0")
+        with pytest.raises(realization.SpecMismatch) as raised_dual:
+            realization.accept(
+                bool_doc,
+                sha256=digest,
+                world_id=int_id,
+                content_version="0.1.0",
+                root=bool_root,
+            )
+        assert type(raised_dual.value.expected["id"]) is bool
+        assert raised_dual.value.expected["id"] is bool_id
+        assert type(raised_dual.value.received["id"]) is int
+        assert raised_dual.value.received["id"] == int_id
 
         # With a second declared file, bool_doc + bool request must not match int_id.
         write_realization(nonstr_root, "other.gazebo.json", "other-world", "0.1.0")
@@ -3757,5 +3780,34 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
         "version": "0.1.0",
         "format": None,
     }
+    assert type(raised_list.value.expected["id"][0]) is bool
+    assert raised_list.value.expected["id"][0] is True
     assert type(raised_list.value.received["id"][0]) is bool
     assert raised_list.value.received["id"][0] is True
+
+    # str subclasses with custom __eq__ cannot bypass exact-type identity checks.
+    class AlwaysEqualStr(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def __ne__(self, other: object) -> bool:
+            return False
+
+    evil_doc = copy.deepcopy(doc)
+    evil_doc["id"] = AlwaysEqualStr("doc-world")
+    evil_doc["content_version"] = "0.1.0"
+    with pytest.raises(realization.SpecMismatch):
+        realization.accept(
+            evil_doc,
+            sha256=digest,
+            world_id=AlwaysEqualStr("other-world"),
+            content_version="0.1.0",
+        )
+    evil_ext = realization.default_realization(
+        AlwaysEqualStr("other-world"), "0.1.0", world_format=realization.FORMAT_04
+    )
+    with pytest.raises(
+        realization.Unsupported,
+        match="extension written for another world, version, or format",
+    ):
+        realization.supported(evil_doc, evil_ext)

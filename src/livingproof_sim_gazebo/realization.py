@@ -215,10 +215,13 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
     return loaded
 
 
+_EXACT_SCALAR_TYPES = (type(None), str, int, float, bool)
+
+
 def _same_value(left, right) -> bool:
-    if type(left) is not type(right):
-        return False
-    return (left is None or isinstance(left, (str, int, float, bool))) and left == right
+    return (
+        type(left) is type(right) and type(left) in _EXACT_SCALAR_TYPES and left == right
+    )
 
 
 def _same_identity(left: tuple, right: tuple) -> bool:
@@ -275,7 +278,7 @@ def default_realization(
 
 
 def _valid_identity_token(value) -> bool:
-    return isinstance(value, str) and IDENTITY_TOKEN.fullmatch(value) is not None
+    return type(value) is str and IDENTITY_TOKEN.fullmatch(value) is not None
 
 
 def accept(
@@ -304,7 +307,7 @@ def accept(
         item
         for item in declared
         if all(
-            isinstance(item.get(key), str) and item.get(key)
+            type(item.get(key)) is str and item.get(key)
             for key in ("world_id", "world_version", "world_format")
         )
         and _same_value(item.get("world_id"), world_id)
