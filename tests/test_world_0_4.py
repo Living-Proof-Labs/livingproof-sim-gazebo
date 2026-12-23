@@ -3489,9 +3489,7 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
     doc["id"] = "doc-world"
     doc["content_version"] = "0.2.0"
 
-    def write_realization(
-        root: Path, filename: str, world_id: object, version: object
-    ):
+    def write_realization(root: Path, filename: str, world_id: object, version: object):
         root.mkdir(parents=True, exist_ok=True)
         payload = realization.default_realization(
             world_id, version, world_format=realization.FORMAT_04

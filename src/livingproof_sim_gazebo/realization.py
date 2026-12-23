@@ -220,7 +220,9 @@ _EXACT_SCALAR_TYPES = (type(None), str, int, float, bool)
 
 def _same_value(left, right) -> bool:
     return (
-        type(left) is type(right) and type(left) in _EXACT_SCALAR_TYPES and left == right
+        type(left) is type(right)
+        and type(left) in _EXACT_SCALAR_TYPES
+        and left == right
     )
 
 
