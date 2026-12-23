@@ -901,7 +901,9 @@ def supported(world: dict, extension: dict) -> None:
             if key not in values:
                 raise Unsupported(fid, ver, f"extension field {section}.{key} missing")
         for key in sorted(values):
-            if (section, key) in ZERO_ONLY and values[key] != 0:
+            if (section, key) in ZERO_ONLY and (
+                not _finite_number(values[key]) or values[key] != 0
+            ):
                 raise Unsupported(
                     fid,
                     ver,
@@ -922,6 +924,10 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(
             fid, ver, f"physics engine {extension['physics'].get('engine')!r}"
         )
+    for key in ("mu", "mu2", "kp", "kd", "max_vel"):
+        value = extension["surface"].get(key)
+        if not _finite_number(value) or value < 0:
+            raise Unsupported(fid, ver, f"extension surface.{key} {value!r}")
     for key in ("radius", "density", "mu", "effort_limit", "max_speed"):
         value = extension["probe"].get(key)
         if not _finite_number(value) or value < 0:

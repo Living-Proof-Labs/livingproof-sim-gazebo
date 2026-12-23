@@ -889,6 +889,8 @@ def make_post_update(
     """
 
     def post(info: Any, ecm: Any) -> None:
+        if state["error"] is not None:
+            return
         try:
             resolve_entities(ecm)
             if getattr(info, "paused", False):
@@ -911,12 +913,17 @@ def make_post_update(
                 if not all(math.isfinite(v) for v in (*pos, *quat)):
                     raise RuntimeError(f"non-finite pose on link {lname!r}")
                 if capture:
+                    linvel = _vec3(link.world_linear_velocity(ecm))
+                    angvel = _vec3(link.world_angular_velocity(ecm))
+                    linacc = _vec3(link.world_linear_acceleration(ecm))
+                    if not all(math.isfinite(v) for v in (*linvel, *angvel, *linacc)):
+                        raise RuntimeError(f"non-finite kinematics on link {lname!r}")
                     link_states[lname] = {
                         "pos": pos,
                         "quat": quat,
-                        "linvel": _vec3(link.world_linear_velocity(ecm)),
-                        "angvel": _vec3(link.world_angular_velocity(ecm)),
-                        "linacc": _vec3(link.world_linear_acceleration(ecm)),
+                        "linvel": linvel,
+                        "angvel": angvel,
+                        "linacc": linacc,
                     }
             joint_values: dict[str, dict[str, float]] = {}
             for j in joints_meta:
@@ -953,7 +960,8 @@ def make_post_update(
             if sim_time_s is not None:
                 state["sim_time_s"] = sim_time_s
         except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
-            state["error"] = f"{type(exc).__name__}: {exc}"
+            if state["error"] is None:
+                state["error"] = f"{type(exc).__name__}: {exc}"
 
     return post
 
@@ -1033,6 +1041,8 @@ def main() -> None:
             state["joints"][jname] = joint
 
     def pre(info: Any, ecm: Any) -> None:
+        if state["error"] is not None:
+            return
         try:
             _resolve_entities(ecm)
             if not state["initialized"]:
@@ -1060,7 +1070,8 @@ def main() -> None:
                 tau = compute_actuator_force(act, target, q, qd)
                 joint.set_force(ecm, [tau])
         except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
-            state["error"] = f"{type(exc).__name__}: {exc}"
+            if state["error"] is None:
+                state["error"] = f"{type(exc).__name__}: {exc}"
 
     post = make_post_update(
         resolve_entities=_resolve_entities,

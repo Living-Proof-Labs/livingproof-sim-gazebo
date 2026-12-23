@@ -457,11 +457,11 @@ def test_post_update_evaluates_sensors_and_contacts_only_when_due(monkeypatch):
 
         def world_pose(self, _ecm):
             self.pose_calls += 1
-            return Pose(self.next_pos)
+            return None if self.next_pos is None else Pose(self.next_pos)
 
         def world_linear_velocity(self, _ecm):
             self.vel_calls += 1
-            return Vec(0.0, 0.0, 0.0)
+            return Vec(*self.next_linvel)
 
         def world_angular_velocity(self, _ecm):
             self.ang_calls += 1
@@ -505,6 +505,7 @@ def test_post_update_evaluates_sensors_and_contacts_only_when_due(monkeypatch):
     monkeypatch.setattr(worker, "compute_collider_contacts", _fake_contacts)
 
     link = FakeLink()
+    link.next_linvel = (0.0, 0.0, 0.0)
     joint = FakeJoint()
     state = {
         "targets": {},
@@ -538,9 +539,17 @@ def test_post_update_evaluates_sensors_and_contacts_only_when_due(monkeypatch):
             assert blocking is True and paused is False
             for idx in range(1, iterations + 1):
                 link.next_pos = (float(idx), 0.0, 0.5)
+                link.next_linvel = (0.0, 0.0, 0.0)
+                joint.next_vel = 0.0
                 if self._hook is not None:
                     self._hook(idx)
-                post(FakeInfo(state["iterations"] + 1, idx * 0.002), None)
+                post(
+                    FakeInfo(
+                        state["iterations"] + 1,
+                        float(state["sim_time_s"] or 0.0) + 0.002,
+                    ),
+                    None,
+                )
             return True
 
     # Paused callback is ignored.
@@ -551,6 +560,7 @@ def test_post_update_evaluates_sensors_and_contacts_only_when_due(monkeypatch):
     # 10-substep period evaluates sensors, contacts, and velocities only on substep 10.
     snap = step_control_period(PostServer(), state, 10)
     assert state["target_updates"] is None
+    assert state["step_updates"] == 10
     assert link.pose_calls == 10
     assert joint.pos_calls == 10
     assert joint.vel_calls == 10
@@ -561,36 +571,103 @@ def test_post_update_evaluates_sensors_and_contacts_only_when_due(monkeypatch):
     assert calls["contacts"] == [10.0]
     assert snap["base_pose"]["position"] == [10.0, 0.0, 0.5]
     assert snap["sensors"] == {"s": [10.0]}
+    assert snap["joints"] == {"hip": {"position": 0.25, "velocity": 0.0}}
+
+    # period_steps == 1 captures immediately.
+    snap1 = step_control_period(PostServer(), state, 1)
+    assert state["step_updates"] == 1
+    assert state["target_updates"] is None
+    assert calls["sensors"] == [10.0, 1.0]
+    assert calls["contacts"] == [10.0, 1.0]
+    assert link.vel_calls == 2
+    assert link.ang_calls == 2
+    assert link.acc_calls == 2
+    assert snap1["base_pose"]["position"] == [1.0, 0.0, 0.5]
 
     # Overshoot (step 11 while target_updates == 10) refreshes snapshot.
     state["step_updates"] = 10
     state["target_updates"] = 10
     link.next_pos = (11.0, 0.0, 0.5)
     post(FakeInfo(11, 0.022), None)
-    assert calls["sensors"] == [10.0, 11.0]
+    assert state["step_updates"] == 11
+    assert calls["sensors"] == [10.0, 1.0, 11.0]
+    assert calls["contacts"] == [10.0, 1.0, 11.0]
+    assert link.vel_calls == 3
+    assert link.ang_calls == 3
+    assert link.acc_calls == 3
     assert state["snapshot"]["base_pose"]["position"] == [11.0, 0.0, 0.5]
 
     # Standalone call with target_updates=None captures immediately.
     state["target_updates"] = None
     link.next_pos = (12.0, 0.0, 0.5)
     post(FakeInfo(12, 0.024), None)
-    assert calls["sensors"] == [10.0, 11.0, 12.0]
+    assert state["step_updates"] == 12
+    assert calls["sensors"] == [10.0, 1.0, 11.0, 12.0]
+    assert calls["contacts"] == [10.0, 1.0, 11.0, 12.0]
+    assert link.vel_calls == 4
 
-    # Non-finite pose on an intermediate substep still fails the period.
-    def _bad_pose(idx):
+    # Non-finite pose on substep 3 fails immediately, stops later ECM reads,
+    # and preserves the first error even if substep 4 would also fail.
+    pose_calls_before = link.pose_calls
+
+    def _bad_pose_then_joint(idx):
         if idx == 3:
             link.next_pos = (math.nan, 0.0, 0.5)
+        elif idx == 4:
+            joint.next_vel = math.inf
 
     with pytest.raises(RuntimeError, match="non-finite pose on link 'base'"):
-        step_control_period(PostServer(_bad_pose), state, 10)
+        step_control_period(PostServer(_bad_pose_then_joint), state, 10)
+    assert state["error"] == "RuntimeError: non-finite pose on link 'base'"
+    assert state["step_updates"] == 2
+    assert state["snapshot"] is None
+    assert link.pose_calls - pose_calls_before == 3
+    assert calls["sensors"] == [10.0, 1.0, 11.0, 12.0]
+    assert calls["contacts"] == [10.0, 1.0, 11.0, 12.0]
     assert state["target_updates"] is None
 
-    # Non-finite joint velocity on an intermediate substep still fails the period.
+    # Non-finite joint velocity on an intermediate substep fails and stops early.
     def _bad_joint(idx):
-        joint.next_vel = math.inf if idx == 2 else 0.0
+        if idx == 2:
+            joint.next_vel = math.inf
 
     with pytest.raises(RuntimeError, match="non-finite joint state on 'hip'"):
         step_control_period(PostServer(_bad_joint), state, 10)
+    assert state["step_updates"] == 1
+    assert state["snapshot"] is None
+    assert state["target_updates"] is None
+
+    # Missing pose on an intermediate substep fails immediately.
+    def _missing_pose(idx):
+        if idx == 2:
+            link.next_pos = None
+
+    with pytest.raises(RuntimeError, match="link pose unavailable for 'base'"):
+        step_control_period(PostServer(_missing_pose), state, 10)
+    assert state["step_updates"] == 1
+    assert state["snapshot"] is None
+    assert state["target_updates"] is None
+
+    # Non-finite kinematics on capture substep fails instead of emitting NaN/Inf.
+    def _bad_kinematics(idx):
+        if idx == 10:
+            link.next_linvel = (math.inf, 0.0, 0.0)
+
+    with pytest.raises(RuntimeError, match="non-finite kinematics on link 'base'"):
+        step_control_period(PostServer(_bad_kinematics), state, 10)
+    assert state["step_updates"] == 9
+    assert state["snapshot"] is None
+    assert state["target_updates"] is None
+
+    # Exception inside sensor computation records error and leaves step_updates intact.
+    def _exploding_sensors(_meta, _link_states, _gravity, _geom):
+        raise ValueError("sensor boom")
+
+    monkeypatch.setattr(worker, "compute_sensor_values", _exploding_sensors)
+    with pytest.raises(RuntimeError, match="sensor boom"):
+        step_control_period(PostServer(), state, 10)
+    assert state["step_updates"] == 9
+    assert state["snapshot"] is None
     assert state["target_updates"] is None
 
     # target_updates is cleared even when server.run raises directly.
