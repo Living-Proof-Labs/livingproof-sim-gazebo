@@ -856,7 +856,7 @@ def ray_box_distance(
     if quat != _IDENTITY_QUAT:
         inv = _quat_conj(quat)
         rel_o = _quat_rotate(inv, rel_o)
-        rel_d = _quat_rotate(inv, direction)
+        rel_d = _quat_rotate(inv, rel_d)
     if not all(math.isfinite(v) for v in (*rel_o, *rel_d)):
         return None
     tmin = -math.inf

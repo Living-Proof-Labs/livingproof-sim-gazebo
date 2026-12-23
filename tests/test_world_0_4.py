@@ -4603,6 +4603,11 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
     assert realization.ray_box_distance(
         (0.0, 0.0, 0.0), ("1.0", 0.0, 0.0), far_box
     ) == pytest.approx(4.5)
+    assert realization.ray_box_distance(
+        (0.0, 0.0, 0.0),
+        ("1.0", 0.0, 0.0),
+        {**far_box, "quat": (math.cos(half_angle), 0.0, 0.0, math.sin(half_angle))},
+    ) == pytest.approx(5.0 - math.sqrt(0.5))
 
     # 4. Stepped ramps with distinct centres that overlap or exceed bounds fail.
     doc, digest = _load_fixture("stairs-and-landing.json")
