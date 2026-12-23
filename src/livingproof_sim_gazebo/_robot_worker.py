@@ -13,6 +13,7 @@ import math
 import sys
 import time
 from collections.abc import Sequence
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -203,12 +204,11 @@ def _obb_box_contact_depth(
 
 
 def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    from fractions import Fraction
-
     pts = sorted(set(points))
     if len(pts) <= 2:
         return pts
-    use_exact = max(max(abs(x), abs(y)) for x, y in pts) > 1e150
+    all_finite = all(math.isfinite(x) and math.isfinite(y) for x, y in pts)
+    use_exact = all_finite and max(max(abs(x), abs(y)) for x, y in pts) > 1e6
 
     def cross(
         o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
@@ -236,12 +236,11 @@ def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, floa
 def _closest_point_on_convex_2d_to_origin(
     points: list[tuple[float, float]],
 ) -> tuple[float, float]:
-    from fractions import Fraction
-
     hull = _convex_hull_2d(points)
     if len(hull) == 1:
         return hull[0]
-    use_exact = max(max(abs(x), abs(y)) for x, y in hull) > 1e150
+    all_finite = all(math.isfinite(x) and math.isfinite(y) for x, y in hull)
+    use_exact = all_finite and max(max(abs(x), abs(y)) for x, y in hull) > 1e6
     if len(hull) >= 3:
         if use_exact:
             fh = [(Fraction(x), Fraction(y)) for x, y in hull]

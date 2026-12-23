@@ -4447,6 +4447,40 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
         )
         == 0.0
     )
+    assert (
+        realization.segment_box_distance(
+            [-0.3e308, 0.0, 0.3e308], [0.7e308, 0.0, -0.7e308], pitched_box
+        )
+        == 0.0
+    )
+    # Exact distance exceeding float64 max returns inf instead of OverflowError.
+    assert (
+        realization.segment_box_distance(
+            [1e308, 0.0, 0.0],
+            [1e308, 0.0, 0.0],
+            {**unit_box, "centre": [-1e308, 0.0, 0.0]},
+        )
+        == math.inf
+    )
+    assert (
+        realization.segment_box_distance(
+            [-1e308, 1.5e308, 0.0],
+            [1e308, 1.5e308, 0.0],
+            {**unit_box, "centre": [0.0, -1e308, 0.0]},
+        )
+        == math.inf
+    )
+    # Non-finite inputs return NaN instead of crashing in Fraction.
+    for bad_p0, bad_box in (
+        ([math.nan, 0.0, 0.0], unit_box),
+        ([math.inf, 0.0, 0.0], unit_box),
+        ([0.0, 0.0, 0.0], {**unit_box, "size": [math.nan, 2.0, 2.0]}),
+        ([0.0, 0.0, 0.0], {**unit_box, "quat": (math.inf, 0.0, 0.0, 0.0)}),
+        ([0.0, 0.0, 0.0], {**unit_box, "centre": [math.nan, 0.0, 0.0]}),
+    ):
+        assert math.isnan(
+            realization.segment_box_distance(bad_p0, [0.0, 0.0, 0.0], bad_box)
+        )
     cap_half_angle = math.radians(90.0) * 0.5
     cap_quat = (math.cos(cap_half_angle), 0.0, math.sin(cap_half_angle), 0.0)
     cap_contacts = _robot_worker.compute_collider_contacts(
@@ -4484,6 +4518,16 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
     assert _robot_worker._closest_point_on_convex_2d_to_origin(
         [(-1e200, 0.5), (1.5e200, 0.5)]
     ) == pytest.approx((0.0, 0.5))
+    assert _robot_worker._closest_point_on_convex_2d_to_origin(
+        [(-0.5e150, 0.5), (1.0e150, 0.5)]
+    ) == pytest.approx((0.0, 0.5))
+    # Non-finite points never crash Fraction.
+    assert _robot_worker._closest_point_on_convex_2d_to_origin(
+        [(-1e200, 0.0), (math.inf, 0.0), (0.0, 1.0)]
+    ) == (0.0, 1.0)
+    assert _robot_worker._closest_point_on_convex_2d_to_origin(
+        [(-1e200, 0.0), (math.nan, 0.0), (0.0, 1.0)]
+    ) == (0.0, 1.0)
     ang = math.radians(10.0)
     ca, sa = math.cos(ang), math.sin(ang)
     rot_square = [
@@ -4495,7 +4539,14 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
         0.0,
         0.0,
     )
-    for huge_len in (1e160, 1e200, 1.5e308):
+    for huge_len, offset_x in (
+        (1e100, -0.25e100),
+        (1e140, -0.1e140),
+        (1e150, -0.25e150),
+        (1e160, 0.0),
+        (1e200, 0.0),
+        (1.5e308, 0.0),
+    ):
         cyl_contacts = _robot_worker.compute_collider_contacts(
             [
                 {
@@ -4509,7 +4560,7 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
             ],
             {
                 "base": {
-                    "pos": [0.0, 1.05, -0.5],
+                    "pos": [offset_x, 1.05, -0.5],
                     "quat": [1.0, 0.0, 0.0, 0.0],
                 }
             },
@@ -4549,6 +4600,9 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
         )
         is None
     )
+    assert realization.ray_box_distance(
+        (0.0, 0.0, 0.0), ("1.0", 0.0, 0.0), far_box
+    ) == pytest.approx(4.5)
 
     # 4. Stepped ramps with distinct centres that overlap or exceed bounds fail.
     doc, digest = _load_fixture("stairs-and-landing.json")
@@ -4570,16 +4624,21 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
                 "uphill": uphill,
             }
         )
-        with pytest.raises(realization.Unsupported, match="overlap|bounds"):
+        with pytest.raises(realization.Unsupported, match="overlap or separate"):
             realization.supported(bad_ramp, ext)
 
-    # 5. Provenance JSON escapes < and > so </world> in id cannot break add_camera().
+    # 5. Provenance JSON escapes --, <, >, and DEL so </world> cannot break add_camera().
+    import re
+
     tag_doc = copy.deepcopy(doc)
-    tag_doc["id"] = "</world><injected>"
+    tag_doc["id"] = "</world><injected>--edge\x7f"
     tag_ext = realization.default_realization(
         tag_doc["id"], tag_doc["content_version"], world_format=realization.FORMAT_04
     )
     tag_sdf = realization.to_sdf(tag_doc, tag_ext, sha256=digest)
+    raw_comment = re.findall(r"<!-- livingproof:world (\{.*?\}) -->", tag_sdf)
+    assert len(raw_comment) == 1
+    assert json.loads(raw_comment[0])["world_id"] == tag_doc["id"]
     with_cam = screencast.add_camera(tag_sdf, (0.0, 0.0, 0.5), str(tmp_path / "frames"))
     cam_root = ET.fromstring(with_cam)
     assert any(
@@ -4587,6 +4646,8 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
         for m in cam_root.findall("./world/model")
     )
     assert "\\u003c/world\\u003e" in tag_sdf
+    assert "\\u002d\\u002d" in tag_sdf
+    assert "\\u007f" in tag_sdf
 
     # 6. _world_worker preserves geometry names containing "::" via rsplit("::", 2)[0].
     import sys
@@ -4605,7 +4666,7 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
 
     class _ContactsMsg:
         contact = (
-            _ContactItem("ramp::1::link::collision", "probe::ball::collision"),
+            _ContactItem("ramp::1::link::step-1", "probe::ball::collision"),
             _ContactItem("probe::1::link::collision", "probe::ball::collision"),
             _ContactItem("floor::link::collision", "probe::ball::collision"),
         )

@@ -714,7 +714,10 @@ def _segment_aabb_distance_exact(
         sq = dist_sq(e)
         if sq < best_sq:
             best_e, best_sq = e, sq
-    return math.hypot(float(best_e[0]), float(best_e[1]), float(best_e[2]))
+    try:
+        return math.hypot(float(best_e[0]), float(best_e[1]), float(best_e[2]))
+    except OverflowError:
+        return math.inf
 
 
 def _segment_box_distance_exact(
@@ -755,6 +758,8 @@ def segment_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
+    if not all(math.isfinite(float(v)) for v in (*p0, *p1, *centre, *size, *quat)):
+        return math.nan
     a = (
         float(p0[0]) - float(centre[0]),
         float(p0[1]) - float(centre[1]),
@@ -773,7 +778,9 @@ def segment_box_distance(
         b = _quat_rotate(inv, b)
     d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
     half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
-    if not all(math.isfinite(v) for v in (*a, *b, *d, *half)):
+    if not all(math.isfinite(v) for v in (*a, *b, *d, *half)) or (
+        max(abs(v) for v in (*a, *b, *half)) > 1e6
+    ):
         return _segment_box_distance_exact(p0, p1, centre, size, quat)
 
     # f(t) = sum_i max(0, |a_i + t*d_i| - half_i)^2 is piecewise quadratic on [0, 1].
@@ -845,7 +852,7 @@ def ray_box_distance(
         float(origin[1]) - float(centre[1]),
         float(origin[2]) - float(centre[2]),
     )
-    rel_d = direction
+    rel_d = (float(direction[0]), float(direction[1]), float(direction[2]))
     if quat != _IDENTITY_QUAT:
         inv = _quat_conj(quat)
         rel_o = _quat_rotate(inv, rel_o)

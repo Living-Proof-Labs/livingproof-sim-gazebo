@@ -1013,21 +1013,32 @@ def test_translate_robot_skips_unsupported_fromto_and_disjoint_masks(tmp_path):
 
 
 def test_translate_robot_inherits_ancestor_childclass(tmp_path):
-    """childclass on an ancestor body above base_body applies to contype/conaffinity."""
+    """childclass on an ancestor body applies cleanly without leaking across siblings."""
     xml = """<mujoco model="ancestor_class_bot">
   <default>
     <default class="disj">
       <geom contype="4" conaffinity="0"/>
     </default>
+    <default class="world_ok">
+      <geom contype="0" conaffinity="1"/>
+    </default>
   </default>
   <worldbody>
+    <body name="sibling" childclass="world_ok">
+      <geom name="sib_geom" type="sphere" size="0.03"/>
+    </body>
     <body name="outer" childclass="disj">
-      <body name="base" pos="0 0 0.5">
-        <freejoint/>
-        <geom name="inherited_disjoint" type="sphere" size="0.03"/>
-        <geom name="explicit_world" type="sphere" size="0.03" contype="0" conaffinity="1"/>
-        <body name="child" pos="0 0 0.1">
-          <geom name="child_inherited_disjoint" type="sphere" size="0.03"/>
+      <body name="empty_mid" childclass="">
+        <body name="base" pos="0 0 0.5">
+          <freejoint/>
+          <geom name="inherited_disjoint" type="sphere" size="0.03"/>
+          <geom name="explicit_world" type="sphere" size="0.03" contype="0" conaffinity="1"/>
+          <body name="child" pos="0 0 0.1">
+            <geom name="child_inherited_disjoint" type="sphere" size="0.03"/>
+          </body>
+          <body name="override" pos="0 0 0.2" childclass="world_ok">
+            <geom name="child_override" type="sphere" size="0.03"/>
+          </body>
         </body>
       </body>
     </body>
@@ -1049,22 +1060,61 @@ def test_translate_robot_inherits_ancestor_childclass(tmp_path):
             "control_dt_s": 0.02,
         }
     )
-    assert [c["name"] for c in translated.colliders] == ["explicit_world"]
+    assert [c["name"] for c in translated.colliders] == [
+        "explicit_world",
+        "child_override",
+    ]
 
 
 @pytest.mark.parametrize(
-    "geom_xml",
+    ("geom_xml", "match"),
     [
-        '<geom name="z_cap" type="capsule" size="0.03" fromto="0 0 0 0 0 0" contype="0" conaffinity="0"/>',
-        '<geom name="z_cyl" type="cylinder" size="0.03" fromto="1 0 0 1 0 0" contype="0" conaffinity="0"/>',
-        '<geom name="z_sph" type="sphere" size="0" contype="0" conaffinity="0"/>',
-        '<geom name="n_box" type="box" size="0.05 -0.02 0.05" contype="0" conaffinity="0"/>',
-        '<geom name="n_cyl" type="cylinder" size="0.05 -0.1" contype="0" conaffinity="0"/>',
-        '<geom name="n_cap" type="capsule" size="0.05 0" contype="0" conaffinity="0"/>',
+        (
+            '<geom name="z_cap" type="capsule" size="0.03" fromto="0 0 0 0 0 0" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="z_cyl" type="cylinder" size="0.03" fromto="1 0 0 1 0 0" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="ft_rad" type="capsule" size="0" fromto="0 0 0 0 0 0.2" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="ft_mid" type="capsule" size="0.03" fromto="1e308 0 0 1e308 1 0" contype="0" conaffinity="0"/>',
+            "non-finite fromto midpoint",
+        ),
+        (
+            '<geom name="z_sph" type="sphere" size="0" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="nan_sph" type="sphere" size="nan" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="n_box" type="box" size="0.05 -0.02 0.05" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="ov_box" type="box" size="1e308 0.05 0.05" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="n_cyl" type="cylinder" size="0.05 -0.1" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
+        (
+            '<geom name="n_cap" type="capsule" size="0.05 0" contype="0" conaffinity="0"/>',
+            "finite positive",
+        ),
     ],
 )
-def test_translate_robot_rejects_invalid_primitive_dimensions(tmp_path, geom_xml):
-    """Collidable primitive geoms with zero/negative size or zero-length fromto fail."""
+def test_translate_robot_rejects_invalid_primitive_dimensions(
+    tmp_path, geom_xml, match
+):
+    """Collidable primitive geoms with invalid sizes or fromto fail translation."""
     xml = f"""<mujoco model="bad_geom_bot">
   <worldbody>
     <body name="base" pos="0 0 0.5">
@@ -1077,7 +1127,7 @@ def test_translate_robot_rejects_invalid_primitive_dimensions(tmp_path, geom_xml
     xml_path = tmp_path / "bad_geom_bot.xml"
     xml_path.write_text(xml, encoding="utf-8")
     digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
-    with pytest.raises(ValueError, match="finite positive"):
+    with pytest.raises(ValueError, match=match):
         translate_robot(
             {
                 "format": "mjcf",

@@ -314,6 +314,10 @@ def _geom_spec(
             return False, "", None
         x1, y1, z1, x2, y2, z2 = _floats(attrs["fromto"], 6)
         pos = ((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5)
+        if not all(math.isfinite(v) for v in pos):
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} has non-finite fromto midpoint {pos!r}."
+            )
         dx, dy, dz = x2 - x1, y2 - y1, z2 - z1
         length = math.sqrt(dx * dx + dy * dy + dz * dz)
         quat = _quat_from_z_to((dx, dy, dz))
