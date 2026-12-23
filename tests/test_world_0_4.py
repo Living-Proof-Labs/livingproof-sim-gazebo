@@ -2503,3 +2503,257 @@ def test_probe_zero_friction_effort_and_speed_remain_allowed(tmp_path: Path):
     for key in ("mu", "effort_limit", "max_speed"):
         ext["probe"][key] = 0.0
     realization.supported(document, ext)
+
+
+@pytest.mark.parametrize(
+    "control_dt_s,timestep",
+    [
+        (0.02, 1e-320),
+        (1e300, 1e-10),
+        (0.02, 1e300),
+        (0.02, 0.0),
+        (0.02, -0.001),
+        (0.0, 0.001),
+        (-0.02, 0.001),
+        (float("nan"), 0.001),
+        (0.02, float("nan")),
+        (float("inf"), 0.001),
+        (0.02, float("inf")),
+        (True, 0.001),
+        (1.0, True),
+        (True, True),
+        (10**400, 0.001),
+    ],
+)
+def test_period_steps_rejects_overflow_and_non_finite_inputs(
+    control_dt_s: float, timestep: float
+):
+    from decimal import Decimal
+
+    from livingproof_sim_gazebo.simulator import _period_steps
+
+    with pytest.raises(ValueError, match="multiple|finite"):
+        _period_steps(control_dt_s, timestep)
+    with pytest.raises(ValueError, match="finite"):
+        _period_steps(Decimal("0.02"), 0.001)  # type: ignore[arg-type]
+
+
+def test_simulator_install_rejects_subnormal_max_step_size_with_value_error(
+    monkeypatch, tmp_path: Path
+):
+    from livingproof_sim_gazebo.simulator import GazeboSimulator, _period_steps
+
+    assert _period_steps(0.02, 0.001) == 20
+    valid, digest = _load_fixture("obstacles.json")
+    bad_ext = copy.deepcopy(_write_realization(tmp_path, valid))
+    bad_ext["physics"]["max_step_size"] = 1e-320
+    monkeypatch.setattr(
+        realization, "accept", lambda *_args, **_kwargs: copy.deepcopy(bad_ext)
+    )
+    sim = GazeboSimulator()
+    with pytest.raises(ValueError, match="multiple|finite"):
+        sim._install((valid, valid["id"], valid["content_version"], digest), None, None)
+
+
+def test_world_worker_step_count_rejects_overflow_and_non_finite_inputs(
+    monkeypatch, tmp_path: Path, capsys
+):
+    import importlib
+    import sys
+    import types
+
+    server_calls: list[int] = []
+
+    class _Server:
+        def run(self, _blocking, steps, _paused):
+            server_calls.append(steps)
+
+    class _FailFixture:
+        def __init__(self, _sdf):
+            raise AssertionError("Gazebo TestFixture must not start on invalid steps")
+
+    class _StubFixture:
+        def __init__(self, _sdf):
+            pass
+
+        def on_pre_update(self, _cb):
+            pass
+
+        def on_post_update(self, _cb):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, _cb):
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    for attr in ("Joint", "Link", "Model", "World"):
+        setattr(gz_sim, attr, object)
+    gz_sim.TestFixture = _FailFixture
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        assert worker._step_count(0.0, 0.001, "reset drive") == 0
+        assert worker._step_count(1.0, 0.001, "reset drive") == 1000
+        assert worker._step_count(0.5, 0.001, "probe run", extra_seconds=0.5) == 1000
+        for seconds, dt, extra in (
+            (1.0, 1e-320, 0.0),
+            (1.0, 0.0, 0.0),
+            (-1.0, 0.001, 0.0),
+            (-1.0, 0.001, 2.0),
+            (2.0, 0.001, -1.0),
+            (float("inf"), 0.001, 0.0),
+            (float("nan"), 0.001, 0.0),
+            (1.0, float("inf"), 0.0),
+            (1.0, float("nan"), 0.0),
+            (True, 0.001, 0.0),
+            (1.0, 0.001, True),
+            (10**400, 0.001, 0.0),
+            (1.0, 0.001, 10**400),
+            (1e308, 1.0, 1e308),
+            ("1.0", 0.001, 0.0),
+            (None, 0.001, 0.0),
+        ):
+            with pytest.raises(ValueError, match="finite|>= 0|> 0|multiple"):
+                worker._step_count(seconds, dt, "test", extra_seconds=extra)
+
+        sdf_path = tmp_path / "world.sdf"
+        sdf_path.write_text("<sdf/>", encoding="utf-8")
+        with pytest.raises(ValueError, match="finite|>= 0|> 0|multiple"):
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "reset": {"seconds": 1.0, "speed": 0.1},
+                    "dt": 1e-320,
+                },
+            )
+        for bad_run, bad_dt in (
+            ({"settle": 1.0, "seconds": 1.0}, 1e-320),
+            ({"settle": 10**400, "seconds": 0.0}, 0.001),
+            ({"settle": True, "seconds": 0.0}, 0.001),
+            ({"settle": 1.0, "seconds": True}, 0.001),
+            ({"settle": -1.0, "seconds": 2.0}, 0.001),
+            ({"settle": 2.0, "seconds": -1.0}, 0.001),
+            ({"settle": "1.0", "seconds": 0.0}, 0.001),
+            ({"settle": None, "seconds": 0.0}, 0.001),
+        ):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "_world_worker",
+                    str(sdf_path),
+                    json.dumps(
+                        {"models": [], "markers": [], "run": bad_run, "dt": bad_dt}
+                    ),
+                ],
+            )
+            with pytest.raises(ValueError, match="finite|>= 0|> 0|multiple"):
+                worker.main()
+
+        monkeypatch.setattr(worker, "TestFixture", _StubFixture)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(sdf_path),
+                json.dumps(
+                    {
+                        "models": [],
+                        "markers": [],
+                        "run": {"settle": 0.0, "seconds": 0.0},
+                        "dt": 0.001,
+                    }
+                ),
+            ],
+        )
+        worker.main()
+        assert server_calls == []
+        assert json.loads(capsys.readouterr().out)["steps"] == 0
+    finally:
+        if prev_worker is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+
+
+def test_geometry_name_check_order_matches_across_formats(tmp_path: Path):
+    """Reserved and duplicate geometry names fail before type/role/field checks on 0.1/0.3/0.4."""
+    spec_04, _ = _load_fixture("obstacles.json")
+    ext_04 = _write_realization(tmp_path, spec_04)
+    cases = []
+    for world_dir in (OPEN_01, CORNER_03):
+        raw = (world_dir / "world.json").read_bytes()
+        doc = json.loads(raw)
+        ext = realization.accept(
+            doc,
+            sha256=hashlib.sha256(raw).hexdigest(),
+            world_id=doc["id"],
+            content_version=doc["content_version"],
+        )
+        cases.append((doc, ext))
+    cases.append((spec_04, ext_04))
+
+    for base_doc, ext in cases:
+        for extra in ({"type": "mesh"}, {"role": "ceiling"}):
+            reserved = copy.deepcopy(base_doc)
+            reserved["geometry"].append(
+                {
+                    "name": "probe",
+                    "type": "box",
+                    "role": "wall",
+                    "centre": [0.0, 0.0, 1.0],
+                    "size": [1.0, 1.0, 1.0],
+                    **extra,
+                }
+            )
+            with pytest.raises(realization.Unsupported, match="reserved"):
+                realization.supported(reserved, ext)
+
+            duplicate = copy.deepcopy(base_doc)
+            duplicate["geometry"].append(
+                {
+                    "name": duplicate["geometry"][0]["name"],
+                    "type": "box",
+                    "role": "wall",
+                    "centre": [0.0, 0.0, 1.0],
+                    "size": [1.0, 1.0, 1.0],
+                    **extra,
+                }
+            )
+            with pytest.raises(realization.Unsupported, match="duplicated"):
+                realization.supported(duplicate, ext)
+
+    for bad_name in ([], {}, ""):
+        bad_04 = copy.deepcopy(spec_04)
+        bad_04["geometry"][0]["name"] = bad_name
+        with pytest.raises(
+            realization.Unsupported, match="geometry name must be a non-empty string"
+        ):
+            realization.supported(bad_04, ext_04)

@@ -510,8 +510,43 @@ def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
 
 
 def _period_steps(control_dt_s: float, timestep: float) -> int:
-    count = round(control_dt_s / timestep)
-    if count < 1 or abs(count * timestep - control_dt_s) > 1e-9:
+    if not realization._finite_number(control_dt_s) or not realization._finite_number(
+        timestep
+    ):
+        raise ValueError(
+            f"control period {control_dt_s} s and realized timestep {timestep} s "
+            "must be finite positive numbers."
+        )
+    if control_dt_s <= 0.0 or timestep <= 0.0:
+        raise ValueError(
+            f"control period {control_dt_s} s and realized timestep {timestep} s "
+            "must be finite positive numbers."
+        )
+    try:
+        ratio = control_dt_s / timestep
+    except (OverflowError, ZeroDivisionError) as exc:
+        raise ValueError(
+            f"control period {control_dt_s} s is not a finite positive multiple of "
+            f"the realized timestep {timestep} s."
+        ) from exc
+    if not math.isfinite(ratio):
+        raise ValueError(
+            f"control period {control_dt_s} s is not a finite positive multiple of "
+            f"the realized timestep {timestep} s."
+        )
+    count = round(ratio)
+    try:
+        reconstructed = count * timestep
+    except OverflowError as exc:
+        raise ValueError(
+            f"control period {control_dt_s} s is not a finite positive multiple of "
+            f"the realized timestep {timestep} s."
+        ) from exc
+    if (
+        count < 1
+        or not math.isfinite(reconstructed)
+        or abs(reconstructed - control_dt_s) > 1e-9
+    ):
         raise ValueError(
             f"control period {control_dt_s} s is not a positive multiple of the "
             f"realized timestep {timestep} s."

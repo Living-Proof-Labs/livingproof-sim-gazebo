@@ -12,7 +12,7 @@ from gz.msgs10.contacts_pb2 import Contacts
 from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
 from gz.transport13 import Node
 
-from livingproof_sim_gazebo.realization import _quat_rotate
+from livingproof_sim_gazebo.realization import _finite_number, _quat_rotate
 
 
 def vec(v):
@@ -101,10 +101,39 @@ def read_back(world, ecm, names, markers, *, include_probe: bool = True):
     return read
 
 
+def _step_count(
+    seconds: float, dt: float, label: str, *, extra_seconds: float = 0.0
+) -> int:
+    for name, value in (("duration", seconds), ("extra duration", extra_seconds)):
+        if not _finite_number(value):
+            raise ValueError(f"{label} {name} {value!r} s must be a finite number.")
+        if value < 0.0:
+            raise ValueError(f"{label} {name} {value!r} s must be >= 0.")
+    if not _finite_number(dt):
+        raise ValueError(f"{label} dt {dt!r} s must be a finite number.")
+    if dt <= 0.0:
+        raise ValueError(f"{label} dt {dt!r} s must be > 0.")
+    total = seconds + extra_seconds
+    if not _finite_number(total):
+        raise ValueError(f"{label} total duration {total!r} s must be a finite number.")
+    try:
+        ratio = total / dt
+    except (OverflowError, ZeroDivisionError) as exc:
+        raise ValueError(
+            f"{label} duration {total!r} s is not a finite multiple of dt {dt!r} s."
+        ) from exc
+    if not math.isfinite(ratio):
+        raise ValueError(
+            f"{label} duration {total!r} s is not a finite multiple of dt {dt!r} s."
+        )
+    return round(ratio)
+
+
 def reset_main(path, scenario):
     """Read the world back, then drive the probe (the reset is a reload; see realization.py)."""
     names = scenario["models"]
     drive, markers = scenario["reset"], scenario["markers"]
+    drive_steps = _step_count(drive["seconds"], scenario["dt"], "reset drive")
     fixture = TestFixture(str(path))
     state = {"phase": "before", "enabled": False}
 
@@ -145,7 +174,6 @@ def reset_main(path, scenario):
     server = fixture.server()
     server.run(True, 5, False)
     state["phase"], state["drive_left"] = "drive", 10**9
-    drive_steps = round(drive["seconds"] / scenario["dt"])
     if (
         drive_steps
     ):  # run(..., 0, ...) would run forever; a readback-only reload skips it
@@ -166,6 +194,17 @@ def main():
     if "reset" in scenario:
         return reset_main(path, scenario)
     names = scenario["models"]
+    run = scenario.get("run")
+    steps = (
+        5
+        if not run
+        else _step_count(
+            run["settle"],
+            scenario["dt"],
+            "probe run",
+            extra_seconds=run.get("seconds", 0.0),
+        )
+    )
     fixture = TestFixture(str(path))
     state = {"enabled": False, "samples": [], "read": None, "step": 0}
     contacts, lock = set(), threading.Lock()
@@ -179,7 +218,6 @@ def main():
                     if model != "probe":
                         contacts.add(model)
 
-    run = scenario.get("run")
     if run and not node.subscribe(Contacts, "/probe/contact", on_contacts):
         raise RuntimeError("could not subscribe to /probe/contact")
 
@@ -250,12 +288,8 @@ def main():
     fixture.on_pre_update(pre)
     fixture.on_post_update(post)
     fixture.finalize()
-    steps = (
-        5
-        if not run
-        else round((run["settle"] + run.get("seconds", 0.0)) / scenario["dt"])
-    )
-    fixture.server().run(True, steps, False)
+    if steps:  # run(..., 0, ...) would run forever
+        fixture.server().run(True, steps, False)
     if not run:
         if state["read"] is None:
             raise RuntimeError("loaded world returned no bounding boxes")
