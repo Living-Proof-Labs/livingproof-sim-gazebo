@@ -258,7 +258,11 @@ def default_realization(
 
 
 def _valid_identity_token(value) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and value == value.strip()
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and all(not ch.isspace() and ch.isprintable() for ch in value)
+    )
 
 
 def accept(
@@ -310,12 +314,17 @@ def accept(
     ):
         return default_realization(world_id, content_version, world_format=FORMAT_04)
     expected = _declared_expected(declared, world_id, content_version, received)
-    # When the request names a spec the document itself does not, report the
-    # request. Otherwise report the document, which is the spec that arrived.
-    if (world_id, content_version) != (received["id"], received["version"]) and not any(
-        item.get("world_id") == world_id
-        and item.get("world_version") == content_version
-        for item in declared
+    # When the request names a spec the document itself does not, and expected
+    # resolved to a declared realization rather than falling back to the request,
+    # report the request. Otherwise report the document, which is the spec that arrived.
+    if (
+        (world_id, content_version) != (received["id"], received["version"])
+        and (expected["id"], expected["version"]) != (world_id, content_version)
+        and not any(
+            item.get("world_id") == world_id
+            and item.get("world_version") == content_version
+            for item in declared
+        )
     ):
         received = _identity(world_id, content_version, received["format"])
     raise SpecMismatch(expected, received)

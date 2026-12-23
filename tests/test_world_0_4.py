@@ -3258,9 +3258,11 @@ def test_released_04_world_passes_sdf_check_and_steps_in_gazebo(
     if start_name is not None:
         cfg["start"] = start_name
     simulator = GazeboSimulator()
-    simulator.setup(cfg)
-    samples = simulator.run({"name": "probe", "steps": 5})
-    simulator.stop()
+    try:
+        simulator.setup(cfg)
+        samples = simulator.run({"name": "probe", "steps": 5})
+    finally:
+        simulator.stop()
     assert len(samples) == 6
     for obs in samples:
         assert all(math.isfinite(v) for v in obs.values["base_pose"]["position"])
@@ -3284,29 +3286,82 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
     assert ext["world_version"] == "0.1.0"
     assert ext["world_format"] == realization.FORMAT_04
 
-    # Caller/document identity mismatch stays refused.
-    with pytest.raises(realization.SpecMismatch):
+    # Caller/document identity mismatch stays refused and preserves document identity
+    # when neither identity is declared.
+    with pytest.raises(realization.SpecMismatch) as raised_id:
         realization.accept(
             future,
             sha256=digest,
             world_id="other-world",
             content_version="0.1.0",
         )
-    with pytest.raises(realization.SpecMismatch):
+    assert raised_id.value.expected == {
+        "id": "other-world",
+        "version": "0.1.0",
+        "format": None,
+    }
+    assert raised_id.value.received == {
+        "id": "phase-c-future-world",
+        "version": "0.1.0",
+        "format": realization.FORMAT_04,
+    }
+
+    with pytest.raises(realization.SpecMismatch) as raised_ver:
         realization.accept(
             future,
             sha256=digest,
             world_id="phase-c-future-world",
             content_version="0.2.0",
         )
+    assert raised_ver.value.expected == {
+        "id": "phase-c-future-world",
+        "version": "0.2.0",
+        "format": None,
+    }
+    assert raised_ver.value.received == {
+        "id": "phase-c-future-world",
+        "version": "0.1.0",
+        "format": realization.FORMAT_04,
+    }
 
-    # Blank or whitespace-padded identities stay refused.
+    # Blank, whitespace, and control-character identities stay refused.
     for bad_id, bad_ver in (
         ("", "0.1.0"),
         ("   ", "0.1.0"),
         (" phase-c-future-world", "0.1.0"),
         ("phase-c-future-world", " 0.1.0"),
         ("phase-c-future-world", ""),
+        ("phase c-future-world", "0.1.0"),
+        ("phase\nc-future-world", "0.1.0"),
+        ("phase\tc-future-world", "0.1.0"),
+        ("phase\x00c-future-world", "0.1.0"),
+        ("phase\x7fc-future-world", "0.1.0"),
+        ("phase\u200bc-future-world", "0.1.0"),
+        ("phase-c-future-world", "0.1.0\t1"),
+        ("phase-c-future-world", "0.1\n0"),
+        ("phase-c-future-world", "0.1\x000"),
+    ):
+        bad_doc = copy.deepcopy(future)
+        bad_doc["id"] = bad_id
+        bad_doc["content_version"] = bad_ver
+        with pytest.raises(realization.SpecMismatch):
+            realization.accept(
+                bad_doc,
+                sha256=digest,
+                world_id=bad_id,
+                content_version=bad_ver,
+            )
+
+    # Non-string and unhashable identities are refused cleanly without TypeError.
+    for bad_id, bad_ver in (
+        (None, "0.1.0"),
+        (123, "0.1.0"),
+        (["phase-c-future-world"], "0.1.0"),
+        ({"id": "phase-c-future-world"}, "0.1.0"),
+        ("phase-c-future-world", None),
+        ("phase-c-future-world", 1),
+        ("phase-c-future-world", ["0.1.0"]),
+        ("phase-c-future-world", {"v": "0.1.0"}),
     ):
         bad_doc = copy.deepcopy(future)
         bad_doc["id"] = bad_id
