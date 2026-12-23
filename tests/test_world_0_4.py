@@ -2096,3 +2096,227 @@ def test_non_finite_boundaries_and_extension_values_raise_unsupported(
     mutator(document, ext)
     with pytest.raises(realization.Unsupported, match=match):
         realization.supported(document, ext)
+
+
+def test_finite_number_handles_overflowing_integers(tmp_path: Path):
+    huge = 10**400
+    assert realization._finite_number(huge) is False
+    document, _ = _load_fixture("obstacles.json")
+    first_geom = document["geometry"][0]["name"]
+    cases = [
+        (
+            lambda d, _e: d["geometry"][0]["centre"].__setitem__(0, huge),
+            f"geometry {first_geom!r} centre",
+        ),
+        (
+            lambda d, _e: d["boundaries"]["vertices"][0].__setitem__(0, huge),
+            "boundaries vertices",
+        ),
+        (
+            lambda d, _e: d.update(
+                {"dimensions": {**d["dimensions"], "wall_height": huge}}
+            ),
+            "dimensions.wall_height",
+        ),
+        (
+            lambda d, _e: next(p for p in d["places"] if p["type"] == "pose").update(
+                {"yaw_deg": huge}
+            ),
+            "yaw_deg",
+        ),
+        (
+            lambda _d, e: e["physics"].update({"max_step_size": huge}),
+            "physics.max_step_size",
+        ),
+        (
+            lambda _d, e: e["surface"].update({"min_depth": huge}),
+            "surface.min_depth",
+        ),
+        (
+            lambda _d, e: e["probe"].update({"radius": huge}),
+            "probe.radius",
+        ),
+    ]
+    for mutator, match in cases:
+        doc_copy = copy.deepcopy(document)
+        ext_copy = copy.deepcopy(_write_realization(tmp_path, doc_copy))
+        mutator(doc_copy, ext_copy)
+        with pytest.raises(realization.Unsupported, match=match):
+            realization.supported(doc_copy, ext_copy)
+
+
+@pytest.mark.parametrize(
+    ("mutator", "match"),
+    [
+        (lambda d: d.pop("geometry"), "geometry must be a non-empty list"),
+        (lambda d: d.update({"geometry": "bad"}), "geometry must be a non-empty list"),
+        (lambda d: d.update({"geometry": []}), "geometry must be a non-empty list"),
+        (
+            lambda d: d["geometry"].__setitem__(0, "bad"),
+            "geometry item must be an object",
+        ),
+        (
+            lambda d: d["geometry"].append(copy.deepcopy(d["geometry"][0])),
+            "is duplicated",
+        ),
+        (
+            lambda d: d["geometry"][0]["centre"].__setitem__(0, math.nan),
+            "must be a list of 3 finite numbers",
+        ),
+        (
+            lambda d: d["geometry"][0].pop("centre"),
+            "must be a list of 3 finite numbers",
+        ),
+        (
+            lambda d: d["geometry"][0]["size"].__setitem__(1, 0.0),
+            "size values must be positive",
+        ),
+        (
+            lambda d: d["geometry"][0]["size"].__setitem__(2, math.inf),
+            "must be a list of 3 finite numbers",
+        ),
+        (lambda d: d.pop("places"), "places must be a list"),
+        (lambda d: d.update({"places": []}), "places must be a non-empty list"),
+        (lambda d: d["places"].__setitem__(0, "bad"), "place item must be an object"),
+        (
+            lambda d: d["places"][0].update({"name": ""}),
+            "place name must be a non-empty string",
+        ),
+        (
+            lambda d: d["places"].append(copy.deepcopy(d["places"][0])),
+            "is duplicated",
+        ),
+        (
+            lambda d: d["places"].append(
+                {"name": "bad-region", "type": "region", "x": [2.0, 1.0], "y": [0, 1]}
+            ),
+            "strictly increasing",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "bad-pose",
+                    "type": "pose",
+                    "position": [0.0, 0.0, math.nan],
+                    "yaw_deg": 0.0,
+                }
+            ),
+            "must be a list of 3 finite numbers",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "bad-pose-yaw",
+                    "type": "pose",
+                    "position": [0.0, 0.0, 0.0],
+                    "yaw_deg": True,
+                }
+            ),
+            "yaw_deg True",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "bad-segment-pts",
+                    "type": "segment",
+                    "points": [[0.0, 0.0, 0.0]],
+                    "reference": [0.0, 0.0, 0.0],
+                }
+            ),
+            "points must have 2 points",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "bad-segment-ref",
+                    "type": "segment",
+                    "points": [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    "reference": [0.0, math.inf, 0.0],
+                }
+            ),
+            "must be a list of 3 finite numbers",
+        ),
+        (
+            lambda d: d["places"].append(
+                {
+                    "name": "bad-polyline",
+                    "type": "polyline",
+                    "points": [[0.0, 0.0, 0.0]],
+                }
+            ),
+            "at least 2 points",
+        ),
+    ],
+)
+@pytest.mark.parametrize("world_dir", [OPEN_01, CORNER_03], ids=["0.1", "0.3"])
+def test_0_1_and_0_3_geometry_and_place_validation_parity(
+    world_dir: Path, mutator, match: str
+):
+    raw = (world_dir / "world.json").read_bytes()
+    doc = json.loads(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    ext = realization.accept(
+        doc,
+        sha256=digest,
+        world_id=doc["id"],
+        content_version=doc["content_version"],
+    )
+    mutator(doc)
+    with pytest.raises(realization.Unsupported, match=match):
+        realization.supported(doc, ext)
+
+
+def test_duplicate_place_name_with_mixed_types_checked_before_traversals(
+    tmp_path: Path,
+):
+    raw_03 = (CORNER_03 / "world.json").read_bytes()
+    doc_03 = json.loads(raw_03)
+    ext_03 = realization.accept(
+        doc_03,
+        sha256=hashlib.sha256(raw_03).hexdigest(),
+        world_id=doc_03["id"],
+        content_version=doc_03["content_version"],
+    )
+    doc_03["places"].append(
+        {
+            "name": "end-west",
+            "type": "pose",
+            "position": [0.0, 0.0, 0.0],
+            "yaw_deg": 0.0,
+        }
+    )
+    with pytest.raises(
+        realization.Unsupported, match="place name 'end-west' is duplicated"
+    ):
+        realization.supported(doc_03, ext_03)
+
+    doc_04, _ = _load_fixture("obstacles.json")
+    doc_04 = copy.deepcopy(doc_04)
+    ext_04 = copy.deepcopy(_write_realization(tmp_path, doc_04))
+    first_seg = next(p["name"] for p in doc_04["places"] if p["type"] == "segment")
+    doc_04["places"].append(
+        {
+            "name": first_seg,
+            "type": "pose",
+            "position": [0.0, 0.0, 0.0],
+            "yaw_deg": 0.0,
+        }
+    )
+    with pytest.raises(
+        realization.Unsupported, match=f"place name {first_seg!r} is duplicated"
+    ):
+        realization.supported(doc_04, ext_04)
+
+
+def test_probe_radius_and_density_must_be_strictly_positive(tmp_path: Path):
+    document, _ = _load_fixture("obstacles.json")
+    base_ext = _write_realization(tmp_path, document)
+    for key in ("radius", "density"):
+        ext = copy.deepcopy(base_ext)
+        ext["probe"][key] = 0.0
+        with pytest.raises(realization.Unsupported, match=f"probe\\.{key}"):
+            realization.supported(document, ext)
+    ext_zero_allowed = copy.deepcopy(base_ext)
+    for key in ("mu", "effort_limit", "max_speed"):
+        ext_zero_allowed["probe"][key] = 0.0
+    realization.supported(document, ext_zero_allowed)
