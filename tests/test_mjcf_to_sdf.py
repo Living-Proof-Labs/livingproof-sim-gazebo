@@ -98,8 +98,13 @@ def test_translate_robot_expands_includes_defaults_keyframe_and_start_pose(tmp_p
     assert translated.base_pose[6] == pytest.approx(math.sin(math.pi / 4.0))
     assert translated.initial_joint_positions == {"FR_calf_joint": -1.8}
 
-    # Only the foot geom has conaffinity=1; the box/capsule default to contype=0 conaffinity=0.
-    assert [c["name"] for c in translated.colliders] == ["FR"]
+    # All supported primitive geoms (including contype=0 conaffinity=0) become
+    # world colliders, matching livingproof-sim-mujoco without enabling self-collision.
+    assert [c["name"] for c in translated.colliders] == [
+        "trunk_geom_0",
+        "calf_geom_0",
+        "FR",
+    ]
 
     # Inherited actuator gains and knee forcerange/ctrlrange must match MJCF defaults.
     (act,) = translated.actuators
@@ -747,6 +752,7 @@ def test_translate_robot_honors_contact_pair_for_zero_contype_conaffinity_geoms(
       <geom name="left_thigh" type="capsule" size="0.06" fromto="0 0 0 0 0 -0.2"/>
       <geom name="left_shin" type="capsule" size="0.08" fromto="0 0 -0.2 0 0 -0.4"/>
       <geom name="left_hand_collision" type="capsule" size="0.05" fromto="0 0.2 0 0 0.2 -0.2"/>
+      <geom name="pelvis_mesh" type="mesh" mesh="pelvis"/>
       <body name="left_ankle_roll_link" pos="0 0.1 -0.7">
         <joint name="left_ankle" type="hinge" axis="0 1 0" range="-0.5 0.5"/>
         <inertial pos="0 0 0" mass="0.5" diaginertia="0.001 0.001 0.001"/>
@@ -762,8 +768,9 @@ def test_translate_robot_honors_contact_pair_for_zero_contype_conaffinity_geoms(
   <contact>
     <pair name="left_foot_floor" geom1="left_foot" geom2="floor" condim="3" friction="0.6 0.55"/>
     <pair name="right_foot_floor" geom1="floor" geom2="right_foot" condim="3" friction="0.6 0.6"/>
-    <pair name="left_hand_thigh" geom1="left_hand_collision" geom2="left_thigh" condim="1"/>
-    <pair name="left_foot_right_foot" geom1="left_foot" geom2="right_foot" condim="1"/>
+    <pair name="left_hand_thigh" geom1="left_hand_collision" geom2="left_thigh" condim="1" friction="0.1 0.2"/>
+    <pair name="left_foot_right_foot" geom1="left_foot" geom2="right_foot" condim="1" friction="0.1 0.2"/>
+    <pair name="pelvis_mesh_floor" geom1="pelvis_mesh" geom2="floor" condim="3" friction="0.6 0.6"/>
   </contact>
   <actuator>
     <position name="left_ankle_act" joint="left_ankle" kp="40"/>
@@ -786,16 +793,25 @@ def test_translate_robot_honors_contact_pair_for_zero_contype_conaffinity_geoms(
         }
     )
 
-    # Only geoms paired with an external geom (floor) become world colliders;
-    # unpaired geoms (left_shin) and robot-robot self-collision pairs
-    # (left_hand_collision / left_thigh) remain omitted.
-    assert [c["name"] for c in translated.colliders] == ["left_foot", "right_foot"]
+    # Supported primitive geoms with contype=0 conaffinity=0 are opted into world
+    # collisions (matching livingproof-sim-mujoco) with self_collide=false, while
+    # mesh geoms remain omitted even if listed in a <contact><pair>.
+    expected = [
+        "left_thigh",
+        "left_shin",
+        "left_hand_collision",
+        "left_foot",
+        "right_foot",
+    ]
+    assert [c["name"] for c in translated.colliders] == expected
 
     sdf_root = ET.fromstring(translated.sdf)
+    assert sdf_root.findtext("self_collide") == "false"
     collisions_by_name = {
         col.get("name"): col for col in sdf_root.findall(".//collision")
     }
-    assert set(collisions_by_name) == {"left_foot", "right_foot"}
+    assert set(collisions_by_name) == set(expected)
+    # External <pair> entries preserve friction overrides.
     assert float(
         collisions_by_name["left_foot"].findtext(".//ode/mu")
     ) == pytest.approx(0.6)
@@ -808,3 +824,11 @@ def test_translate_robot_honors_contact_pair_for_zero_contype_conaffinity_geoms(
     assert float(
         collisions_by_name["right_foot"].findtext(".//ode/mu2")
     ) == pytest.approx(0.6)
+    # Robot-robot self-collision <pair> entries must not override friction.
+    for name in ("left_thigh", "left_shin", "left_hand_collision"):
+        assert float(collisions_by_name[name].findtext(".//ode/mu")) == pytest.approx(
+            1.0
+        )
+        assert float(collisions_by_name[name].findtext(".//ode/mu2")) == pytest.approx(
+            1.0
+        )
