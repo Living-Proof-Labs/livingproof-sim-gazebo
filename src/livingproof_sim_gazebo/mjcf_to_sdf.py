@@ -1328,7 +1328,13 @@ def translate_robot(
                     }
                     cutoff_raw = s_el.get("cutoff")
                     if cutoff_raw is not None:
-                        cutoff = float(cutoff_raw)
+                        try:
+                            cutoff = float(cutoff_raw)
+                        except (OverflowError, ValueError) as exc:
+                            raise ValueError(
+                                f"MJCF rangefinder sensor {sname!r} requires finite "
+                                f"cutoff, got {cutoff_raw!r}."
+                            ) from exc
                         if not math.isfinite(cutoff):
                             raise ValueError(
                                 f"MJCF rangefinder sensor {sname!r} requires finite "

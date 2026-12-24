@@ -164,16 +164,18 @@ def compute_sensor_values(
             )
             out[spec["name"]] = list(quat_rotate(quat_conj(quat), proper))
         elif stype == "framequat":
-            if "ref" in spec:
-                _, rquat, _, _, _ = _frame_state(spec["ref"])
+            ref = spec.get("ref")
+            if ref is not None:
+                _, rquat, _, _, _ = _frame_state(ref)
                 out[spec["name"]] = list(
                     _normalize_quat_float(quat_mul(quat_conj(rquat), quat))
                 )
             else:
                 out[spec["name"]] = [quat[0], quat[1], quat[2], quat[3]]
         elif stype == "framepos":
-            if "ref" in spec:
-                rpos, rquat, _, _, _ = _frame_state(spec["ref"])
+            ref = spec.get("ref")
+            if ref is not None:
+                rpos, rquat, _, _, _ = _frame_state(ref)
                 diff = (pos[0] - rpos[0], pos[1] - rpos[1], pos[2] - rpos[2])
                 out[spec["name"]] = list(quat_rotate(quat_conj(rquat), diff))
             else:
@@ -187,13 +189,15 @@ def compute_sensor_values(
                 else (0.0, 0.0, 1.0)
             )
             axis = quat_rotate(quat, local_axis)
-            if "ref" in spec:
-                _, rquat, _, _, _ = _frame_state(spec["ref"])
+            ref = spec.get("ref")
+            if ref is not None:
+                _, rquat, _, _, _ = _frame_state(ref)
                 axis = quat_rotate(quat_conj(rquat), axis)
             out[spec["name"]] = list(axis)
         elif stype == "framelinvel":
-            if "ref" in spec:
-                rpos, rquat, rlinvel, rangvel, _ = _frame_state(spec["ref"])
+            ref = spec.get("ref")
+            if ref is not None:
+                rpos, rquat, rlinvel, rangvel, _ = _frame_state(ref)
                 rvec = (pos[0] - rpos[0], pos[1] - rpos[1], pos[2] - rpos[2])
                 cor = _cross(rvec, rangvel)
                 rel_linvel = (
@@ -205,8 +209,9 @@ def compute_sensor_values(
             else:
                 out[spec["name"]] = [linvel[0], linvel[1], linvel[2]]
         elif stype == "frameangvel":
-            if "ref" in spec:
-                _, rquat, _, rangvel, _ = _frame_state(spec["ref"])
+            ref = spec.get("ref")
+            if ref is not None:
+                _, rquat, _, rangvel, _ = _frame_state(ref)
                 rel_angvel = (
                     angvel[0] - rangvel[0],
                     angvel[1] - rangvel[1],
@@ -224,15 +229,12 @@ def compute_sensor_values(
                     best = hit
             cutoff = spec.get("cutoff")
             if cutoff is not None:
-                if isinstance(cutoff, bool):
+                cutoff_f = (
+                    _safe_float(cutoff) if isinstance(cutoff, (int, float)) else None
+                )
+                if cutoff_f is None:
                     raise ValueError(
                         f"Rangefinder sensor {spec['name']!r} requires finite numeric "
-                        f"cutoff, got {cutoff!r}."
-                    )
-                cutoff_f = float(cutoff)
-                if not math.isfinite(cutoff_f):
-                    raise ValueError(
-                        f"Rangefinder sensor {spec['name']!r} requires finite "
                         f"cutoff, got {cutoff!r}."
                     )
             else:
