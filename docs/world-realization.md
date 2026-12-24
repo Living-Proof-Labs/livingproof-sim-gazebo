@@ -192,11 +192,16 @@ radius, density, friction, and speed limit come from the realization. It starts
 at the requested `start` pose place (or `spawn-centre`, falling back to the
 first `pose` place when `start` is omitted), offset by one radius along the
 supporting surface normal (straight up on flat floors, steps, stepped ramps,
-and flat-to-ramp junctions, ignoring non-walkable `wall`, `threshold`,
-`coaming`, and `obstacle` tops, or perpendicular to the top face when that
-pose lies solely on a pitched ramp so there is no initial penetration; at a
-ramp-to-ramp seam the candidate normal with greatest signed clearance is
-chosen). Joint velocity
+points inside a walkable flat box within the `1e-3` m top band, and
+flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
+is at least as close within `1e-6` m as to the nearest pitched ramp,
+ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops;
+perpendicular to the nearest pitched ramp face when the pose is closer to a
+pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m of a
+walkable flat top, placing the probe tangent to that ramp face; and at a
+ramp-to-ramp seam, choosing from `+z` and pitched ramps tying within `1e-6` m
+of the nearest face by greatest minimum signed clearance across all world
+geometry). Joint velocity
 commands drive it. It is not teleported.
 
 Gazebo Sim 8 with dartsim cannot reset in-process. The reset check is a reload:

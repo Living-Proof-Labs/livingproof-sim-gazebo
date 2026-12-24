@@ -1062,7 +1062,7 @@ def _capsule_box_contact_depth(
         (baxis, False) for baxis in box_axes
     ]
     half_len = math.hypot(*half_axis)
-    if half_len > 1e-12:
+    if half_len > 0.0:
         unit_axis = (
             half_axis[0] / half_len,
             half_axis[1] / half_len,

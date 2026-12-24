@@ -888,7 +888,7 @@ def segment_box_distance(
     # f(t) = sum_i max(0, |a_i + t*d_i| - half_i)^2 is piecewise quadratic on [0, 1].
     breakpoints = {0.0, 1.0}
     for i in range(3):
-        if abs(d[i]) <= 1e-15:
+        if d[i] == 0.0:
             continue
         for bound in (-half[i], half[i]):
             num = bound - a[i]
@@ -1911,13 +1911,20 @@ def _surface_normal_at(
     """Upward unit normal for the supporting surface at ``point``, else +z.
 
     Walkable flat tops (floor, step, stepped ramp) take priority over pitched
-    ramps so a probe spawned at a ramp-floor or ramp-landing junction lifts
-    vertically rather than sinking into the flat surface. Non-walkable roles
-    (wall, threshold, coaming, obstacle) are ignored. When multiple pitched
-    ramps support ``point``, selects the candidate normal (including +z) with
-    greatest minimum signed clearance across all world geometry.
+    ramps when ``point`` lies inside a walkable flat box within the 1 mm top
+    band, touches a flat top within ``_EPS``, or is at least as close (within
+    ``_EPS``) to the flat top as to the nearest pitched ramp, so a probe
+    spawned at a ramp-floor or ramp-landing junction (or inside an overlapping
+    landing slab) lifts vertically rather than sinking into the flat surface.
+    A point strictly above flat tops by more than ``_EPS`` and closer to a
+    pitched ramp by more than ``_EPS`` lifts along the ramp normal. Non-walkable
+    roles (wall, threshold, coaming, obstacle) are ignored. When multiple
+    pitched ramps tie within ``_EPS`` of the nearest supporting face, selects
+    the candidate normal (including +z) with greatest minimum signed clearance
+    across all world geometry.
     """
-    candidates: list[tuple[float, float, float]] = []
+    candidates: list[tuple[float, tuple[float, float, float]]] = []
+    flat_dist: float | None = None
     for item in geometry:
         if is_pitched_ramp(item):
             local_size, _, quat = pitched_ramp_box(item)
@@ -1931,31 +1938,45 @@ def _surface_normal_at(
             hx, hy, hz = (0.5 * float(v) for v in local_size)
             if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
                 continue
-            if abs(rel[2] - hz) <= 1e-3:
+            dist = abs(rel[2] - hz)
+            if dist <= 1e-3:
                 normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
                 if normal[2] < 0.0:
                     normal = (-normal[0], -normal[1], -normal[2])
-                candidates.append(normal)
+                candidates.append((dist, normal))
         else:
             if item.get("role") not in ("floor", "step", "ramp"):
                 continue
+            pz = float(point[2])
             for prim in geometry_primitives([item]):
                 centre = prim["centre"]
                 hx, hy, hz = (0.5 * float(v) for v in prim["size"])
                 if (
                     abs(float(point[0]) - centre[0]) <= hx + _EPS
                     and abs(float(point[1]) - centre[1]) <= hy + _EPS
-                    and abs(float(point[2]) - (centre[2] + hz)) <= 1e-3
                 ):
-                    return (0.0, 0.0, 1.0)
+                    top = centre[2] + hz
+                    bottom = centre[2] - hz
+                    dist = abs(pz - top)
+                    if dist <= 1e-3:
+                        if bottom <= pz <= top:
+                            return (0.0, 0.0, 1.0)
+                        if flat_dist is None or dist < flat_dist:
+                            flat_dist = dist
     if not candidates:
         return (0.0, 0.0, 1.0)
-    if len(candidates) == 1:
-        return candidates[0]
+    min_ramp_dist = min(dist for dist, _ in candidates)
+    if flat_dist is not None and (
+        flat_dist <= _EPS or flat_dist <= min_ramp_dist + _EPS
+    ):
+        return (0.0, 0.0, 1.0)
+    normals = [normal for dist, normal in candidates if dist <= min_ramp_dist + _EPS]
+    if len(normals) == 1:
+        return normals[0]
     primitives = geometry_primitives(geometry)
     best_normal = (0.0, 0.0, 1.0)
     best_clearance = -math.inf
-    for normal in [(0.0, 0.0, 1.0), *candidates]:
+    for normal in [(0.0, 0.0, 1.0), *normals]:
         probe_pos = (
             float(point[0]) + radius * normal[0],
             float(point[1]) + radius * normal[1],
