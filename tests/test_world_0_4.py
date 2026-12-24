@@ -5694,3 +5694,75 @@ def test_world_04_contact_depth_edge_cases() -> None:
     assert contacts[0]["geom_a"] == "cap"
     assert contacts[0]["geom_b"] == "tall"
     assert contacts[0]["depth"] == pytest.approx(0.2, abs=1e-9)
+
+    # Exact and subnormal 3:4:5 quaternions at large coordinates must not lose precision
+    # through float normalization before segment_box_distance enters its rational fallback.
+    sub_scale = 5e-324 * 1000.0
+    for q_exact_34 in (
+        (3.0, 4.0, 0.0, 0.0),
+        (3.0 * sub_scale, 4.0 * sub_scale, 0.0, 0.0),
+    ):
+        box_34 = {
+            "centre": (0.0, 0.0, 0.0),
+            "size": (2.0, 6e16, 2.0),
+            "quat": q_exact_34,
+        }
+        pt_34 = (0.0, -7e15, 24e15)
+        assert _capsule_box_contact_depth(pt_34, pt_34, 0.5, box_34) == pytest.approx(
+            1.5, abs=1e-9
+        )
+        assert _capsule_box_contact_depth(pt_34, pt_34, 2.0, box_34) == pytest.approx(
+            3.0, abs=1e-9
+        )
+
+    # _cylinder_box_contact_depth_scaled maps NaN from _min_pen_on_circle to _CYL_OVERFLOW,
+    # and golden-section NaN evaluations propagate cleanly without being swallowed by min().
+    from unittest.mock import patch
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            0.5,
+            0.5,
+            (1.5e308, 1.5e308, 0.0),
+            (1.5e308, 1.5e308, 1.0),
+            ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+            1e-6,
+        )
+        is worker_mod._CYL_OVERFLOW
+    )
+    orig_pen = worker_mod._cylinder_box_penetration
+    circle_args = (
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (0.0, 0.0, 0.0),
+        ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        (1.0, 1.0, 1.0),
+        0.5,
+        0.5,
+    )
+    total_calls = 0
+
+    def _pen_count(*args, **kwargs):
+        nonlocal total_calls
+        total_calls += 1
+        return orig_pen(*args, **kwargs)
+
+    with patch.object(worker_mod, "_cylinder_box_penetration", _pen_count):
+        _min_pen_on_circle(*circle_args)
+    assert total_calls > 10
+    for fail_at in range(1, total_calls + 1):
+        calls = 0
+
+        def _pen_fail(*args, _fail_at=fail_at, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == _fail_at:
+                return math.nan
+            return orig_pen(*args, **kwargs)
+
+        with patch.object(worker_mod, "_cylinder_box_penetration", _pen_fail):
+            got = _min_pen_on_circle(*circle_args)
+        assert calls == fail_at
+        assert math.isnan(got)

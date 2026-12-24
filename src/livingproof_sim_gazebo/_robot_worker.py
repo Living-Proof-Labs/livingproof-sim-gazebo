@@ -931,7 +931,7 @@ def _capsule_box_contact_depth(
         bq_vals if any(bq_vals) else (1.0, 0.0, 0.0, 0.0)  # type: ignore[assignment]
     )
     bquat = _normalize_quat_float(bq_vals)  # type: ignore[arg-type]
-    norm_box = {**box, "centre": bc, "size": bsize, "quat": bquat}
+    norm_box = {**box, "centre": bc, "size": bsize, "quat": bq_exact}
     dist = segment_box_distance(p0f, p1f, norm_box)
     if not math.isfinite(dist):
         return None
