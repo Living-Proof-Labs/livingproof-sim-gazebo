@@ -6987,3 +6987,329 @@ def test_exact_large_coord_contacts_and_ray_cutoffs() -> None:
         (0.0, 0.0, 0.0), 1.5, 0.5, ident, narrow_box, 1e-6
     )
     assert narrow_depth == pytest.approx(0.5, rel=1e-12, abs=0.0)
+
+
+def test_cylinder_tilted_tolerance_and_odd_half_extents():
+    import random
+    import sys
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    ang75 = math.radians(75.0)
+    q_m75 = (math.cos(-0.5 * ang75), 0.0, math.sin(-0.5 * ang75), 0.0)
+    q_m75_neg = (q_m75[0], q_m75[1], -q_m75[2], q_m75[3])
+
+    # 1. Empty-slab 75-degree tilted box (true min distance ~0.101862 > tol=0.1)
+    # must not report a false-positive contact on either +z or -z cylinder cap.
+    hx, hy, hz = 0.001, 0.01, 1.0
+    corners_rel = [
+        realization._quat_rotate(q_m75, (sx * hx, sy * hy, sz * hz))
+        for sx in (-1.0, 1.0)
+        for sy in (-1.0, 1.0)
+        for sz in (-1.0, 1.0)
+    ]
+    low = min(corners_rel, key=lambda c: c[2])
+    bc = (1.095 - low[0], -low[1], 1.08 - low[2])
+    box_empty_pos = {
+        "centre": bc,
+        "size": (2.0 * hx, 2.0 * hy, 2.0 * hz),
+        "quat": q_m75,
+    }
+    box_empty_neg = {
+        "centre": (bc[0], bc[1], -bc[2]),
+        "size": (2.0 * hx, 2.0 * hy, 2.0 * hz),
+        "quat": q_m75_neg,
+    }
+    for box_case in (box_empty_pos, box_empty_neg):
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, box_case, tol=0.1
+            )
+            is None
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0),
+                1.0,
+                1.0,
+                ident,
+                box_case["centre"],
+                box_case["size"],
+                box_case["quat"],
+                0.1,
+            )
+            is None
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, box_case, tol=0.105
+            )
+            == 0.0
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0),
+                1.0,
+                1.0,
+                ident,
+                box_case["centre"],
+                box_case["size"],
+                box_case["quat"],
+                0.105,
+            )
+            == 0.0
+        )
+
+    # 2. Non-empty slab 15-degree pitched ramp passing close above cylinder top rim
+    # must not be rejected prematurely when slab distance > radius + tol.
+    box_ramp = {"centre": (1.02, 0.0, 1.0), "size": (0.002, 0.02, 2.0), "quat": q_m75}
+    for tol, expected in ((0.01, 0.0), (0.0042, 0.0), (0.0041, None), (0.0, None)):
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, box_ramp, tol=tol
+            )
+            == expected
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0),
+                1.0,
+                1.0,
+                ident,
+                box_ramp["centre"],
+                box_ramp["size"],
+                box_ramp["quat"],
+                tol,
+            )
+            == expected
+        )
+    box_ramp_default_tol = {
+        "centre": (1.0 + 2e-6, 0.0, 1.0),
+        "size": (2e-9, 0.02, 2.0),
+        "quat": q_m75,
+    }
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 1.0, 1.0, ident, box_ramp_default_tol
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            box_ramp_default_tol["centre"],
+            box_ramp_default_tol["size"],
+            box_ramp_default_tol["quat"],
+            worker_mod._CONTACT_TOL,
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 1.0, 1.0, ident, box_ramp_default_tol, tol=5e-7
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            box_ramp_default_tol["centre"],
+            box_ramp_default_tol["size"],
+            box_ramp_default_tol["quat"],
+            5e-7,
+        )
+        is None
+    )
+
+    # 3. Disjoint boxes inside tol_half disk (including radius=0) agree with exact.
+    box_r0 = {"centre": (0.05, 0.0, 1.05), "size": (0.01, 0.01, 0.01), "quat": ident}
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.0, 1.0, ident, box_r0, tol=0.1
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.0,
+            1.0,
+            ident,
+            box_r0["centre"],
+            box_r0["size"],
+            ident,
+            0.1,
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.0, 1.0, ident, box_r0, tol=0.05
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.0,
+            1.0,
+            ident,
+            box_r0["centre"],
+            box_r0["size"],
+            ident,
+            0.05,
+        )
+        is None
+    )
+    box_above = {"centre": (0.2, 0.1, 1.08), "size": (0.1, 0.1, 0.02), "quat": q_m75}
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 1.0, 1.0, ident, box_above, tol=0.1
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            box_above["centre"],
+            box_above["size"],
+            q_m75,
+            0.1,
+        )
+        == 0.0
+    )
+
+    # 4. Scaled and exact cylinder-vs-OBB paths agree on random 3D poses and tolerances.
+    rng = random.Random(42)
+    for _ in range(40):
+        r = rng.uniform(0.1, 1.5)
+        hl = rng.uniform(0.1, 1.5)
+        qcn = realization._normalize_quat_float(
+            tuple(rng.gauss(0.0, 1.0) for _ in range(4))
+        )
+        qbn = realization._normalize_quat_float(
+            tuple(rng.gauss(0.0, 1.0) for _ in range(4))
+        )
+        bs = tuple(rng.uniform(0.05, 1.5) for _ in range(3))
+        bc = tuple(rng.uniform(-1.5, 1.5) for _ in range(3))
+        tol = rng.choice((0.0, 1e-6, 0.05, 0.2))
+        got_s = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), r, hl, qcn, {"centre": bc, "size": bs, "quat": qbn}, tol
+        )
+        got_e = worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0), r, hl, qcn, bc, bs, qbn, tol
+        )
+        assert (got_s is None) == (got_e is None)
+        if got_s is not None:
+            assert got_s == pytest.approx(got_e, abs=1e-6)
+
+    # 5. Odd subnormal and odd normal (< 2 * DBL_MIN) box sizes route to exact fallback
+    # so 0.5 * size rounding cannot move box boundaries by 1-2 ULPs or produce -0.0.
+    sub = math.nextafter(0.0, 1.0)
+    s_odd3 = sys.float_info.min + 3.0 * sub
+    o_odd3 = 0.5 * sys.float_info.min + 2.0 * sub
+    box_odd3 = {"centre": (0.0, 0.0, 0.0), "size": (s_odd3, 1.0, 1.0), "quat": ident}
+    s_odd1 = sys.float_info.min + sub
+    box_odd1 = {"centre": (0.0, 0.0, 0.0), "size": (s_odd1, 1.0, 1.0), "quat": ident}
+    box_3sub = {"centre": (0.0, 0.0, 0.0), "size": (3.0 * sub, 1.0, 1.0), "quat": ident}
+    box_1sub = {"centre": (0.0, 0.0, 0.0), "size": (sub, 1.0, 1.0), "quat": ident}
+
+    assert (
+        realization.ray_box_distance((o_odd3, 0.0, 0.0), (1.0, 0.0, 0.0), box_odd3)
+        is None
+    )
+    assert (
+        realization.ray_box_distance((2.0 * sub, 0.0, 0.0), (1.0, 0.0, 0.0), box_3sub)
+        is None
+    )
+    assert (
+        realization.ray_box_distance((sub, 0.0, 0.0), (1.0, 0.0, 0.0), box_3sub) == 0.0
+    )
+    assert (
+        realization.ray_box_distance((sub, 0.0, 0.0), (-1.0, 0.0, 0.0), box_1sub) == 0.0
+    )
+
+    pt_in = realization.point_box_signed_distance(
+        (0.5 * sys.float_info.min, 0.0, 0.0), box_odd1
+    )
+    assert pt_in == 0.0 and math.copysign(1.0, pt_in) > 0.0
+    assert (
+        realization.point_box_signed_distance(
+            (0.5 * sys.float_info.min + sub, 0.0, 0.0), box_odd1
+        )
+        == 0.0
+    )
+    assert (
+        realization.segment_box_distance(
+            (0.5 * sys.float_info.min + sub, 0.0, 0.0),
+            (0.5 * sys.float_info.min + sub, 0.0, 0.0),
+            box_odd1,
+        )
+        == 0.0
+    )
+
+    assert (
+        worker_mod._obb_box_contact_depth(
+            (o_odd3, 0.0, 0.0), (0.0, 0.0, 0.0), ident, box_odd3, 0.0
+        )
+        is None
+    )
+    assert (
+        worker_mod._obb_box_contact_depth(
+            (2.0 * sub, 0.0, 0.0), (0.0, 0.0, 0.0), ident, box_3sub, 0.0
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (2.0 * sub, 0.0, 0.0), 0.0, 0.0, ident, box_3sub, 0.0
+        )
+        is None
+    )
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (2.0 * sub, 0.0, 0.0), (2.0 * sub, 0.0, 0.0), 0.0, box_3sub, 0.0
+        )
+        is None
+    )
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (sub, 0.0, 0.0), (sub, 0.0, 0.0), 0.0, box_3sub, 0.0
+        )
+        == 0.0
+    )
+
+    # 6. Huge-coordinate and huge-tolerance cylinder-box separation cases remain None
+    # without overflowing or dropping -inf separation.
+    box_huge_sep = {
+        "centre": (1e308, 0.0, 0.0),
+        "size": (1.0, 1.0, 1.0),
+        "quat": (0.8, 0.2, 0.4, 0.3),
+    }
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.5, 0.5, (0.9, 0.1, 0.2, 0.3), box_huge_sep, tol=1e-6
+        )
+        is None
+    )
+    box_huge_tol = {
+        "centre": (1e308, 1e308, 1e308),
+        "size": (1e307, 1e307, 1e307),
+        "quat": (0.7, 0.3, 0.4, 0.5),
+    }
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 1e307, 1e307, (0.8, 0.2, 0.4, 0.3), box_huge_tol, tol=1e308
+        )
+        is None
+    )

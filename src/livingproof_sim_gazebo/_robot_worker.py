@@ -272,7 +272,7 @@ def _obb_box_contact_depth_exact(
         except OverflowError:
             pen = math.inf if num <= 0 else -math.inf
         if not math.isfinite(pen):
-            # Line 261 already returned None whenever num > tol * ||axis||.
+            # Line 265 already returned None whenever num > tol * ||axis||.
             pen = math.inf if num <= 0 else -tol_f
         if pen < -tol:
             return None
@@ -320,8 +320,10 @@ def _obb_box_contact_depth(
     qbf = _normalize_quat_float(qbf_raw)
     half_b = (0.5 * bsf[0], 0.5 * bsf[1], 0.5 * bsf[2])
     delta = (bcf[0] - cf[0], bcf[1] - cf[1], bcf[2] - cf[2])
-    if not all(math.isfinite(v) for v in (*delta, *half_b)) or (
-        max(abs(v) for v in (*cf, *haf, *bcf, *bsf, tol_f)) > 1e6
+    if (
+        not all(math.isfinite(v) for v in (*delta, *half_b))
+        or max(abs(v) for v in (*cf, *haf, *bcf, *bsf, tol_f)) > 1e6
+        or any(2.0 * half_b[i] != bsf[i] for i in range(3))
     ):
         return _obb_box_contact_depth_exact(
             cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
@@ -687,6 +689,7 @@ def _cylinder_box_contact_depth_scaled(
         return None
     if _slab_overflows(corners, half_len):
         return _CYL_OVERFLOW
+    is_disjoint = False
     slab_pts = _slab_projection_points(corners, half_len)
     if slab_pts:
         if not all(math.isfinite(v) for pt in slab_pts for v in pt):
@@ -695,75 +698,54 @@ def _cylinder_box_contact_depth_scaled(
         dist_2d = math.hypot(closest_2d[0], closest_2d[1])
         if not math.isfinite(dist_2d):
             return _CYL_OVERFLOW
+        if dist_2d <= radius + tol:
+            if dist_2d > radius or (radius > 0.0 and dist_2d == radius):
+                return 0.0
+        elif tol <= 0.0:
+            return None
+        else:
+            is_disjoint = True
+    elif tol <= 0.0:
+        return None
+    else:
+        is_disjoint = True
+
+    if is_disjoint:
+        tol_half = half_len + tol
+        if _slab_overflows(corners, tol_half):
+            return _CYL_OVERFLOW
+        tol_pts = _slab_projection_points(corners, tol_half)
+        if not tol_pts:
+            return None
+        if not all(math.isfinite(v) for pt in tol_pts for v in pt):
+            return _CYL_OVERFLOW
+        closest_2d = _closest_point_on_convex_2d_to_origin(tol_pts)
+        dist_2d = math.hypot(closest_2d[0], closest_2d[1])
+        if not math.isfinite(dist_2d):
+            return _CYL_OVERFLOW
         if dist_2d > radius + tol:
             return None
-        if dist_2d > radius or (radius > 0.0 and dist_2d == radius):
+        if dist_2d <= radius:
             return 0.0
-        best = _cylinder_box_penetration(
-            (0.0, 0.0, 1.0), bc_c, box_axes_c, hb, radius, half_len
-        )
-        if not math.isfinite(best):
+
+    best = _cylinder_box_penetration(
+        (0.0, 0.0, 1.0), bc_c, box_axes_c, hb, radius, half_len
+    )
+    if not math.isfinite(best):
+        return _CYL_OVERFLOW
+    if best < -tol:
+        return None
+    for axis in box_axes_c:
+        cand = _cylinder_box_penetration(axis, bc_c, box_axes_c, hb, radius, half_len)
+        if not math.isfinite(cand):
             return _CYL_OVERFLOW
-        for axis in box_axes_c:
+        best = min(best, cand)
+        if best < -tol:
+            return None
+        cross_norm = math.hypot(axis[0], axis[1])
+        if cross_norm > 1e-12:
             cand = _cylinder_box_penetration(
-                axis, bc_c, box_axes_c, hb, radius, half_len
-            )
-            if not math.isfinite(cand):
-                return _CYL_OVERFLOW
-            best = min(best, cand)
-            cross_norm = math.hypot(axis[0], axis[1])
-            if cross_norm > 1e-12:
-                cand = _cylinder_box_penetration(
-                    (-axis[1] / cross_norm, axis[0] / cross_norm, 0.0),
-                    bc_c,
-                    box_axes_c,
-                    hb,
-                    radius,
-                    half_len,
-                )
-                if not math.isfinite(cand):
-                    return _CYL_OVERFLOW
-                best = min(best, cand)
-        if dist_2d > 0.0:
-            rx_axis, ry_axis = _unit_xy(closest_2d[0], closest_2d[1])
-            cand = _cylinder_box_penetration(
-                (rx_axis, ry_axis, 0.0), bc_c, box_axes_c, hb, radius, half_len
-            )
-            if not math.isfinite(cand):
-                return _CYL_OVERFLOW
-            best = min(best, cand)
-        # Rim-vs-edge critical directions lie perpendicular to each box edge axis.
-        for edge in box_axes_c:
-            ref = (0.0, 0.0, 1.0) if abs(edge[2]) < 0.9 else (1.0, 0.0, 0.0)
-            v1 = _cross(edge, ref)
-            v1_norm = math.sqrt(_dot(v1, v1))
-            v1 = (v1[0] / v1_norm, v1[1] / v1_norm, v1[2] / v1_norm)
-            v2 = _cross(edge, v1)
-            cand = _min_pen_on_circle(v1, v2, bc_c, box_axes_c, hb, radius, half_len)
-            if not math.isfinite(cand):
-                return _CYL_OVERFLOW
-            best = min(best, cand)
-            if best < -tol:
-                return None
-        # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
-        max_extent = max(max(abs(v) for v in corner) for corner in corners)
-        rho_tol = 1e-12 * max_extent
-        seen_azimuths: list[tuple[float, float]] = []
-        for corner in corners:
-            rho = math.hypot(corner[0], corner[1])
-            if rho <= rho_tol:
-                continue
-            rx, ry = _unit_xy(corner[0], corner[1])
-            if rx < -1e-9 or (abs(rx) <= 1e-9 and ry < 0.0):
-                rx, ry = -rx, -ry
-            if any(
-                abs(rx - ox) < 1e-9 and abs(ry - oy) < 1e-9 for ox, oy in seen_azimuths
-            ):
-                continue
-            seen_azimuths.append((rx, ry))
-            cand = _min_pen_on_circle(
-                (rx, ry, 0.0),
-                (0.0, 0.0, 1.0),
+                (-axis[1] / cross_norm, axis[0] / cross_norm, 0.0),
                 bc_c,
                 box_axes_c,
                 hb,
@@ -775,22 +757,58 @@ def _cylinder_box_contact_depth_scaled(
             best = min(best, cand)
             if best < -tol:
                 return None
-        return max(0.0, best)
-    tol_half = half_len + tol
-    if _slab_overflows(corners, tol_half):
-        return _CYL_OVERFLOW
-    tol_pts = _slab_projection_points(corners, tol_half)
-    if not tol_pts:
-        return None
-    if not all(math.isfinite(v) for pt in tol_pts for v in pt):
-        return _CYL_OVERFLOW
-    closest_2d = _closest_point_on_convex_2d_to_origin(tol_pts)
-    dist_2d = math.hypot(closest_2d[0], closest_2d[1])
-    if not math.isfinite(dist_2d):
-        return _CYL_OVERFLOW
-    rad_gap = max(dist_2d - radius, 0.0)
-    z_gap = max(z_min - half_len, -half_len - z_max, 0.0)
-    return 0.0 if math.hypot(rad_gap, z_gap) <= tol else None
+    if dist_2d > 0.0:
+        rx_axis, ry_axis = _unit_xy(closest_2d[0], closest_2d[1])
+        cand = _cylinder_box_penetration(
+            (rx_axis, ry_axis, 0.0), bc_c, box_axes_c, hb, radius, half_len
+        )
+        if not math.isfinite(cand):
+            return _CYL_OVERFLOW
+        best = min(best, cand)
+        if best < -tol:
+            return None
+    # Rim-vs-edge critical directions lie perpendicular to each box edge axis.
+    for edge in box_axes_c:
+        ref = (0.0, 0.0, 1.0) if abs(edge[2]) < 0.9 else (1.0, 0.0, 0.0)
+        v1 = _cross(edge, ref)
+        v1_norm = math.sqrt(_dot(v1, v1))
+        v1 = (v1[0] / v1_norm, v1[1] / v1_norm, v1[2] / v1_norm)
+        v2 = _cross(edge, v1)
+        cand = _min_pen_on_circle(v1, v2, bc_c, box_axes_c, hb, radius, half_len)
+        if not math.isfinite(cand):
+            return _CYL_OVERFLOW
+        best = min(best, cand)
+        if best < -tol:
+            return None
+    # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
+    max_extent = max(max(abs(v) for v in corner) for corner in corners)
+    rho_tol = 1e-12 * max_extent
+    seen_azimuths: list[tuple[float, float]] = []
+    for corner in corners:
+        rho = math.hypot(corner[0], corner[1])
+        if rho <= rho_tol:
+            continue
+        rx, ry = _unit_xy(corner[0], corner[1])
+        if rx < -1e-9 or (abs(rx) <= 1e-9 and ry < 0.0):
+            rx, ry = -rx, -ry
+        if any(abs(rx - ox) < 1e-9 and abs(ry - oy) < 1e-9 for ox, oy in seen_azimuths):
+            continue
+        seen_azimuths.append((rx, ry))
+        cand = _min_pen_on_circle(
+            (rx, ry, 0.0),
+            (0.0, 0.0, 1.0),
+            bc_c,
+            box_axes_c,
+            hb,
+            radius,
+            half_len,
+        )
+        if not math.isfinite(cand):
+            return _CYL_OVERFLOW
+        best = min(best, cand)
+        if best < -tol:
+            return None
+    return 0.0 if is_disjoint else max(0.0, best)
 
 
 def _slab_projection_points_exact(
@@ -938,31 +956,35 @@ def _cylinder_box_contact_depth_exact(
     z_max = max(c[2] for c in corners_q)
     if z_min > hl_q + tol_q or z_max < -hl_q - tol_q:
         return None
+    is_disjoint = False
     slab_pts = _slab_projection_points_exact(corners_q, hl_q)
-    if not slab_pts:
-        if tol_q < 0:
+    if slab_pts:
+        closest_q = _closest_point_on_convex_2d_exact(slab_pts)
+        d2_sq = closest_q[0] * closest_q[0] + closest_q[1] * closest_q[1]
+        r_tol = r_q + tol_q
+        if r_tol >= 0 and d2_sq <= r_tol * r_tol:
+            if d2_sq > r_q * r_q or (r_q > 0 and d2_sq == r_q * r_q):
+                return 0.0
+        elif tol_q <= 0:
             return None
+        else:
+            is_disjoint = True
+    elif tol_q <= 0:
+        return None
+    else:
+        is_disjoint = True
+
+    if is_disjoint:
         tol_pts = _slab_projection_points_exact(corners_q, hl_q + tol_q)
         if not tol_pts:
             return None
         closest_q = _closest_point_on_convex_2d_exact(tol_pts)
         d2_sq = closest_q[0] * closest_q[0] + closest_q[1] * closest_q[1]
-        z_gap = max(z_min - hl_q, -hl_q - z_max, f0)
-        if d2_sq <= r_q * r_q:
-            return 0.0 if z_gap <= tol_q else None
-        rem = tol_q * tol_q - z_gap * z_gap
-        if rem < 0:
+        r_tol = r_q + tol_q
+        if r_tol < 0 or d2_sq > r_tol * r_tol:
             return None
-        lhs = d2_sq - r_q * r_q - rem
-        return 0.0 if (lhs <= 0 or lhs * lhs <= 4 * r_q * r_q * rem) else None
-
-    closest_q = _closest_point_on_convex_2d_exact(slab_pts)
-    d2_sq = closest_q[0] * closest_q[0] + closest_q[1] * closest_q[1]
-    r_tol = r_q + tol_q
-    if r_tol < 0 or d2_sq > r_tol * r_tol:
-        return None
-    if d2_sq > r_q * r_q or (r_q > 0 and d2_sq == r_q * r_q):
-        return 0.0
+        if d2_sq <= r_q * r_q:
+            return 0.0
 
     def _eval_pen_from_ns(
         num_s: Fraction, ns: tuple[Fraction, Fraction, Fraction]
@@ -1053,12 +1075,16 @@ def _cylinder_box_contact_depth_exact(
             return eval_uv(Fraction(math.cos(theta)), Fraction(math.sin(theta)))
 
         best_c = min(eval_uv(f1, f0), eval_uv(f0, f1))
+        if best_c < -tol_f:
+            return best_c
         cuts = [0.0, math.pi]
         for pu, pv in (*a_proj, (z1, z2), (bc_u, bc_v)):
             ab_scale = max(abs(pu), abs(pv))
             if ab_scale == 0:
                 continue
             best_c = min(best_c, eval_uv(pv, -pu))
+            if best_c < -tol_f:
+                return best_c
             af, bf = float(pu / ab_scale), float(pv / ab_scale)
             cuts.append(math.atan2(-af, bf) % math.pi)
         if z1 != 0 or z2 != 0:
@@ -1067,6 +1093,8 @@ def _cylinder_box_contact_depth_exact(
             ext_scale = max(abs(u_ext), abs(v_ext))
             if ext_scale != 0:
                 best_c = min(best_c, eval_uv(u_ext, v_ext))
+                if best_c < -tol_f:
+                    return best_c
                 cuts.append(
                     math.atan2(float(v_ext / ext_scale), float(u_ext / ext_scale))
                     % math.pi
@@ -1082,6 +1110,8 @@ def _cylinder_box_contact_depth_exact(
         samples.append(math.pi)
         vals = [(theta, eval_angle(theta)) for theta in samples]
         best_c = min(best_c, min(val for _, val in vals))
+        if best_c < -tol_f:
+            return best_c
         phi = (math.sqrt(5.0) - 1.0) * 0.5
         count = len(vals) - 1
         for idx in range(count):
@@ -1107,12 +1137,26 @@ def _cylinder_box_contact_depth_exact(
                 d = a + phi * (b - a)
                 fc, fd = eval_angle(c), eval_angle(d)
                 for _ in range(36):
-                    if not (math.isfinite(fc) and math.isfinite(fd)):
+                    if fc == -math.inf or fd == -math.inf:
+                        return -math.inf
+                    if math.isnan(fc) or math.isnan(fd):
                         if math.isfinite(fc):
                             best_c = min(best_c, fc)
                         if math.isfinite(fd):
                             best_c = min(best_c, fd)
                         break
+                    if fc == math.inf and fd == math.inf:
+                        break
+                    if fc == math.inf:
+                        a, c, fc = c, d, fd
+                        d = a + phi * (b - a)
+                        fd = eval_angle(d)
+                        continue
+                    if fd == math.inf:
+                        b, d, fd = d, c, fc
+                        c = b - phi * (b - a)
+                        fc = eval_angle(c)
+                        continue
                     if fc < fd:
                         b, d, fd = d, c, fc
                         c = b - phi * (b - a)
@@ -1121,20 +1165,30 @@ def _cylinder_box_contact_depth_exact(
                         a, c, fc = c, d, fd
                         d = a + phi * (b - a)
                         fd = eval_angle(d)
-                if math.isfinite(fc):
+                if math.isfinite(fc) or fc == -math.inf:
                     best_c = min(best_c, fc)
-                if math.isfinite(fd):
+                if math.isfinite(fd) or fd == -math.inf:
                     best_c = min(best_c, fd)
+                if best_c < -tol_f:
+                    return best_c
         return best_c
 
     best = _pen_exact((f0, f0, f1))
+    if best < -tol_f:
+        return None
     for axis_q in box_axes_q:
         best = min(best, _pen_exact(axis_q))
+        if best < -tol_f:
+            return None
         cross_q = (-axis_q[1], axis_q[0], f0)
         if cross_q[0] != 0 or cross_q[1] != 0:
             best = min(best, _pen_exact(cross_q))
+            if best < -tol_f:
+                return None
     if d2_sq > 0:
         best = min(best, _pen_exact((closest_q[0], closest_q[1], f0)))
+        if best < -tol_f:
+            return None
     for edge_q in box_axes_q:
         edge_norm_sq = _dot_exact(edge_q, edge_q)
         if edge_norm_sq == 0:
@@ -1166,7 +1220,7 @@ def _cylinder_box_contact_depth_exact(
             return None
     if best < -tol_f:
         return None
-    return max(0.0, best)
+    return 0.0 if is_disjoint else max(0.0, best)
 
 
 def _cylinder_box_contact_depth(
@@ -1223,8 +1277,10 @@ def _cylinder_box_contact_depth(
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 1.0, 0.0))),
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 0.0, 1.0))),
     )
-    if all(math.isfinite(v) for v in (*rel_world, *bc_c, *hb)) and (
-        max(abs(v) for v in (*cf, r_f, hl_f, *bcf, *bsf, tol_f)) <= 1e6
+    if (
+        all(math.isfinite(v) for v in (*rel_world, *bc_c, *hb))
+        and max(abs(v) for v in (*cf, r_f, hl_f, *bcf, *bsf, tol_f)) <= 1e6
+        and all(2.0 * hb[i] == bsf[i] for i in range(3))
     ):
         direct = _cylinder_box_contact_depth_scaled(
             r_f, hl_f, bc_c, hb, box_axes_c, tol_f
@@ -1300,6 +1356,11 @@ def _capsule_box_contact_depth_exact(
         )
         cap_proj = Fraction(0) if is_edge_cross else abs(_dot_exact(ha_f, axis))
         num = box_proj + cap_proj - abs(_dot_exact(delta_f, axis))
+        if num < 0:
+            axis_norm_sq = _dot_exact(axis, axis)
+            r_tol = r_f + Fraction(tol)
+            if r_tol < 0 or num * num > r_tol * r_tol * axis_norm_sq:
+                return None
         max_c = max(abs(axis[0]), abs(axis[1]), abs(axis[2]))
         axis_s = (axis[0] / max_c, axis[1] / max_c, axis[2] / max_c)
         denom_s = math.sqrt(float(_dot_exact(axis_s, axis_s)))
@@ -1389,12 +1450,14 @@ def _capsule_box_contact_depth(
     if dist > 0.0:
         return max(0.0, r_f - dist)
 
-    if max(abs(v) for v in (*bc, *bsize, *p0f, *p1f, r_f)) > 1e6:
+    hb = (0.5 * bsize[0], 0.5 * bsize[1], 0.5 * bsize[2])
+    if max(abs(v) for v in (*bc, *bsize, *p0f, *p1f, r_f)) > 1e6 or any(
+        2.0 * hb[i] != bsize[i] for i in range(3)
+    ):
         return _capsule_box_contact_depth_exact(
             p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
         )
 
-    hb = (0.5 * bsize[0], 0.5 * bsize[1], 0.5 * bsize[2])
     mid = (
         0.5 * p0f[0] + 0.5 * p1f[0],
         0.5 * p0f[1] + 0.5 * p1f[1],

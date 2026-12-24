@@ -703,7 +703,8 @@ def _point_box_signed_distance_exact(
         if best == 0:
             return 0.0
         try:
-            return -float(best)
+            depth = -float(best)
+            return 0.0 if depth == 0.0 else depth
         except OverflowError:
             return -math.inf
     excess = tuple(max(Fraction(0), -m) for m in margins)
@@ -739,7 +740,9 @@ def point_box_signed_distance(
     if qf != _IDENTITY_QUAT:
         rel = _quat_rotate(_quat_conj(qf), rel)
     half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
-    if not all(math.isfinite(v) for v in (*rel, *half)):
+    if not all(math.isfinite(v) for v in (*rel, *half)) or any(
+        2.0 * half[i] != sf[i] for i in range(3)
+    ):
         return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
     margins = tuple(half[i] - abs(rel[i]) for i in range(3))
     if all(m >= 0.0 for m in margins):
@@ -880,8 +883,10 @@ def segment_box_distance(
         b = _quat_rotate(inv, b)
     d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
     half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
-    if not all(math.isfinite(v) for v in (*a, *b, *d, *half)) or (
-        max(abs(v) for v in (*a, *b, *half)) > 1e6
+    if (
+        not all(math.isfinite(v) for v in (*a, *b, *d, *half))
+        or max(abs(v) for v in (*a, *b, *half)) > 1e6
+        or any(2.0 * half[i] != sf[i] for i in range(3))
     ):
         return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
 
@@ -1028,6 +1033,7 @@ def ray_box_distance(
         not all(math.isfinite(v) for v in (*rel_o, *rel_d, *half))
         or all(d == 0.0 for d in rel_d)
         or max(abs(v) for v in (*rel_o, *half)) > 1e6
+        or any(2.0 * half[i] != sf[i] for i in range(3))
         or (
             qf != _IDENTITY_QUAT
             and any(
