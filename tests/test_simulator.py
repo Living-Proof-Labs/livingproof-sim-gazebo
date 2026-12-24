@@ -520,19 +520,19 @@ def test_empty_initial_targets_hold_keyframe_ctrl_in_gazebo(tmp_path, world_0_2)
     xml = """<mujoco model="hold-ctrl-bot">
   <compiler angle="radian"/>
   <worldbody>
-    <body name="base" pos="0 0 0.5">
-      <inertial pos="0 0 0" mass="2.0" diaginertia="0.02 0.02 0.02"/>
-      <geom name="base_box" type="box" size="0.1 0.1 0.1"/>
+    <body name="base" pos="0 0 0.25">
+      <inertial pos="0 0 0" mass="20.0" diaginertia="1.0 1.0 1.0"/>
+      <geom name="base_box" type="box" size="0.25 0.25 0.25"/>
       <site name="imu" pos="0 0 0"/>
-      <body name="arm" pos="0 0 0">
+      <body name="arm" pos="0 0 0.15">
         <inertial pos="0 0 0" mass="0.5" diaginertia="0.002 0.002 0.002"/>
         <joint name="arm_joint" type="hinge" axis="0 1 0" damping="0.5" range="-1.5 1.5"/>
-        <geom name="arm_box" type="box" pos="0.1 0 0" size="0.05 0.05 0.05"/>
+        <geom name="arm_box" type="box" pos="0.1 0 0" size="0.03 0.03 0.03"/>
       </body>
     </body>
   </worldbody>
   <actuator>
-    <position name="arm_act" joint="arm_joint" kp="40" kv="2" forcerange="-20 20" inheritrange="1"/>
+    <position name="arm_act" joint="arm_joint" kp="20" kv="1" forcerange="-10 10" inheritrange="1"/>
   </actuator>
   <sensor>
     <velocimeter site="imu" name="local_linvel"/>

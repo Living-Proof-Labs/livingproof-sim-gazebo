@@ -963,8 +963,10 @@ def test_exact_collider_contacts_catch_thin_thresholds_and_edge_crossings():
         }
     ]
     cap_hits = compute_collider_contacts(cap, st_straddle, thin)
+    # Capsule (r=0.03, z in [-0.01, 0.05]) encloses threshold-thin (z in [0.0, 0.04]):
+    # true minimum translation depth along +/-z is 0.02 + 0.03 = 0.05 m, matching cylinder.
     assert cap_hits == [
-        {"geom_a": "leg", "geom_b": "threshold-thin", "depth": pytest.approx(0.03)}
+        {"geom_a": "leg", "geom_b": "threshold-thin", "depth": pytest.approx(0.05)}
     ]
 
     cyl = [{**cap[0], "name": "roller", "shape": "cylinder"}]
