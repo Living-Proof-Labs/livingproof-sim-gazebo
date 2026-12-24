@@ -711,7 +711,12 @@ def _cylinder_box_contact_depth_scaled(
         is_disjoint = True
 
     if is_disjoint:
-        if slab_pts and any(ax[0] == 0.0 and ax[1] == 0.0 for ax in box_axes_c):
+        if slab_pts and any(
+            ax[0] == 0.0
+            and ax[1] == 0.0
+            and all(box_axes_c[j][2] == 0.0 for j in range(3) if j != k)
+            for k, ax in enumerate(box_axes_c)
+        ):
             return None
         tol_half = half_len + tol
         if _slab_overflows(corners, tol_half):

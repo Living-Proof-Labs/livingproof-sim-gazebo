@@ -7335,6 +7335,7 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (2.0 * sub, 2.0 * sub, 2.0 * sub),
             ident,
             0.0,
+            0.0,
         ),
         (
             (sub, 0.0, 0.0),
@@ -7343,6 +7344,17 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (sub, 0.0, 0.0),
             (0.0, 0.0, 0.0),
             ident,
+            0.0,
+            0.0,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (sub, 0.0, 0.0),
+            0.0,
+            (sub, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            ident,
+            0.0,
             0.0,
         ),
         (
@@ -7352,6 +7364,7 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (0.0, 0.0, 0.0),
             (2.0 * sub, 2.0 * sub, 2.0 * sub),
             ident,
+            0.0,
             0.0,
         ),
         (
@@ -7362,6 +7375,7 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (2.0 * sub, 2.0 * sub, 2.0 * sub),
             ident,
             0.0,
+            sub,
         ),
         (
             (sub, 0.0, 0.0),
@@ -7371,6 +7385,7 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (2.0 * sub, 2.0 * sub, 2.0 * sub),
             ident,
             0.0,
+            sub,
         ),
         (
             (two_min_minus_sub, 0.0, 0.0),
@@ -7379,6 +7394,7 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (two_min_minus_sub, 0.0, 0.0),
             (0.0, 0.0, 0.0),
             ident,
+            0.0,
             0.0,
         ),
         (
@@ -7389,6 +7405,7 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (2.0 * dbl_min, 2.0 * dbl_min, 2.0 * dbl_min),
             ident,
             0.0,
+            sub,
         ),
         (
             (dbl_min_minus_sub, 0.0, 0.0),
@@ -7398,15 +7415,16 @@ def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
             (2.0 * dbl_min, 2.0 * dbl_min, 2.0 * dbl_min),
             ident,
             0.0,
+            sub,
         ),
     ]
-    for p0, p1, r, bc, bs, bq, tol in capsule_cases:
+    for p0, p1, r, bc, bs, bq, tol, want in capsule_cases:
         box = {"centre": bc, "size": bs, "quat": bq}
         got = worker_mod._capsule_box_contact_depth(p0, p1, r, box, tol=tol)
         expected = worker_mod._capsule_box_contact_depth_exact(
             p0, p1, r, bc, bs, bq, tol
         )
-        assert got == expected
+        assert got == expected == want
 
     # Odd box sizes just below DBL_MIN and 2 * DBL_MIN route to exact fallbacks.
     for size_x in (dbl_min_minus_sub, two_min_minus_sub):
@@ -7460,15 +7478,21 @@ def test_negative_tol_contact_depth_parity():
     unit_box = {"centre": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "quat": ident}
     pt_box = {"centre": (0.0, 0.0, 0.0), "size": (0.0, 0.0, 0.0), "quat": ident}
 
-    # Capsule: dist == 0.0 still checks real SAT depth when tol < -radius.
-    for tol, expected in ((-0.5, 0.6), (-1.0, None)):
+    # Capsule: dist == 0.0 still checks real SAT depth when tol < -radius (or r == 0).
+    for r, tol, expected in (
+        (0.1, -0.5, 0.6),
+        (0.1, -1.0, None),
+        (0.0, -0.5, 0.5),
+        (0.0, -0.6, None),
+        (0.0, -0.0, 0.5),
+    ):
         got_c = worker_mod._capsule_box_contact_depth(
-            (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.1, unit_box, tol=tol
+            (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), r, unit_box, tol=tol
         )
         got_ce = worker_mod._capsule_box_contact_depth_exact(
             (0.0, 0.0, 0.0),
             (0.0, 0.0, 0.0),
-            0.1,
+            r,
             (0.0, 0.0, 0.0),
             (1.0, 1.0, 1.0),
             ident,
@@ -7496,6 +7520,7 @@ def test_negative_tol_contact_depth_parity():
         (0.1, -0.5, 0.6),
         (0.1, -1.0, None),
         (0.0, -0.5, 0.5),
+        (0.0, -0.0, 0.5),
     ):
         got_s = worker_mod._cylinder_box_contact_depth(
             (0.0, 0.0, 0.0), r, 0.1, ident, unit_box, tol=tol
@@ -7592,6 +7617,38 @@ def test_disjoint_slab_tol_pts_skip_and_tilted_tangent(monkeypatch):
             is None
         )
         assert exact_calls == 1
+
+    # Non-orthogonal float box_axes_c (q_cyl == q_box where ax2 has x=y=0.0 while
+    # ax0[2] and ax1[2] are ~1e-16) must still evaluate tol_pts and report contact.
+    q_round = (
+        0.5250216001503025,
+        0.07875806023925147,
+        0.5572529572611165,
+        0.06070734439035497,
+    )
+    bc_round = (1.3017839590691693, -1.4487671940846414, 5.344757444566994)
+    box_round = {"centre": bc_round, "size": (10.0, 1.0, 1.0), "quat": q_round}
+    scaled_calls = 0
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.5, 0.5, q_round, box_round, tol=0.5
+        )
+        == 0.0
+    )
+    assert scaled_calls == 2
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.5,
+            0.5,
+            q_round,
+            bc_round,
+            (10.0, 1.0, 1.0),
+            q_round,
+            0.5,
+        )
+        == 0.0
+    )
 
     # Empty-slab upright box still computes tol_pts and finds a near-touch contact.
     scaled_calls = exact_calls = 0
