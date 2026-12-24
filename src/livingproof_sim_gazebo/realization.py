@@ -1911,15 +1911,17 @@ def _surface_normal_at(
     """Upward unit normal for the supporting surface at ``point``, else +z.
 
     Walkable flat tops (floor, step, stepped ramp) take priority over pitched
-    ramps when ``point`` touches a flat top within ``_EPS`` or is at least as
-    close (within ``_EPS``) to the flat top as to the nearest pitched ramp, so
-    a probe spawned at a ramp-floor or ramp-landing junction lifts vertically
-    rather than sinking into the flat surface, while a point strictly on a
-    pitched ramp within 1 mm vertically of a floor still lifts along the ramp
-    normal. Non-walkable roles (wall, threshold, coaming, obstacle) are
-    ignored. When multiple pitched ramps tie within ``_EPS`` of the nearest
-    supporting face, selects the candidate normal (including +z) with greatest
-    minimum signed clearance across all world geometry.
+    ramps when ``point`` lies inside a walkable flat box within the 1 mm top
+    band, touches a flat top within ``_EPS``, or is at least as close (within
+    ``_EPS``) to the flat top as to the nearest pitched ramp, so a probe
+    spawned at a ramp-floor or ramp-landing junction (or inside an overlapping
+    landing slab) lifts vertically rather than sinking into the flat surface.
+    A point strictly above flat tops by more than ``_EPS`` and closer to a
+    pitched ramp by more than ``_EPS`` lifts along the ramp normal. Non-walkable
+    roles (wall, threshold, coaming, obstacle) are ignored. When multiple
+    pitched ramps tie within ``_EPS`` of the nearest supporting face, selects
+    the candidate normal (including +z) with greatest minimum signed clearance
+    across all world geometry.
     """
     candidates: list[tuple[float, tuple[float, float, float]]] = []
     flat_dist: float | None = None
@@ -1945,6 +1947,7 @@ def _surface_normal_at(
         else:
             if item.get("role") not in ("floor", "step", "ramp"):
                 continue
+            pz = float(point[2])
             for prim in geometry_primitives([item]):
                 centre = prim["centre"]
                 hx, hy, hz = (0.5 * float(v) for v in prim["size"])
@@ -1952,9 +1955,14 @@ def _surface_normal_at(
                     abs(float(point[0]) - centre[0]) <= hx + _EPS
                     and abs(float(point[1]) - centre[1]) <= hy + _EPS
                 ):
-                    dist = abs(float(point[2]) - (centre[2] + hz))
-                    if dist <= 1e-3 and (flat_dist is None or dist < flat_dist):
-                        flat_dist = dist
+                    top = centre[2] + hz
+                    bottom = centre[2] - hz
+                    dist = abs(pz - top)
+                    if dist <= 1e-3:
+                        if bottom <= pz <= top:
+                            return (0.0, 0.0, 1.0)
+                        if flat_dist is None or dist < flat_dist:
+                            flat_dist = dist
     if not candidates:
         return (0.0, 0.0, 1.0)
     min_ramp_dist = min(dist for dist, _ in candidates)

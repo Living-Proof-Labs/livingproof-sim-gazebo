@@ -6232,6 +6232,28 @@ def test_capsule_scale_cutoffs_and_pitched_ramp_normal_priority():
     assert got2 is not None and expected2 is not None
     assert got2 == pytest.approx(expected2, rel=1e-12, abs=0.0)
 
+    # Subnormal capsule half_len (1e-320) still runs the edge-cross branch cleanly.
+    sub_box = {
+        "centre": (0.2e-320, -0.3e-320, 0.0),
+        "size": (0.6e-320, 0.6e-320, 0.6e-320),
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    sub_s = 1e-320 / math.sqrt(3.0)
+    sub_got = worker_mod._capsule_box_contact_depth(
+        (-sub_s, -sub_s, -sub_s), (sub_s, sub_s, sub_s), 5e-321, sub_box, tol=0.0
+    )
+    sub_exp = worker_mod._capsule_box_contact_depth_exact(
+        (-sub_s, -sub_s, -sub_s),
+        (sub_s, sub_s, sub_s),
+        5e-321,
+        sub_box["centre"],
+        sub_box["size"],
+        sub_box["quat"],
+        0.0,
+    )
+    assert sub_got is not None and sub_exp is not None
+    assert sub_got == pytest.approx(sub_exp, rel=1e-2, abs=0.0)
+
     # 2. Tiny segment crossing a small box hits exact distance 0.0 and interior MTV.
     tiny_box = {
         "centre": (2e-16, -0.6e-16, 0.0),
@@ -6247,8 +6269,20 @@ def test_capsule_scale_cutoffs_and_pitched_ramp_normal_priority():
     assert cap_got is not None and cap_exact is not None
     assert cap_got == pytest.approx(cap_exact, rel=1e-12, abs=0.0)
 
+    # Overflowing num / d[i] breakpoint is ignored safely without raising or NaN.
+    overflow_dist = realization.segment_box_distance(
+        (1.0, 0.0, 0.0),
+        (1.0 + 1e-320, 0.0, 0.0),
+        {
+            "centre": (0.0, 0.0, 0.0),
+            "size": (1.0, 1.0, 1.0),
+            "quat": (1.0, 0.0, 0.0, 0.0),
+        },
+    )
+    assert overflow_dist == pytest.approx(0.5, rel=1e-12, abs=0.0)
+
     # 3. Point strictly on a pitched ramp within 1 mm of a floor lifts along ramp normal,
-    #    while an exact floor-to-ramp junction still lifts straight up (+z).
+    #    while an exact floor-to-ramp junction and points inside a flat slab lift straight up (+z).
     c45 = math.sqrt(0.5)
     floor = {
         "name": "floor",
@@ -6285,18 +6319,46 @@ def test_capsule_scale_cutoffs_and_pitched_ramp_normal_priority():
         },
         ext,
     )
-    min_dist = min(
-        realization.point_box_signed_distance(tuple(pos), prim)
-        for prim in realization.geometry_primitives([floor, r45])
+    prims = realization.geometry_primitives([floor, r45])
+    assert realization.point_box_signed_distance(tuple(pos), prims[1]) == pytest.approx(
+        0.1, abs=1e-12
     )
-    assert min_dist >= 0.07
+    assert realization.point_box_signed_distance(tuple(pos), prims[0]) == pytest.approx(
+        0.0009 + 0.1 * c45, abs=1e-12
+    )
 
-    # Exact junction at z=0 still lifts straight up.
+    # Exact junction at z=0 and flat_dist == 0.0 with nonzero ramp distance lift straight up.
     assert realization._surface_normal_at([0.0, 0.0, 0.0], [floor, r45], 0.1) == (
         0.0,
         0.0,
         1.0,
     )
+    assert realization._surface_normal_at([0.0009, 0.0, 0.0], [floor, r45], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+
+    # _EPS boundary on flat_dist (0.5e-6 and 1.0e-6 lift +z; 1.1e-6 lifts along ramp normal).
+    for z_flat in (0.5e-6, 1.0e-6):
+        assert realization._surface_normal_at(
+            [z_flat, 0.0, z_flat], [floor, r45], 0.1
+        ) == (0.0, 0.0, 1.0)
+    assert realization._surface_normal_at(
+        [1.1e-6, 0.0, 1.1e-6], [floor, r45], 0.1
+    ) == pytest.approx((-c45, 0.0, c45), abs=1e-12)
+
+    # min_ramp_dist + _EPS tie boundary (0.0008005 -> +z, 0.0008015 -> ramp normal).
+    r45_off = {
+        **r45,
+        "centre": [(0.01 + 0.0008) * c45, 0.0, -(0.01 + 0.0008) * c45],
+    }
+    assert realization._surface_normal_at(
+        [0.0008005, 0.0, 0.0008005], [floor, r45_off], 0.1
+    ) == (0.0, 0.0, 1.0)
+    assert realization._surface_normal_at(
+        [0.0008015, 0.0, 0.0008015], [floor, r45_off], 0.1
+    ) == pytest.approx((-c45, 0.0, c45), abs=1e-12)
 
     # A closer flat top (0.2 mm) beats a farther pitched ramp (0.8 mm).
     near_flat = [0.0009, 0.0, 0.0002]
@@ -6306,8 +6368,38 @@ def test_capsule_scale_cutoffs_and_pitched_ramp_normal_priority():
         1.0,
     )
 
-    # When two pitched ramps meet at a seam (0.0 away) and a flat top is 0.9 mm away,
-    # a third pitched ramp 0.8 mm away must not enter the clearance tie-break.
+    # Point inside an overlapping flat landing slab (within 1 mm top band) keeps +z priority
+    # for both stopping and continuous pitched ramps.
+    landing = {
+        "name": "landing",
+        "role": "step",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.25],
+        "size": [2.0, 2.0, 0.5],
+    }
+    r45_stopping = {
+        **r45,
+        "centre": [-c45 + 0.01 * c45, 0.0, 0.5 - c45 - 0.01 * c45],
+    }
+    r45_through = {
+        **r45,
+        "centre": [0.01 * c45, 0.0, 0.5 - 0.01 * c45],
+    }
+    p_below = [-0.0009, 0.0, 0.5 - 0.0009]
+    assert realization._surface_normal_at(p_below, [landing, r45_stopping], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+    assert realization._surface_normal_at(p_below, [landing, r45_through], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+
+    # When two pitched ramps meet at a V-valley seam (0.0 away) and a flat top is 0.9 mm away,
+    # a third pitched ramp 0.8 mm away that WOULD win the clearance tie-break (clearing low_wall)
+    # must be excluded by dist <= min_ramp_dist + _EPS.
     floor_below = {
         "name": "floor-below",
         "role": "floor",
@@ -6315,54 +6407,66 @@ def test_capsule_scale_cutoffs_and_pitched_ramp_normal_priority():
         "centre": [0.0, 0.0, -0.0509],
         "size": [10.0, 2.0, 0.1],
     }
+    rad10 = math.radians(10.0)
+    c10, s10 = math.cos(rad10), math.sin(rad10)
     r_left = {
         "name": "r-l",
         "role": "ramp",
         "type": "box",
-        "centre": [-0.5 * c45 - 0.5 * c45, 0.0, 0.5 * c45 - 0.5 * c45],
+        "centre": [-0.5 * c10 - 0.5 * s10, 0.0, 0.5 * s10 - 0.5 * c10],
         "size": [1.0, 1.0, 1.0],
         "axis": "x",
-        "pitch_deg": -45.0,
+        "pitch_deg": -10.0,
     }
     r_right = {
         "name": "r-r",
         "role": "ramp",
         "type": "box",
-        "centre": [0.5 * c45 + 0.5 * c45, 0.0, 0.5 * c45 - 0.5 * c45],
+        "centre": [0.5 * c10 + 0.5 * s10, 0.0, 0.5 * s10 - 0.5 * c10],
         "size": [1.0, 1.0, 1.0],
         "axis": "x",
-        "pitch_deg": 45.0,
+        "pitch_deg": 10.0,
     }
-    rad5 = math.radians(5.0)
     r_far = {
         "name": "r-far",
         "role": "ramp",
         "type": "box",
-        "centre": [
-            (0.5 + 0.0008) * math.sin(rad5),
-            0.0,
-            -(0.5 + 0.0008) * math.cos(rad5),
-        ],
+        "centre": [(0.5 + 0.0008) * c45, 0.0, -(0.5 + 0.0008) * c45],
         "size": [2.0, 1.0, 1.0],
         "axis": "x",
-        "pitch_deg": 5.0,
+        "pitch_deg": 45.0,
     }
     low_wall = {
         "name": "wall-low",
         "role": "wall",
         "type": "box",
-        "centre": [0.0, 0.0, 0.1],
-        "size": [0.5, 0.5, 0.1],
+        "centre": [0.0, 0.0, 0.11],
+        "size": [0.1, 0.5, 0.1],
     }
     seam = realization._surface_normal_at(
         (0.0, 0.0, 0.0), [floor_below, r_left, r_right, r_far, low_wall], 0.1
     )
-    assert abs(seam[0]) == pytest.approx(c45, abs=1e-12)
-    assert seam[2] == pytest.approx(c45, abs=1e-12)
+    assert abs(seam[0]) == pytest.approx(s10, abs=1e-12)
+    assert seam[2] == pytest.approx(c10, abs=1e-12)
+
+    # Confirm r_far alone IS within the 1 mm band and actually has strictly better
+    # clearance than r_left, r_right, and +z against low_wall.
+    seam_prims = realization.geometry_primitives(
+        [floor_below, r_left, r_right, r_far, low_wall]
+    )
+    far_clear = min(
+        realization.point_box_signed_distance((-0.1 * c45, 0.0, 0.1 * c45), p)
+        for p in seam_prims
+    )
+    left_clear = min(
+        realization.point_box_signed_distance((0.1 * s10, 0.0, 0.1 * c10), p)
+        for p in seam_prims
+    )
+    assert far_clear > left_clear + 1e-3
 
     # A single pitched ramp at 0.0 away ignores a farther pitched ramp (0.8 mm away),
     # keeping its exact normal rather than entering the clearance tie-break.
     single_vs_far = realization._surface_normal_at(
         (0.0, 0.0, 0.0), [r_left, r_far], 0.1
     )
-    assert single_vs_far == pytest.approx((c45, 0.0, c45), abs=1e-12)
+    assert single_vs_far == pytest.approx((s10, 0.0, c10), abs=1e-12)
