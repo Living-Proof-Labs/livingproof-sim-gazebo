@@ -833,8 +833,7 @@ def translate_robot(
         if force_limited and cand_force is not None:
             lo, hi = cand_force
             effort = max(abs(lo), abs(hi))
-            if act_el.tag == "velocity":
-                effort *= abs(_parse_gear(attrs, aname))
+            effort *= abs(_parse_gear(attrs, aname))
             if not math.isfinite(effort):
                 raise ValueError(
                     f"MJCF actuator {aname!r} has non-finite effort limit."

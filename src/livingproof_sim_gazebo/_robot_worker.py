@@ -56,11 +56,17 @@ def compute_actuator_force(
     u = float(target)
     pos = float(position)
     vel = float(velocity)
+    gear = float(actuator.get("gear", 1.0))
     aname = actuator.get("name", "<unnamed>")
-    if not (math.isfinite(u) and math.isfinite(pos) and math.isfinite(vel)):
+    if not (
+        math.isfinite(u)
+        and math.isfinite(pos)
+        and math.isfinite(vel)
+        and math.isfinite(gear)
+    ):
         raise ValueError(
-            f"Actuator {aname!r} requires finite target/position/velocity, "
-            f"got target={u!r}, position={pos!r}, velocity={vel!r}."
+            f"Actuator {aname!r} requires finite target/position/velocity/gear, "
+            f"got target={u!r}, position={pos!r}, velocity={vel!r}, gear={gear!r}."
         )
     if actuator.get("ctrllimited", True):
         c_lo, c_hi = actuator["ctrlrange"]
@@ -69,20 +75,18 @@ def compute_actuator_force(
         raw = u
     elif kind == "velocity":
         kv = float(actuator["kv"])
-        gear = float(actuator.get("gear", 1.0))
         raw = kv * (u - gear * vel)
     else:
         kp = float(actuator["kp"])
         kv = float(actuator["kv"])
-        raw = kp * (u - pos) - kv * vel
+        raw = kp * (u - gear * pos) - kv * (gear * vel)
     if math.isnan(raw):
         raise ValueError(f"Actuator {aname!r} produced non-finite force ({raw!r}).")
     force = raw
     if actuator.get("forcelimited", True):
         f_lo, f_hi = actuator["forcerange"]
         force = max(float(f_lo), min(float(f_hi), force))
-    if kind == "velocity":
-        force = float(actuator.get("gear", 1.0)) * force
+    force = gear * force
     if not math.isfinite(force):
         raise ValueError(f"Actuator {aname!r} produced non-finite torque ({force!r}).")
     return force
