@@ -846,3 +846,39 @@ def test_robot_loop_returns_partial_obs_when_end_trial_finishes_cleanly(
     )
     assert len(obs) == 1
     assert obs[0].step == 0
+
+
+@gazebo
+@pytest.mark.parametrize("mode", ["steps0", "run_steps0", "end_trial_tick1"])
+def test_trial_without_control_steps_records_the_start_pose_frame(
+    world, robot_model, tmp_path, av_module, mode
+):
+    """#255: steps=0 or EndTrial on tick 1 still returns step 0 with a video."""
+    import time
+
+    media = tmp_path / "media"
+    media.mkdir()
+    sim = _setup(world, robot_model, media)
+    started = time.monotonic()
+    if mode == "steps0":
+        observations = sim.run({"name": "mini", "steps": 0})
+    elif mode == "run_steps0":
+        observations = sim.run_with_robot(
+            {"name": "mini", "steps": 0}, _Robot(robot_model)
+        )
+    else:
+        observations = sim.run_with_robot(
+            {"name": "mini", "steps": 5}, _Robot(robot_model, stop_at=1)
+        )
+    elapsed = time.monotonic() - started
+    sim.stop()
+    assert [(o.step, o.time_s) for o in observations] == [(0, 0.0)]
+    # Finishing must not wait out the ~10 s close timeout of the worker session.
+    assert elapsed < 30.0
+    ref = observations[-1].values["media"][0]
+    validate_values(observations[-1].values)
+    assert ref["path"] == "mini.webm"
+    codec, width, height, frames = _decode(media / "mini.webm")
+    assert (codec, width, height) == ("vp9", 640, 480)
+    assert len(frames) == ref["frames"] >= 1
+    assert not any(_is_blank(frame) for frame in frames)

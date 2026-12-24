@@ -168,8 +168,96 @@ def _quat_from_z_to(
     return quat_normalize((1.0 + dz, -dy, dx, 0.0))
 
 
+_EULER_AXES = "xyzXYZ"
+
+
+def _parse_eulerseq(raw: str | None) -> str:
+    """Validate MJCF ``<compiler eulerseq>`` (default ``xyz``)."""
+    if raw is None:
+        return "xyz"
+    if len(raw) != 3 or any(c not in _EULER_AXES for c in raw):
+        raise ValueError(
+            "MJCF compiler eulerseq must be exactly 3 characters from "
+            f"'x', 'y', 'z', 'X', 'Y', 'Z', got {raw!r}."
+        )
+    return raw
+
+
+def _quat_from_euler(
+    angles: tuple[float, float, float], eulerseq: str
+) -> tuple[float, float, float, float]:
+    """MuJoCo euler convention: a lowercase axis is intrinsic (post-multiply),
+    an uppercase axis is extrinsic (pre-multiply), applied per character in order."""
+    if not all(math.isfinite(a) for a in angles):
+        return (math.nan, math.nan, math.nan, math.nan)
+    quat = (1.0, 0.0, 0.0, 0.0)
+    for axis, angle in zip(eulerseq, angles, strict=True):
+        half = 0.5 * angle
+        c, sn = math.cos(half), math.sin(half)
+        if axis in "xX":
+            rot = (c, sn, 0.0, 0.0)
+        elif axis in "yY":
+            rot = (c, 0.0, sn, 0.0)
+        else:
+            rot = (c, 0.0, 0.0, sn)
+        if axis.islower():
+            quat = quat_mul(quat, rot)
+        else:
+            quat = quat_mul(rot, quat)
+    return quat_normalize(quat)
+
+
+def _unit_vec3(v: tuple[float, float, float]) -> tuple[float, float, float] | None:
+    """Normalize a finite vector, or None when it is non-finite or (near) zero."""
+    unit = _normalize_vec3(v)
+    if unit is None or unit == (0.0, 0.0, 0.0):
+        return None
+    return unit
+
+
+def _quat_from_xyaxes(values: list[float]) -> tuple[float, float, float, float]:
+    """MuJoCo ``xyaxes``: Gram-Schmidt the x and y axes, z = x cross y."""
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError(f"MJCF xyaxes requires 6 finite numbers, got {values!r}.")
+    x = _unit_vec3((values[0], values[1], values[2]))
+    if x is None:
+        raise ValueError(f"MJCF xyaxes x axis is too small, got {values!r}.")
+    y_raw = (values[3], values[4], values[5])
+    dot = y_raw[0] * x[0] + y_raw[1] * x[1] + y_raw[2] * x[2]
+    y = _unit_vec3(
+        (y_raw[0] - dot * x[0], y_raw[1] - dot * x[1], y_raw[2] - dot * x[2])
+    )
+    if y is None:
+        raise ValueError(
+            f"MJCF xyaxes y axis is too small or parallel to the x axis, got {values!r}."
+        )
+    z = (
+        x[1] * y[2] - x[2] * y[1],
+        x[2] * y[0] - x[0] * y[2],
+        x[0] * y[1] - x[1] * y[0],
+    )
+    # Rotation matrix with columns x, y, z (Shepperd's method).
+    m00, m10, m20 = x
+    m01, m11, m21 = y
+    m02, m12, m22 = z
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        sq = math.sqrt(trace + 1.0) * 2.0
+        q = (0.25 * sq, (m21 - m12) / sq, (m02 - m20) / sq, (m10 - m01) / sq)
+    elif m00 > m11 and m00 > m22:
+        sq = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        q = ((m21 - m12) / sq, 0.25 * sq, (m01 + m10) / sq, (m02 + m20) / sq)
+    elif m11 > m22:
+        sq = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        q = ((m02 - m20) / sq, (m01 + m10) / sq, 0.25 * sq, (m12 + m21) / sq)
+    else:
+        sq = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        q = ((m10 - m01) / sq, (m02 + m20) / sq, (m12 + m21) / sq, 0.25 * sq)
+    return quat_normalize(q)
+
+
 def _quat_from_attrs(
-    attrs: dict[str, str], angle_deg: bool
+    attrs: dict[str, str], angle_deg: bool, eulerseq: str = "xyz"
 ) -> tuple[float, float, float, float]:
     if "quat" in attrs:
         w, x, y, z = _floats(attrs["quat"], 4)
@@ -178,13 +266,7 @@ def _quat_from_attrs(
         ex, ey, ez = _floats(attrs["euler"], 3)
         if angle_deg:
             ex, ey, ez = math.radians(ex), math.radians(ey), math.radians(ez)
-        cx, sx = math.cos(ex / 2.0), math.sin(ex / 2.0)
-        cy, sy = math.cos(ey / 2.0), math.sin(ey / 2.0)
-        cz, sz = math.cos(ez / 2.0), math.sin(ez / 2.0)
-        qx = (cx, sx, 0.0, 0.0)
-        qy = (cy, 0.0, sy, 0.0)
-        qz = (cz, 0.0, 0.0, sz)
-        return quat_normalize(quat_mul(quat_mul(qx, qy), qz))
+        return _quat_from_euler((ex, ey, ez), eulerseq)
     if "axisangle" in attrs:
         ax, ay, az, ang = _floats(attrs["axisangle"], 4)
         if not all(math.isfinite(v) for v in (ax, ay, az, ang)):
@@ -192,6 +274,8 @@ def _quat_from_attrs(
         if angle_deg:
             ang = math.radians(ang)
         return quat_from_axis_angle((ax, ay, az), ang)
+    if "xyaxes" in attrs:
+        return _quat_from_xyaxes(_floats(attrs["xyaxes"], 6))
     if "zaxis" in attrs:
         zx, zy, zz = _floats(attrs["zaxis"], 3)
         return _quat_from_z_to((zx, zy, zz))
@@ -271,7 +355,7 @@ def _merged_attrs(
     return base
 
 
-def _inertial_sdf(body_el: ET.Element, angle_deg: bool) -> str:
+def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -> str:
     inertial = body_el.find("inertial")
     if inertial is None:
         return (
@@ -291,7 +375,7 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool) -> str:
     pos = (pos_list[0], pos_list[1], pos_list[2])
     if not all(math.isfinite(v) for v in pos):
         raise ValueError(f"MJCF inertial requires finite pos, got {pos!r}.")
-    quat = _quat_from_attrs(attrs, angle_deg)
+    quat = _quat_from_attrs(attrs, angle_deg, eulerseq)
     if not all(math.isfinite(v) for v in quat):
         raise ValueError(f"MJCF inertial requires finite orientation, got {quat!r}.")
     if "diaginertia" in attrs:
@@ -323,6 +407,7 @@ def _geom_spec(
     angle_deg: bool,
     fallback_name: str,
     pair_attrs: dict[str, str] | None = None,
+    eulerseq: str = "xyz",
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Return (is_collidable, sdf_collision_xml, collider_metadata) for one MJCF geom."""
     attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
@@ -368,7 +453,7 @@ def _geom_spec(
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} requires finite pos, got {pos!r}."
             )
-        quat = _quat_from_attrs(attrs, angle_deg)
+        quat = _quat_from_attrs(attrs, angle_deg, eulerseq)
         if not all(math.isfinite(v) for v in quat):
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} requires finite orientation, got {quat!r}."
@@ -558,6 +643,9 @@ def translate_robot(
     angle_deg = (
         (compiler.get("angle", "degree") == "degree") if compiler is not None else True
     )
+    eulerseq = _parse_eulerseq(
+        compiler.get("eulerseq") if compiler is not None else None
+    )
 
     def _parse_bool_attr(
         raw: str | None, *, label: str, allow_auto: bool = False
@@ -737,7 +825,7 @@ def translate_robot(
                 raise ValueError(
                     f"MJCF body {name!r} requires finite pos, got {rel_pos!r}."
                 )
-            rel_quat = _quat_from_attrs(body_el.attrib, angle_deg)
+            rel_quat = _quat_from_attrs(body_el.attrib, angle_deg, eulerseq)
             if not all(math.isfinite(v) for v in rel_quat):
                 raise ValueError(
                     f"MJCF body {name!r} requires finite orientation, got {rel_quat!r}."
@@ -776,7 +864,7 @@ def translate_robot(
                 raise ValueError(
                     f"MJCF site {sname!r} requires finite pos, got {tuple(s_pos)!r}."
                 )
-            s_quat = _quat_from_attrs(s_attrs, angle_deg)
+            s_quat = _quat_from_attrs(s_attrs, angle_deg, eulerseq)
             if not all(math.isfinite(v) for v in s_quat):
                 raise ValueError(
                     f"MJCF site {sname!r} requires finite orientation, got {s_quat!r}."
@@ -807,6 +895,7 @@ def translate_robot(
                 angle_deg,
                 fallback,
                 pair_attrs=pair_attrs,
+                eulerseq=eulerseq,
             )
             if collidable and col_xml and meta is not None:
                 used_geom_names.add(meta["name"])
@@ -824,7 +913,7 @@ def translate_robot(
         link_xml = (
             f"      <link name={quoteattr(name)}>"
             f"<pose>{_pose_str(body_pos, body_quat)}</pose>"
-            f"{_inertial_sdf(body_el, angle_deg)}"
+            f"{_inertial_sdf(body_el, angle_deg, eulerseq)}"
             f"{''.join(collision_parts)}{''.join(visual_parts)}"
             "</link>"
         )
@@ -845,19 +934,48 @@ def translate_robot(
                 f"<child>{xml_escape(name)}</child></joint>"
             )
 
+        def _accept_free_joint(free_name: str) -> None:
+            nonlocal base_has_freejoint
+            # MuJoCo only allows a free joint on a top-level body. On a nested
+            # body it would leave the child link disconnected from its parent,
+            # and its keyframe qpos would overwrite the base pose.
+            if not is_base:
+                raise ContractValidationError(
+                    f"MJCF free joint {free_name!r} on body {name!r} is not on the "
+                    f"base body {base_name!r}; free joints are only supported on the "
+                    "base body.",
+                    key="robot_model",
+                )
+            if (
+                base_has_freejoint
+                or any(
+                    c is not j_el
+                    and c.tag == "joint"
+                    and _merged_attrs(c, "joint", defaults, active_class).get(
+                        "type", "hinge"
+                    )
+                    != "free"
+                    for c in child_joints
+                )
+                or any(c is not j_el and c.tag == "freejoint" for c in child_joints)
+            ):
+                raise ContractValidationError(
+                    f"MJCF base body {name!r} has more than one joint including free "
+                    f"joint {free_name!r}; a free base body cannot have other joints.",
+                    key="robot_model",
+                )
+            base_has_freejoint = True
+            qpos_joint_order.append((free_name, "free"))
+
         for j_el in child_joints:
             if j_el.tag == "freejoint":
-                if is_base:
-                    base_has_freejoint = True
-                qpos_joint_order.append((j_el.get("name") or "", "free"))
+                _accept_free_joint(j_el.get("name") or "")
                 continue
             j_attrs = _merged_attrs(j_el, "joint", defaults, active_class)
             jtype = j_attrs.get("type", "hinge")
             jname = j_attrs.get("name") or f"{name}_joint"
             if jtype == "free":
-                if is_base:
-                    base_has_freejoint = True
-                qpos_joint_order.append((jname, "free"))
+                _accept_free_joint(jname)
                 continue
             if jtype not in ("hinge", "slide"):
                 raise ContractValidationError(
@@ -1117,7 +1235,7 @@ def translate_robot(
         raise ValueError(
             f"MJCF base body {base_name!r} requires finite pos, got {base_pos!r}."
         )
-    base_quat = _quat_from_attrs(base_el.attrib, angle_deg)
+    base_quat = _quat_from_attrs(base_el.attrib, angle_deg, eulerseq)
     if not all(math.isfinite(v) for v in base_quat):
         raise ValueError(
             f"MJCF base body {base_name!r} has non-finite base pose orientation "
@@ -1156,6 +1274,12 @@ def translate_robot(
                     qpos_vals[cursor + 1],
                     qpos_vals[cursor + 2],
                 )
+                free_qpos = qpos_vals[cursor : cursor + 7]
+                if not all(math.isfinite(v) for v in free_qpos):
+                    raise ValueError(
+                        f"MJCF keyframe {keyframe_name!r} has non-finite base pose from free joint "
+                        f"qpos: {tuple(free_qpos)!r}."
+                    )
                 base_quat = quat_normalize(
                     (
                         qpos_vals[cursor + 3],

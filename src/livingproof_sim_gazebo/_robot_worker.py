@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import time
 from collections.abc import Sequence
@@ -1156,7 +1157,6 @@ class ScreencastRecorder:
     """Follow the robot base with the screencast camera and encode due frames."""
 
     def __init__(self, sdf_path: Path, config: dict[str, Any]) -> None:
-        import os
 
         from livingproof_sim_gazebo import screencast
 
@@ -1300,11 +1300,18 @@ class ScreencastRecorder:
         )
         self._capture(snapshot, time_s)
 
-    def finish(self) -> None:
+    def finish(self, server: Any = None) -> bool:
+        """Finish the video; return True when a paused server thread was started
+        to render the start-pose frame (it keeps the process alive)."""
         if self._done:
-            return
+            return False
         self._done = True
         self._stop_topic_echo()
+        paused_server_started = False
+        if not self._encoder.frames and self._ticks == 0 and server is not None:
+            # No control period ran, so the camera has not rendered yet. Running
+            # the server paused renders the start pose without advancing time.
+            paused_server_started = bool(server.run(False, 0, True))
         if not self._encoder.frames:
             latest = self._feed.wait_after(-1.0)
             if latest is not None:
@@ -1318,6 +1325,7 @@ class ScreencastRecorder:
             raise RuntimeError(self._missing_image_error())
         reference = self._encoder.finish()
         self._result_path.write_text(json.dumps(reference), encoding="utf-8")
+        return paused_server_started
 
     def abort(self) -> None:
         if self._done:
@@ -1372,7 +1380,6 @@ def configure_transport_env() -> None:
     Call before gz.transport or gz.sim is imported, because discovery reads
     GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
     """
-    import os
 
     os.environ.setdefault("GZ_IP", "127.0.0.1")
     os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{os.getpid()}")
@@ -1655,8 +1662,13 @@ def main() -> None:
         if cast is not None:
             cast.abort()
         raise
-    if cast is not None:
-        cast.finish()
+    if cast is not None and cast.finish(fixture.server()):
+        # The paused rendering thread started above cannot be stopped through the
+        # Python bindings and would keep this process alive until the parent kills
+        # it. The video and its reference are already written, so exit directly.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
