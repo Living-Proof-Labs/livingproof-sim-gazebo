@@ -736,19 +736,21 @@ def test_multiple_actuators_on_same_joint_sum_torques(tmp_path, world_0_2):
             "start": "spawn-entrance",
         }
     )
-    obs_cancel = simulator.run_with_robot(
-        {"name": "cancel", "steps": 15},
-        _FakeRobot(robot_model, targets={"m1": 0.2, "m2": -0.2}),
-    )
-    obs_sum = simulator.run_with_robot(
-        {"name": "sum", "steps": 15},
-        _FakeRobot(robot_model, targets={"m1": 0.2, "m2": 0.2}),
-    )
-    obs_single = simulator.run_with_robot(
-        {"name": "single", "steps": 15},
-        _FakeRobot(robot_model, targets={"m1": 0.2, "m2": 0.0}),
-    )
-    simulator.stop()
+    try:
+        obs_cancel = simulator.run_with_robot(
+            {"name": "cancel", "steps": 15},
+            _FakeRobot(robot_model, targets={"m1": 0.2, "m2": -0.2}),
+        )
+        obs_sum = simulator.run_with_robot(
+            {"name": "sum", "steps": 15},
+            _FakeRobot(robot_model, targets={"m1": 0.2, "m2": 0.2}),
+        )
+        obs_single = simulator.run_with_robot(
+            {"name": "single", "steps": 15},
+            _FakeRobot(robot_model, targets={"m1": 0.2, "m2": 0.0}),
+        )
+    finally:
+        simulator.stop()
 
     q_cancel = obs_cancel[-1].values["joints"]["arm_joint"]["position"]
     q_sum = obs_sum[-1].values["joints"]["arm_joint"]["position"]

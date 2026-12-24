@@ -48,25 +48,25 @@ def compute_actuator_force(
     actuator: dict[str, Any], target: float, position: float, velocity: float
 ) -> float:
     """Compute joint torque/force from an MJCF actuator definition."""
+    kind = actuator["kind"]
+    if kind not in ("motor", "position", "velocity"):
+        raise ValueError(
+            f"Unsupported actuator kind {kind!r}; expected 'motor', 'position', or 'velocity'."
+        )
     u = float(target)
     if actuator.get("ctrllimited", True):
         c_lo, c_hi = actuator["ctrlrange"]
         u = max(float(c_lo), min(float(c_hi), u))
-    kind = actuator["kind"]
     if kind == "motor":
         raw = u
     elif kind == "velocity":
         kv = float(actuator["kv"])
         gear = float(actuator.get("gear", 1.0))
         raw = kv * (u - gear * float(velocity))
-    elif kind == "position":
+    else:
         kp = float(actuator["kp"])
         kv = float(actuator["kv"])
         raw = kp * (u - float(position)) - kv * float(velocity)
-    else:
-        raise ValueError(
-            f"Unsupported actuator kind {kind!r}; expected 'motor', 'position', or 'velocity'."
-        )
     force = raw
     if actuator.get("forcelimited", True):
         f_lo, f_hi = actuator["forcerange"]
@@ -649,18 +649,29 @@ def _capsule_box_contact_depth_exact(
         except OverflowError:
             pen = math.inf if num >= 0 else -math.inf
         if not math.isfinite(pen):
+            denom_f = Fraction(denom_s)
             if num >= 0:
-                pen = math.inf
+                try:
+                    pen = float((num / max_c) / denom_f + r_f)
+                except OverflowError:
+                    pen = math.inf
+                if not math.isfinite(pen):
+                    pen = math.inf
             else:
                 axis_norm_sq = _dot_exact(axis, axis)
                 lhs = num * num
-                rhs = r_f * r_f * axis_norm_sq
-                if lhs < rhs:
-                    pen = math.inf
-                elif lhs == rhs:
+                rhs_zero = r_f * r_f * axis_norm_sq
+                r_tol = r_f + Fraction(tol)
+                if r_tol < 0 or lhs > r_tol * r_tol * axis_norm_sq:
+                    return None
+                if lhs >= rhs_zero:
                     pen = 0.0
                 else:
-                    return None
+                    try:
+                        pen_f = (num / max_c) / denom_f + r_f
+                        pen = max(0.0, min(float(r_f), float(pen_f)))
+                    except OverflowError:
+                        pen = float(r_f)
         saw_axis = True
         if pen < -tol:
             return None

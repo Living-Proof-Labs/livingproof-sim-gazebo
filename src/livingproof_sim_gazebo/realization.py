@@ -622,6 +622,8 @@ def _normalize_quat_float(
     quat: tuple[float, float, float, float] | list[float],
 ) -> tuple[float, float, float, float]:
     qf = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+    if not all(math.isfinite(v) for v in qf):
+        return (math.nan, math.nan, math.nan, math.nan)
     if qf == _IDENTITY_QUAT:
         return _IDENTITY_QUAT
     qscale = max(abs(v) for v in qf)
@@ -739,22 +741,6 @@ def point_box_signed_distance(
         depth = min(margins)
         return 0.0 if depth == 0.0 else -depth
     return _point_aabb_distance(rel, half)
-
-
-def _quat_rotate_exact(
-    q: tuple[Fraction, Fraction, Fraction, Fraction],
-    v: tuple[Fraction, Fraction, Fraction],
-) -> tuple[Fraction, Fraction, Fraction]:
-    w, x, y, z = q
-    vx, vy, vz = v
-    tx = 2 * (y * vz - z * vy)
-    ty = 2 * (z * vx - x * vz)
-    tz = 2 * (x * vy - y * vx)
-    return (
-        vx + w * tx + (y * tz - z * ty),
-        vy + w * ty + (z * tx - x * tz),
-        vz + w * tz + (x * ty - y * tx),
-    )
 
 
 def _segment_aabb_distance_exact(
@@ -878,7 +864,7 @@ def segment_box_distance(
         float(p1[2]) - float(centre[2]),
     )
     if not all(math.isfinite(v) for v in (*a, *b)):
-        return _segment_box_distance_exact(p0, p1, centre, size, qf)
+        return _segment_box_distance_exact(p0, p1, centre, size, quat)
     if qf != _IDENTITY_QUAT:
         inv = _quat_conj(qf)
         a = _quat_rotate(inv, a)
@@ -888,7 +874,7 @@ def segment_box_distance(
     if not all(math.isfinite(v) for v in (*a, *b, *d, *half)) or (
         max(abs(v) for v in (*a, *b, *half)) > 1e6
     ):
-        return _segment_box_distance_exact(p0, p1, centre, size, qf)
+        return _segment_box_distance_exact(p0, p1, centre, size, quat)
 
     # f(t) = sum_i max(0, |a_i + t*d_i| - half_i)^2 is piecewise quadratic on [0, 1].
     breakpoints = {0.0, 1.0}
@@ -898,7 +884,7 @@ def segment_box_distance(
         for bound in (-half[i], half[i]):
             num = bound - a[i]
             if not math.isfinite(num):
-                return _segment_box_distance_exact(p0, p1, centre, size, qf)
+                return _segment_box_distance_exact(p0, p1, centre, size, quat)
             t = num / d[i]
             if 0.0 < t < 1.0:
                 breakpoints.add(t)
@@ -920,7 +906,7 @@ def segment_box_distance(
             else:
                 continue
             if not math.isfinite(u):
-                return _segment_box_distance_exact(p0, p1, centre, size, qf)
+                return _segment_box_distance_exact(p0, p1, centre, size, quat)
             active.append((u, d[i]))
         scale = max((max(abs(u), abs(di)) for u, di in active), default=0.0)
         if scale > 0.0:
@@ -936,7 +922,7 @@ def segment_box_distance(
             t_star = mid
         pt = (a[0] + t_star * d[0], a[1] + t_star * d[1], a[2] + t_star * d[2])
         if not all(math.isfinite(v) for v in pt):
-            return _segment_box_distance_exact(p0, p1, centre, size, qf)
+            return _segment_box_distance_exact(p0, p1, centre, size, quat)
         best = min(best, _point_aabb_distance(pt, half))
     return best
 
