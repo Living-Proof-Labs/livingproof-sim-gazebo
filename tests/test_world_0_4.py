@@ -7619,7 +7619,9 @@ def test_disjoint_slab_tol_pts_skip_and_tilted_tangent(monkeypatch):
         assert exact_calls == 1
 
     # Non-orthogonal float box_axes_c (q_cyl == q_box where ax2 has x=y=0.0 while
-    # ax0[2] and ax1[2] are ~1e-16) must still evaluate tol_pts and report contact.
+    # ax0[2] and ax1[2] are ~1e-16): slope amplification across the 10 m edge
+    # shifts float slab_pts by ~5.13 m, so _slab_projection_err delegates to
+    # exact (which resolves dist_2d = 0.6 <= 1.0 in 1 slab call) and returns 0.0.
     q_round = (
         0.5250216001503025,
         0.07875806023925147,
@@ -7628,14 +7630,15 @@ def test_disjoint_slab_tol_pts_skip_and_tilted_tangent(monkeypatch):
     )
     bc_round = (1.3017839590691693, -1.4487671940846414, 5.344757444566994)
     box_round = {"centre": bc_round, "size": (10.0, 1.0, 1.0), "quat": q_round}
-    scaled_calls = 0
+    scaled_calls = exact_calls = 0
     assert (
         worker_mod._cylinder_box_contact_depth(
             (0.0, 0.0, 0.0), 0.5, 0.5, q_round, box_round, tol=0.5
         )
         == 0.0
     )
-    assert scaled_calls == 2
+    assert scaled_calls == 1
+    assert exact_calls == 1
     assert (
         worker_mod._cylinder_box_contact_depth_exact(
             (0.0, 0.0, 0.0),
@@ -7708,3 +7711,322 @@ def test_disjoint_slab_tol_pts_skip_and_tilted_tangent(monkeypatch):
         == 0.0
     )
     assert scaled_calls == 2
+
+
+def test_capsule_and_obb_mixed_magnitude_cancellation_and_tol_fallback(monkeypatch):
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    unit_box = {"centre": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "quat": ident}
+
+    # Mixed-magnitude cancellation in mid, half_axis, delta, and SAT penetration.
+    capsule_cases = [
+        ((1e5, 0.0, 0.0), (-1e-12, 0.0, 0.0), 0.1, unit_box, 0.0),
+        (
+            (1e5, 0.0, 0.0),
+            (1e5 + 1e-11, 1e-11, 0.0),
+            0.0,
+            {"centre": (1e5, 0.0, 0.0), "size": (1e-11, 1e-11, 1.0), "quat": ident},
+            0.0,
+        ),
+        (
+            (1e6, 0.0, 0.0),
+            (-1e6, 1e-12, 0.0),
+            0.0,
+            {"centre": (0.0, 1e-12, 0.0), "size": (1.0, 1e-12, 1.0), "quat": ident},
+            0.0,
+        ),
+        (
+            (0.0, 0.0, 0.0),
+            (1e-12, 0.0, 0.0),
+            1e-12,
+            {"centre": (1e5, 0.0, 0.0), "size": (2e5 + 1e-12, 1.0, 1.0), "quat": ident},
+            0.0,
+        ),
+    ]
+    for p0, p1, radius, box, tol in capsule_cases:
+        got = worker_mod._capsule_box_contact_depth(p0, p1, radius, box, tol=tol)
+        expected = worker_mod._capsule_box_contact_depth_exact(
+            p0, p1, radius, box["centre"], box["size"], box["quat"], tol
+        )
+        assert got == expected
+
+    # OBB mixed-magnitude SAT gap cancellation (previously returned 0.0 vs exact 1e-12).
+    obb_box = {
+        "centre": (1e5, 0.0, 0.0),
+        "size": (2e5 + 1e-12, 1.0, 1.0),
+        "quat": ident,
+    }
+    assert worker_mod._obb_box_contact_depth(
+        (0.0, 0.0, 0.0), (1e-12, 0.5, 0.5), ident, obb_box, tol=0.0
+    ) == worker_mod._obb_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        (1e-12, 0.5, 0.5),
+        ident,
+        obb_box["centre"],
+        obb_box["size"],
+        ident,
+        0.0,
+    )
+
+    # Capsule dist == 0.0 with |tol_f| > 1e6 routes to exact fallback.
+    exact_calls = 0
+    orig_cap_exact = worker_mod._capsule_box_contact_depth_exact
+
+    def spy_cap_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_cap_exact(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_capsule_box_contact_depth_exact", spy_cap_exact)
+    big_box = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": ident}
+    for tol in (-1e308, 1e308, -1e7, 1e7):
+        exact_calls = 0
+        got = worker_mod._capsule_box_contact_depth(
+            (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.5, big_box, tol=tol
+        )
+        expected = orig_cap_exact(
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            0.5,
+            (0.0, 0.0, 0.0),
+            (2.0, 2.0, 2.0),
+            ident,
+            tol,
+        )
+        assert got == expected
+        assert exact_calls == 1
+
+    # Capsule dist > 0.0 preserves Euclidean corner distance even when r_f > 1e6,
+    # while checking the r_f + tol_f boundary with exact Fraction arithmetic.
+    exact_calls = 0
+    corner_pt = (2.0, 2.0, 2.0)
+    corner_depth = worker_mod._capsule_box_contact_depth(
+        corner_pt, corner_pt, 1e7, big_box, tol=0.0
+    )
+    assert corner_depth == pytest.approx(1e7 - math.sqrt(3.0), rel=0.0, abs=1e-9)
+    assert exact_calls == 0
+
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (2.0, 0.0, 0.0), (2.0, 0.0, 0.0), 1e-16, big_box, tol=1.0
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (2.0, 0.0, 0.0),
+            (2.0, 0.0, 0.0),
+            1.0,
+            big_box,
+            tol=-math.ldexp(1.0, -54),
+        )
+        is None
+    )
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (2.0 + math.ldexp(1.0, -51), 0.0, 0.0),
+            (2.0 + math.ldexp(1.0, -51), 0.0, 0.0),
+            1e-16,
+            big_box,
+            tol=1.0,
+        )
+        is None
+    )
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            1e308,
+            {"centre": (1e308, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": ident},
+            tol=1e308,
+        )
+        == 0.0
+    )
+    assert exact_calls == 0
+
+    # Ordinary robot-scale capsule and OBB contacts stay on the float64 fast path.
+    orig_obb_exact = worker_mod._obb_box_contact_depth_exact
+    obb_exact_calls = 0
+
+    def spy_obb_exact(*args, **kwargs):
+        nonlocal obb_exact_calls
+        obb_exact_calls += 1
+        return orig_obb_exact(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_obb_box_contact_depth_exact", spy_obb_exact)
+    floor = {"centre": (0.0, 0.0, -0.05), "size": (10.0, 10.0, 0.1), "quat": ident}
+    assert worker_mod._capsule_box_contact_depth(
+        (1.0, 0.2, 0.04), (1.0, 0.2, 0.34), 0.05, floor, tol=1e-6
+    ) == pytest.approx(0.01)
+    assert worker_mod._obb_box_contact_depth(
+        (1.0, 0.2, 0.04), (0.1, 0.05, 0.05), ident, floor, tol=1e-6
+    ) == pytest.approx(0.01)
+    assert exact_calls == 0
+    assert obb_exact_calls == 0
+
+
+def test_cylinder_relative_tilt_collapse_and_boundary_rounding():
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_rotate
+    from livingproof_sim_gazebo.realization import _normalize_quat_float
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    yaw_45 = (math.cos(math.pi / 8.0), 0.0, 0.0, math.sin(math.pi / 8.0))
+    rot_x_90 = (1.0, 1.0, 0.0, 0.0)
+    rot_y_90 = (1.0, 0.0, 1.0, 0.0)
+    assert worker_mod._is_relative_upright_exact(ident, ident) is True
+    assert worker_mod._is_relative_upright_exact(ident, yaw_45) is True
+    assert worker_mod._is_relative_upright_exact(ident, rot_x_90) is True
+    assert worker_mod._is_relative_upright_exact(ident, rot_y_90) is True
+    assert (
+        worker_mod._is_relative_upright_exact(
+            yaw_45, (-2.0 * yaw_45[0], 0.0, 0.0, -2.0 * yaw_45[3])
+        )
+        is True
+    )
+
+    # qa != qb differing by ~1e-16 collapses float64 box_axes_c to axis-aligned,
+    # previously triggering the upright tol_pts short-circuit and returning None.
+    qa = (math.cos(0.4), math.sin(0.4), 0.0, 0.0)
+    qb = (math.cos(0.4 + 1e-16), math.sin(0.4 + 1e-16), 0.0, 0.0)
+    assert worker_mod._is_relative_upright_exact(qa, qb) is False
+    qa_norm = _normalize_quat_float(qa)
+    for factor, expected in ((499.1, 0.0), (499.5, 0.0), (499.9, None)):
+        cy_v = 2.0 + factor * 2.909848664937122e-16
+        bc_w = quat_rotate(qa_norm, (0.0, -cy_v, 0.0))
+        box = {"centre": bc_w, "size": (2.0, 2.0, 1000.0), "quat": qb}
+        got = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.0, 499.0, qa, box, tol=1.0
+        )
+        exact = worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0), 0.0, 499.0, qa, bc_w, (2.0, 2.0, 1000.0), qb, 1.0
+        )
+        assert got == expected
+        assert exact == expected
+
+    # Boundary-rounding false positive (float dist_2d rounded -1.0000000000000002 to -1.0).
+    qb_y = (1.0, 0.0, -1e-16, 0.0)
+    cx_y = 1.0 + 2.0 * abs(qb_y[2]) * 499.5 + 1.0
+    box_y = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 1000.0), "quat": qb_y}
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (cx_y, 0.0, 0.0), 0.0, 499.0, ident, box_y, tol=1.0
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (cx_y, 0.0, 0.0),
+            0.0,
+            499.0,
+            ident,
+            (0.0, 0.0, 0.0),
+            (2.0, 2.0, 1000.0),
+            qb_y,
+            1.0,
+        )
+        is None
+    )
+
+
+def test_review_counterexamples_obb_sat_and_cylinder_slope():
+    from fractions import Fraction
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_rotate
+    from livingproof_sim_gazebo.realization import (
+        _normalize_quat_float,
+        _quat_rotate_rational,
+    )
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+
+    # 1. OBB per-axis early return with large ||delta|| nearly orthogonal to axis.
+    t = 4.0
+    qa = qb = (math.cos(t), 0.0, 0.0, math.sin(t))
+    qa_n = _normalize_quat_float(qa)
+    ax0 = quat_rotate(qa_n, (1.0, 0.0, 0.0))
+    ax1 = quat_rotate(qa_n, (0.0, 1.0, 0.0))
+    tax1 = _quat_rotate_rational(
+        tuple(Fraction(v) for v in qa), (Fraction(0), Fraction(1), Fraction(0))
+    )
+    cx = 9e5 * ax0[0]
+    cy0 = float(-Fraction(cx) * tax1[0] / tax1[1])
+    cy = cy0 - 2.0 * worker_mod._dot((cx, cy0, 0.0), ax1)
+    c_b = (cx, cy, 0.0)
+    f2 = abs(worker_mod._dot(c_b, ax1))
+    e2 = abs(float(Fraction(cx) * tax1[0] + Fraction(cy) * tax1[1]))
+    ha_y = 0.5 * (f2 + e2)
+    obb_box = {"centre": c_b, "size": (0.0, 0.0, 2.0), "quat": qb}
+    assert worker_mod._obb_box_contact_depth(
+        (0.0, 0.0, 0.0), (1e6, ha_y, 1.0), qa, obb_box, tol=0.0
+    ) == worker_mod._obb_box_contact_depth_exact(
+        (0.0, 0.0, 0.0), (1e6, ha_y, 1.0), qa, c_b, (0.0, 0.0, 2.0), qb, 0.0
+    )
+
+    # 2. _sat_needs_exact must not let large tol_f suppress |pen| <= err_bound fallback.
+    assert worker_mod._sat_needs_exact(-5e-7, 1.0, 1e-6) is True
+    assert worker_mod._sat_needs_exact(-2e-6, 1.0, 1e-6) is False
+    cap_box = {"centre": (0.0, 0.0, 0.0), "size": (0.0, 1.0, 1.0), "quat": ident}
+    cap_p0 = (1e6, 0.0, 0.0)
+    cap_p1 = (-0.9 * math.ulp(5e5), 0.0, 0.0)
+    for tol in (1.0, 1e6):
+        assert worker_mod._capsule_box_contact_depth(
+            cap_p0, cap_p1, 0.0, cap_box, tol=tol
+        ) == worker_mod._capsule_box_contact_depth_exact(
+            cap_p0, cap_p1, 0.0, (0.0, 0.0, 0.0), (0.0, 1.0, 1.0), ident, tol
+        )
+    obb_box2 = {"centre": (1e6, 0.0, 0.0), "size": (1e6, 1.0, 1.0), "quat": ident}
+    obb_c = (0.4 * math.ulp(1e6), 0.0, 0.0)
+    assert worker_mod._obb_box_contact_depth(
+        obb_c, (5e5, 0.5, 0.5), ident, obb_box2, tol=1.0
+    ) == worker_mod._obb_box_contact_depth_exact(
+        obb_c, (5e5, 0.5, 0.5), ident, (1e6, 0.0, 0.0), (1e6, 1.0, 1.0), ident, 1.0
+    )
+
+    # Nonzero err_rt inside <= 1e6 on dist > 0.0.
+    big_box = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": ident}
+    r_big = 1e5
+    tol_big = 1e5 - math.ulp(1e5)
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (2.0, 0.0, 0.0), (2.0, 0.0, 0.0), r_big, big_box, tol=tol_big
+        )
+        == r_big - 1.0
+    )
+
+    # 3. Cylinder slab-projection slope amplification (long nearly flat tilted box).
+    qa_s = (0.9210609940028851, 0.0, 0.3894183423086505, 0.0)
+    qb_s = (0.9210609940028831, 0.0, 0.38941834230865513, 0.0)
+    bc_tol = (348.71203271903426, 0.0, -358.32969209508605)
+    box_tol = {"centre": bc_tol, "size": (1000.0, 2.0, 0.0), "quat": qb_s}
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 751.0, 0.0, qa_s, box_tol, tol=0.5
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0), 751.0, 0.0, qa_s, bc_tol, (1000.0, 2.0, 0.0), qb_s, 0.5
+        )
+        == 0.0
+    )
+
+    bc_slab = (348.3533546735845, 0.0, -358.6780454497596)
+    box_slab = {"centre": bc_slab, "size": (1000.0, 2.0, 0.0), "quat": qb_s}
+    assert worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 751.785070, 0.0, qa_s, box_slab, tol=0.0
+    ) == worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0), 751.785070, 0.0, qa_s, bc_slab, (1000.0, 2.0, 0.0), qb_s, 0.0
+    )
+
+    # Direct-call overflow guard in _cylinder_box_contact_depth_scaled.
+    basis = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            1e308, 1e308, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), basis, 1e308
+        )
+        is worker_mod._CYL_OVERFLOW
+    )
