@@ -5994,6 +5994,6 @@ def test_slab_projection_straddling_edges_and_cylinder_depth():
         pts = worker_mod._slab_projection_points(corners, 0.0)
         assert any(
             abs(x - 1.0) < 1e-15
-            and y == pytest.approx(abs(bz) / math.sqrt(0.5), rel=1e-12)
+            and y == pytest.approx(abs(bz) / math.sqrt(0.5), rel=1e-12, abs=0.0)
             for x, y in pts
         )
