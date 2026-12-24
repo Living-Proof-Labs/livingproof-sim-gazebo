@@ -6192,3 +6192,177 @@ def test_scale_invariant_convex_hull_and_cylinder_contact():
             math.hypot(n[0] - cusp_normal[0], n[2] - cusp_normal[2]) < 1e-12
             for n in tiny_normals
         )
+
+
+def test_capsule_scale_cutoffs_and_pitched_ramp_normal_priority():
+    import math
+
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    # 1. Sub-picometer capsule includes edge-cross axes matching exact rational MTV.
+    hl = 1e-12
+    s = hl / math.sqrt(3.0)
+    p0, p1, r = (-s, -s, -s), (s, s, s), 5e-13
+    box = {
+        "centre": (0.2e-12, -0.3e-12, 0.0),
+        "size": (0.6e-12, 0.6e-12, 0.6e-12),
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    got = worker_mod._capsule_box_contact_depth(p0, p1, r, box, tol=0.0)
+    expected = worker_mod._capsule_box_contact_depth_exact(
+        p0, p1, r, box["centre"], box["size"], box["quat"], 0.0
+    )
+    assert got is not None and expected is not None
+    assert got == pytest.approx(expected, rel=1e-12, abs=0.0)
+
+    # Also check hl = 8e-13 and default tol=_CONTACT_TOL.
+    s2 = 8e-13 / math.sqrt(3.0)
+    got2 = worker_mod._capsule_box_contact_depth(
+        (-s2, -s2, -s2), (s2, s2, s2), 5e-13, box
+    )
+    expected2 = worker_mod._capsule_box_contact_depth_exact(
+        (-s2, -s2, -s2),
+        (s2, s2, s2),
+        5e-13,
+        box["centre"],
+        box["size"],
+        box["quat"],
+        worker_mod._CONTACT_TOL,
+    )
+    assert got2 is not None and expected2 is not None
+    assert got2 == pytest.approx(expected2, rel=1e-12, abs=0.0)
+
+    # 2. Tiny segment crossing a small box hits exact distance 0.0 and interior MTV.
+    tiny_box = {
+        "centre": (2e-16, -0.6e-16, 0.0),
+        "size": (1e-17, 1e-17, 1e-17),
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    tp0, tp1 = (0.0, -1e-16, 0.0), (1e-15, 1e-16, 0.0)
+    assert realization.segment_box_distance(tp0, tp1, tiny_box) == 0.0
+    cap_got = worker_mod._capsule_box_contact_depth(tp0, tp1, 1e-17, tiny_box, tol=0.0)
+    cap_exact = worker_mod._capsule_box_contact_depth_exact(
+        tp0, tp1, 1e-17, tiny_box["centre"], tiny_box["size"], tiny_box["quat"], 0.0
+    )
+    assert cap_got is not None and cap_exact is not None
+    assert cap_got == pytest.approx(cap_exact, rel=1e-12, abs=0.0)
+
+    # 3. Point strictly on a pitched ramp within 1 mm of a floor lifts along ramp normal,
+    #    while an exact floor-to-ramp junction still lifts straight up (+z).
+    c45 = math.sqrt(0.5)
+    floor = {
+        "name": "floor",
+        "role": "floor",
+        "type": "box",
+        "centre": [0.0, 0.0, -0.05],
+        "size": [10.0, 2.0, 0.1],
+    }
+    r45 = {
+        "name": "r45",
+        "role": "ramp",
+        "type": "box",
+        "centre": [c45 + 0.01 * c45, 0.0, c45 - 0.01 * c45],
+        "size": [2.0, 1.0, 0.02],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    # Point 0.9 mm up the 45-degree ramp (touching r45, 0.9 mm above floor).
+    on_ramp = [0.0009, 0.0, 0.0009]
+    ramp_normal = realization._surface_normal_at(on_ramp, [floor, r45], 0.1)
+    assert ramp_normal == pytest.approx((-c45, 0.0, c45), abs=1e-12)
+    ext = realization.default_realization("ramp-probe-test", "0.1.0")
+    pos = realization.probe_start(
+        {
+            "geometry": [floor, r45],
+            "places": [
+                {
+                    "name": "spawn-centre",
+                    "type": "pose",
+                    "position": on_ramp,
+                    "yaw_deg": 0.0,
+                }
+            ],
+        },
+        ext,
+    )
+    min_dist = min(
+        realization.point_box_signed_distance(tuple(pos), prim)
+        for prim in realization.geometry_primitives([floor, r45])
+    )
+    assert min_dist >= 0.07
+
+    # Exact junction at z=0 still lifts straight up.
+    assert realization._surface_normal_at([0.0, 0.0, 0.0], [floor, r45], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+
+    # A closer flat top (0.2 mm) beats a farther pitched ramp (0.8 mm).
+    near_flat = [0.0009, 0.0, 0.0002]
+    assert realization._surface_normal_at(near_flat, [floor, r45], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+
+    # When two pitched ramps meet at a seam (0.0 away) and a flat top is 0.9 mm away,
+    # a third pitched ramp 0.8 mm away must not enter the clearance tie-break.
+    floor_below = {
+        "name": "floor-below",
+        "role": "floor",
+        "type": "box",
+        "centre": [0.0, 0.0, -0.0509],
+        "size": [10.0, 2.0, 0.1],
+    }
+    r_left = {
+        "name": "r-l",
+        "role": "ramp",
+        "type": "box",
+        "centre": [-0.5 * c45 - 0.5 * c45, 0.0, 0.5 * c45 - 0.5 * c45],
+        "size": [1.0, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": -45.0,
+    }
+    r_right = {
+        "name": "r-r",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.5 * c45 + 0.5 * c45, 0.0, 0.5 * c45 - 0.5 * c45],
+        "size": [1.0, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    rad5 = math.radians(5.0)
+    r_far = {
+        "name": "r-far",
+        "role": "ramp",
+        "type": "box",
+        "centre": [
+            (0.5 + 0.0008) * math.sin(rad5),
+            0.0,
+            -(0.5 + 0.0008) * math.cos(rad5),
+        ],
+        "size": [2.0, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": 5.0,
+    }
+    low_wall = {
+        "name": "wall-low",
+        "role": "wall",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.1],
+        "size": [0.5, 0.5, 0.1],
+    }
+    seam = realization._surface_normal_at(
+        (0.0, 0.0, 0.0), [floor_below, r_left, r_right, r_far, low_wall], 0.1
+    )
+    assert abs(seam[0]) == pytest.approx(c45, abs=1e-12)
+    assert seam[2] == pytest.approx(c45, abs=1e-12)
+
+    # A single pitched ramp at 0.0 away ignores a farther pitched ramp (0.8 mm away),
+    # keeping its exact normal rather than entering the clearance tie-break.
+    single_vs_far = realization._surface_normal_at(
+        (0.0, 0.0, 0.0), [r_left, r_far], 0.1
+    )
+    assert single_vs_far == pytest.approx((c45, 0.0, c45), abs=1e-12)
