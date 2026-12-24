@@ -5963,7 +5963,7 @@ def test_slab_projection_straddling_edges_and_cylinder_depth():
             (0.0, 0.0, 0.0), 0.2, hl, q45, cube, 1e-6
         )
         assert tilted_depth is not None
-        assert tilted_depth > 0.6
+        assert tilted_depth == pytest.approx(0.5 + 0.2 * math.sqrt(0.5), abs=1e-12)
 
     # Offset 45-degree rotated cube overlapping upright thin cylinder.
     offcube = {"centre": (-0.6, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "quat": q45}
@@ -5977,18 +5977,23 @@ def test_slab_projection_straddling_edges_and_cylinder_depth():
             abs=1e-12,
         )
 
-    # Direct closer-endpoint check: float64 t from ca to cb would round to 1.0.
-    corners = [
-        (0.0, 1.0, math.sqrt(0.5)),
-        (1.0, 0.0, -5.551115123125783e-17),
-        (0.0, 0.0, 1.0),
-        (0.0, 0.0, 1.0),
-        (0.0, 0.0, 1.0),
-        (0.0, 0.0, 1.0),
-        (0.0, 0.0, 1.0),
-        (0.0, 0.0, 1.0),
-    ]
-    pts = worker_mod._slab_projection_points(corners, 0.0)
-    assert len(pts) >= 1
-    assert any(abs(x - 1.0) < 1e-15 and abs(y) < 1e-15 for x, y in pts)
-    assert any(x < 1.0 for x, _ in pts)
+    # Direct closer-endpoint checks: bz=-1e-17 rounds t from ca to 1.0 (dropped
+    # pre-PR), and bz=-0.5*ulp(sqrt(0.5)) loses precision without closer-endpoint
+    # interpolation (~1.11e-16 vs exact ~7.85e-17).
+    for bz in (-1e-17, -5.551115123125783e-17):
+        corners = [
+            (0.0, 1.0, math.sqrt(0.5)),
+            (1.0, 0.0, bz),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+        ]
+        pts = worker_mod._slab_projection_points(corners, 0.0)
+        assert any(
+            abs(x - 1.0) < 1e-15
+            and y == pytest.approx(abs(bz) / math.sqrt(0.5), rel=1e-12)
+            for x, y in pts
+        )

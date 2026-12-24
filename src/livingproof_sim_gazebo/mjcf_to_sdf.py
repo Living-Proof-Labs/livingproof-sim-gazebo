@@ -331,15 +331,17 @@ def _collect_defaults(
 
     def walk(node: ET.Element, inherited: dict[str, dict[str, str]]) -> None:
         current = {tag: dict(attrs) for tag, attrs in inherited.items()}
+        own: dict[str, dict[str, str]] = {}
         for child in node:
             if child.tag == "default":
                 continue
             merged = dict(current.get(child.tag, {}))
             _update_attrs(merged, child.attrib)
             current[child.tag] = merged
+            _update_attrs(own.setdefault(child.tag, {}), child.attrib)
         cls = node.get("class", "")
         if cls in defaults:
-            for tag, attrs in current.items():
+            for tag, attrs in own.items():
                 _update_attrs(defaults[cls].setdefault(tag, {}), attrs)
         else:
             defaults[cls] = current
