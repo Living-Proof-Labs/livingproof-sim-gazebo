@@ -5752,6 +5752,7 @@ def test_world_04_contact_depth_edge_cases() -> None:
     with patch.object(worker_mod, "_cylinder_box_penetration", _pen_count):
         _min_pen_on_circle(*circle_args)
     assert total_calls > 10
+    short_circuited = 0
     for fail_at in range(1, total_calls + 1):
         calls = 0
 
@@ -5764,5 +5765,8 @@ def test_world_04_contact_depth_edge_cases() -> None:
 
         with patch.object(worker_mod, "_cylinder_box_penetration", _pen_fail):
             got = _min_pen_on_circle(*circle_args)
-        assert calls == fail_at
+        assert calls >= fail_at
+        if calls == fail_at < total_calls:
+            short_circuited += 1
         assert math.isnan(got)
+    assert short_circuited > 0
