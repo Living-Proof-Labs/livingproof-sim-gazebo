@@ -84,7 +84,7 @@ jobs:
           path: dist/
           retention-days: 14
       - name: Publish and verify the tested release assets
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@6a9abaac7583f7c47083f9967cd73a3e90777328 # v10.0.51
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@191d94f6e5ca6082de1870c955addf3b8075ea8e # v10.0.53
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           asset-policy: strict
