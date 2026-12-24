@@ -104,16 +104,36 @@ def quat_from_yaw(yaw_rad: float) -> tuple[float, float, float, float]:
     return (math.cos(half), 0.0, 0.0, math.sin(half))
 
 
+def _normalize_vec3(
+    v: tuple[float, float, float],
+) -> tuple[float, float, float] | None:
+    vx, vy, vz = v
+    if not all(math.isfinite(c) for c in (vx, vy, vz)):
+        return None
+    scale = max(abs(vx), abs(vy), abs(vz))
+    if scale == 0.0:
+        return (0.0, 0.0, 0.0)
+    sx, sy, sz = vx / scale, vy / scale, vz / scale
+    norm_scaled = math.hypot(sx, sy, sz)
+    if scale < _EPS and scale * norm_scaled < _EPS:
+        return (0.0, 0.0, 0.0)
+    return (sx / norm_scaled, sy / norm_scaled, sz / norm_scaled)
+
+
 def quat_from_axis_angle(
     axis: tuple[float, float, float], angle_rad: float
 ) -> tuple[float, float, float, float]:
-    ax, ay, az = axis
-    norm = math.sqrt(ax * ax + ay * ay + az * az)
-    if norm < _EPS:
+    if not math.isfinite(angle_rad):
+        return (math.nan, math.nan, math.nan, math.nan)
+    unit = _normalize_vec3(axis)
+    if unit is None:
+        return (math.nan, math.nan, math.nan, math.nan)
+    ux, uy, uz = unit
+    if ux == 0.0 and uy == 0.0 and uz == 0.0:
         return (1.0, 0.0, 0.0, 0.0)
     half = 0.5 * angle_rad
-    s = math.sin(half) / norm
-    return quat_normalize((math.cos(half), ax * s, ay * s, az * s))
+    s = math.sin(half)
+    return quat_normalize((math.cos(half), ux * s, uy * s, uz * s))
 
 
 def quat_to_rpy(q: tuple[float, float, float, float]) -> tuple[float, float, float]:
@@ -134,11 +154,12 @@ def quat_to_rpy(q: tuple[float, float, float, float]) -> tuple[float, float, flo
 def _quat_from_z_to(
     direction: tuple[float, float, float],
 ) -> tuple[float, float, float, float]:
-    dx, dy, dz = direction
-    norm = math.sqrt(dx * dx + dy * dy + dz * dz)
-    if norm < _EPS:
+    unit = _normalize_vec3(direction)
+    if unit is None:
+        return (math.nan, math.nan, math.nan, math.nan)
+    dx, dy, dz = unit
+    if dx == 0.0 and dy == 0.0 and dz == 0.0:
         return (1.0, 0.0, 0.0, 0.0)
-    dx, dy, dz = dx / norm, dy / norm, dz / norm
     if dz > 1.0 - 1e-9:
         return (1.0, 0.0, 0.0, 0.0)
     if dz < -1.0 + 1e-9:
@@ -165,14 +186,11 @@ def _quat_from_attrs(
         return quat_normalize(quat_mul(quat_mul(qx, qy), qz))
     if "axisangle" in attrs:
         ax, ay, az, ang = _floats(attrs["axisangle"], 4)
+        if not all(math.isfinite(v) for v in (ax, ay, az, ang)):
+            return (math.nan, math.nan, math.nan, math.nan)
         if angle_deg:
             ang = math.radians(ang)
-        norm = math.sqrt(ax * ax + ay * ay + az * az)
-        if norm < _EPS:
-            return (1.0, 0.0, 0.0, 0.0)
-        half = 0.5 * ang
-        s = math.sin(half) / norm
-        return quat_normalize((math.cos(half), ax * s, ay * s, az * s))
+        return quat_from_axis_angle((ax, ay, az), ang)
     if "zaxis" in attrs:
         zx, zy, zz = _floats(attrs["zaxis"], 3)
         return _quat_from_z_to((zx, zy, zz))
@@ -338,7 +356,7 @@ def _geom_spec(
                 f"MJCF {gtype} geom {name!r} has non-finite fromto midpoint {pos!r}."
             )
         dx, dy, dz = x2 - x1, y2 - y1, z2 - z1
-        length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        length = math.hypot(dx, dy, dz)
         quat = _quat_from_z_to((dx, dy, dz))
         sizes = _floats(attrs.get("size"))
         radius = sizes[0] if sizes else 0.01
@@ -642,11 +660,19 @@ def translate_robot(
             s_pos = (
                 _floats(s_attrs.get("pos"), 3) if "pos" in s_attrs else [0.0, 0.0, 0.0]
             )
-            s_quat = list(_quat_from_attrs(s_attrs, angle_deg))
+            if not all(math.isfinite(v) for v in s_pos):
+                raise ValueError(
+                    f"MJCF site {sname!r} requires finite pos, got {tuple(s_pos)!r}."
+                )
+            s_quat = _quat_from_attrs(s_attrs, angle_deg)
+            if not all(math.isfinite(v) for v in s_quat):
+                raise ValueError(
+                    f"MJCF site {sname!r} requires finite orientation, got {s_quat!r}."
+                )
             sites_by_name[sname] = {
                 "link": name,
                 "local_pos": s_pos,
-                "local_quat": s_quat,
+                "local_quat": list(s_quat),
             }
 
         collision_parts: list[str] = []
@@ -905,6 +931,11 @@ def translate_robot(
             f"MJCF base body {base_name!r} requires finite pos, got {base_pos!r}."
         )
     base_quat = _quat_from_attrs(base_el.attrib, angle_deg)
+    if not all(math.isfinite(v) for v in base_quat):
+        raise ValueError(
+            f"MJCF base body {base_name!r} has non-finite base pose orientation "
+            f"{base_quat!r}."
+        )
     initial_joint_positions: dict[str, float] = {j["name"]: 0.0 for j in joints_meta}
 
     keyframe_name = robot_model.get("keyframe")
