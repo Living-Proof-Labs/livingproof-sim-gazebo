@@ -5377,6 +5377,16 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
     assert _cylinder_box_contact_depth(
         (0.0, 0.0, 1.1), 0.2, 0.2, (2.0, 0.0, 0.0, 0.0), unit_box
     ) == pytest.approx(0.1, abs=1e-12)
+    import sys
+
+    fmax = sys.float_info.max
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0),
+        0.1 * fmax,
+        0.3,
+        ident,
+        {"centre": (0.0, 0.0, 0.1 * fmax), "size": (2.0, 2.0, fmax)},
+    ) == pytest.approx(0.1 * fmax, rel=1e-12)
 
     # 5. _capsule_box_contact_depth guards negative radius and huge ints.
     assert (

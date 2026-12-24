@@ -529,6 +529,18 @@ def _min_pen_on_circle(
 _CYL_OVERFLOW = object()
 
 
+def _slab_overflows(corners: list[tuple[float, float, float]], half_z: float) -> bool:
+    if not math.isfinite(half_z):
+        return False
+    return any(
+        not math.isfinite(corners[j][k] - corners[i][k])
+        for i, j in _BOX_EDGES
+        for k in range(3)
+    ) or any(
+        not math.isfinite(plane - c[2]) for c in corners for plane in (-half_z, half_z)
+    )
+
+
 def _cylinder_box_contact_depth_scaled(
     radius: float,
     half_len: float,
@@ -568,8 +580,12 @@ def _cylinder_box_contact_depth_scaled(
     z_max = max(c[2] for c in corners)
     if z_min > half_len + tol or z_max < -half_len - tol:
         return None
+    if _slab_overflows(corners, half_len):
+        return _CYL_OVERFLOW
     slab_pts = _slab_projection_points(corners, half_len)
     if slab_pts:
+        if not all(math.isfinite(v) for pt in slab_pts for v in pt):
+            return _CYL_OVERFLOW
         closest_2d = _closest_point_on_convex_2d_to_origin(slab_pts)
         dist_2d = math.hypot(closest_2d[0], closest_2d[1])
         if not math.isfinite(dist_2d):
@@ -653,9 +669,14 @@ def _cylinder_box_contact_depth_scaled(
             if best < -tol:
                 return None
         return max(0.0, best)
-    tol_pts = _slab_projection_points(corners, half_len + tol)
+    tol_half = half_len + tol
+    if _slab_overflows(corners, tol_half):
+        return _CYL_OVERFLOW
+    tol_pts = _slab_projection_points(corners, tol_half)
     if not tol_pts:
         return None
+    if not all(math.isfinite(v) for pt in tol_pts for v in pt):
+        return _CYL_OVERFLOW
     closest_2d = _closest_point_on_convex_2d_to_origin(tol_pts)
     dist_2d = math.hypot(closest_2d[0], closest_2d[1])
     if not math.isfinite(dist_2d):
