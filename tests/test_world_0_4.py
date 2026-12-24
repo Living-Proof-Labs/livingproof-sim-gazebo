@@ -5227,3 +5227,282 @@ def test_distance_helpers_normalize_quats_and_harden_obb_and_capsule_exact():
         )
         == math.inf
     )
+
+
+def test_world_04_normals_validation_and_contact_bounds() -> None:
+    """Regression coverage for #220 world-loader normals, validation, and contact helpers."""
+    import json
+
+    from livingproof_sim_gazebo._robot_worker import (
+        _capsule_box_contact_depth,
+        _cylinder_box_contact_depth,
+        _obb_box_contact_depth,
+        compute_collider_contacts,
+    )
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+
+    # 1. _surface_normal_at ignores non-walkable box tops adjacent to a pitched ramp.
+    c30 = math.cos(math.radians(30.0))
+    s30 = math.sin(math.radians(30.0))
+    ramp_pt = (-0.05 * s30, 0.0, 0.5 + 0.05 * c30)
+    ramp = {
+        "name": "r-up",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 30.0,
+    }
+    for non_walkable_role in ("wall", "threshold", "coaming", "obstacle"):
+        blocker = {
+            "name": "adj",
+            "role": non_walkable_role,
+            "type": "box",
+            "centre": [ramp_pt[0] + 0.5, 0.0, ramp_pt[2] / 2.0],
+            "size": [1.0, 1.0, ramp_pt[2]],
+        }
+        normal = realization._surface_normal_at(ramp_pt, [blocker, ramp], 0.1)
+        assert normal == pytest.approx((-s30, 0.0, c30), abs=1e-12)
+    # Walkable flat step top still prefers straight up.
+    flat_step = {
+        "name": "adj-step",
+        "role": "step",
+        "type": "box",
+        "centre": [ramp_pt[0] + 0.5, 0.0, ramp_pt[2] / 2.0],
+        "size": [1.0, 1.0, ramp_pt[2]],
+    }
+    assert realization._surface_normal_at(ramp_pt, [flat_step, ramp], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+
+    # 2. _surface_normal_at ranks competing ramp normals by signed clearance when penetrating.
+    c45 = math.sqrt(0.5)
+    r_left = {
+        "name": "r-l",
+        "role": "ramp",
+        "type": "box",
+        "centre": [-0.5 * c45 - 0.5 * c45, 0.0, 0.5 * c45 - 0.5 * c45],
+        "size": [1.0, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": -45.0,
+    }
+    r_right = {
+        "name": "r-r",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.5 * c45 + 0.5 * c45, 0.0, 0.5 * c45 - 0.5 * c45],
+        "size": [1.0, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    low_wall = {
+        "name": "wall-low",
+        "role": "wall",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.1],
+        "size": [0.5, 0.5, 0.1],
+    }
+    seam_normal = realization._surface_normal_at(
+        (0.0, 0.0, 0.0), [r_left, r_right, low_wall], 0.1
+    )
+    assert abs(seam_normal[0]) == pytest.approx(c45, abs=1e-12)
+    assert seam_normal[2] == pytest.approx(c45, abs=1e-12)
+
+    # 3. _obb_box_contact_depth exact fallback handles overflowing delta/sums and huge ints.
+    assert _obb_box_contact_depth(
+        (0.9e308, 0.0, 0.0),
+        (1.0e308, 1.0, 1.0),
+        ident,
+        {"centre": (-0.9e308, 0.0, 0.0), "size": (1.7e308, 2.0, 2.0)},
+    ) == pytest.approx(2.0, rel=1e-12)
+    assert _obb_box_contact_depth(
+        (0.0, 0.0, 0.0),
+        (1.5e308, 1.5e308, 1.5e308),
+        ident,
+        {"centre": (1.5e308, 0.0, 0.0), "size": (1.5e308, 1.5e308, 1.5e308)},
+    ) == pytest.approx(7.5e307, rel=1e-12)
+    assert (
+        _obb_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            (1.5e308, 1.5e308, 1.5e308),
+            ident,
+            {"centre": (0.0, 0.0, 0.0), "size": (1.5e308, 1.5e308, 1.5e308)},
+        )
+        == math.inf
+    )
+    assert (
+        _obb_box_contact_depth(
+            (10**400, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            ident,
+            {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0)},
+        )
+        is None
+    )
+
+    # 4. _cylinder_box_contact_depth guards NaN, negatives, huge ints, and scales overflow.
+    unit_box = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0)}
+    assert (
+        _cylinder_box_contact_depth((0.0, 0.0, 0.0), float("nan"), 0.2, ident, unit_box)
+        is None
+    )
+    assert (
+        _cylinder_box_contact_depth((0.0, 0.0, 0.0), 0.1, -0.2, ident, unit_box) is None
+    )
+    assert (
+        _cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            0.2,
+            0.2,
+            ident,
+            {"centre": (0.0, 0.0, 0.0), "size": (-0.1, 1.0, 1.0)},
+        )
+        is None
+    )
+    assert (
+        _cylinder_box_contact_depth((10**400, 0.0, 0.0), 0.2, 0.2, ident, unit_box)
+        is None
+    )
+    assert _cylinder_box_contact_depth(
+        (-1e308, 0.0, 0.0),
+        1.5e308,
+        1.5e308,
+        ident,
+        {"centre": (1e308, 0.0, 0.0), "size": (1.5e308, 1.5e308, 1.5e308)},
+    ) == pytest.approx(2.5e307, rel=1e-12)
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 1.1), 0.2, 0.2, (2.0, 0.0, 0.0, 0.0), unit_box
+    ) == pytest.approx(0.1, abs=1e-12)
+
+    # 5. _capsule_box_contact_depth guards negative radius and huge ints.
+    assert (
+        _capsule_box_contact_depth((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), -0.1, unit_box)
+        is None
+    )
+    assert (
+        _capsule_box_contact_depth((10**400, 0.0, 0.0), (0.0, 0.0, 1.0), 0.1, unit_box)
+        is None
+    )
+
+    # 6. compute_collider_contacts omits non-finite depths consistently for all shapes.
+    huge_world = [
+        {
+            "name": "box1",
+            "role": "wall",
+            "type": "box",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [1.7e308, 1.7e308, 1.7e308],
+        }
+    ]
+    link_states = {"b": {"pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}}
+    colliders = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 1e308},
+        },
+        {
+            "name": "c",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 1e308, "length": 1.0},
+        },
+        {
+            "name": "y",
+            "link": "b",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 1.5e308, "length": 3e308},
+        },
+        {
+            "name": "k",
+            "link": "b",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"size": [3e308, 3e308, 3e308]},
+        },
+    ]
+    contacts = compute_collider_contacts(colliders, link_states, huge_world)
+    assert contacts == []
+    json.dumps(contacts, allow_nan=False)
+
+    # 7. Distance helpers reject negative box sizes, huge ints, zero ray dirs, and inf hits.
+    neg_box = {"centre": [0.0, 0.0, 0.0], "size": [-2.0, 2.0, 2.0], "quat": ident}
+    assert math.isnan(realization.point_box_distance((0.0, 0.0, 0.0), neg_box))
+    assert math.isnan(realization.point_box_signed_distance((0.0, 0.0, 0.0), neg_box))
+    assert math.isnan(
+        realization.segment_box_distance((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), neg_box)
+    )
+    assert (
+        realization.ray_box_distance((-5.0, 0.0, 0.0), (1.0, 0.0, 0.0), neg_box) is None
+    )
+    assert math.isnan(
+        realization.point_box_signed_distance((10**400, 0.0, 0.0), unit_box)
+    )
+    assert math.isnan(
+        realization.segment_box_distance((10**400, 0.0, 0.0), (0.0, 0.0, 0.0), unit_box)
+    )
+    assert (
+        realization.ray_box_distance((10**400, 0.0, 0.0), (1.0, 0.0, 0.0), unit_box)
+        is None
+    )
+    assert (
+        realization.ray_box_distance((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), unit_box) is None
+    )
+    assert (
+        realization.ray_box_distance(
+            (0.0, 0.0, 0.0),
+            (1e-11, 0.0, 0.0),
+            {"centre": [1e307, 0.0, 0.0], "size": [2.0, 2.0, 2.0]},
+        )
+        is None
+    )
+
+    # 8. Stepped-ramp z-axis collapse is rejected.
+    tiny_z = {
+        "name": "tiny-z",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 1e-6],
+        "size": [1.0, 1.0, 1e-22],
+        "axis": "x",
+        "steps": 3,
+        "uphill": "+",
+    }
+    problem = realization._world_04_geometry_problem(tiny_z, 2.0)
+    assert problem is not None and "collapse" in problem
+
+    # 9. Omitted region z is checked against wall_height - _BOUND_EPS.
+    assert (
+        realization._world_04_places_problem(
+            [{"name": "reg", "type": "region", "x": [0, 1], "y": [0, 1]}], 5e-10
+        )
+        == "place 'reg' z 0.0"
+    )
+
+    # 10. Invalid XML 1.0 control characters are rejected before SDF emission.
+    doc, _ = _load_fixture("stairs-and-landing.json")
+    ext = realization.default_realization(doc["id"], doc["content_version"])
+    bad_id = copy.deepcopy(doc)
+    bad_id["id"] = "bad\x0bid"
+    with pytest.raises(realization.Unsupported, match="invalid XML"):
+        realization.supported(bad_id, ext)
+    bad_geom = copy.deepcopy(doc)
+    bad_geom["geometry"][0]["name"] = "g\x0bname"
+    with pytest.raises(realization.Unsupported, match="invalid XML"):
+        realization.supported(bad_geom, ext)
+    bad_place = copy.deepcopy(doc)
+    bad_place["places"][0]["name"] = "p\x0bname"
+    with pytest.raises(realization.Unsupported, match="invalid XML"):
+        realization.supported(bad_place, ext)

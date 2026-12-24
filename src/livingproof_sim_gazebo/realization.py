@@ -27,6 +27,9 @@ FORMAT_04 = "livingproof-world/0.4"
 SUPPORTED_FORMATS = (SUPPORTED_FORMAT, "livingproof-world/0.3", FORMAT_04)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 IDENTITY_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
+_INVALID_XML_10_RE = re.compile(
+    r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]"
+)
 _EPS = 1e-6  # floor-contact tolerance for rounded authoring coordinates
 _BOUND_EPS = 1e-9  # wall_height and zero-pitch tolerance matching livingproof-worlds
 _IDENTITY_QUAT = (1.0, 0.0, 0.0, 0.0)
@@ -634,22 +637,20 @@ def _normalize_quat_float(
     return (qs[0] / qnorm, qs[1] / qnorm, qs[2] / qnorm, qs[3] / qnorm)
 
 
+def _safe_float(value: object) -> float | None:
+    try:
+        out = float(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def point_box_distance(
     point: tuple[float, float, float] | list[float], box: dict
 ) -> float:
     """Euclidean distance from a world-frame point to a solid oriented box (0 inside)."""
-    centre = box["centre"]
-    size = box["size"]
-    quat = _normalize_quat_float(box.get("quat", _IDENTITY_QUAT))
-    rel = (
-        float(point[0]) - float(centre[0]),
-        float(point[1]) - float(centre[1]),
-        float(point[2]) - float(centre[2]),
-    )
-    if quat != _IDENTITY_QUAT:
-        rel = _quat_rotate(_quat_conj(quat), rel)
-    half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
-    return _point_aabb_distance(rel, half)
+    signed = point_box_signed_distance(point, box)
+    return signed if math.isnan(signed) else max(0.0, signed)
 
 
 def _quat_rotate_rational(
@@ -719,23 +720,27 @@ def point_box_signed_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    if not all(math.isfinite(float(v)) for v in (*point, *centre, *size, *quat)):
+    p_vals = tuple(_safe_float(v) for v in point)
+    c_vals = tuple(_safe_float(v) for v in centre)
+    s_vals = tuple(_safe_float(v) for v in size)
+    q_vals = tuple(_safe_float(v) for v in quat)
+    if any(v is None for v in (*p_vals, *c_vals, *s_vals, *q_vals)):
         return math.nan
-    if any(float(s) < 0.0 for s in size):
+    pf: tuple[float, float, float] = p_vals  # type: ignore[assignment]
+    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
+    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
+    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
+    if any(s < 0.0 for s in sf):
         return math.nan
-    qf = _normalize_quat_float(quat)
-    rel = (
-        float(point[0]) - float(centre[0]),
-        float(point[1]) - float(centre[1]),
-        float(point[2]) - float(centre[2]),
-    )
+    qf = _normalize_quat_float(qf_raw)
+    rel = (pf[0] - cf[0], pf[1] - cf[1], pf[2] - cf[2])
     if not all(math.isfinite(v) for v in rel):
-        return _point_box_signed_distance_exact(point, centre, size, qf)
+        return _point_box_signed_distance_exact(pf, cf, sf, qf)
     if qf != _IDENTITY_QUAT:
         rel = _quat_rotate(_quat_conj(qf), rel)
-    half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
+    half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
     if not all(math.isfinite(v) for v in (*rel, *half)):
-        return _point_box_signed_distance_exact(point, centre, size, qf)
+        return _point_box_signed_distance_exact(pf, cf, sf, qf)
     margins = tuple(half[i] - abs(rel[i]) for i in range(3))
     if all(m >= 0.0 for m in margins):
         depth = min(margins)
@@ -850,31 +855,35 @@ def segment_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    if not all(math.isfinite(float(v)) for v in (*p0, *p1, *centre, *size, *quat)):
+    p0_vals = tuple(_safe_float(v) for v in p0)
+    p1_vals = tuple(_safe_float(v) for v in p1)
+    c_vals = tuple(_safe_float(v) for v in centre)
+    s_vals = tuple(_safe_float(v) for v in size)
+    q_vals = tuple(_safe_float(v) for v in quat)
+    if any(v is None for v in (*p0_vals, *p1_vals, *c_vals, *s_vals, *q_vals)):
         return math.nan
-    qf = _normalize_quat_float(quat)
-    a = (
-        float(p0[0]) - float(centre[0]),
-        float(p0[1]) - float(centre[1]),
-        float(p0[2]) - float(centre[2]),
-    )
-    b = (
-        float(p1[0]) - float(centre[0]),
-        float(p1[1]) - float(centre[1]),
-        float(p1[2]) - float(centre[2]),
-    )
+    p0f: tuple[float, float, float] = p0_vals  # type: ignore[assignment]
+    p1f: tuple[float, float, float] = p1_vals  # type: ignore[assignment]
+    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
+    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
+    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
+    if any(s < 0.0 for s in sf):
+        return math.nan
+    qf = _normalize_quat_float(qf_raw)
+    a = (p0f[0] - cf[0], p0f[1] - cf[1], p0f[2] - cf[2])
+    b = (p1f[0] - cf[0], p1f[1] - cf[1], p1f[2] - cf[2])
     if not all(math.isfinite(v) for v in (*a, *b)):
-        return _segment_box_distance_exact(p0, p1, centre, size, quat)
+        return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
     if qf != _IDENTITY_QUAT:
         inv = _quat_conj(qf)
         a = _quat_rotate(inv, a)
         b = _quat_rotate(inv, b)
     d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
-    half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
+    half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
     if not all(math.isfinite(v) for v in (*a, *b, *d, *half)) or (
         max(abs(v) for v in (*a, *b, *half)) > 1e6
     ):
-        return _segment_box_distance_exact(p0, p1, centre, size, quat)
+        return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
 
     # f(t) = sum_i max(0, |a_i + t*d_i| - half_i)^2 is piecewise quadratic on [0, 1].
     breakpoints = {0.0, 1.0}
@@ -884,7 +893,7 @@ def segment_box_distance(
         for bound in (-half[i], half[i]):
             num = bound - a[i]
             if not math.isfinite(num):
-                return _segment_box_distance_exact(p0, p1, centre, size, quat)
+                return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             t = num / d[i]
             if 0.0 < t < 1.0:
                 breakpoints.add(t)
@@ -906,7 +915,7 @@ def segment_box_distance(
             else:
                 continue
             if not math.isfinite(u):
-                return _segment_box_distance_exact(p0, p1, centre, size, quat)
+                return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             active.append((u, d[i]))
         scale = max((max(abs(u), abs(di)) for u, di in active), default=0.0)
         if scale > 0.0:
@@ -922,7 +931,7 @@ def segment_box_distance(
             t_star = mid
         pt = (a[0] + t_star * d[0], a[1] + t_star * d[1], a[2] + t_star * d[2])
         if not all(math.isfinite(v) for v in pt):
-            return _segment_box_distance_exact(p0, p1, centre, size, quat)
+            return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
         best = min(best, _point_aabb_distance(pt, half))
     return best
 
@@ -936,27 +945,35 @@ def ray_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    if not all(
-        math.isfinite(float(v)) for v in (*origin, *direction, *centre, *size, *quat)
-    ):
+    o_vals = tuple(_safe_float(v) for v in origin)
+    d_vals = tuple(_safe_float(v) for v in direction)
+    c_vals = tuple(_safe_float(v) for v in centre)
+    s_vals = tuple(_safe_float(v) for v in size)
+    q_vals = tuple(_safe_float(v) for v in quat)
+    if any(v is None for v in (*o_vals, *d_vals, *c_vals, *s_vals, *q_vals)):
         return None
-    qf = _normalize_quat_float(quat)
-    rel_o = (
-        float(origin[0]) - float(centre[0]),
-        float(origin[1]) - float(centre[1]),
-        float(origin[2]) - float(centre[2]),
-    )
-    rel_d = (float(direction[0]), float(direction[1]), float(direction[2]))
+    of: tuple[float, float, float] = o_vals  # type: ignore[assignment]
+    df: tuple[float, float, float] = d_vals  # type: ignore[assignment]
+    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
+    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
+    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
+    if any(s < 0.0 for s in sf):
+        return None
+    qf = _normalize_quat_float(qf_raw)
+    rel_o = (of[0] - cf[0], of[1] - cf[1], of[2] - cf[2])
+    rel_d = df
     if qf != _IDENTITY_QUAT:
         inv = _quat_conj(qf)
         rel_o = _quat_rotate(inv, rel_o)
         rel_d = _quat_rotate(inv, rel_d)
     if not all(math.isfinite(v) for v in (*rel_o, *rel_d)):
         return None
+    if all(abs(d) < 1e-12 for d in rel_d):
+        return None
     tmin = -math.inf
     tmax = math.inf
     for i in range(3):
-        half = 0.5 * float(size[i])
+        half = 0.5 * sf[i]
         lo, hi = -half, half
         d = rel_d[i]
         o = rel_o[i]
@@ -974,7 +991,8 @@ def ray_box_distance(
             return None
     if tmax < 0.0:
         return None
-    return max(tmin, 0.0)
+    hit = max(tmin, 0.0)
+    return hit if math.isfinite(hit) else None
 
 
 def _box_bounds_problem(centre, size, label: str) -> str | None:
@@ -1090,14 +1108,21 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         origin = geometry["centre"]
         axis_idx = _axis_index(geometry)
         run = float(geometry["size"][axis_idx]) / int(geometry["steps"])
+        rise = float(geometry["size"][2]) / int(geometry["steps"])
         tol = 1e-6 * run
+        z_tol = 1e-6 * rise
         decl_lo = float(origin[axis_idx]) - 0.5 * float(geometry["size"][axis_idx])
         decl_hi = float(origin[axis_idx]) + 0.5 * float(geometry["size"][axis_idx])
+        decl_base = float(origin[2]) - 0.5 * float(geometry["size"][2])
+        decl_top = float(origin[2]) + 0.5 * float(geometry["size"][2])
         prev_centre: float | None = None
+        prev_z_centre: float | None = None
+        prev_z_hi: float | None = None
         prev_lo: float | None = None
         prev_hi: float | None = None
         min_lo = math.inf
         max_hi = -math.inf
+        max_z_hi = -math.inf
         for step in stepped_ramp_steps(geometry):
             offsets = (step["centre"][i] - float(origin[i]) for i in range(3))
             if not all(
@@ -1106,9 +1131,13 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 return f"geometry {name!r} (ramp) steps overflow or underflow floats"
             if prev_centre is not None and step["centre"][axis_idx] == prev_centre:
                 return f"geometry {name!r} (ramp) steps collapse in floating point"
+            if prev_z_centre is not None and step["centre"][2] == prev_z_centre:
+                return f"geometry {name!r} (ramp) steps collapse in floating point"
             lo = step["centre"][axis_idx] - 0.5 * step["size"][axis_idx]
             hi = step["centre"][axis_idx] + 0.5 * step["size"][axis_idx]
-            if not (math.isfinite(lo) and math.isfinite(hi)):
+            z_lo = step["centre"][2] - 0.5 * step["size"][2]
+            z_hi = step["centre"][2] + 0.5 * step["size"][2]
+            if not all(math.isfinite(val) for val in (lo, hi, z_lo, z_hi)):
                 return f"geometry {name!r} (ramp) steps overflow or underflow floats"
             if prev_hi is not None and prev_lo is not None:
                 gap = (
@@ -1118,12 +1147,23 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 )
                 if gap > tol:
                     return f"geometry {name!r} (ramp) steps overlap or separate in floating point"
+            if prev_z_hi is not None and z_hi <= prev_z_hi:
+                return f"geometry {name!r} (ramp) steps collapse in floating point"
+            if abs(z_lo - decl_base) > z_tol:
+                return f"geometry {name!r} (ramp) steps exceed declared bounds in floating point"
             prev_centre = step["centre"][axis_idx]
+            prev_z_centre = step["centre"][2]
+            prev_z_hi = z_hi
             prev_lo = lo
             prev_hi = hi
             min_lo = min(min_lo, lo)
             max_hi = max(max_hi, hi)
-        if abs(min_lo - decl_lo) > tol or abs(max_hi - decl_hi) > tol:
+            max_z_hi = max(max_z_hi, z_hi)
+        if (
+            abs(min_lo - decl_lo) > tol
+            or abs(max_hi - decl_hi) > tol
+            or abs(max_z_hi - decl_top) > z_tol
+        ):
             return f"geometry {name!r} (ramp) steps exceed declared bounds in floating point"
         bottom = float(geometry["centre"][2]) - 0.5 * float(geometry["size"][2])
         top = float(geometry["centre"][2]) + 0.5 * float(geometry["size"][2])
@@ -1181,6 +1221,8 @@ def _places_problem(
         name = place.get("name")
         if type(name) is not str or not name:
             return "place name must be a non-empty string"
+        if _INVALID_XML_10_RE.search(name):
+            return f"place name {name!r} contains invalid XML characters"
         if name in seen_names:
             return f"place name {name!r} is duplicated"
         seen_names.add(name)
@@ -1196,15 +1238,18 @@ def _places_problem(
             ) or _interval_problem(place.get("y"), f"place {name!r} y")
             if problem:
                 return problem
-            if allow_z and "z" in place:
+            if allow_z:
                 assert wall_height is not None
-                z_val = place["z"]
-                if (
-                    not _finite_number(z_val)
-                    or float(z_val) < 0.0
-                    or float(z_val) >= wall_height - _BOUND_EPS
-                ):
-                    return f"place {name!r} z {_safe_repr(z_val)}"
+                if "z" in place:
+                    z_val = place["z"]
+                    if (
+                        not _finite_number(z_val)
+                        or float(z_val) < 0.0
+                        or float(z_val) >= wall_height - _BOUND_EPS
+                    ):
+                        return f"place {name!r} z {_safe_repr(z_val)}"
+                elif 0.0 >= wall_height - _BOUND_EPS:
+                    return f"place {name!r} z 0.0"
         elif kind == "pose":
             problem = _vec3_problem(place.get("position"), f"place {name!r} position")
             if problem:
@@ -1283,6 +1328,8 @@ def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
     name = geometry.get("name")
     if type(name) is not str or not name:
         return "geometry name must be a non-empty string"
+    if _INVALID_XML_10_RE.search(name):
+        return f"geometry name {name!r} contains invalid XML characters"
     if name in RESERVED_MODEL_NAMES:
         return f"geometry name {name!r} is reserved for Gazebo models"
     if name in seen_names:
@@ -1293,6 +1340,8 @@ def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
 def supported(world: dict, extension: dict) -> None:
     """Raise Unsupported for the first declared feature that cannot be mapped."""
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
+    if type(fid) is str and _INVALID_XML_10_RE.search(fid):
+        raise Unsupported(fid, ver, f"world id {fid!r} contains invalid XML characters")
     world_format = world.get("format")
     if type(world_format) is not str or world_format not in SUPPORTED_FORMATS:
         raise Unsupported(fid, ver, f"world format {world_format!r}")
@@ -1888,6 +1937,8 @@ def _surface_normal_at(
                     normal = (-normal[0], -normal[1], -normal[2])
                 candidates.append(normal)
         else:
+            if item.get("role") not in ("floor", "step", "ramp"):
+                continue
             for prim in geometry_primitives([item]):
                 centre = prim["centre"]
                 hx, hy, hz = (0.5 * float(v) for v in prim["size"])
@@ -1910,7 +1961,9 @@ def _surface_normal_at(
             float(point[1]) + radius * normal[1],
             float(point[2]) + radius * normal[2],
         )
-        clearance = min(point_box_distance(probe_pos, prim) for prim in primitives)
+        clearance = min(
+            point_box_signed_distance(probe_pos, prim) for prim in primitives
+        )
         if clearance > best_clearance + 1e-12:
             best_clearance = clearance
             best_normal = normal
