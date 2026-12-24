@@ -81,7 +81,11 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   equal axis-aligned box collisions and visuals inside a single static model
   named after the ramp (`collision` names `step-1` .. `step-N`). `steps` is
   capped at `MAX_RAMP_STEPS` (`1024`), a defensive simulator bound tighter than
-  `world-0.4.schema.json`, which sets no `maximum`.
+  `world-0.4.schema.json`, which sets no `maximum`. Expanded step names
+  (`<name>-step-1` .. `<name>-step-N`) may not collide with any other declared
+  geometry name in either declaration order (matching `livingproof-sim-mujoco`,
+  and also catching a stepped ramp whose raw name matches an earlier stepped
+  ramp's expanded step name).
 - Elevated `region` places with optional `z` (`0 <= z < wall_height - 1e-9`,
   default `0.0`); `pose`, `segment`, and `polyline` points/references also
   require `0 <= z < wall_height - 1e-9`.
@@ -132,6 +136,10 @@ with the same shape of example. Gazebo is not started in that case either.
   verbatim. Box bounds (`centre +/- size / 2`) and spans must remain finite.
 - Geometry names (for boxes and ramps) may not collide with Gazebo's reserved
   model names (`places`, `probe`, `robot`, and `livingproof_screencast_camera`).
+  For cross-simulator parity with `livingproof-sim-mujoco`, stepped-ramp
+  expanded names (`<name>-step-<k>`) also may not collide with any other
+  geometry name in either declaration order (even though Gazebo emits a single
+  `<model>` with `<collision name="step-<k>">` entries).
 - Pitched ramps become rotated static box models matching the `0.4` corner
   convention (all corner coordinates must remain finite); stepped ramps become
   static models with one box collision and visual per step inside link `link`
