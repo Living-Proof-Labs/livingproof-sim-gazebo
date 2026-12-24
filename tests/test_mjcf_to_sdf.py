@@ -2827,3 +2827,60 @@ def test_motor_and_position_actuator_gear_and_effort(tmp_path):
         )
         with pytest.raises(ValueError, match="non-finite effort limit"):
             _translate_xml(tmp_path, overflow_xml, actuators=["a"])
+
+    # Asymmetric forcerange with negative gear clamps before multiplying by gear.
+    s_p = by_name["s_p"]
+    assert compute_actuator_force(s_p, -10.0, 0.0, 0.0) == pytest.approx(6.0)
+    assert compute_actuator_force(s_p, 10.0, 0.0, 0.0) == pytest.approx(-15.0)
+
+    # Zero gear with forcelimited="true" emits SDF <effort>0.0</effort>, and
+    # gear inherited via <default> applies identically.
+    extra_xml = (
+        '<mujoco><default><default class="g"><motor gear="2.5"/></default></default>'
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="w0"><joint name="j0" type="hinge" axis="0 0 1"/></body>'
+        '<body name="wd"><joint name="jd" type="hinge" axis="0 0 1"/></body>'
+        "</body></worldbody><actuator>"
+        '<motor name="m0" joint="j0" gear="0.0" forcerange="-5 5"/>'
+        '<motor name="md" class="g" joint="jd" forcerange="-4 4"/>'
+        "</actuator></mujoco>"
+    )
+    extra_tr = _translate_xml(tmp_path, extra_xml, actuators=["m0", "md"])
+    extra_efforts = {
+        j.get("name"): float(j.find("axis/limit/effort").text)
+        for j in ET.fromstring(extra_tr.sdf).findall("joint")
+    }
+    assert extra_efforts["j0"] == 0.0
+    assert extra_efforts["jd"] == pytest.approx(10.0)
+    extra_acts = {a["name"]: a for a in extra_tr.actuators}
+    assert extra_acts["md"]["gear"] == pytest.approx(2.5)
+    assert compute_actuator_force(extra_acts["md"], 2.0, 0.0, 0.0) == pytest.approx(5.0)
+
+    # Summed SDF <effort> overflow across two finite-effort geared actuators must fail.
+    sum_overflow_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 0 1"/></body>'
+        "</body></worldbody><actuator>"
+        '<motor name="a1" joint="j" gear="1e308" forcerange="-1 1"/>'
+        '<position name="a2" joint="j" gear="1e308" forcerange="-1 1"/>'
+        "</actuator></mujoco>"
+    )
+    with pytest.raises(ValueError, match="non-finite summed effort limit"):
+        _translate_xml(tmp_path, sum_overflow_xml, actuators=["a1", "a2"])
+
+    # gear * pos overflow on <position> fails under both forcelimited=False and True.
+    for forcelimited in (False, True):
+        with pytest.raises(ValueError, match="non-finite torque"):
+            compute_actuator_force(
+                {
+                    **p_pos,
+                    "kp": 1.0,
+                    "kv": 0.0,
+                    "gear": 1e308,
+                    "forcelimited": forcelimited,
+                    "forcerange": [-5.0, 5.0],
+                },
+                0.0,
+                10.0,
+                0.0,
+            )
