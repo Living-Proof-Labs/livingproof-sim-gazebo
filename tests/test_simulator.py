@@ -689,3 +689,70 @@ def test_velocity_actuators_drive_measured_wheel_velocity_and_base_motion(
     assert abs(zero_left_v) < 0.2
     assert abs(zero_right_v) < 0.2
     assert abs(zero_dx) < 0.005
+
+
+@gazebo
+def test_multiple_actuators_on_same_joint_sum_torques(tmp_path, world_0_2):
+    """Two actuators driving one hinge joint must sum torques instead of overwriting."""
+    xml = """<mujoco model="dual-actuator-arm">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 1.0">
+      <freejoint name="base_joint"/>
+      <inertial pos="0 0 0" mass="100.0" diaginertia="10 10 10"/>
+      <body name="arm" pos="0 0 0">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.02 0.02 0.02"/>
+        <joint name="arm_joint" type="hinge" axis="0 1 0" damping="0.05"/>
+        <geom name="arm_geom" type="box" size="0.1 0.02 0.02" contype="4" conaffinity="0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="m1" joint="arm_joint" forcerange="-5 5"/>
+    <motor name="m2" joint="arm_joint" forcerange="-5 5"/>
+  </actuator>
+</mujoco>
+"""
+    xml_path = tmp_path / "dual_act.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    robot_model = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": digest,
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": ["m1", "m2"],
+        "sensors": [],
+        "control_dt_s": 0.02,
+    }
+    simulator = GazeboSimulator()
+    simulator.setup(
+        {
+            "trial": "dual-actuator-sum",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "dual-act-bot",
+            "robot_model": robot_model,
+            "start": "spawn-entrance",
+        }
+    )
+    obs_cancel = simulator.run_with_robot(
+        {"name": "cancel", "steps": 15},
+        _FakeRobot(robot_model, targets={"m1": 0.2, "m2": -0.2}),
+    )
+    obs_sum = simulator.run_with_robot(
+        {"name": "sum", "steps": 15},
+        _FakeRobot(robot_model, targets={"m1": 0.2, "m2": 0.2}),
+    )
+    obs_single = simulator.run_with_robot(
+        {"name": "single", "steps": 15},
+        _FakeRobot(robot_model, targets={"m1": 0.2, "m2": 0.0}),
+    )
+    simulator.stop()
+
+    q_cancel = obs_cancel[-1].values["joints"]["arm_joint"]["position"]
+    q_sum = obs_sum[-1].values["joints"]["arm_joint"]["position"]
+    q_single = obs_single[-1].values["joints"]["arm_joint"]["position"]
+    assert abs(q_cancel) < 1e-3
+    assert q_single > 0.1
+    assert q_sum == pytest.approx(2.0 * q_single, rel=0.05)

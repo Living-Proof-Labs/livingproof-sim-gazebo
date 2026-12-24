@@ -5057,3 +5057,97 @@ def test_point_box_signed_distance_and_capsule_box_contact_depth():
     assert _capsule_box_contact_depth(
         (offset - 0.1, 0.0, 0.0), (offset + 0.1, 0.0, 0.0), 0.05, far_rot_box
     ) == pytest.approx(1.05, abs=1e-9)
+
+
+def test_distance_helpers_normalize_quats_and_harden_obb_and_capsule_exact():
+    from livingproof_sim_gazebo._robot_worker import (
+        _capsule_box_contact_depth_exact,
+        _obb_box_contact_depth,
+    )
+
+    # Non-unit quaternion (norm sqrt(2)) representing +90 deg rotation around X.
+    ununit_box = {
+        "centre": (0.0, 0.0, 0.0),
+        "size": (1.0, 4.0, 0.2),
+        "quat": (1.0, 1.0, 0.0, 0.0),
+    }
+    assert realization.point_box_distance((0.0, 0.0, 1.5), ununit_box) == pytest.approx(
+        0.0, abs=1e-12
+    )
+    assert realization.segment_box_distance(
+        (0.0, 0.0, 1.5), (0.0, 0.0, 2.5), ununit_box
+    ) == pytest.approx(0.0, abs=1e-12)
+    far_ununit_box = {**ununit_box, "centre": (1e7, 0.0, 0.0)}
+    assert realization.segment_box_distance(
+        (1e7, 0.0, 1.5), (1e7, 0.0, 2.5), far_ununit_box
+    ) == pytest.approx(0.0, abs=1e-12)
+    assert realization.ray_box_distance(
+        (0.0, 1.0, 0.0), (0.0, -1.0, 0.0), ununit_box
+    ) == pytest.approx(0.9, abs=1e-12)
+
+    # _obb_box_contact_depth rejects NaN/inf/negative sizes and normalizes quats.
+    unit_box = {"centre": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0)}
+    assert (
+        _obb_box_contact_depth(
+            (math.nan, 0.0, 0.0), (0.1, 0.1, 0.1), (1.0, 0.0, 0.0, 0.0), unit_box
+        )
+        is None
+    )
+    assert (
+        _obb_box_contact_depth(
+            (math.inf, 0.0, 0.0), (0.1, 0.1, 0.1), (1.0, 0.0, 0.0, 0.0), unit_box
+        )
+        is None
+    )
+    assert (
+        _obb_box_contact_depth(
+            (0.0, 0.0, 0.0), (-0.1, 0.1, 0.1), (1.0, 0.0, 0.0, 0.0), unit_box
+        )
+        is None
+    )
+    assert (
+        _obb_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            (0.1, 0.1, 0.1),
+            (1.0, 0.0, 0.0, 0.0),
+            {"centre": (0.0, 0.0, 0.0), "size": (1.0, -1.0, 1.0)},
+        )
+        is None
+    )
+    assert _obb_box_contact_depth(
+        (0.0, 0.0, 1.5), (0.1, 0.1, 0.1), (2.0, 0.0, 0.0, 0.0), ununit_box
+    ) == pytest.approx(0.2, abs=1e-12)
+
+    # _capsule_box_contact_depth_exact retains overflowing overlap axes instead of skipping.
+    ident = (1.0, 0.0, 0.0, 0.0)
+    assert _capsule_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        1.5e308,
+        (0.0, 0.0, 0.0),
+        (1e308, 1.0, 1.0),
+        ident,
+        1e-6,
+    ) == pytest.approx(1.5e308, rel=1e-12)
+    huge_overlap = _capsule_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        1.5e308,
+        (0.0, 0.0, 0.0),
+        (1e308, 1e308, 1e308),
+        ident,
+        1e-6,
+    )
+    assert huge_overlap == math.inf
+    assert (
+        _capsule_box_contact_depth_exact(
+            (1.5e308, 0.0, 0.0),
+            (1.5e308, 0.0, 0.0),
+            0.5e308,
+            (-1.5e308, 0.0, 0.0),
+            (1e308, 1.0, 1.0),
+            ident,
+            1e-6,
+        )
+        is None
+    )

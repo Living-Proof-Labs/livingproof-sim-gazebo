@@ -25,6 +25,7 @@ from livingproof_sim_gazebo.mjcf_to_sdf import (
 )
 from livingproof_sim_gazebo.realization import (
     MAX_UINT64,
+    _normalize_quat_float,
     _safe_repr,
     geometry_primitives,
     point_box_signed_distance,
@@ -47,8 +48,10 @@ def compute_actuator_force(
     actuator: dict[str, Any], target: float, position: float, velocity: float
 ) -> float:
     """Compute joint torque/force from an MJCF actuator definition."""
-    c_lo, c_hi = actuator["ctrlrange"]
-    u = max(float(c_lo), min(float(c_hi), float(target)))
+    u = float(target)
+    if actuator.get("ctrllimited", True):
+        c_lo, c_hi = actuator["ctrlrange"]
+        u = max(float(c_lo), min(float(c_hi), u))
     kind = actuator["kind"]
     if kind == "motor":
         raw = u
@@ -56,12 +59,18 @@ def compute_actuator_force(
         kv = float(actuator["kv"])
         gear = float(actuator.get("gear", 1.0))
         raw = kv * (u - gear * float(velocity))
-    else:
+    elif kind == "position":
         kp = float(actuator["kp"])
         kv = float(actuator["kv"])
         raw = kp * (u - float(position)) - kv * float(velocity)
-    f_lo, f_hi = actuator["forcerange"]
-    force = max(float(f_lo), min(float(f_hi), raw))
+    else:
+        raise ValueError(
+            f"Unsupported actuator kind {kind!r}; expected 'motor', 'position', or 'velocity'."
+        )
+    force = raw
+    if actuator.get("forcelimited", True):
+        f_lo, f_hi = actuator["forcerange"]
+        force = max(float(f_lo), min(float(f_hi), force))
     if kind == "velocity":
         return float(actuator.get("gear", 1.0)) * force
     return force
@@ -175,6 +184,15 @@ def _obb_box_contact_depth(
     bc = box["centre"]
     bsize = box["size"]
     quat_b = box.get("quat", (1.0, 0.0, 0.0, 0.0))
+    if not all(
+        math.isfinite(float(v))
+        for v in (*centre, *half_a, *quat_a, *bc, *bsize, *quat_b)
+    ):
+        return None
+    if any(float(s) < 0.0 for s in (*half_a, *bsize)):
+        return None
+    quat_a = _normalize_quat_float(quat_a)
+    quat_b = _normalize_quat_float(quat_b)
     half_b = (0.5 * float(bsize[0]), 0.5 * float(bsize[1]), 0.5 * float(bsize[2]))
     axes_a = (
         quat_rotate(quat_a, (1.0, 0.0, 0.0)),
@@ -203,7 +221,7 @@ def _obb_box_contact_depth(
         ra = sum(half_a[i] * abs(_dot(axes_a[i], axis)) for i in range(3))
         rb = sum(half_b[i] * abs(_dot(axes_b[i], axis)) for i in range(3))
         gap = abs(_dot(delta, axis)) - (ra + rb)
-        if gap > tol:
+        if math.isnan(gap) or gap > tol:
             return None
         if best_gap is None or gap > best_gap:
             best_gap = gap
@@ -614,6 +632,7 @@ def _capsule_box_contact_depth_exact(
             if ea != (Fraction(0), Fraction(0), Fraction(0)):
                 candidates.append((ea, True))
     best = math.inf
+    saw_axis = False
     for axis, is_edge_cross in candidates:
         box_proj = (
             hb_f[0] * abs(_dot_exact(baxes_f[0], axis))
@@ -628,11 +647,25 @@ def _capsule_box_contact_depth_exact(
         try:
             pen = float(num / max_c) / denom_s + float(r_f)
         except OverflowError:
-            continue
+            pen = math.inf if num >= 0 else -math.inf
         if not math.isfinite(pen):
-            continue
+            if num >= 0:
+                pen = math.inf
+            else:
+                axis_norm_sq = _dot_exact(axis, axis)
+                lhs = num * num
+                rhs = r_f * r_f * axis_norm_sq
+                if lhs < rhs:
+                    pen = math.inf
+                elif lhs == rhs:
+                    pen = 0.0
+                else:
+                    return None
+        saw_axis = True
+        if pen < -tol:
+            return None
         best = min(best, pen)
-    if not math.isfinite(best) or best < -tol:
+    if not saw_axis or best < -tol:
         return None
     return max(0.0, best)
 
@@ -1318,20 +1351,27 @@ def main() -> None:
             if info.paused:
                 return
             targets = state["targets"]
+            tau_by_joint: dict[str, float] = {}
+            joint_states_cache: dict[str, tuple[float, float]] = {}
             for act in actuators_meta:
                 jname = act["joint"]
-                joint = state["joints"][jname]
-                pos_list = joint.position(ecm)
-                vel_list = joint.velocity(ecm)
-                q = (
-                    float(pos_list[0])
-                    if pos_list
-                    else float(initial_joint_positions.get(jname, 0.0))
-                )
-                qd = float(vel_list[0]) if vel_list else 0.0
+                if jname not in joint_states_cache:
+                    joint = state["joints"][jname]
+                    pos_list = joint.position(ecm)
+                    vel_list = joint.velocity(ecm)
+                    q = (
+                        float(pos_list[0])
+                        if pos_list
+                        else float(initial_joint_positions.get(jname, 0.0))
+                    )
+                    qd = float(vel_list[0]) if vel_list else 0.0
+                    joint_states_cache[jname] = (q, qd)
+                q, qd = joint_states_cache[jname]
                 target = float(targets.get(act["name"], 0.0))
                 tau = compute_actuator_force(act, target, q, qd)
-                joint.set_force(ecm, [tau])
+                tau_by_joint[jname] = tau_by_joint.get(jname, 0.0) + tau
+            for jname, total_tau in tau_by_joint.items():
+                state["joints"][jname].set_force(ecm, [total_tau])
         except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
             if state["error"] is None:
                 state["error"] = f"{type(exc).__name__}: {exc}"
