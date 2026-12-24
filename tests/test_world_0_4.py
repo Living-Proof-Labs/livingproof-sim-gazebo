@@ -4812,3 +4812,164 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
 
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert payload["contacts"] == ["floor", "probe::1", "ramp::1"]
+
+
+def test_point_box_signed_distance_and_capsule_box_contact_depth():
+    from livingproof_sim_gazebo._robot_worker import (
+        _capsule_box_contact_depth,
+        _cross,
+        _dot,
+        compute_collider_contacts,
+    )
+    from livingproof_sim_gazebo.mjcf_to_sdf import (
+        quat_from_axis_angle,
+        quat_rotate,
+    )
+
+    unit_box = {"centre": [0.0, 0.0, 0.0], "size": [0.2, 2.0, 2.0]}
+    # Public unsigned helper stays 0.0 inside; signed helper reports negative margin.
+    assert realization.point_box_distance([0.0, 0.0, 0.0], unit_box) == 0.0
+    assert realization.point_box_signed_distance(
+        [0.0, 0.0, 0.0], unit_box
+    ) == pytest.approx(-0.1, abs=1e-12)
+    assert realization.point_box_signed_distance(
+        [0.06, 0.0, 0.0], unit_box
+    ) == pytest.approx(-0.04, abs=1e-12)
+    assert realization.point_box_signed_distance(
+        [0.1, 0.0, 0.0], unit_box
+    ) == pytest.approx(0.0, abs=1e-12)
+    assert realization.point_box_signed_distance(
+        [0.25, 0.0, 0.0], unit_box
+    ) == pytest.approx(0.15, abs=1e-12)
+    assert math.isnan(
+        realization.point_box_signed_distance([math.nan, 0.0, 0.0], unit_box)
+    )
+
+    # Sphere contact depth continues past radius when centre lies inside box.
+    contacts = compute_collider_contacts(
+        colliders=[
+            {
+                "name": "ball",
+                "link": "trunk",
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": [1.0, 0.0, 0.0, 0.0],
+                "shape": "sphere",
+                "params": {"radius": 0.05},
+            }
+        ],
+        link_states={"trunk": {"pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}},
+        geometry=[
+            {
+                "name": "wall",
+                "type": "box",
+                "centre": [0.0, 0.0, 0.0],
+                "size": [0.2, 2.0, 2.0],
+            }
+        ],
+    )
+    assert contacts == [
+        {"geom_a": "ball", "geom_b": "wall", "depth": pytest.approx(0.15)}
+    ]
+
+    # Capsule exact analytical MTV cases (one-sided penetration, interior, through-wall,
+    # touching edge, degenerate point, and outside).
+    assert _capsule_box_contact_depth(
+        (-0.05, 0.0, 0.0), (0.20, 0.0, 0.0), 0.05, unit_box
+    ) == pytest.approx(0.20, abs=1e-12)
+    assert _capsule_box_contact_depth(
+        (-0.5, 0.0, 0.0), (0.5, 0.0, 0.0), 0.05, unit_box
+    ) == pytest.approx(0.65, abs=1e-12)
+    assert _capsule_box_contact_depth(
+        (-0.05, 0.0, 0.0), (0.05, 0.0, 0.0), 0.05, unit_box
+    ) == pytest.approx(0.20, abs=1e-12)
+    assert _capsule_box_contact_depth(
+        (0.1, 1.0, -0.5), (0.1, 1.0, 0.5), 0.05, unit_box
+    ) == pytest.approx(0.05, abs=1e-12)
+    assert _capsule_box_contact_depth(
+        (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.05, unit_box
+    ) == pytest.approx(0.15, abs=1e-12)
+    assert (
+        _capsule_box_contact_depth((0.2, 0.0, 0.0), (0.4, 0.0, 0.0), 0.05, unit_box)
+        is None
+    )
+
+    # Validate rotated capsules vs rotated boxes against Fibonacci directional sampling.
+    import random
+
+    rng = random.Random(251)
+    n_dirs = 600
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    dirs = []
+    for i in range(n_dirs):
+        y = 1.0 - (i / (n_dirs - 1)) * 2.0
+        rad = math.sqrt(max(0.0, 1.0 - y * y))
+        theta = golden * i
+        dirs.append((math.cos(theta) * rad, y, math.sin(theta) * rad))
+
+    def _rand_quat():
+        ax = (rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0))
+        norm = math.sqrt(_dot(ax, ax))
+        return quat_from_axis_angle(
+            (ax[0] / norm, ax[1] / norm, ax[2] / norm), rng.uniform(0.0, math.pi)
+        )
+
+    for _ in range(150):
+        bquat = _rand_quat()
+        box = {
+            "centre": [rng.uniform(-0.3, 0.3) for _ in range(3)],
+            "size": [rng.uniform(0.1, 0.8) for _ in range(3)],
+            "quat": list(bquat),
+        }
+        mid = tuple(rng.uniform(-0.4, 0.4) for _ in range(3))
+        cquat = _rand_quat()
+        hlen = rng.uniform(0.05, 0.5)
+        haxis = quat_rotate(cquat, (0.0, 0.0, hlen))
+        p0 = (mid[0] - haxis[0], mid[1] - haxis[1], mid[2] - haxis[2])
+        p1 = (mid[0] + haxis[0], mid[1] + haxis[1], mid[2] + haxis[2])
+        radius = rng.uniform(0.02, 0.15)
+        exact = _capsule_box_contact_depth(p0, p1, radius, box)
+        if exact is None:
+            continue
+        if realization.segment_box_distance(p0, p1, box) > 0.0:
+            continue
+        # When segment intersects box, exact MTV must never exceed any directional
+        # support penetration, and must match candidate face normals closely.
+        hb = (0.5 * box["size"][0], 0.5 * box["size"][1], 0.5 * box["size"][2])
+        baxes = (
+            quat_rotate(bquat, (1.0, 0.0, 0.0)),
+            quat_rotate(bquat, (0.0, 1.0, 0.0)),
+            quat_rotate(bquat, (0.0, 0.0, 1.0)),
+        )
+        delta = (
+            box["centre"][0] - mid[0],
+            box["centre"][1] - mid[1],
+            box["centre"][2] - mid[2],
+        )
+        sample_min = min(
+            hb[0] * abs(_dot(baxes[0], d))
+            + hb[1] * abs(_dot(baxes[1], d))
+            + hb[2] * abs(_dot(baxes[2], d))
+            + abs(_dot(haxis, d))
+            + radius
+            - abs(_dot(delta, d))
+            for d in dirs
+        )
+        assert exact <= sample_min + 1e-9
+        # Also include the 6 exact zonotope normals in a cross-check.
+        edge_axes = [_cross(haxis, ba) for ba in baxes]
+        normed = []
+        for ea in edge_axes:
+            en = math.sqrt(_dot(ea, ea))
+            if en > 1e-12:
+                normed.append((ea[0] / en, ea[1] / en, ea[2] / en))
+        assert all(
+            exact
+            <= hb[0] * abs(_dot(baxes[0], d))
+            + hb[1] * abs(_dot(baxes[1], d))
+            + hb[2] * abs(_dot(baxes[2], d))
+            + abs(_dot(haxis, d))
+            + radius
+            - abs(_dot(delta, d))
+            + 1e-9
+            for d in (*baxes, *normed)
+        )

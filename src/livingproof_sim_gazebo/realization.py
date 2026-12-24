@@ -636,6 +636,31 @@ def point_box_distance(
     return _point_aabb_distance(rel, half)
 
 
+def point_box_signed_distance(
+    point: tuple[float, float, float] | list[float], box: dict
+) -> float:
+    """Signed distance from a world-frame point to a solid oriented box (negative inside)."""
+    centre = box["centre"]
+    size = box["size"]
+    quat = box.get("quat", _IDENTITY_QUAT)
+    if not all(math.isfinite(float(v)) for v in (*point, *centre, *size, *quat)):
+        return math.nan
+    rel = (
+        float(point[0]) - float(centre[0]),
+        float(point[1]) - float(centre[1]),
+        float(point[2]) - float(centre[2]),
+    )
+    if quat != _IDENTITY_QUAT:
+        rel = _quat_rotate(_quat_conj(quat), rel)
+    half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
+    if not all(math.isfinite(v) for v in (*rel, *half)):
+        return math.nan
+    margins = tuple(half[i] - abs(rel[i]) for i in range(3))
+    if all(m >= 0.0 for m in margins):
+        return -min(margins)
+    return _point_aabb_distance(rel, half)
+
+
 def _quat_rotate_exact(
     q: tuple[Fraction, Fraction, Fraction, Fraction],
     v: tuple[Fraction, Fraction, Fraction],
