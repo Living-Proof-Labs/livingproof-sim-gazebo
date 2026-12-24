@@ -2884,3 +2884,209 @@ def test_motor_and_position_actuator_gear_and_effort(tmp_path):
                 10.0,
                 0.0,
             )
+
+
+def test_frame_sensors_respect_reference_frame(tmp_path):
+    xml = """<mujoco model="frame_ref_bot">
+  <worldbody>
+    <body name="base" pos="0 0 0">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <site name="ref_site" pos="1 0 0" quat="0.7071067811865476 0 0 0.7071067811865476"/>
+      <body name="obj_body" pos="0 0 0">
+        <joint name="j" type="hinge" axis="0 0 1"/>
+        <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+        <site name="obj_site" pos="0 0.5 0" quat="0.7071067811865476 0 0.7071067811865476 0"/>
+      </body>
+    </body>
+  </worldbody>
+  <sensor>
+    <framepos name="fp" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framequat name="fq" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framexaxis name="fx" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <frameyaxis name="fy" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framezaxis name="fz" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framelinvel name="fv" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <frameangvel name="fa" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framequat name="fq_body_ref" objtype="site" objname="obj_site" reftype="body" refname="base"/>
+    <framequat name="fq_world" objtype="site" objname="obj_site"/>
+    <framelinvel name="fv_world" objtype="site" objname="obj_site"/>
+    <frameangvel name="fa_world" objtype="site" objname="obj_site"/>
+  </sensor>
+</mujoco>
+"""
+    sensor_names = [
+        "fp",
+        "fq",
+        "fx",
+        "fy",
+        "fz",
+        "fv",
+        "fa",
+        "fq_body_ref",
+        "fq_world",
+        "fv_world",
+        "fa_world",
+    ]
+    tr = _translate_xml(tmp_path, xml, sensors=sensor_names)
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_conj, quat_mul, quat_rotate
+
+    c45 = math.sqrt(0.5)
+    rx90 = (c45, c45, 0.0, 0.0)
+    ry90 = (c45, 0.0, c45, 0.0)
+    rz90 = (c45, 0.0, 0.0, c45)
+    # base rotated Rx(+90 deg) with non-zero linvel=(1, 3, 0), angvel=(0, 0, 2).
+    # ref_site local pos=(1, 0, 0), local quat=Rz(+90 deg):
+    #   rpos=(1, 0, 0), rquat=Rx(+90) * Rz(+90),
+    #   rlinvel=(1, 3, 0) + (0, 0, 2) x (1, 0, 0) = (1, 5, 0), rangvel=(0, 0, 2).
+    # obj_site on obj_body at (2, 0, 0), quat=identity, linvel=(0, 1, 0), angvel=(0, 0, 5):
+    #   pos=(2, 0.5, 0), quat=Ry(+90),
+    #   linvel=(0, 1, 0) + (0, 0, 5) x (0, 0.5, 0) = (-2.5, 1, 0), angvel=(0, 0, 5).
+    rquat = quat_mul(rx90, rz90)
+    inv_rquat = quat_conj(rquat)
+    link_states = {
+        "base": {
+            "pos": [0.0, 0.0, 0.0],
+            "quat": list(rx90),
+            "linvel": [1.0, 3.0, 0.0],
+            "angvel": [0.0, 0.0, 2.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "obj_body": {
+            "pos": [2.0, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 1.0, 0.0],
+            "angvel": [0.0, 0.0, 5.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    out = compute_sensor_values(list(tr.sensors), link_states, (0.0, 0.0, -9.81))
+    # rvec = (1, 0.5, 0), cor = (1, 0.5, 0) x (0, 0, 2) = (1, -2, 0)
+    # rel_linvel_world = (-2.5, 1, 0) - (1, 5, 0) + (1, -2, 0) = (-2.5, -6, 0)
+    # rel_angvel_world = (0, 0, 3)
+    rel_q = quat_mul(inv_rquat, ry90)
+    assert out["fp"] == pytest.approx(
+        list(quat_rotate(inv_rquat, (1.0, 0.5, 0.0))), abs=1e-9
+    )
+    assert out["fq"] == pytest.approx(list(rel_q), abs=1e-9)
+    assert out["fx"] == pytest.approx(
+        list(quat_rotate(rel_q, (1.0, 0.0, 0.0))), abs=1e-9
+    )
+    assert out["fy"] == pytest.approx(
+        list(quat_rotate(rel_q, (0.0, 1.0, 0.0))), abs=1e-9
+    )
+    assert out["fz"] == pytest.approx(
+        list(quat_rotate(rel_q, (0.0, 0.0, 1.0))), abs=1e-9
+    )
+    assert out["fv"] == pytest.approx(
+        list(quat_rotate(inv_rquat, (-2.5, -6.0, 0.0))), abs=1e-9
+    )
+    assert out["fa"] == pytest.approx(
+        list(quat_rotate(inv_rquat, (0.0, 0.0, 3.0))), abs=1e-9
+    )
+    # Non-identity base quat proves reftype="body" is applied.
+    assert out["fq_body_ref"] == pytest.approx(
+        list(quat_mul(quat_conj(rx90), ry90)), abs=1e-9
+    )
+    # Without ref, readings stay in world frame.
+    assert out["fq_world"] == pytest.approx(list(ry90), abs=1e-9)
+    assert out["fv_world"] == pytest.approx([-2.5, 1.0, 0.0], abs=1e-9)
+    assert out["fa_world"] == pytest.approx([0.0, 0.0, 5.0], abs=1e-9)
+
+    # Rigidly co-rotating object reads zero framelinvel and frameangvel in ref frame.
+    link_states["obj_body"]["linvel"] = [1.0, 7.0, 0.0]
+    link_states["obj_body"]["angvel"] = [0.0, 0.0, 2.0]
+    rigid_out = compute_sensor_values(list(tr.sensors), link_states, (0.0, 0.0, -9.81))
+    assert rigid_out["fv"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
+    assert rigid_out["fa"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
+
+    # Explicit ref=None is treated as world frame.
+    no_ref_out = compute_sensor_values(
+        [{**tr.sensors[1], "ref": None}], link_states, (0.0, 0.0, -9.81)
+    )
+    assert no_ref_out["fq"] == pytest.approx(list(ry90), abs=1e-9)
+
+
+def test_rangefinder_cutoff_validation(tmp_path):
+    base = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<site name="rf_site" pos="0 0 0" zaxis="1 0 0"/>'
+        "</body></worldbody><sensor>"
+        '<rangefinder name="rf" site="rf_site" cutoff="{cutoff}"/>'
+        "</sensor></mujoco>"
+    )
+    for bad in ("nan", "inf", "-inf", "1e309", "abc"):
+        with pytest.raises(ValueError, match="sensor 'rf'.*finite cutoff"):
+            _translate_xml(tmp_path, base.format(cutoff=bad), sensors=["rf"])
+
+    # Non-positive finite cutoff disables clipping (matching MuJoCo).
+    wall = [
+        {
+            "name": "wall",
+            "type": "box",
+            "role": "wall",
+            "centre": [2.0, 0.0, 0.5],
+            "size": [0.2, 2.0, 2.0],
+        }
+    ]
+    for nonpos in ("0", "-0.0", "-1.0"):
+        tr = _translate_xml(tmp_path, base.format(cutoff=nonpos), sensors=["rf"])
+        assert "cutoff" not in tr.sensors[0]
+        readings = compute_sensor_values(
+            list(tr.sensors), tr.initial_link_states, (0.0, 0.0, -9.81), wall
+        )
+        assert readings["rf"] == pytest.approx([1.9], abs=1e-6)
+
+    # Direct compute_sensor_values rejects bool/non-numeric/overflow/non-finite cutoff.
+    base_sensor = {
+        "name": "rf",
+        "type": "rangefinder",
+        "link": "base",
+        "local_pos": [0.0, 0.0, 0.0],
+        "local_quat": [c := math.sqrt(0.5), 0.0, c, 0.0],
+    }
+    state = {
+        "base": {
+            "pos": [0.0, 0.0, 0.5],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+    }
+    for bad_direct in (
+        True,
+        False,
+        math.nan,
+        math.inf,
+        -math.inf,
+        "1.0",
+        "abc",
+        object(),
+        complex(1, 0),
+        10**400,
+    ):
+        with pytest.raises(ValueError, match="sensor 'rf'.*finite numeric cutoff"):
+            compute_sensor_values(
+                [{**base_sensor, "cutoff": bad_direct}], state, (0.0, 0.0, -9.81), wall
+            )
+    exact_hit = compute_sensor_values([base_sensor], state, (0.0, 0.0, -9.81), wall)[
+        "rf"
+    ][0]
+    assert exact_hit == pytest.approx(1.9, abs=1e-6)
+    for disabled in (0.0, -0.0, -2.0):
+        assert compute_sensor_values(
+            [{**base_sensor, "cutoff": disabled}], state, (0.0, 0.0, -9.81), wall
+        )["rf"] == [exact_hit]
+    assert compute_sensor_values(
+        [{**base_sensor, "cutoff": exact_hit}], state, (0.0, 0.0, -9.81), wall
+    )["rf"] == [exact_hit]
+    assert compute_sensor_values(
+        [{**base_sensor, "cutoff": math.nextafter(exact_hit, 0.0)}],
+        state,
+        (0.0, 0.0, -9.81),
+        wall,
+    )["rf"] == [-1.0]
+    assert compute_sensor_values(
+        [{**base_sensor, "cutoff": 1.0}], state, (0.0, 0.0, -9.81), wall
+    )["rf"] == [-1.0]
