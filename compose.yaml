@@ -3,7 +3,7 @@ services:
   # (tools/install-gazebo-apt.sh skips downloads when the marker and bindings match and falls
   # back on mismatch; no --allow-downgrades). Renovate keeps this digest current.
   tooling:
-    image: ghcr.io/living-proof-labs/livingproof-gazebo:17.9.8@sha256:2b46ea0f83821cd97e157d5a7c5caed19355fc4988c735a2896b270e63d3c5d7
+    image: ghcr.io/living-proof-labs/livingproof-gazebo:17.9.10@sha256:90a5e160f51ba64dcc0bc6db917ec7e28f30b857fb610f079112610fd398f09d
     user: "0:0"
     command:
       - bash
