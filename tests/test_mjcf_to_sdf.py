@@ -1140,3 +1140,153 @@ def test_translate_robot_rejects_invalid_primitive_dimensions(
                 "control_dt_s": 0.02,
             }
         )
+
+
+@pytest.mark.parametrize(
+    "mjcf_body,keyframe,match",
+    [
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><geom name="c" type="cylinder" size="0.05"/></body>',
+            None,
+            "requires 2 size values",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><geom name="k" type="capsule" size="0.05"/></body>',
+            None,
+            "requires 2 size values",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><geom name="p" type="sphere" pos="inf 0 0" size="0.05"/></body>',
+            None,
+            "finite pos",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><geom name="f" type="sphere" size="0.05" friction="-0.1 0 0"/></body>',
+            None,
+            "finite non-negative friction",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><geom name="fn" type="sphere" size="0.05" friction="nan 0 0"/></body>',
+            None,
+            "finite non-negative friction",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><inertial mass="-1.0" diaginertia="0.01 0.01 0.01"/></body>',
+            None,
+            "finite non-negative mass",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><inertial mass="nan" diaginertia="0.01 0.01 0.01"/></body>',
+            None,
+            "finite non-negative mass",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><inertial pos="nan 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/></body>',
+            None,
+            "finite pos",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><inertial mass="1.0" diaginertia="inf 0.01 0.01"/></body>',
+            None,
+            "finite inertia",
+        ),
+        (
+            '<body name="base" pos="nan 0 0.5"><freejoint/></body>',
+            None,
+            "finite pos",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><body name="child" pos="inf 0 0"/></body>',
+            None,
+            "finite pos",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/></body>',
+            "home",
+            "non-finite base pose",
+        ),
+    ],
+)
+def test_translate_robot_rejects_invalid_mjcf_scalars(
+    tmp_path, mjcf_body, keyframe, match
+):
+    kf_block = (
+        '<keyframe><key name="home" qpos="nan 0 0.5 1 0 0 0"/></keyframe>'
+        if keyframe
+        else ""
+    )
+    xml = f'<mujoco model="bad_scalar"><worldbody>{mjcf_body}</worldbody>{kf_block}</mujoco>'
+    xml_path = tmp_path / "bad_scalar.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match=match):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(xml_path),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": keyframe,
+                "actuators": [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+
+def test_translate_robot_rejects_start_pose_without_base_freejoint(tmp_path):
+    xml = """<mujoco model="fixed_base">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <geom name="g" type="sphere" size="0.1"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    xml_path = tmp_path / "fixed_base.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    cfg = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": digest,
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": [],
+        "sensors": [],
+        "control_dt_s": 0.02,
+    }
+    # Without start_pose it translates normally.
+    assert translate_robot(cfg).base_body == "base"
+    with pytest.raises(ContractValidationError, match="no free joint") as exc_info:
+        translate_robot(cfg, start_pose=(1.0, 2.0, 0.0))
+    assert exc_info.value.key == "start"
+
+
+def test_translate_robot_accepts_start_pose_with_joint_type_free(tmp_path):
+    xml = """<mujoco model="free_joint_base">
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <joint name="root" type="free"/>
+      <geom name="g" type="sphere" size="0.1"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    xml_path = tmp_path / "free_joint_base.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": [],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        },
+        start_pose=(1.0, 2.0, 0.3, 90.0),
+    )
+    assert translated.base_pose[:3] == pytest.approx((1.0, 2.0, 0.8))
