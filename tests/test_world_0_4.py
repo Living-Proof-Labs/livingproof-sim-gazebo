@@ -5567,3 +5567,130 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
     bad_place["places"][0]["name"] = "p\x0bname"
     with pytest.raises(realization.Unsupported, match="invalid XML"):
         realization.supported(bad_place, ext)
+
+
+def test_world_04_contact_depth_edge_cases() -> None:
+    """Regression coverage for #220 contact-depth helper edge cases."""
+    from livingproof_sim_gazebo._robot_worker import (
+        _capsule_box_contact_depth,
+        _cylinder_box_contact_depth,
+        _min_pen_on_circle,
+        _slab_projection_points,
+        compute_collider_contacts,
+    )
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    unit_box = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0)}
+
+    # 1. Zero-radius cylinder strictly inside a box reports true interior depth.
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.0, 0.0, ident, unit_box
+    ) == pytest.approx(1.0, abs=1e-12)
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.0, 0.5, ident, unit_box
+    ) == pytest.approx(1.0, abs=1e-12)
+    rot_box = {
+        "centre": (0.1, -0.2, 0.05),
+        "size": (1.2, 0.8, 1.4),
+        "quat": (math.cos(0.4), math.sin(0.4) * 0.6, math.sin(0.4) * 0.8, 0.0),
+    }
+    expected_pt = -realization.point_box_signed_distance((0.0, 0.0, 0.0), rot_box)
+    assert expected_pt > 0.1
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.0, 0.0, (0.8, 0.6, 0.0, 0.0), rot_box
+    ) == pytest.approx(expected_pt, abs=1e-9)
+    # Near-touch within tolerance still returns 0.0, and beyond tolerance returns None.
+    assert (
+        _cylinder_box_contact_depth(
+            (1.0 + 5e-7, 0.0, 0.0), 0.0, 0.0, ident, unit_box, tol=1e-6
+        )
+        == 0.0
+    )
+    assert (
+        _cylinder_box_contact_depth(
+            (1.0 + 2e-6, 0.0, 0.0), 0.0, 0.0, ident, unit_box, tol=1e-6
+        )
+        is None
+    )
+
+    # 2. _slab_projection_points keeps nonzero edges with |dz| <= 1e-15.
+    thin_corners = [
+        (sx, sy, sz)
+        for sx in (-0.2, 0.2)
+        for sy in (-0.2, 0.2)
+        for sz in (-0.5e-15, 0.5e-15)
+    ]
+    assert len(_slab_projection_points(thin_corners, 0.0)) >= 4
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0),
+        0.5,
+        0.0,
+        ident,
+        {"centre": (0.0, 0.0, 0.0), "size": (0.4, 0.4, 1e-15)},
+        tol=0.0,
+    ) == pytest.approx(0.5e-15, abs=1e-18)
+    assert _cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0),
+        0.5,
+        0.0,
+        ident,
+        {"centre": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 0.5e-15)},
+        tol=0.0,
+    ) == pytest.approx(0.25e-15, abs=1e-18)
+
+    # 3. _min_pen_on_circle propagates non-finite evaluations instead of swallowing NaN.
+    # At theta = pi/4 with 1.5e308, box_ext and |dot(bc_c, normal)| both overflow (inf - inf).
+    nan_pen = _min_pen_on_circle(
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+        (1.5e308, 1.5e308, 0.0),
+        ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        (1.5e308, 1.5e308, 1.0),
+        0.5,
+        0.5,
+    )
+    assert math.isnan(nan_pen)
+
+    # 4. Sub-1e-12 non-zero quaternions are preserved in capsule and collider contacts.
+    q_sub90 = (1e-320, 1e-320, 0.0, 0.0)
+    tall_box = {"centre": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 10.0), "quat": q_sub90}
+    assert _capsule_box_contact_depth(
+        (0.0, 1.0, 0.0), (0.0, 1.0, 0.0), 0.5, tall_box
+    ) == pytest.approx(1.0, abs=1e-12)
+    far_tall_box = {
+        "centre": (1e7, 0.0, 0.0),
+        "size": (1.0, 1.0, 10.0),
+        "quat": q_sub90,
+    }
+    assert _capsule_box_contact_depth(
+        (1e7, 1.0, 0.0), (1e7, 1.0, 0.0), 0.5, far_tall_box
+    ) == pytest.approx(1.0, abs=1e-12)
+    # In compute_collider_contacts, pairing subnormal link quat with huge local quat
+    # rotates cleanly without collapsing or overflowing.
+    world_tall = [
+        {
+            "name": "tall",
+            "role": "wall",
+            "type": "box",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [1.0, 1.0, 10.0],
+        }
+    ]
+    contacts = compute_collider_contacts(
+        [
+            {
+                "name": "cap",
+                "link": "b",
+                "shape": "capsule",
+                "local_pos": [0.0, 0.0, 0.8],
+                "local_quat": [1e308, -1e308, 0.0, 0.0],
+                "params": {"radius": 0.5, "length": 2.0},
+            }
+        ],
+        {"b": {"pos": [0.0, 0.0, 0.0], "quat": list(q_sub90)}},
+        world_tall,
+    )
+    assert len(contacts) == 1
+    assert contacts[0]["geom_a"] == "cap"
+    assert contacts[0]["geom_b"] == "tall"
+    assert contacts[0]["depth"] == pytest.approx(0.2, abs=1e-9)

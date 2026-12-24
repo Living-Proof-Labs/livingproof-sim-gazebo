@@ -429,11 +429,11 @@ def _slab_projection_points(
     for i, j in _BOX_EDGES:
         ca, cb = corners[i], corners[j]
         dz = cb[2] - ca[2]
-        if abs(dz) <= 1e-15:
+        if dz == 0.0:
             continue
         for plane in (-half_z, half_z):
             t = (plane - ca[2]) / dz
-            if 0.0 < t < 1.0:
+            if math.isfinite(t) and 0.0 < t < 1.0:
                 pts.append((ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1])))
     return pts
 
@@ -500,6 +500,8 @@ def _min_pen_on_circle(
             samples.append(lo + (hi - lo) * (sub / 4.0))
     samples.append(math.pi)
     vals = [(theta, eval_angle(theta)) for theta in samples]
+    if any(not math.isfinite(val) for _, val in vals):
+        return math.nan
     best = min(val for _, val in vals)
     phi = (math.sqrt(5.0) - 1.0) * 0.5
     count = len(vals) - 1
@@ -513,15 +515,21 @@ def _min_pen_on_circle(
             c = b - phi * (b - a)
             d = a + phi * (b - a)
             fc, fd = eval_angle(c), eval_angle(d)
+            if not (math.isfinite(fc) and math.isfinite(fd)):
+                return math.nan
             for _ in range(24):
                 if fc < fd:
                     b, d, fd = d, c, fc
                     c = b - phi * (b - a)
                     fc = eval_angle(c)
+                    if not math.isfinite(fc):
+                        return math.nan
                 else:
                     a, c, fc = c, d, fd
                     d = a + phi * (b - a)
                     fd = eval_angle(d)
+                    if not math.isfinite(fd):
+                        return math.nan
             best = min(best, fc, fd)
     return best
 
@@ -592,7 +600,7 @@ def _cylinder_box_contact_depth_scaled(
             return _CYL_OVERFLOW
         if dist_2d > radius + tol:
             return None
-        if dist_2d >= radius:
+        if dist_2d > radius or (radius > 0.0 and dist_2d == radius):
             return 0.0
         best = _cylinder_box_penetration(
             (0.0, 0.0, 1.0), bc_c, box_axes_c, hb, radius, half_len
@@ -919,7 +927,10 @@ def _capsule_box_contact_depth(
     p1f: tuple[float, float, float] = p1_vals  # type: ignore[assignment]
     if r_f < 0.0 or any(s < 0.0 for s in bsize):
         return None
-    bquat = quat_normalize(bq_vals)  # type: ignore[arg-type]
+    bq_exact: tuple[float, float, float, float] = (
+        bq_vals if any(bq_vals) else (1.0, 0.0, 0.0, 0.0)  # type: ignore[assignment]
+    )
+    bquat = _normalize_quat_float(bq_vals)  # type: ignore[arg-type]
     norm_box = {**box, "centre": bc, "size": bsize, "quat": bquat}
     dist = segment_box_distance(p0f, p1f, norm_box)
     if not math.isfinite(dist):
@@ -930,7 +941,9 @@ def _capsule_box_contact_depth(
         return max(0.0, r_f - dist)
 
     if max(abs(v) for v in (*bc, *bsize, *p0f, *p1f, r_f)) > 1e6:
-        return _capsule_box_contact_depth_exact(p0f, p1f, r_f, bc, bsize, bquat, tol_f)
+        return _capsule_box_contact_depth_exact(
+            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
+        )
 
     hb = (0.5 * bsize[0], 0.5 * bsize[1], 0.5 * bsize[2])
     mid = (
@@ -945,7 +958,9 @@ def _capsule_box_contact_depth(
     )
     delta = (bc[0] - mid[0], bc[1] - mid[1], bc[2] - mid[2])
     if not all(math.isfinite(v) for v in (*mid, *half_axis, *delta)):
-        return _capsule_box_contact_depth_exact(p0f, p1f, r_f, bc, bsize, bquat, tol_f)
+        return _capsule_box_contact_depth_exact(
+            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
+        )
     box_axes = (
         quat_rotate(bquat, (1.0, 0.0, 0.0)),
         quat_rotate(bquat, (0.0, 1.0, 0.0)),
@@ -986,7 +1001,7 @@ def _capsule_box_contact_depth(
         pen = box_proj + cap_proj - abs(_dot(delta, axis))
         if not math.isfinite(pen):
             return _capsule_box_contact_depth_exact(
-                p0f, p1f, r_f, bc, bsize, bquat, tol_f
+                p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
             )
         best = min(best, pen)
     if best < -tol_f:
@@ -1007,10 +1022,11 @@ def compute_collider_contacts(
         if st is None:
             continue
         lpos = tuple(st["pos"])
-        lquat = quat_normalize(tuple(st["quat"]))
+        lquat = _normalize_quat_float(tuple(st["quat"]))
+        col_lquat = _normalize_quat_float(tuple(col["local_quat"]))
         off = quat_rotate(lquat, tuple(col["local_pos"]))
         centre = (lpos[0] + off[0], lpos[1] + off[1], lpos[2] + off[2])
-        gquat = quat_normalize(quat_mul(lquat, tuple(col["local_quat"])))
+        gquat = _normalize_quat_float(quat_mul(lquat, col_lquat))
         shape = col["shape"]
         params = col["params"]
         if shape not in ("sphere", "capsule", "cylinder", "box"):
