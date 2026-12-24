@@ -1205,6 +1205,21 @@ def test_translate_robot_rejects_invalid_primitive_dimensions(
             "home",
             "non-finite base pose",
         ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><inertial mass="1.0" quat="nan 0 0 0" diaginertia="0.01 0.01 0.01"/></body>',
+            None,
+            "finite orientation",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><geom name="gq" type="box" size="0.1 0.1 0.1" quat="nan 0 0 0"/></body>',
+            None,
+            "finite orientation",
+        ),
+        (
+            '<body name="base" pos="0 0 0.5"><freejoint/><body name="child" pos="0 0 0.1" quat="nan 0 0 0"/></body>',
+            None,
+            "finite orientation",
+        ),
     ],
 )
 def test_translate_robot_rejects_invalid_mjcf_scalars(
@@ -1379,3 +1394,45 @@ def test_translate_robot_review_delta_cases(tmp_path):
     )
     assert "<mass>0.0001</mass>" in ok.sdf
     assert "<mu>0.0</mu>" in ok.sdf
+
+
+def test_quat_normalize_handles_extreme_and_nonfinite_inputs(tmp_path):
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_normalize
+
+    assert quat_normalize((1e308, 1e308, 1e308, 1e308)) == pytest.approx(
+        (0.5, 0.5, 0.5, 0.5)
+    )
+    assert quat_normalize((0.0, 0.0, 0.0, 0.0)) == (1.0, 0.0, 0.0, 0.0)
+    assert quat_normalize((1e-308, 0.0, 0.0, 0.0)) == (1.0, 0.0, 0.0, 0.0)
+    assert all(math.isnan(v) for v in quat_normalize((math.nan, 0.0, 0.0, 0.0)))
+    assert all(math.isnan(v) for v in quat_normalize((math.inf, 0.0, 0.0, 0.0)))
+
+    def _run(xml: str, *, keyframe=None):
+        p = tmp_path / "extreme_quat.xml"
+        p.write_text(xml, encoding="utf-8")
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(p),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": keyframe,
+                "actuators": [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    base_ok = _run(
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5" quat="1e308 1e308 1e308 1e308">'
+        "<freejoint/></body></worldbody></mujoco>"
+    )
+    assert base_ok.base_pose[3:] == pytest.approx((0.5, 0.5, 0.5, 0.5))
+
+    kf_ok = _run(
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/></body></worldbody>'
+        '<keyframe><key name="k" qpos="0 0 0.5 1e308 1e308 1e308 1e308"/></keyframe></mujoco>',
+        keyframe="k",
+    )
+    assert kf_ok.base_pose[3:] == pytest.approx((0.5, 0.5, 0.5, 0.5))

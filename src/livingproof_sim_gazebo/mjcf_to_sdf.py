@@ -53,10 +53,16 @@ def quat_normalize(
     q: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
     w, x, y, z = q
-    norm = math.hypot(w, x, y, z)
-    if norm < _EPS:
+    if not all(math.isfinite(v) for v in (w, x, y, z)):
+        return (math.nan, math.nan, math.nan, math.nan)
+    scale = max(abs(w), abs(x), abs(y), abs(z))
+    if scale == 0.0:
         return (1.0, 0.0, 0.0, 0.0)
-    return (w / norm, x / norm, y / norm, z / norm)
+    sw, sx, sy, sz = w / scale, x / scale, y / scale, z / scale
+    norm_scaled = math.hypot(sw, sx, sy, sz)
+    if scale < _EPS and scale * norm_scaled < _EPS:
+        return (1.0, 0.0, 0.0, 0.0)
+    return (sw / norm_scaled, sx / norm_scaled, sy / norm_scaled, sz / norm_scaled)
 
 
 def quat_mul(
@@ -267,6 +273,8 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool) -> str:
     if not all(math.isfinite(v) for v in pos):
         raise ValueError(f"MJCF inertial requires finite pos, got {pos!r}.")
     quat = _quat_from_attrs(attrs, angle_deg)
+    if not all(math.isfinite(v) for v in quat):
+        raise ValueError(f"MJCF inertial requires finite orientation, got {quat!r}.")
     if "diaginertia" in attrs:
         ixx, iyy, izz = _floats(attrs["diaginertia"], 3)
         ixy = ixz = iyz = 0.0
@@ -342,6 +350,10 @@ def _geom_spec(
                 f"MJCF {gtype} geom {name!r} requires finite pos, got {pos!r}."
             )
         quat = _quat_from_attrs(attrs, angle_deg)
+        if not all(math.isfinite(v) for v in quat):
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} requires finite orientation, got {quat!r}."
+            )
         sizes = _floats(attrs.get("size"))
         if gtype in ("cylinder", "capsule") and len(sizes) < 2:
             raise ValueError(
@@ -596,6 +608,10 @@ def translate_robot(
                     f"MJCF body {name!r} requires finite pos, got {rel_pos!r}."
                 )
             rel_quat = _quat_from_attrs(body_el.attrib, angle_deg)
+            if not all(math.isfinite(v) for v in rel_quat):
+                raise ValueError(
+                    f"MJCF body {name!r} requires finite orientation, got {rel_quat!r}."
+                )
             rotated = quat_rotate(parent_quat, rel_pos)
             body_pos = (
                 parent_pos[0] + rotated[0],

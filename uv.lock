@@ -166,7 +166,7 @@ dev = [
 requires-dist = [
     { name = "av", marker = "extra == 'media'", specifier = ">=12.0.0" },
     { name = "livingproof-common", specifier = ">=1.0.79" },
-    { name = "livingproof-sim", specifier = ">=2.0.0" },
+    { name = "livingproof-sim", specifier = ">=5.1.0" },
 ]
 provides-extras = ["media"]
 
