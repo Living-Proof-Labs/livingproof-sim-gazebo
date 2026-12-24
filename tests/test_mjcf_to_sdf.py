@@ -1355,14 +1355,16 @@ def test_translate_robot_review_delta_cases(tmp_path):
         _run(valid_free, start_pose=(float("nan"), 0.0, 0.0))
     with pytest.raises(ValueError, match="overflows base pose z"):
         _run(valid_free, start_pose=(0.0, 0.0, 1e308, 0.0))
-    # Child body freejoint does not satisfy base_has_freejoint
-    with pytest.raises(ContractValidationError, match="no free joint") as exc_info:
+    # Child body freejoint is refused (MuJoCo: free joints only on top-level bodies)
+    with pytest.raises(
+        ContractValidationError, match="free joints are only supported on the base body"
+    ) as exc_info:
         _run(
             '<mujoco><worldbody><body name="base" pos="0 0 0.5">'
             '<body name="child"><freejoint/></body></body></worldbody></mujoco>',
             start_pose=(1.0, 0.0, 0.0),
         )
-    assert exc_info.value.key == "start"
+    assert exc_info.value.key == "robot_model"
     # Default-inherited joint type="free" satisfies base_has_freejoint
     translated = _run(
         '<mujoco><default><joint type="free"/></default><worldbody>'
@@ -2055,3 +2057,284 @@ def test_multi_actuator_same_joint_sums_sdf_effort_and_rejects_duplicates(tmp_pa
                 "control_dt_s": 0.02,
             }
         )
+
+
+# --- #255 parity: xyaxes / compiler eulerseq and non-base free joints ---------
+
+
+def _translate_xml(tmp_path, xml, *, keyframe=None, start_pose=None, sensors=()):
+    p = tmp_path / "parity255.xml"
+    p.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    return translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(p),
+            "sha256": digest,
+            "base_body": "base",
+            "keyframe": keyframe,
+            "actuators": [],
+            "sensors": list(sensors),
+            "control_dt_s": 0.02,
+        },
+        start_pose=start_pose,
+    )
+
+
+def _rpy_to_quat(roll, pitch, yaw):
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cy, sy = math.cos(yaw / 2), math.sin(yaw / 2)
+    return (
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    )
+
+
+def _same_rotation(a, b, tol=1e-6):
+    return all(abs(x - y) <= tol for x, y in zip(a, b, strict=True)) or all(
+        abs(x + y) <= tol for x, y in zip(a, b, strict=True)
+    )
+
+
+def _pose_quat(pose_text):
+    vals = [float(v) for v in pose_text.split()]
+    return _rpy_to_quat(vals[3], vals[4], vals[5])
+
+
+def _element_pose_quat(sdf, tag, name):
+    root = ET.fromstring("<sdf>" + sdf + "</sdf>")
+    for el in root.iter(tag):
+        if el.get("name") == name:
+            pose = el.find("pose")
+            return _pose_quat(pose.text if pose is not None else "0 0 0 0 0 0")
+    raise AssertionError(f"{tag} {name!r} not found in SDF")
+
+
+# Expected quaternions (w, x, y, z) compiled by MuJoCo 3.2 for the same MJCF.
+_S2 = math.sqrt(0.5)
+
+
+def test_xyaxes_sets_base_orientation_like_mujoco(tmp_path):
+    cases = {
+        "0 1 0 -1 0 0": (_S2, 0.0, 0.0, _S2),
+        "1 1 0 0 0 1": (0.653281, 0.653281, 0.270598, 0.270598),
+        "0 0 1 0 1 0": (_S2, 0.0, -_S2, 0.0),
+        "1 2 3 4 5 6": (0.518949, -0.603592, -0.582925, -0.162997),
+        "0 -1 0 0 0 -1": (-0.5, 0.5, -0.5, 0.5),
+        "1 0 0 0 -1 0": (0.0, 1.0, 0.0, 0.0),
+        # Non-orthogonal y axis is Gram-Schmidt orthogonalized (same as identity).
+        "2 0 0 1 1 0": (1.0, 0.0, 0.0, 0.0),
+    }
+    for xyaxes, expected in cases.items():
+        t = _translate_xml(
+            tmp_path,
+            f'<mujoco><worldbody><body name="base" pos="0 0 0.5" xyaxes="{xyaxes}">'
+            "<freejoint/></body></worldbody></mujoco>",
+        )
+        assert _same_rotation(t.base_pose[3:], expected), (xyaxes, t.base_pose)
+
+
+def test_xyaxes_orients_child_bodies_geoms_sites_and_inertials(tmp_path):
+    xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="child" pos="0 0 0.1" xyaxes="0 1 0 -1 0 0">'
+        '<inertial pos="0 0 0" xyaxes="0 0 1 0 1 0" mass="1" diaginertia=".01 .01 .01"/>'
+        '<geom name="g" size="0.05" xyaxes="1 1 0 0 0 1"/>'
+        '<site name="imu" xyaxes="0 1 0 -1 0 0"/>'
+        "</body></body></worldbody>"
+        '<sensor><framequat name="imu_quat" objtype="site" objname="imu"/></sensor>'
+        "</mujoco>"
+    )
+    t = _translate_xml(tmp_path, xml, sensors=["imu_quat"])
+    child = t.initial_link_states["child"]["quat"]
+    assert _same_rotation(child, (_S2, 0.0, 0.0, _S2)), child
+    assert _same_rotation(
+        _element_pose_quat(t.sdf, "link", "child"), (_S2, 0.0, 0.0, _S2)
+    )
+    assert _same_rotation(
+        _element_pose_quat(t.sdf, "collision", "g"),
+        (0.653281, 0.653281, 0.270598, 0.270598),
+    )
+    root = ET.fromstring("<sdf>" + t.sdf + "</sdf>")
+    inertial_pose = root.find(".//link[@name='child']/inertial/pose")
+    assert inertial_pose is not None
+    assert _same_rotation(_pose_quat(inertial_pose.text), (_S2, 0.0, -_S2, 0.0))
+    (sensor,) = t.sensors
+    assert _same_rotation(sensor["local_quat"], (_S2, 0.0, 0.0, _S2)), sensor
+
+
+def test_xyaxes_rejects_invalid_axes(tmp_path):
+    for xyaxes in (
+        "1 0 0 2 0 0",  # y parallel to x
+        "0 0 0 0 1 0",  # zero x
+        "1 0 0 0 0 0",  # zero y
+        "nan 0 0 0 1 0",
+        "1 0 0 0 inf 0",
+        "1 0 0 0 1",  # too few values
+    ):
+        with pytest.raises(ValueError):
+            _translate_xml(
+                tmp_path,
+                f'<mujoco><worldbody><body name="base" pos="0 0 0.5" xyaxes="{xyaxes}">'
+                "<freejoint/></body></worldbody></mujoco>",
+            )
+
+
+def test_compiler_eulerseq_matches_mujoco(tmp_path):
+    expected = {
+        None: (0.943714, 0.127679, 0.144878, 0.268536),
+        "xyz": (0.943714, 0.127679, 0.144878, 0.268536),
+        "XYZ": (0.951549, 0.038135, 0.189308, 0.239298),
+        "zyx": (0.951549, 0.239298, 0.189308, 0.038135),
+        "ZYX": (0.943714, 0.268536, 0.144878, 0.127679),
+        "xzx": (0.925417, 0.336824, 0.030154, 0.17101),
+        "XZX": (0.925417, 0.336824, -0.030154, 0.17101),
+        "zxz": (0.925417, 0.17101, -0.030154, 0.336824),
+        "yxz": (0.951549, 0.189308, 0.038135, 0.239298),
+        "YZX": (0.951549, 0.239298, 0.038135, 0.189308),
+        "xzy": (0.951549, 0.038135, 0.239298, 0.189308),
+        "ZXY": (0.951549, 0.189308, 0.239298, 0.038135),
+        "xyx": (0.925417, 0.336824, 0.17101, -0.030154),
+        # Mixed case is decided per character by MuJoCo.
+        "xyZ": (0.943714, 0.038135, 0.189308, 0.268536),
+        "xYz": (0.951549, 0.127679, 0.144878, 0.239298),
+    }
+    for seq, quat in expected.items():
+        compiler = (
+            '<compiler angle="degree"/>'
+            if seq is None
+            else f'<compiler angle="degree" eulerseq="{seq}"/>'
+        )
+        t = _translate_xml(
+            tmp_path,
+            f'<mujoco>{compiler}<worldbody><body name="base" pos="0 0 0.5" '
+            'euler="10 20 30"><freejoint/></body></worldbody></mujoco>',
+        )
+        assert _same_rotation(t.base_pose[3:], quat, tol=1e-5), (seq, t.base_pose)
+    # Radians with eulerseq="zyx".
+    t = _translate_xml(
+        tmp_path,
+        '<mujoco><compiler angle="radian" eulerseq="zyx"/><worldbody>'
+        '<body name="base" pos="0 0 0.5" euler="0.174532925 0.34906585 0.523598776">'
+        "<freejoint/></body></worldbody></mujoco>",
+    )
+    assert _same_rotation(
+        t.base_pose[3:], (0.951549, 0.239298, 0.189308, 0.038135), tol=1e-5
+    )
+
+
+def test_compiler_eulerseq_applies_to_child_geom_inertial_and_site(tmp_path):
+    xml = (
+        '<mujoco><compiler angle="degree" eulerseq="zyx"/><worldbody>'
+        '<body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="child" pos="0 0 0.1" euler="10 20 30">'
+        '<inertial pos="0 0 0" euler="10 20 30" mass="1" diaginertia=".01 .01 .01"/>'
+        '<geom name="g" size="0.05" euler="10 20 30"/>'
+        '<site name="imu" euler="10 20 30"/>'
+        "</body></body></worldbody>"
+        '<sensor><framequat name="imu_quat" objtype="site" objname="imu"/></sensor>'
+        "</mujoco>"
+    )
+    t = _translate_xml(tmp_path, xml, sensors=["imu_quat"])
+    zyx = (0.951549, 0.239298, 0.189308, 0.038135)
+    assert _same_rotation(t.initial_link_states["child"]["quat"], zyx, tol=1e-5)
+    assert _same_rotation(_element_pose_quat(t.sdf, "collision", "g"), zyx, tol=1e-5)
+    root = ET.fromstring("<sdf>" + t.sdf + "</sdf>")
+    inertial_pose = root.find(".//link[@name='child']/inertial/pose")
+    assert inertial_pose is not None
+    assert _same_rotation(_pose_quat(inertial_pose.text), zyx, tol=1e-5)
+    (sensor,) = t.sensors
+    assert _same_rotation(sensor["local_quat"], zyx, tol=1e-5), sensor
+
+
+def test_compiler_eulerseq_rejects_invalid_sequences(tmp_path):
+    for seq in ("xy", "xyzx", "abc", "xy1", "XYZ "):
+        with pytest.raises(ValueError, match="eulerseq"):
+            _translate_xml(
+                tmp_path,
+                f'<mujoco><compiler eulerseq="{seq}"/><worldbody>'
+                '<body name="base" pos="0 0 0.5" euler="10 20 30"><freejoint/>'
+                "</body></worldbody></mujoco>",
+            )
+
+
+def test_non_base_freejoint_is_rejected_and_never_moves_the_base(tmp_path):
+    cases = [
+        (
+            '<body name="child" pos="0 0 0.2"><freejoint name="cf"/>'
+            '<geom size="0.05"/></body>'
+        ),
+        (
+            '<body name="child" pos="0 0 0.2"><joint name="cf" type="free"/>'
+            '<geom size="0.05"/></body>'
+        ),
+        (
+            '<body name="child" pos="0 0 0.2"><body name="grand" pos="0 0 0.1">'
+            "<freejoint/></body></body>"
+        ),
+    ]
+    for child in cases:
+        xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            f"{child}</body></worldbody>"
+            '<keyframe><key name="k" qpos="0 0 0.5 1 0 0 0 5 6 7 1 0 0 0"/></keyframe>'
+            "</mujoco>"
+        )
+        for keyframe in (None, "k"):
+            with pytest.raises(
+                ContractValidationError,
+                match="free joints are only supported on the base body",
+            ) as exc_info:
+                _translate_xml(tmp_path, xml, keyframe=keyframe)
+            assert exc_info.value.key == "robot_model"
+    # Default-inherited joint type="free" on a child body is refused too.
+    with pytest.raises(ContractValidationError, match="only supported on the base"):
+        _translate_xml(
+            tmp_path,
+            '<mujoco><default><joint type="free"/></default><worldbody>'
+            '<body name="base" pos="0 0 0.5"><freejoint/>'
+            '<body name="child"><joint name="cf"/></body></body></worldbody></mujoco>',
+        )
+
+
+def test_base_freejoint_keyframe_still_sets_base_pose(tmp_path):
+    t = _translate_xml(
+        tmp_path,
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="child" pos="0 0 0.2"><joint name="j" type="hinge"/></body>'
+        "</body></worldbody>"
+        '<keyframe><key name="k" qpos="1 2 0.7 0.7071067811865476 0 0 0.7071067811865476 0.3"/>'
+        "</keyframe></mujoco>",
+        keyframe="k",
+    )
+    assert t.base_pose[:3] == pytest.approx((1.0, 2.0, 0.7))
+    assert _same_rotation(t.base_pose[3:], (_S2, 0.0, 0.0, _S2))
+    assert t.initial_joint_positions["j"] == pytest.approx(0.3)
+
+
+def test_base_body_with_free_and_other_joint_is_rejected(tmp_path):
+    for joints in (
+        '<freejoint/><freejoint name="second"/>',
+        '<freejoint/><joint name="h" type="hinge"/>',
+    ):
+        with pytest.raises(ContractValidationError, match="more than one joint"):
+            _translate_xml(
+                tmp_path,
+                f'<mujoco><worldbody><body name="base" pos="0 0 0.5">{joints}'
+                "</body></worldbody></mujoco>",
+            )
+
+
+def test_non_finite_free_keyframe_qpos_is_rejected(tmp_path):
+    for qpos in ("nan 0 0.5 1 0 0 0", "0 inf 0.5 1 0 0 0", "0 0 0.5 1 0 nan 0"):
+        with pytest.raises(ValueError, match="non-finite base pose"):
+            _translate_xml(
+                tmp_path,
+                '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+                "</body></worldbody>"
+                f'<keyframe><key name="k" qpos="{qpos}"/></keyframe></mujoco>',
+                keyframe="k",
+            )
