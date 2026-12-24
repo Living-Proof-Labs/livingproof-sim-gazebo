@@ -5699,7 +5699,8 @@ def test_world_04_contact_depth_edge_cases() -> None:
     assert contacts[0]["depth"] == pytest.approx(0.2, abs=1e-9)
 
     # compute_sensor_values preserves sub-1e-12 link and local_quat rotations and avoids
-    # overflow when pairing subnormal link quat with huge local_quat.
+    # overflow when pairing subnormal link quat with huge local_quat ([1.5e308, -1.5e308]
+    # overflows quat_mul() without pre-normalizing local_quat).
     sensor_state = {
         "b": {
             "pos": [0.0, 0.0, 0.0],
@@ -5707,7 +5708,14 @@ def test_world_04_contact_depth_edge_cases() -> None:
             "linvel": [0.0, 0.0, 1.0],
             "angvel": [0.0, 1.0, 0.0],
             "linacc": [0.0, 0.0, 0.0],
-        }
+        },
+        "u": {
+            "pos": [0.0, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 1.0],
+            "angvel": [0.0, 1.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
     }
     sensor_out = compute_sensor_values(
         [
@@ -5726,18 +5734,32 @@ def test_world_04_contact_depth_edge_cases() -> None:
                 "local_quat": [1.0, 0.0, 0.0, 0.0],
             },
             {
+                "name": "q_local",
+                "type": "framequat",
+                "link": "u",
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": list(q_sub90),
+            },
+            {
+                "name": "vel_local",
+                "type": "velocimeter",
+                "link": "u",
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": list(q_sub90),
+            },
+            {
                 "name": "q_pair",
                 "type": "framequat",
                 "link": "b",
                 "local_pos": [0.0, 0.0, 0.0],
-                "local_quat": [1e308, -1e308, 0.0, 0.0],
+                "local_quat": [1.5e308, -1.5e308, 0.0, 0.0],
             },
             {
                 "name": "acc_pair",
                 "type": "accelerometer",
                 "link": "b",
                 "local_pos": [0.0, 0.0, 0.0],
-                "local_quat": [1e308, -1e308, 0.0, 0.0],
+                "local_quat": [1.5e308, -1.5e308, 0.0, 0.0],
             },
         ],
         sensor_state,
@@ -5748,6 +5770,10 @@ def test_world_04_contact_depth_edge_cases() -> None:
         [inv_sqrt2, inv_sqrt2, 0.0, 0.0], abs=1e-12
     )
     assert sensor_out["vel_link"] == pytest.approx([0.0, 1.0, 0.0], abs=1e-12)
+    assert sensor_out["q_local"] == pytest.approx(
+        [inv_sqrt2, inv_sqrt2, 0.0, 0.0], abs=1e-12
+    )
+    assert sensor_out["vel_local"] == pytest.approx([0.0, 1.0, 0.0], abs=1e-12)
     assert sensor_out["q_pair"] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-12)
     assert sensor_out["acc_pair"] == pytest.approx([0.0, 0.0, 9.81], abs=1e-12)
 
@@ -5780,8 +5806,10 @@ def test_world_04_contact_depth_edge_cases() -> None:
             == 0.0
         )
 
-    # point_box_signed_distance forwards qf_raw (not float-rounded qf) on both overflow paths.
+    # point_box_signed_distance forwards qf_raw (not float-rounded qf) on both overflow paths
+    # and matches the exact rational output (which diverges from float-normalized qf by 1 ULP).
     q_raw_34 = (3.0 * sub_scale, 4.0 * sub_scale, 0.0, 0.0)
+    q_raw_13 = (1.0, 3.0, 0.0, 0.0)
     seen_quats: list[tuple[float, float, float, float]] = []
     orig_exact_pt = realization._point_box_signed_distance_exact
 
@@ -5793,28 +5821,48 @@ def test_world_04_contact_depth_edge_cases() -> None:
         realization, "_point_box_signed_distance_exact", _capture_exact_pt
     ):
         # Triggers rel overflow fallback (pt - centre overflows).
-        assert math.isinf(
-            realization.point_box_signed_distance(
-                (1e308, 0.0, 0.0),
-                {
-                    "centre": (-1e308, 0.0, 0.0),
-                    "size": (2.0, 2.0, 2.0),
-                    "quat": q_raw_34,
-                },
-            )
+        d_rel = realization.point_box_signed_distance(
+            (0.0, 1e308, 0.5e308),
+            {
+                "centre": (0.0, -1e308, -0.5e308),
+                "size": (0.0, 1.7e308, 1.7e308),
+                "quat": q_raw_34,
+            },
         )
         # Triggers _quat_rotate overflow fallback (rel finite, rotated intermediate overflows).
-        assert math.isfinite(
-            realization.point_box_signed_distance(
-                (0.0, -3.5e307, 1.2e308),
-                {
-                    "centre": (0.0, 0.0, 0.0),
-                    "size": (2.0, 1.5e308, 2.0),
-                    "quat": q_raw_34,
-                },
-            )
+        d_rot = realization.point_box_signed_distance(
+            (0.0, -3.5e307, 1.2e308),
+            {
+                "centre": (0.0, 0.0, 0.0),
+                "size": (2.0, 1.5e308, 1.5e308),
+                "quat": q_raw_13,
+            },
         )
-    assert seen_quats == [q_raw_34, q_raw_34]
+    assert seen_quats == [q_raw_34, q_raw_13]
+    assert d_rel == orig_exact_pt(
+        (0.0, 1e308, 0.5e308),
+        (0.0, -1e308, -0.5e308),
+        (0.0, 1.7e308, 1.7e308),
+        q_raw_34,
+    )
+    assert d_rel != orig_exact_pt(
+        (0.0, 1e308, 0.5e308),
+        (0.0, -1e308, -0.5e308),
+        (0.0, 1.7e308, 1.7e308),
+        realization._normalize_quat_float(q_raw_34),
+    )
+    assert d_rot == orig_exact_pt(
+        (0.0, -3.5e307, 1.2e308),
+        (0.0, 0.0, 0.0),
+        (2.0, 1.5e308, 1.5e308),
+        q_raw_13,
+    )
+    assert d_rot != orig_exact_pt(
+        (0.0, -3.5e307, 1.2e308),
+        (0.0, 0.0, 0.0),
+        (2.0, 1.5e308, 1.5e308),
+        realization._normalize_quat_float(q_raw_13),
+    )
 
     # _cylinder_box_contact_depth_scaled maps NaN from _min_pen_on_circle to _CYL_OVERFLOW
     # on a finite unit box (exercising both rim-vs-edge and rim-vs-vertex loops), and
