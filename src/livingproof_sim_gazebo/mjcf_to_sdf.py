@@ -53,7 +53,7 @@ def quat_normalize(
     q: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
     w, x, y, z = q
-    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    norm = math.hypot(w, x, y, z)
     if norm < _EPS:
         return (1.0, 0.0, 0.0, 0.0)
     return (w / norm, x / norm, y / norm, z / norm)
@@ -256,10 +256,16 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool) -> str:
         )
     attrs = inertial.attrib
     mass = float(attrs.get("mass", "0.001"))
-    if mass <= 0.0:
+    if not math.isfinite(mass) or mass < 0.0:
+        raise ValueError(
+            f"MJCF inertial requires finite non-negative mass, got {mass!r}."
+        )
+    if mass == 0.0:
         mass = 1e-4
     pos_list = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
     pos = (pos_list[0], pos_list[1], pos_list[2])
+    if not all(math.isfinite(v) for v in pos):
+        raise ValueError(f"MJCF inertial requires finite pos, got {pos!r}.")
     quat = _quat_from_attrs(attrs, angle_deg)
     if "diaginertia" in attrs:
         ixx, iyy, izz = _floats(attrs["diaginertia"], 3)
@@ -269,6 +275,11 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool) -> str:
     else:
         ixx = iyy = izz = max(1e-6, mass * 1e-3)
         ixy = ixz = iyz = 0.0
+    if not all(math.isfinite(v) for v in (ixx, iyy, izz, ixy, ixz, iyz)):
+        raise ValueError(
+            f"MJCF inertial requires finite inertia values, got "
+            f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
+        )
     return (
         f"<inertial><pose>{_pose_str(pos, quat)}</pose>"
         f"<mass>{mass!r}</mass><inertia>"
@@ -326,8 +337,17 @@ def _geom_spec(
     else:
         pos_l = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
         pos = (pos_l[0], pos_l[1], pos_l[2])
+        if not all(math.isfinite(v) for v in pos):
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} requires finite pos, got {pos!r}."
+            )
         quat = _quat_from_attrs(attrs, angle_deg)
         sizes = _floats(attrs.get("size"))
+        if gtype in ("cylinder", "capsule") and len(sizes) < 2:
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} requires 2 size values (radius, half-length) "
+                "when fromto is omitted."
+            )
         radius = sizes[0] if sizes else 0.01
         length = (2.0 * sizes[1]) if len(sizes) >= 2 else 0.02
 
@@ -394,6 +414,11 @@ def _geom_spec(
     else:
         mu = 1.0
         mu2 = 1.0
+    if not (math.isfinite(mu) and mu >= 0.0 and math.isfinite(mu2) and mu2 >= 0.0):
+        raise ValueError(
+            f"MJCF {gtype} geom {name!r} requires finite non-negative friction, "
+            f"got {(mu, mu2)!r}."
+        )
     pose_xml = f"<pose>{_pose_str(pos, quat)}</pose>"
     surface_xml = (
         f"<surface><friction><ode><mu>{mu!r}</mu><mu2>{mu2!r}</mu2></ode></friction>"
@@ -520,6 +545,7 @@ def translate_robot(
     colliders: list[dict[str, Any]] = []
     qpos_joint_order: list[tuple[str, str]] = []
     body_tree: list[dict[str, Any]] = []
+    base_has_freejoint = False
     all_link_names = {b.get("name") for b in base_el.iter("body") if b.get("name")}
     used_sdf_joint_names: set[str] = set()
     robot_geom_names = {g.get("name") for g in base_el.iter("geom") if g.get("name")}
@@ -548,6 +574,7 @@ def translate_robot(
         inherited_class: str,
         is_base: bool,
     ) -> None:
+        nonlocal base_has_freejoint
         name = body_el.get("name")
         if not name:
             raise ValueError("MJCF <body> missing name attribute.")
@@ -564,6 +591,10 @@ def translate_robot(
                 else [0.0, 0.0, 0.0]
             )
             rel_pos = (rel_pos_l[0], rel_pos_l[1], rel_pos_l[2])
+            if not all(math.isfinite(v) for v in rel_pos):
+                raise ValueError(
+                    f"MJCF body {name!r} requires finite pos, got {rel_pos!r}."
+                )
             rel_quat = _quat_from_attrs(body_el.attrib, angle_deg)
             rotated = quat_rotate(parent_quat, rel_pos)
             body_pos = (
@@ -662,12 +693,16 @@ def translate_robot(
 
         for j_el in child_joints:
             if j_el.tag == "freejoint":
+                if is_base:
+                    base_has_freejoint = True
                 qpos_joint_order.append((j_el.get("name") or "", "free"))
                 continue
             j_attrs = _merged_attrs(j_el, "joint", defaults, active_class)
             jtype = j_attrs.get("type", "hinge")
             jname = j_attrs.get("name") or f"{name}_joint"
             if jtype == "free":
+                if is_base:
+                    base_has_freejoint = True
                 qpos_joint_order.append((jname, "free"))
                 continue
             if jtype not in ("hinge", "slide"):
@@ -849,6 +884,10 @@ def translate_robot(
         _floats(base_el.get("pos"), 3) if base_el.get("pos") else [0.0, 0.0, 0.0]
     )
     base_pos = (base_pos_l[0], base_pos_l[1], base_pos_l[2])
+    if not all(math.isfinite(v) for v in base_pos):
+        raise ValueError(
+            f"MJCF base body {base_name!r} requires finite pos, got {base_pos!r}."
+        )
     base_quat = _quat_from_attrs(base_el.attrib, angle_deg)
     initial_joint_positions: dict[str, float] = {j["name"]: 0.0 for j in joints_meta}
 
@@ -894,16 +933,36 @@ def translate_robot(
                         f"keyframe {keyframe_name!r} qpos too short for joint {jname!r}.",
                         key="robot_model",
                     )
+                if not math.isfinite(qpos_vals[cursor]):
+                    raise ValueError(
+                        f"MJCF keyframe {keyframe_name!r} has non-finite qpos for joint "
+                        f"{jname!r}: {qpos_vals[cursor]!r}."
+                    )
                 initial_joint_positions[jname] = qpos_vals[cursor]
                 cursor += 1
+    if not all(math.isfinite(v) for v in (*base_pos, *base_quat)):
+        raise ValueError(
+            f"MJCF base body {base_name!r} has non-finite base pose "
+            f"{(*base_pos, *base_quat)!r}."
+        )
 
     if start_pose is not None:
+        if not base_has_freejoint:
+            raise ContractValidationError(
+                f"start place cannot be applied: base body {base_name!r} has no free "
+                "joint to place.",
+                key="start",
+            )
+        if not all(math.isfinite(float(v)) for v in start_pose):
+            raise ValueError(f"start_pose requires finite numbers, got {start_pose!r}.")
         if len(start_pose) == 4:
             sx, sy, sz, syaw_deg = start_pose
         else:
             sx, sy, syaw_deg = start_pose
             sz = 0.0
         base_pos = (float(sx), float(sy), base_pos[2] + float(sz))
+        if not all(math.isfinite(v) for v in base_pos):
+            raise ValueError(f"start_pose overflows base pose z: {base_pos!r}.")
         base_quat = quat_normalize(
             quat_mul(quat_from_yaw(math.radians(float(syaw_deg))), base_quat)
         )

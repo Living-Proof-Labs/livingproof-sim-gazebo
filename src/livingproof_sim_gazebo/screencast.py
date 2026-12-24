@@ -27,6 +27,7 @@ from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 FPS = 25
 WIDTH = 640
@@ -135,11 +136,7 @@ def add_camera(
     if save_dir is not None:
         # Also write each rendered frame as PNG. If Gazebo Transport delivers no
         # image to the worker, the recorder reads these files instead.
-        save = (
-            '<save enabled="true"><path>'
-            + save_dir.replace("&", "&amp;").replace("<", "&lt;")
-            + "</path></save>"
-        )
+        save = '<save enabled="true"><path>' + xml_escape(save_dir) + "</path></save>"
         camera = camera.replace("</clip>", "</clip>" + save, 1)
     if start is not None:
         pose = tracking_pose(start)

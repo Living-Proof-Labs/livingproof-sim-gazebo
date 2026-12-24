@@ -67,6 +67,8 @@ class _RobotWorkerSession:
     def __init__(self, proc: subprocess.Popen[str], stderr_path: Path) -> None:
         self._proc = proc
         self._stderr_path = stderr_path
+        self.returncode: int | None = None
+        self.last_stderr: str = ""
 
     def _stderr_tail(self) -> str:
         try:
@@ -117,10 +119,12 @@ class _RobotWorkerSession:
         except OSError:
             pass
         try:
-            self._proc.wait(timeout=10)
+            self.returncode = self._proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self._proc.kill()
-            self._proc.wait(timeout=5)
+            self.returncode = self._proc.wait(timeout=5)
+        if self.returncode != 0:
+            self.last_stderr = self._stderr_tail().strip()
 
 
 @contextmanager
@@ -423,7 +427,7 @@ class GazeboSimulator:
                             robot.control(sensors_in, copy.deepcopy(command)) or {}
                         )
                     except EndTrial:
-                        return observations
+                        break
                     if not isinstance(returned, Mapping):
                         raise TypeError(
                             "robot.control() must return a mapping of actuator targets."
@@ -436,6 +440,14 @@ class GazeboSimulator:
                 observations.append(
                     SimulationObservation(step=tick, time_s=time_s, values=values)
                 )
+        rc = getattr(session, "returncode", None)
+        if meta.get("screencast") and rc not in (None, 0):
+            detail = getattr(session, "last_stderr", "")
+            suffix = f"; worker stderr: {detail[-800:]}" if detail else ""
+            raise RuntimeError(
+                f"Gazebo robot worker exited with rc={rc} while finishing "
+                f"screencast{suffix}"
+            )
         return observations
 
     def stop(self) -> None:

@@ -88,7 +88,11 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   `obstacle`, `step`, pitched `ramp`, and stepped `ramp`) are reported in
   `values["contacts"]` under the geometry's declared `name`, keeping hazard
   and ramp contacts distinguishable from `wall` and `floor` contacts within
-  the `livingproof-sim` `values.schema.json` contract.
+  the `livingproof-sim` `values.schema.json` contract. When the probe or a
+  robot collider touches multiple steps of the same stepped ramp
+  simultaneously, Gazebo reports a single entry under the ramp's declared
+  `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
+  emits one entry per touching step).
 
 ## Refusal before Gazebo starts
 

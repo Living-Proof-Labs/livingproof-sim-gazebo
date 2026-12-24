@@ -625,3 +625,224 @@ def test_diagnostics_report_transport_settings_and_counts(monkeypatch):
     assert "GZ_PARTITION=livingproof_screencast_1" in text
     assert "transport_count=0" in text
     assert "mover_ok=0 mover_failed=15" in text
+
+
+def test_add_camera_escapes_cdata_end_sequence_in_save_dir():
+    sdf = (
+        '<sdf version="1.9">\n  <world name="w">\n'
+        '    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>\n'
+        "  </world>\n</sdf>\n"
+    )
+    save_dir = "/tmp/frames]]>dir&name<tag>"
+    out = screencast.add_camera(sdf, None, save_dir)
+    sensor = ET.fromstring(out).find(
+        f".//model[@name='{screencast.CAMERA_MODEL}']//sensor[@type='camera']"
+    )
+    assert sensor is not None
+    assert sensor.find("camera/save/path").text == save_dir
+
+
+def test_robot_worker_session_close_records_returncode_and_stderr(tmp_path):
+    from livingproof_sim_gazebo.simulator import _RobotWorkerSession
+
+    stderr_path = tmp_path / "worker.log"
+    stderr_path.write_text("produced no image\n", encoding="utf-8")
+
+    class _FakeStdin:
+        closed = False
+
+        def write(self, _data):
+            return 0
+
+        def flush(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    class _FakeProc:
+        stdin = _FakeStdin()
+
+        def wait(self, timeout=None):
+            return 1
+
+        def kill(self):
+            raise AssertionError("kill should not be called when wait returns")
+
+    session = _RobotWorkerSession(_FakeProc(), stderr_path)
+    session.close()
+    assert session.returncode == 1
+    assert "produced no image" in session.last_stderr
+
+
+@pytest.mark.parametrize("steps,stop_at", [(0, None), (3, 1)])
+def test_robot_loop_surfaces_screencast_worker_exit_failure(
+    tmp_path, monkeypatch, steps, stop_at
+):
+    from contextlib import contextmanager
+
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    class _FailingScreencastSession:
+        def __init__(self):
+            self.returncode = None
+            self.last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def step(self, _targets):
+            raise AssertionError("step should not run for steps=0 or EndTrial@1")
+
+        def close(self):
+            self.returncode = 1
+            self.last_stderr = "RuntimeError: screencast produced no image"
+
+    @contextmanager
+    def fake_open(_sdf, _meta):
+        session = _FailingScreencastSession()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", fake_open
+    )
+
+    sim = GazeboSimulator()
+    sim._period_steps = 1
+    sim._timestep = 0.02
+    sim._robot_model = {"actuators": []}
+    meta = {
+        "screencast": {
+            "media_dir": str(tmp_path),
+            "file_name": "trial.webm",
+            "result_path": str(tmp_path / "media.json"),
+            "period_s": 0.02,
+            "frames_dir": str(tmp_path),
+        }
+    }
+
+    class _StopRobot:
+        def control(self, _sensors, _command):
+            raise EndTrial(EndRequest(reason="stopped", tick=stop_at))
+
+    robot = _StopRobot() if stop_at is not None else None
+    with pytest.raises(RuntimeError, match="rc=1.*screencast produced no image"):
+        sim._robot_loop("<sdf/>", meta, steps, {}, robot)
+
+
+def test_robot_loop_preserves_original_exception_when_screencast_worker_also_fails(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    class _FailingScreencastSession:
+        def __init__(self):
+            self.returncode = None
+            self.last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def step(self, _targets):
+            raise RuntimeError("step exploded")
+
+        def close(self):
+            self.returncode = 1
+            self.last_stderr = "screencast failed too"
+
+    @contextmanager
+    def fake_open(_sdf, _meta):
+        session = _FailingScreencastSession()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", fake_open
+    )
+
+    sim = GazeboSimulator()
+    sim._period_steps = 1
+    sim._timestep = 0.02
+    sim._robot_model = {"actuators": []}
+    meta = {"screencast": {"media_dir": str(tmp_path)}}
+    with pytest.raises(RuntimeError, match="step exploded"):
+        sim._robot_loop("<sdf/>", meta, 1, {}, None)
+
+
+def test_robot_loop_returns_partial_obs_when_end_trial_finishes_cleanly(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    class _CleanScreencastSession:
+        def __init__(self):
+            self.returncode = None
+            self.last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def step(self, _targets):
+            raise AssertionError("step should not run on EndTrial@1")
+
+        def close(self):
+            self.returncode = 0
+
+    @contextmanager
+    def fake_open(_sdf, _meta):
+        session = _CleanScreencastSession()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", fake_open
+    )
+
+    class _StopRobot:
+        def control(self, _sensors, _command):
+            raise EndTrial(EndRequest(reason="stopped", tick=1))
+
+    sim = GazeboSimulator()
+    sim._period_steps = 1
+    sim._timestep = 0.02
+    sim._robot_model = {"actuators": []}
+    obs = sim._robot_loop(
+        "<sdf/>", {"screencast": {"media_dir": str(tmp_path)}}, 3, {}, _StopRobot()
+    )
+    assert len(obs) == 1
+    assert obs[0].step == 0
