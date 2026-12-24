@@ -936,6 +936,59 @@ def segment_box_distance(
     return best
 
 
+def _ray_box_distance_exact(
+    origin: tuple[float, float, float],
+    direction: tuple[float, float, float],
+    centre: tuple[float, float, float],
+    size: tuple[float, float, float],
+    quat: tuple[float, float, float, float],
+) -> float | None:
+    rel_o = (
+        Fraction(origin[0]) - Fraction(centre[0]),
+        Fraction(origin[1]) - Fraction(centre[1]),
+        Fraction(origin[2]) - Fraction(centre[2]),
+    )
+    rel_d = (
+        Fraction(direction[0]),
+        Fraction(direction[1]),
+        Fraction(direction[2]),
+    )
+    if quat != _IDENTITY_QUAT:
+        inv_f = tuple(Fraction(v) for v in _quat_conj(quat))
+        if inv_f != (Fraction(0), Fraction(0), Fraction(0), Fraction(0)):
+            rel_o = _quat_rotate_rational(inv_f, rel_o)
+            rel_d = _quat_rotate_rational(inv_f, rel_d)
+    if all(d == 0 for d in rel_d):
+        return None
+    tmin: Fraction | None = None
+    tmax: Fraction | None = None
+    for i in range(3):
+        half = Fraction(size[i]) / 2
+        lo, hi = -half, half
+        d = rel_d[i]
+        o = rel_o[i]
+        if d == 0:
+            if o < lo or o > hi:
+                return None
+            continue
+        t1 = (lo - o) / d
+        t2 = (hi - o) / d
+        if t1 > t2:
+            t1, t2 = t2, t1
+        tmin = t1 if tmin is None or t1 > tmin else tmin
+        tmax = t2 if tmax is None or t2 < tmax else tmax
+        if tmin > tmax:
+            return None
+    if tmax is None or tmax < 0:
+        return None
+    hit_f = tmin if tmin is not None and tmin > 0 else Fraction(0)
+    try:
+        hit = float(hit_f)
+    except OverflowError:
+        return None
+    return hit if math.isfinite(hit) else None
+
+
 def ray_box_distance(
     origin: tuple[float, float, float],
     direction: tuple[float, float, float],
@@ -959,30 +1012,40 @@ def ray_box_distance(
     qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
     if any(s < 0.0 for s in sf):
         return None
+    if all(d == 0.0 for d in df):
+        return None
     qf = _normalize_quat_float(qf_raw)
     rel_o = (of[0] - cf[0], of[1] - cf[1], of[2] - cf[2])
     rel_d = df
+    if not all(math.isfinite(v) for v in rel_o):
+        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
     if qf != _IDENTITY_QUAT:
         inv = _quat_conj(qf)
         rel_o = _quat_rotate(inv, rel_o)
         rel_d = _quat_rotate(inv, rel_d)
-    if not all(math.isfinite(v) for v in (*rel_o, *rel_d)):
-        return None
-    if all(abs(d) < 1e-12 for d in rel_d):
-        return None
+    half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
+    if (
+        not all(math.isfinite(v) for v in (*rel_o, *rel_d, *half))
+        or all(d == 0.0 for d in rel_d)
+        or max(abs(v) for v in (*rel_o, *half)) > 1e6
+    ):
+        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
     tmin = -math.inf
     tmax = math.inf
     for i in range(3):
-        half = 0.5 * sf[i]
-        lo, hi = -half, half
+        lo, hi = -half[i], half[i]
         d = rel_d[i]
         o = rel_o[i]
-        if abs(d) < 1e-12:
+        if d == 0.0:
             if o < lo or o > hi:
                 return None
             continue
-        t1 = (lo - o) / d
-        t2 = (hi - o) / d
+        num_lo = lo - o
+        num_hi = hi - o
+        if not (math.isfinite(num_lo) and math.isfinite(num_hi)):
+            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        t1 = num_lo / d
+        t2 = num_hi / d
         if t1 > t2:
             t1, t2 = t2, t1
         tmin = max(tmin, t1)

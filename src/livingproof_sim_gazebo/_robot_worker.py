@@ -315,7 +315,9 @@ def _obb_box_contact_depth(
     qbf = _normalize_quat_float(qbf_raw)
     half_b = (0.5 * bsf[0], 0.5 * bsf[1], 0.5 * bsf[2])
     delta = (bcf[0] - cf[0], bcf[1] - cf[1], bcf[2] - cf[2])
-    if not all(math.isfinite(v) for v in (*delta, *half_b)):
+    if not all(math.isfinite(v) for v in (*delta, *half_b)) or (
+        max(abs(v) for v in (*cf, *haf, *bcf, *bsf, tol_f)) > 1e6
+    ):
         return _obb_box_contact_depth_exact(
             cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
         )
@@ -786,6 +788,329 @@ def _cylinder_box_contact_depth_scaled(
     return 0.0 if math.hypot(rad_gap, z_gap) <= tol else None
 
 
+def _slab_projection_points_exact(
+    corners: list[tuple[Fraction, Fraction, Fraction]], half_z: Fraction
+) -> list[tuple[Fraction, Fraction]]:
+    pts = [(c[0], c[1]) for c in corners if -half_z <= c[2] <= half_z]
+    planes = (Fraction(0),) if half_z == 0 else (-half_z, half_z)
+    for i, j in _BOX_EDGES:
+        ca, cb = corners[i], corners[j]
+        az, bz = ca[2], cb[2]
+        dz = bz - az
+        if dz == 0:
+            continue
+        for plane in planes:
+            if (az < plane < bz) or (bz < plane < az):
+                t = (plane - az) / dz
+                pts.append((ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1])))
+    return pts
+
+
+def _closest_point_on_convex_2d_exact(
+    points: list[tuple[Fraction, Fraction]],
+) -> tuple[Fraction, Fraction]:
+    pts = sorted(set(points))
+    if len(pts) <= 1:
+        return pts[0]
+    if len(pts) == 2:
+        hull = pts
+    else:
+
+        def cross(
+            o: tuple[Fraction, Fraction],
+            a: tuple[Fraction, Fraction],
+            b: tuple[Fraction, Fraction],
+        ) -> Fraction:
+            return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+        lower: list[tuple[Fraction, Fraction]] = []
+        for p in pts:
+            while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+                lower.pop()
+            lower.append(p)
+        upper: list[tuple[Fraction, Fraction]] = []
+        for p in reversed(pts):
+            while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+                upper.pop()
+            upper.append(p)
+        hull = lower[:-1] + upper[:-1]
+    if len(hull) == 1:
+        return hull[0]
+    if len(hull) >= 3 and all(
+        hull[i][0] * hull[(i + 1) % len(hull)][1]
+        - hull[i][1] * hull[(i + 1) % len(hull)][0]
+        >= 0
+        for i in range(len(hull))
+    ):
+        return (Fraction(0), Fraction(0))
+    edges = (
+        [(hull[0], hull[1])]
+        if len(hull) == 2
+        else [(hull[i], hull[(i + 1) % len(hull)]) for i in range(len(hull))]
+    )
+    best_sq: Fraction | None = None
+    best_pt = hull[0]
+    for a, b in edges:
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        denom = dx * dx + dy * dy
+        if denom == 0:
+            t = Fraction(0)
+        else:
+            t = -(a[0] * dx + a[1] * dy) / denom
+            if t < 0:
+                t = Fraction(0)
+            elif t > 1:
+                t = Fraction(1)
+        px = a[0] + t * dx
+        py = a[1] + t * dy
+        sq = px * px + py * py
+        if best_sq is None or sq < best_sq:
+            best_sq = sq
+            best_pt = (px, py)
+    return best_pt
+
+
+def _cylinder_box_contact_depth_exact(
+    cf: tuple[float, float, float],
+    r_f: float,
+    hl_f: float,
+    qaf_exact: tuple[float, float, float, float],
+    bcf: tuple[float, float, float],
+    bsf: tuple[float, float, float],
+    qbf_exact: tuple[float, float, float, float],
+    tol_f: float,
+) -> float | None:
+    """Exact Fraction cylinder-vs-OBB contact depth avoiding float cancellation."""
+    from livingproof_sim_gazebo.realization import _quat_rotate_rational
+
+    f0, f1 = Fraction(0), Fraction(1)
+    ident = (f1, f0, f0, f0)
+    basis = ((f1, f0, f0), (f0, f1, f0), (f0, f0, f1))
+    inv_c_q = (
+        Fraction(qaf_exact[0]),
+        -Fraction(qaf_exact[1]),
+        -Fraction(qaf_exact[2]),
+        -Fraction(qaf_exact[3]),
+    )
+    qb_q = tuple(Fraction(v) for v in qbf_exact)
+    rel_q = tuple(Fraction(bcf[i]) - Fraction(cf[i]) for i in range(3))
+    bc_c_q = rel_q if inv_c_q == ident else _quat_rotate_rational(inv_c_q, rel_q)  # type: ignore[arg-type]
+    box_axes_w = (
+        basis if qb_q == ident else tuple(_quat_rotate_rational(qb_q, e) for e in basis)  # type: ignore[arg-type]
+    )
+    box_axes_q = (
+        box_axes_w
+        if inv_c_q == ident
+        else tuple(_quat_rotate_rational(inv_c_q, e) for e in box_axes_w)  # type: ignore[arg-type]
+    )
+    hb_q = (Fraction(bsf[0]) / 2, Fraction(bsf[1]) / 2, Fraction(bsf[2]) / 2)
+    r_q = Fraction(r_f)
+    hl_q = Fraction(hl_f)
+    tol_q = Fraction(tol_f)
+
+    corners_q: list[tuple[Fraction, Fraction, Fraction]] = []
+    for mask in range(8):
+        sx = hb_q[0] if (mask & 1) else -hb_q[0]
+        sy = hb_q[1] if (mask & 2) else -hb_q[1]
+        sz = hb_q[2] if (mask & 4) else -hb_q[2]
+        corners_q.append(
+            (
+                bc_c_q[0]
+                + sx * box_axes_q[0][0]
+                + sy * box_axes_q[1][0]
+                + sz * box_axes_q[2][0],
+                bc_c_q[1]
+                + sx * box_axes_q[0][1]
+                + sy * box_axes_q[1][1]
+                + sz * box_axes_q[2][1],
+                bc_c_q[2]
+                + sx * box_axes_q[0][2]
+                + sy * box_axes_q[1][2]
+                + sz * box_axes_q[2][2],
+            )
+        )
+    z_min = min(c[2] for c in corners_q)
+    z_max = max(c[2] for c in corners_q)
+    if z_min > hl_q + tol_q or z_max < -hl_q - tol_q:
+        return None
+    slab_pts = _slab_projection_points_exact(corners_q, hl_q)
+    if not slab_pts:
+        if tol_q < 0:
+            return None
+        tol_pts = _slab_projection_points_exact(corners_q, hl_q + tol_q)
+        if not tol_pts:
+            return None
+        closest_q = _closest_point_on_convex_2d_exact(tol_pts)
+        d2_sq = closest_q[0] * closest_q[0] + closest_q[1] * closest_q[1]
+        z_gap = max(z_min - hl_q, -hl_q - z_max, f0)
+        if d2_sq <= r_q * r_q:
+            return 0.0 if z_gap <= tol_q else None
+        rem = tol_q * tol_q - z_gap * z_gap
+        if rem < 0:
+            return None
+        lhs = d2_sq - r_q * r_q - rem
+        return 0.0 if (lhs <= 0 or lhs * lhs <= 4 * r_q * r_q * rem) else None
+
+    closest_q = _closest_point_on_convex_2d_exact(slab_pts)
+    d2_sq = closest_q[0] * closest_q[0] + closest_q[1] * closest_q[1]
+    r_tol = r_q + tol_q
+    if r_tol < 0 or d2_sq > r_tol * r_tol:
+        return None
+    if d2_sq > r_q * r_q or (r_q > 0 and d2_sq == r_q * r_q):
+        return 0.0
+
+    def _unit_fraction_vec(
+        v_q: tuple[Fraction, Fraction, Fraction],
+    ) -> tuple[float, float, float] | None:
+        max_c = max(abs(v_q[0]), abs(v_q[1]), abs(v_q[2]))
+        if max_c == 0:
+            return None
+        vf = (float(v_q[0] / max_c), float(v_q[1] / max_c), float(v_q[2] / max_c))
+        n = math.sqrt(_dot(vf, vf))
+        if n == 0.0:
+            return None
+        return (vf[0] / n, vf[1] / n, vf[2] / n)
+
+    def _pen_exact(n_q: tuple[Fraction, Fraction, Fraction]) -> float:
+        max_c = max(abs(n_q[0]), abs(n_q[1]), abs(n_q[2]))
+        if max_c == 0:
+            return math.inf
+        ns = (n_q[0] / max_c, n_q[1] / max_c, n_q[2] / max_c)
+        n_len = math.sqrt(float(_dot_exact(ns, ns)))
+        xy_len = math.hypot(float(ns[0]), float(ns[1]))
+        box_minus_centre = sum(
+            hb_q[k] * abs(_dot_exact(box_axes_q[k], ns)) for k in range(3)
+        ) - abs(_dot_exact(bc_c_q, ns))
+        num_s = box_minus_centre + hl_q * abs(ns[2])
+        n_len_q = Fraction(n_len)
+        xy_len_q = Fraction(xy_len)
+        try:
+            return float((num_s + r_q * xy_len_q) / n_len_q)
+        except OverflowError:
+            if num_s >= 0:
+                return math.inf
+            lhs = num_s * num_s
+            rhs = r_q * r_q * (ns[0] * ns[0] + ns[1] * ns[1])
+            if lhs <= rhs:
+                try:
+                    return max(0.0, float(num_s / n_len_q + r_q * (xy_len_q / n_len_q)))
+                except OverflowError:
+                    return math.inf
+            return -math.inf
+
+    def _min_pen_circle(
+        v1_u: tuple[float, float, float],
+        v2_u: tuple[float, float, float],
+    ) -> float:
+        v1_q = (Fraction(v1_u[0]), Fraction(v1_u[1]), Fraction(v1_u[2]))
+        v2_q = (Fraction(v2_u[0]), Fraction(v2_u[1]), Fraction(v2_u[2]))
+
+        def eval_angle(theta: float) -> float:
+            ct, st = Fraction(math.cos(theta)), Fraction(math.sin(theta))
+            return _pen_exact(
+                (
+                    ct * v1_q[0] + st * v2_q[0],
+                    ct * v1_q[1] + st * v2_q[1],
+                    ct * v1_q[2] + st * v2_q[2],
+                )
+            )
+
+        cuts = [0.0, math.pi]
+        for vec_q in (*box_axes_q, (f0, f0, f1), bc_c_q):
+            aq = _dot_exact(vec_q, v1_q)
+            bq = _dot_exact(vec_q, v2_q)
+            ab_scale = max(abs(aq), abs(bq))
+            if ab_scale == 0:
+                continue
+            af, bf = float(aq / ab_scale), float(bq / ab_scale)
+            cuts.append(math.atan2(-af, bf) % math.pi)
+        if v1_u[2] != 0.0 or v2_u[2] != 0.0:
+            cuts.append(math.atan2(v2_u[2], v1_u[2]) % math.pi)
+        cuts.sort()
+        samples: list[float] = []
+        for idx in range(len(cuts) - 1):
+            lo, hi = cuts[idx], cuts[idx + 1]
+            if hi - lo < 1e-12:
+                continue
+            for sub in range(4):
+                samples.append(lo + (hi - lo) * (sub / 4.0))
+        samples.append(math.pi)
+        vals = [(theta, eval_angle(theta)) for theta in samples]
+        best_c = min(val for _, val in vals)
+        phi = (math.sqrt(5.0) - 1.0) * 0.5
+        count = len(vals) - 1
+        for idx in range(count):
+            prev_val = vals[(idx - 1) % count][1]
+            cur_val = vals[idx][1]
+            next_val = vals[(idx + 1) % count][1]
+            if not (
+                math.isfinite(prev_val)
+                and math.isfinite(cur_val)
+                and math.isfinite(next_val)
+            ):
+                continue
+            val_tol = 1e-12 * max(abs(prev_val), abs(cur_val), abs(next_val))
+            if cur_val <= prev_val + val_tol and cur_val <= next_val + val_tol:
+                a = vals[idx - 1][0] if idx > 0 else vals[-2][0] - math.pi
+                b = vals[idx + 1][0]
+                c = b - phi * (b - a)
+                d = a + phi * (b - a)
+                fc, fd = eval_angle(c), eval_angle(d)
+                for _ in range(24):
+                    if fc < fd:
+                        b, d, fd = d, c, fc
+                        c = b - phi * (b - a)
+                        fc = eval_angle(c)
+                    else:
+                        a, c, fc = c, d, fd
+                        d = a + phi * (b - a)
+                        fd = eval_angle(d)
+                best_c = min(best_c, fc, fd)
+        return best_c
+
+    best = _pen_exact((f0, f0, f1))
+    for axis_q in box_axes_q:
+        best = min(best, _pen_exact(axis_q))
+        cross_q = (-axis_q[1], axis_q[0], f0)
+        if cross_q[0] != 0 or cross_q[1] != 0:
+            best = min(best, _pen_exact(cross_q))
+    if d2_sq > 0:
+        best = min(best, _pen_exact((closest_q[0], closest_q[1], f0)))
+    for edge_q in box_axes_q:
+        edge_u = _unit_fraction_vec(edge_q)
+        if edge_u is None:
+            continue
+        ref = (0.0, 0.0, 1.0) if abs(edge_u[2]) < 0.9 else (1.0, 0.0, 0.0)
+        v1 = _cross(edge_u, ref)
+        v1_norm = math.sqrt(_dot(v1, v1))
+        v1_u = (v1[0] / v1_norm, v1[1] / v1_norm, v1[2] / v1_norm)
+        v2_u = _cross(edge_u, v1_u)
+        best = min(best, _min_pen_circle(v1_u, v2_u))
+        if best < -tol_f:
+            return None
+    seen_azimuths: list[tuple[float, float]] = []
+    for corner_q in corners_q:
+        cmax = max(abs(corner_q[0]), abs(corner_q[1]))
+        if cmax == 0:
+            continue
+        cx, cy = float(corner_q[0] / cmax), float(corner_q[1] / cmax)
+        rho = math.hypot(cx, cy)
+        if rho == 0.0:
+            continue
+        rx, ry = cx / rho, cy / rho
+        if rx < -1e-9 or (abs(rx) <= 1e-9 and ry < 0.0):
+            rx, ry = -rx, -ry
+        if any(abs(rx - ox) < 1e-9 and abs(ry - oy) < 1e-9 for ox, oy in seen_azimuths):
+            continue
+        seen_azimuths.append((rx, ry))
+        best = min(best, _min_pen_circle((rx, ry, 0.0), (0.0, 0.0, 1.0)))
+        if best < -tol_f:
+            return None
+    if best < -tol_f:
+        return None
+    return max(0.0, best)
+
+
 def _cylinder_box_contact_depth(
     centre: tuple[float, float, float],
     radius: float,
@@ -821,12 +1146,16 @@ def _cylinder_box_contact_depth(
     ):
         return None
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
-    qf: tuple[float, float, float, float] = _normalize_quat_float(q_vals)  # type: ignore[arg-type]
+    qaf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
     bcf: tuple[float, float, float] = bc_vals  # type: ignore[assignment]
     bsf: tuple[float, float, float] = bs_vals  # type: ignore[assignment]
-    bqf: tuple[float, float, float, float] = _normalize_quat_float(bq_vals)  # type: ignore[arg-type]
+    qbf_raw: tuple[float, float, float, float] = bq_vals  # type: ignore[assignment]
     if r_f < 0.0 or hl_f < 0.0 or any(s < 0.0 for s in bsf):
         return None
+    qaf_exact = qaf_raw if any(qaf_raw) else (1.0, 0.0, 0.0, 0.0)
+    qbf_exact = qbf_raw if any(qbf_raw) else (1.0, 0.0, 0.0, 0.0)
+    qf = _normalize_quat_float(qaf_raw)
+    bqf = _normalize_quat_float(qbf_raw)
     hb = (0.5 * bsf[0], 0.5 * bsf[1], 0.5 * bsf[2])
     inv_c = quat_conj(qf)
     rel_world = (bcf[0] - cf[0], bcf[1] - cf[1], bcf[2] - cf[2])
@@ -836,47 +1165,17 @@ def _cylinder_box_contact_depth(
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 1.0, 0.0))),
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 0.0, 1.0))),
     )
-    if all(math.isfinite(v) for v in (*rel_world, *bc_c, *hb)):
+    if all(math.isfinite(v) for v in (*rel_world, *bc_c, *hb)) and (
+        max(abs(v) for v in (*cf, r_f, hl_f, *bcf, *bsf, tol_f)) <= 1e6
+    ):
         direct = _cylinder_box_contact_depth_scaled(
             r_f, hl_f, bc_c, hb, box_axes_c, tol_f
         )
         if direct is not _CYL_OVERFLOW:
             return direct  # type: ignore[return-value]
-    from livingproof_sim_gazebo.realization import _quat_rotate_rational
-
-    inv_c_q = tuple(Fraction(v) for v in inv_c)
-    rel_q = tuple(Fraction(bcf[i]) - Fraction(cf[i]) for i in range(3))
-    bc_c_q = _quat_rotate_rational(inv_c_q, rel_q)  # type: ignore[arg-type]
-    hb_q = tuple(Fraction(v) / 2 for v in bsf)
-    r_q = Fraction(r_f)
-    hl_q = Fraction(hl_f)
-    scale_q = max(
-        max(abs(v) for v in bc_c_q),
-        max(hb_q),
-        r_q,
-        hl_q,
+    return _cylinder_box_contact_depth_exact(
+        cf, r_f, hl_f, qaf_exact, bcf, bsf, qbf_exact, tol_f
     )
-    if scale_q == 0:
-        return 0.0
-    bc_c_s = tuple(float(v / scale_q) for v in bc_c_q)
-    hb_s = tuple(float(v / scale_q) for v in hb_q)
-    r_s = float(r_q / scale_q)
-    hl_s = float(hl_q / scale_q)
-    tol_s = float(Fraction(tol_f) / scale_q)
-    res = _cylinder_box_contact_depth_scaled(
-        r_s,
-        hl_s,
-        bc_c_s,  # type: ignore[arg-type]
-        hb_s,  # type: ignore[arg-type]
-        box_axes_c,
-        tol_s,
-    )
-    if res is None or res is _CYL_OVERFLOW:
-        return None
-    try:
-        return float(Fraction(res) * scale_q)  # type: ignore[arg-type]
-    except OverflowError:
-        return math.inf
 
 
 def _dot_exact(
