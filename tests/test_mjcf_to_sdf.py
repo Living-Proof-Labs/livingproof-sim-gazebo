@@ -2884,3 +2884,166 @@ def test_motor_and_position_actuator_gear_and_effort(tmp_path):
                 10.0,
                 0.0,
             )
+
+
+def test_frame_sensors_respect_reference_frame(tmp_path):
+    xml = """<mujoco model="frame_ref_bot">
+  <worldbody>
+    <body name="base" pos="0 0 0">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <site name="ref_site" pos="1 0 0" quat="0.7071067811865476 0 0 0.7071067811865476"/>
+      <body name="obj_body" pos="0 0 0">
+        <joint name="j" type="hinge" axis="0 0 1"/>
+        <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+        <site name="obj_site" pos="0 0 0"/>
+      </body>
+    </body>
+  </worldbody>
+  <sensor>
+    <framepos name="fp" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framequat name="fq" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framexaxis name="fx" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <frameyaxis name="fy" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framezaxis name="fz" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framelinvel name="fv" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <frameangvel name="fa" objtype="site" objname="obj_site" reftype="site" refname="ref_site"/>
+    <framequat name="fq_body_ref" objtype="site" objname="obj_site" reftype="body" refname="base"/>
+    <framequat name="fq_world" objtype="site" objname="obj_site"/>
+    <framelinvel name="fv_world" objtype="site" objname="obj_site"/>
+    <frameangvel name="fa_world" objtype="site" objname="obj_site"/>
+  </sensor>
+</mujoco>
+"""
+    sensor_names = [
+        "fp",
+        "fq",
+        "fx",
+        "fy",
+        "fz",
+        "fv",
+        "fa",
+        "fq_body_ref",
+        "fq_world",
+        "fv_world",
+        "fa_world",
+    ]
+    tr = _translate_xml(tmp_path, xml, sensors=sensor_names)
+    # base at origin rotating around +z at 2 rad/s, ref_site offset +1x and yawed +90 deg
+    # so rpos=(1, 0, 0), rquat=Rz(+90 deg), rlinvel=(0, 2, 0), rangvel=(0, 0, 2).
+    # Non-commuting 3D rotation: obj_quat = Rz(+90 deg) * Rx(+90 deg) -> relative is Rx(+90 deg).
+    c45 = math.sqrt(0.5)
+    rz90 = [c45, 0.0, 0.0, c45]
+    rx90 = [c45, c45, 0.0, 0.0]
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_mul
+
+    obj_q = list(quat_mul(tuple(rz90), tuple(rx90)))
+    # Rigidly attached point at (2, 0, 0) relative to ref_site (1, 0, 0) has rvec=(1, 0, 0):
+    # if obj world linvel is (0, 4, 0) (same as ref origin's rigid-body velocity at (2,0,0)),
+    # relative velocity in ref frame is (0, 0, 0). Here give obj world linvel (0, 1, 0.5)
+    # -> rel world = (0, 1, 0.5) - (0, 2, 0) + (1, 0, 0) x (0, 0, 2) = (0, -3, 0.5)
+    # -> rotated by Rz(-90 deg): (-3, 0, 0.5).
+    link_states = {
+        "base": {
+            "pos": [0.0, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 2.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "obj_body": {
+            "pos": [2.0, 0.0, 0.0],
+            "quat": obj_q,
+            "linvel": [0.0, 1.0, 0.5],
+            "angvel": [1.0, 0.0, 5.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    out = compute_sensor_values(list(tr.sensors), link_states, (0.0, 0.0, -9.81))
+    # rvec = (1, 0, 0) in ref frame (yawed +90 deg) -> (0, -1, 0)
+    assert out["fp"] == pytest.approx([0.0, -1.0, 0.0], abs=1e-9)
+    # quat_conj(rz90) * (rz90 * rx90) == rx90 (confirms left-multiply order)
+    assert out["fq"] == pytest.approx(rx90, abs=1e-9)
+    # Rx(+90 deg) axes in ref frame: x=(1,0,0), y=(0,0,1), z=(0,-1,0)
+    assert out["fx"] == pytest.approx([1.0, 0.0, 0.0], abs=1e-9)
+    assert out["fy"] == pytest.approx([0.0, 0.0, 1.0], abs=1e-9)
+    assert out["fz"] == pytest.approx([0.0, -1.0, 0.0], abs=1e-9)
+    assert out["fv"] == pytest.approx([-3.0, 0.0, 0.5], abs=1e-9)
+    # rel angvel world = (1, 0, 3) -> rotated by Rz(-90 deg) = (0, -1, 3)
+    assert out["fa"] == pytest.approx([0.0, -1.0, 3.0], abs=1e-9)
+    # ref=base has identity orientation, so obj_q is unchanged.
+    assert out["fq_body_ref"] == pytest.approx(obj_q, abs=1e-9)
+    # Without ref, readings stay in world frame.
+    assert out["fq_world"] == pytest.approx(obj_q, abs=1e-9)
+    assert out["fv_world"] == pytest.approx([0.0, 1.0, 0.5], abs=1e-9)
+    assert out["fa_world"] == pytest.approx([1.0, 0.0, 5.0], abs=1e-9)
+
+    # Rigidly co-rotating object reads zero framelinvel and frameangvel in ref frame.
+    link_states["obj_body"]["linvel"] = [0.0, 4.0, 0.0]
+    link_states["obj_body"]["angvel"] = [0.0, 0.0, 2.0]
+    rigid_out = compute_sensor_values(list(tr.sensors), link_states, (0.0, 0.0, -9.81))
+    assert rigid_out["fv"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
+    assert rigid_out["fa"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-9)
+
+
+def test_rangefinder_cutoff_validation(tmp_path):
+    base = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<site name="rf_site" pos="0 0 0" zaxis="1 0 0"/>'
+        "</body></worldbody><sensor>"
+        '<rangefinder name="rf" site="rf_site" cutoff="{cutoff}"/>'
+        "</sensor></mujoco>"
+    )
+    for bad in ("nan", "inf", "-inf", "1e309"):
+        with pytest.raises(ValueError, match="finite cutoff"):
+            _translate_xml(tmp_path, base.format(cutoff=bad), sensors=["rf"])
+
+    # Non-positive finite cutoff disables clipping (matching MuJoCo).
+    wall = [
+        {
+            "name": "wall",
+            "type": "box",
+            "role": "wall",
+            "centre": [2.0, 0.0, 0.5],
+            "size": [0.2, 2.0, 2.0],
+        }
+    ]
+    for nonpos in ("0", "-1.0"):
+        tr = _translate_xml(tmp_path, base.format(cutoff=nonpos), sensors=["rf"])
+        assert "cutoff" not in tr.sensors[0]
+        readings = compute_sensor_values(
+            list(tr.sensors), tr.initial_link_states, (0.0, 0.0, -9.81), wall
+        )
+        assert readings["rf"] == pytest.approx([1.9], abs=1e-6)
+
+    # Direct compute_sensor_values rejects bool/non-finite cutoff and ignores <= 0.
+    base_sensor = {
+        "name": "rf",
+        "type": "rangefinder",
+        "link": "base",
+        "local_pos": [0.0, 0.0, 0.0],
+        "local_quat": [c := math.sqrt(0.5), 0.0, c, 0.0],
+    }
+    state = {
+        "base": {
+            "pos": [0.0, 0.0, 0.5],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+    }
+    for bad_direct in (True, False, math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="cutoff"):
+            compute_sensor_values(
+                [{**base_sensor, "cutoff": bad_direct}], state, (0.0, 0.0, -9.81), wall
+            )
+    assert compute_sensor_values(
+        [{**base_sensor, "cutoff": 0.0}], state, (0.0, 0.0, -9.81), wall
+    )["rf"] == pytest.approx([1.9], abs=1e-6)
+    assert compute_sensor_values(
+        [{**base_sensor, "cutoff": -2.0}], state, (0.0, 0.0, -9.81), wall
+    )["rf"] == pytest.approx([1.9], abs=1e-6)
+    assert compute_sensor_values(
+        [{**base_sensor, "cutoff": 1.0}], state, (0.0, 0.0, -9.81), wall
+    )["rf"] == [-1.0]

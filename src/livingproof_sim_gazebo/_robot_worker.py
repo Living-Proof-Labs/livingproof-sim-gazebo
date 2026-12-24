@@ -164,7 +164,13 @@ def compute_sensor_values(
             )
             out[spec["name"]] = list(quat_rotate(quat_conj(quat), proper))
         elif stype == "framequat":
-            out[spec["name"]] = [quat[0], quat[1], quat[2], quat[3]]
+            if "ref" in spec:
+                _, rquat, _, _, _ = _frame_state(spec["ref"])
+                out[spec["name"]] = list(
+                    _normalize_quat_float(quat_mul(quat_conj(rquat), quat))
+                )
+            else:
+                out[spec["name"]] = [quat[0], quat[1], quat[2], quat[3]]
         elif stype == "framepos":
             if "ref" in spec:
                 rpos, rquat, _, _, _ = _frame_state(spec["ref"])
@@ -172,16 +178,43 @@ def compute_sensor_values(
                 out[spec["name"]] = list(quat_rotate(quat_conj(rquat), diff))
             else:
                 out[spec["name"]] = [pos[0], pos[1], pos[2]]
-        elif stype == "framezaxis":
-            out[spec["name"]] = list(quat_rotate(quat, (0.0, 0.0, 1.0)))
-        elif stype == "framexaxis":
-            out[spec["name"]] = list(quat_rotate(quat, (1.0, 0.0, 0.0)))
-        elif stype == "frameyaxis":
-            out[spec["name"]] = list(quat_rotate(quat, (0.0, 1.0, 0.0)))
+        elif stype in ("framexaxis", "frameyaxis", "framezaxis"):
+            local_axis = (
+                (1.0, 0.0, 0.0)
+                if stype == "framexaxis"
+                else (0.0, 1.0, 0.0)
+                if stype == "frameyaxis"
+                else (0.0, 0.0, 1.0)
+            )
+            axis = quat_rotate(quat, local_axis)
+            if "ref" in spec:
+                _, rquat, _, _, _ = _frame_state(spec["ref"])
+                axis = quat_rotate(quat_conj(rquat), axis)
+            out[spec["name"]] = list(axis)
         elif stype == "framelinvel":
-            out[spec["name"]] = [linvel[0], linvel[1], linvel[2]]
+            if "ref" in spec:
+                rpos, rquat, rlinvel, rangvel, _ = _frame_state(spec["ref"])
+                rvec = (pos[0] - rpos[0], pos[1] - rpos[1], pos[2] - rpos[2])
+                cor = _cross(rvec, rangvel)
+                rel_linvel = (
+                    linvel[0] - rlinvel[0] + cor[0],
+                    linvel[1] - rlinvel[1] + cor[1],
+                    linvel[2] - rlinvel[2] + cor[2],
+                )
+                out[spec["name"]] = list(quat_rotate(quat_conj(rquat), rel_linvel))
+            else:
+                out[spec["name"]] = [linvel[0], linvel[1], linvel[2]]
         elif stype == "frameangvel":
-            out[spec["name"]] = [angvel[0], angvel[1], angvel[2]]
+            if "ref" in spec:
+                _, rquat, _, rangvel, _ = _frame_state(spec["ref"])
+                rel_angvel = (
+                    angvel[0] - rangvel[0],
+                    angvel[1] - rangvel[1],
+                    angvel[2] - rangvel[2],
+                )
+                out[spec["name"]] = list(quat_rotate(quat_conj(rquat), rel_angvel))
+            else:
+                out[spec["name"]] = [angvel[0], angvel[1], angvel[2]]
         elif stype == "rangefinder":
             direction = quat_rotate(quat, (0.0, 0.0, 1.0))
             best: float | None = None
@@ -190,7 +223,23 @@ def compute_sensor_values(
                 if hit is not None and (best is None or hit < best):
                     best = hit
             cutoff = spec.get("cutoff")
-            if best is None or (cutoff is not None and best > float(cutoff)):
+            if cutoff is not None:
+                if isinstance(cutoff, bool):
+                    raise ValueError(
+                        f"Rangefinder sensor {spec['name']!r} requires finite numeric "
+                        f"cutoff, got {cutoff!r}."
+                    )
+                cutoff_f = float(cutoff)
+                if not math.isfinite(cutoff_f):
+                    raise ValueError(
+                        f"Rangefinder sensor {spec['name']!r} requires finite "
+                        f"cutoff, got {cutoff!r}."
+                    )
+            else:
+                cutoff_f = None
+            if best is None or (
+                cutoff_f is not None and cutoff_f > 0.0 and best > cutoff_f
+            ):
                 out[spec["name"]] = [-1.0]
             else:
                 out[spec["name"]] = [float(best)]
