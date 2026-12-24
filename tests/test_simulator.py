@@ -692,6 +692,89 @@ def test_velocity_actuators_drive_measured_wheel_velocity_and_base_motion(
 
 
 @gazebo
+def test_geared_motor_and_position_actuators_scale_torque_and_effort(
+    tmp_path, world_0_2
+):
+    """Non-unit gear scales <motor> torque/SDF effort and <position> equilibrium in Gazebo."""
+    xml = """<mujoco model="geared-arm-bot">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 1.0">
+      <freejoint name="base_joint"/>
+      <inertial pos="0 0 0" mass="100.0" diaginertia="100 100 100"/>
+      <site name="imu" pos="0 0 0"/>
+      <body name="motor_unit" pos="0 0 0.1">
+        <inertial pos="0 0 0" mass="1.0" diaginertia="0.1 0.1 0.1"/>
+        <joint name="j_motor_unit" type="hinge" axis="0 0 1" damping="0.0"/>
+        <geom name="g_motor_unit" type="box" size="0.05 0.05 0.02" contype="4" conaffinity="0"/>
+      </body>
+      <body name="motor_geared" pos="0 0 0.2">
+        <inertial pos="0 0 0" mass="1.0" diaginertia="0.1 0.1 0.1"/>
+        <joint name="j_motor_geared" type="hinge" axis="0 0 1" damping="0.0"/>
+        <geom name="g_motor_geared" type="box" size="0.05 0.05 0.02" contype="4" conaffinity="0"/>
+      </body>
+      <body name="pos_geared" pos="0 0 0.3">
+        <inertial pos="0 0 0" mass="1.0" diaginertia="0.1 0.1 0.1"/>
+        <joint name="j_pos_geared" type="hinge" axis="0 0 1" damping="0.0"/>
+        <geom name="g_pos_geared" type="box" size="0.05 0.05 0.02" contype="4" conaffinity="0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="m_unit" joint="j_motor_unit" gear="1.0" forcerange="-0.2 0.2"/>
+    <motor name="m_geared" joint="j_motor_geared" gear="2.0" forcerange="-0.2 0.2"/>
+    <position name="p_geared" joint="j_pos_geared" kp="10.0" kv="1.0" gear="2.0" forcerange="-10.0 10.0"/>
+  </actuator>
+  <sensor>
+    <velocimeter site="imu" name="local_linvel"/>
+  </sensor>
+</mujoco>
+"""
+    xml_path = tmp_path / "geared_arm_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    robot_model = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": digest,
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": ["m_unit", "m_geared", "p_geared"],
+        "sensors": ["local_linvel"],
+        "control_dt_s": 0.02,
+    }
+    simulator = GazeboSimulator()
+    simulator.setup(
+        {
+            "trial": "geared-motor-position",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "geared-arm-bot",
+            "robot_model": robot_model,
+            "start": "spawn-entrance",
+        }
+    )
+    obs = simulator.run_with_robot(
+        {"name": "geared-motor-position", "steps": 25},
+        _FakeRobot(
+            robot_model,
+            targets={"m_unit": 1.0, "m_geared": 1.0, "p_geared": 1.0},
+        ),
+    )
+    simulator.stop()
+
+    final_joints = obs[-1].values["joints"]
+    v_unit = final_joints["j_motor_unit"]["velocity"]
+    v_geared = final_joints["j_motor_geared"]["velocity"]
+    q_pos = final_joints["j_pos_geared"]["position"]
+    # I=0.1, t=0.5s: unit tau=0.2 -> v=1.0 rad/s; geared tau=0.4 -> v=2.0 rad/s (unscaled effort would cap at 1.0).
+    assert v_unit == pytest.approx(1.0, abs=0.15)
+    assert v_geared == pytest.approx(2.0, abs=0.2)
+    assert v_geared / v_unit == pytest.approx(2.0, rel=0.15)
+    # Equilibrium for gear*q == u is q = 1.0 / 2.0 = 0.5 rad (not 1.0 rad).
+    assert q_pos == pytest.approx(0.5, abs=0.05)
+
+
+@gazebo
 def test_multiple_actuators_on_same_joint_sum_torques(tmp_path, world_0_2):
     """Two actuators driving one hinge joint must sum torques instead of overwriting."""
     xml = """<mujoco model="dual-actuator-arm">
