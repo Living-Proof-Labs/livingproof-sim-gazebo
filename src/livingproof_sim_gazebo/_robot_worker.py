@@ -54,6 +54,14 @@ def compute_actuator_force(
             f"Unsupported actuator kind {kind!r}; expected 'motor', 'position', or 'velocity'."
         )
     u = float(target)
+    pos = float(position)
+    vel = float(velocity)
+    aname = actuator.get("name", "<unnamed>")
+    if not (math.isfinite(u) and math.isfinite(pos) and math.isfinite(vel)):
+        raise ValueError(
+            f"Actuator {aname!r} requires finite target/position/velocity, "
+            f"got target={u!r}, position={pos!r}, velocity={vel!r}."
+        )
     if actuator.get("ctrllimited", True):
         c_lo, c_hi = actuator["ctrlrange"]
         u = max(float(c_lo), min(float(c_hi), u))
@@ -62,18 +70,43 @@ def compute_actuator_force(
     elif kind == "velocity":
         kv = float(actuator["kv"])
         gear = float(actuator.get("gear", 1.0))
-        raw = kv * (u - gear * float(velocity))
+        raw = kv * (u - gear * vel)
     else:
         kp = float(actuator["kp"])
         kv = float(actuator["kv"])
-        raw = kp * (u - float(position)) - kv * float(velocity)
+        raw = kp * (u - pos) - kv * vel
+    if math.isnan(raw):
+        raise ValueError(f"Actuator {aname!r} produced non-finite force ({raw!r}).")
     force = raw
     if actuator.get("forcelimited", True):
         f_lo, f_hi = actuator["forcerange"]
         force = max(float(f_lo), min(float(f_hi), force))
     if kind == "velocity":
-        return float(actuator.get("gear", 1.0)) * force
+        force = float(actuator.get("gear", 1.0)) * force
+    if not math.isfinite(force):
+        raise ValueError(f"Actuator {aname!r} produced non-finite torque ({force!r}).")
     return force
+
+
+def compute_joint_torques(
+    actuators_meta: Sequence[dict[str, Any]],
+    targets: dict[str, float],
+    joint_states: dict[str, tuple[float, float]],
+) -> dict[str, float]:
+    """Compute and sum finite per-joint actuator torques."""
+    tau_by_joint: dict[str, float] = {}
+    for act in actuators_meta:
+        jname = act["joint"]
+        q, qd = joint_states[jname]
+        target = float(targets.get(act["name"], 0.0))
+        tau = compute_actuator_force(act, target, q, qd)
+        total = tau_by_joint.get(jname, 0.0) + tau
+        if not math.isfinite(total):
+            raise ValueError(
+                f"Summed actuator torque for joint {jname!r} is non-finite ({total!r})."
+            )
+        tau_by_joint[jname] = total
+    return tau_by_joint
 
 
 def compute_sensor_values(
@@ -1201,8 +1234,12 @@ class ScreencastRecorder:
         self._encoder = screencast.Encoder(
             Path(config["media_dir"]), config["file_name"]
         )
-        self._feed = screencast.CameraFeed()
-        self._mover = screencast.CameraMover(world_name)
+        try:
+            self._feed = screencast.CameraFeed()
+            self._mover = screencast.CameraMover(world_name)
+        except BaseException:
+            self._encoder.abort()
+            raise
         frames_dir = config.get("frames_dir")
         self._frames_dir = Path(frames_dir) if frames_dir else None
         self._topic_echo = self._start_topic_echo()
@@ -1240,6 +1277,10 @@ class ScreencastRecorder:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
     def _capture(self, snapshot: dict[str, Any], time_s: float) -> None:
         if not self._encoder.due(time_s):
@@ -1617,7 +1658,6 @@ def main() -> None:
             if info.paused:
                 return
             targets = state["targets"]
-            tau_by_joint: dict[str, float] = {}
             joint_states_cache: dict[str, tuple[float, float]] = {}
             for act in actuators_meta:
                 jname = act["joint"]
@@ -1632,10 +1672,9 @@ def main() -> None:
                     )
                     qd = float(vel_list[0]) if vel_list else 0.0
                     joint_states_cache[jname] = (q, qd)
-                q, qd = joint_states_cache[jname]
-                target = float(targets.get(act["name"], 0.0))
-                tau = compute_actuator_force(act, target, q, qd)
-                tau_by_joint[jname] = tau_by_joint.get(jname, 0.0) + tau
+            tau_by_joint = compute_joint_torques(
+                actuators_meta, targets, joint_states_cache
+            )
             for jname, total_tau in tau_by_joint.items():
                 state["joints"][jname].set_force(ecm, [total_tau])
         except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:

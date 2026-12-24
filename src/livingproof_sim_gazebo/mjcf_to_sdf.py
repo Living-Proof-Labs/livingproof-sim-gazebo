@@ -61,8 +61,6 @@ def quat_normalize(
         return (1.0, 0.0, 0.0, 0.0)
     sw, sx, sy, sz = w / scale, x / scale, y / scale, z / scale
     norm_scaled = math.hypot(sw, sx, sy, sz)
-    if scale < _EPS and scale * norm_scaled < _EPS:
-        return (1.0, 0.0, 0.0, 0.0)
     return (sw / norm_scaled, sx / norm_scaled, sy / norm_scaled, sz / norm_scaled)
 
 
@@ -116,8 +114,6 @@ def _normalize_vec3(
         return (0.0, 0.0, 0.0)
     sx, sy, sz = vx / scale, vy / scale, vz / scale
     norm_scaled = math.hypot(sx, sy, sz)
-    if scale < _EPS and scale * norm_scaled < _EPS:
-        return (0.0, 0.0, 0.0)
     return (sx / norm_scaled, sy / norm_scaled, sz / norm_scaled)
 
 
@@ -221,15 +217,24 @@ def _quat_from_xyaxes(values: list[float]) -> tuple[float, float, float, float]:
         raise ValueError(f"MJCF xyaxes requires 6 finite numbers, got {values!r}.")
     x = _unit_vec3((values[0], values[1], values[2]))
     if x is None:
-        raise ValueError(f"MJCF xyaxes x axis is too small, got {values!r}.")
-    y_raw = (values[3], values[4], values[5])
-    dot = y_raw[0] * x[0] + y_raw[1] * x[1] + y_raw[2] * x[2]
-    y = _unit_vec3(
-        (y_raw[0] - dot * x[0], y_raw[1] - dot * x[1], y_raw[2] - dot * x[2])
+        raise ValueError(f"MJCF xyaxes x axis is zero, got {values!r}.")
+    y_unit = _unit_vec3((values[3], values[4], values[5]))
+    if y_unit is None:
+        raise ValueError(f"MJCF xyaxes y axis is zero, got {values!r}.")
+    dot = y_unit[0] * x[0] + y_unit[1] * x[1] + y_unit[2] * x[2]
+    y_perp = (
+        y_unit[0] - dot * x[0],
+        y_unit[1] - dot * x[1],
+        y_unit[2] - dot * x[2],
     )
+    if math.hypot(*y_perp) < _EPS:
+        raise ValueError(
+            f"MJCF xyaxes y axis is parallel to the x axis, got {values!r}."
+        )
+    y = _unit_vec3(y_perp)
     if y is None:
         raise ValueError(
-            f"MJCF xyaxes y axis is too small or parallel to the x axis, got {values!r}."
+            f"MJCF xyaxes y axis is parallel to the x axis, got {values!r}."
         )
     z = (
         x[1] * y[2] - x[2] * y[1],
@@ -394,16 +399,41 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -
     if "diaginertia" in attrs:
         ixx, iyy, izz = _floats(attrs["diaginertia"], 3)
         ixy = ixz = iyz = 0.0
+        if not all(math.isfinite(v) for v in (ixx, iyy, izz)):
+            raise ValueError(
+                f"MJCF inertial requires finite inertia values, got "
+                f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
+            )
+        if ixx <= 0.0 or iyy <= 0.0 or izz <= 0.0:
+            raise ValueError(
+                f"MJCF inertial diaginertia requires strictly positive values, got "
+                f"{(ixx, iyy, izz)!r}."
+            )
     elif "fullinertia" in attrs:
         ixx, iyy, izz, ixy, ixz, iyz = _floats(attrs["fullinertia"], 6)
+        if not all(math.isfinite(v) for v in (ixx, iyy, izz, ixy, ixz, iyz)):
+            raise ValueError(
+                f"MJCF inertial requires finite inertia values, got "
+                f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
+            )
+        if ixx <= 0.0 or iyy <= 0.0 or izz <= 0.0:
+            raise ValueError(
+                f"MJCF inertial fullinertia requires positive diagonal values, got "
+                f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
+            )
+        scale = max(ixx, iyy, izz, abs(ixy), abs(ixz), abs(iyz))
+        a, b, c = ixx / scale, iyy / scale, izz / scale
+        d, e, f = ixy / scale, ixz / scale, iyz / scale
+        minor2 = a * b - d * d
+        minor3 = a * (b * c - f * f) - d * (d * c - f * e) + e * (d * f - b * e)
+        if minor2 <= 0.0 or minor3 <= 0.0:
+            raise ValueError(
+                f"MJCF inertial fullinertia must be positive definite, got "
+                f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
+            )
     else:
         ixx = iyy = izz = max(1e-6, mass * 1e-3)
         ixy = ixz = iyz = 0.0
-    if not all(math.isfinite(v) for v in (ixx, iyy, izz, ixy, ixz, iyz)):
-        raise ValueError(
-            f"MJCF inertial requires finite inertia values, got "
-            f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
-        )
     return (
         f"<inertial><pose>{_pose_str(pos, quat)}</pose>"
         f"<mass>{mass!r}</mass><inertia>"
@@ -652,13 +682,20 @@ def translate_robot(
     root = ET.parse(model_path).getroot()
     _expand_includes(root, model_path.parent)
 
-    compiler = root.find("compiler")
-    angle_deg = (
-        (compiler.get("angle", "degree") == "degree") if compiler is not None else True
-    )
-    eulerseq = _parse_eulerseq(
-        compiler.get("eulerseq") if compiler is not None else None
-    )
+    compiler_attrs: dict[str, str] = {}
+    for comp_el in root.findall("compiler"):
+        compiler_attrs.update(comp_el.attrib)
+    angle_raw = compiler_attrs.get("angle", "degree")
+    angle_norm = angle_raw.strip().lower()
+    if angle_norm == "degree":
+        angle_deg = True
+    elif angle_norm == "radian":
+        angle_deg = False
+    else:
+        raise ValueError(
+            f"MJCF compiler angle must be 'degree' or 'radian', got {angle_raw!r}."
+        )
+    eulerseq = _parse_eulerseq(compiler_attrs.get("eulerseq"))
 
     def _parse_bool_attr(
         raw: str | None, *, label: str, allow_auto: bool = False
@@ -701,7 +738,7 @@ def translate_robot(
             )
         return gear_vals[0]
 
-    autolimits_attr = compiler.get("autolimits") if compiler is not None else None
+    autolimits_attr = compiler_attrs.get("autolimits")
     autolimits = (
         True
         if autolimits_attr is None
@@ -728,6 +765,8 @@ def translate_robot(
     base_has_freejoint = False
     all_link_names = {b.get("name") for b in base_el.iter("body") if b.get("name")}
     used_sdf_joint_names: set[str] = set()
+    seen_joint_names: set[str] = set()
+    seen_geom_names: set[str] = set()
     robot_geom_names = {g.get("name") for g in base_el.iter("geom") if g.get("name")}
     used_geom_names: set[str] = set(robot_geom_names)
     external_pair_overrides = _collect_external_pair_overrides(
@@ -849,6 +888,10 @@ def translate_robot(
                 parent_pos[1] + rotated[1],
                 parent_pos[2] + rotated[2],
             )
+            if not all(math.isfinite(v) for v in body_pos):
+                raise ValueError(
+                    f"MJCF body {name!r} accumulated non-finite pos {body_pos!r}."
+                )
             body_quat = quat_normalize(quat_mul(parent_quat, rel_quat))
         node_entry: dict[str, Any] = {
             "name": name,
@@ -893,6 +936,12 @@ def translate_robot(
         for idx, geom_el in enumerate(body_el.findall("geom")):
             gname = geom_el.get("name")
             if gname:
+                if gname in seen_geom_names:
+                    raise ContractValidationError(
+                        f"duplicate MJCF geom name {gname!r} in {model_path}.",
+                        key="robot_model",
+                    )
+                seen_geom_names.add(gname)
                 fallback = gname
             else:
                 suffix = idx
@@ -977,6 +1026,13 @@ def translate_robot(
                     f"joint {free_name!r}; a free base body cannot have other joints.",
                     key="robot_model",
                 )
+            if free_name:
+                if free_name in seen_joint_names:
+                    raise ContractValidationError(
+                        f"duplicate MJCF joint name {free_name!r} in {model_path}.",
+                        key="robot_model",
+                    )
+                seen_joint_names.add(free_name)
             base_has_freejoint = True
             qpos_joint_order.append((free_name, "free"))
 
@@ -1000,20 +1056,52 @@ def translate_robot(
                     f"Joint {jname!r} on base body {name!r} cannot be {jtype!r}.",
                     key="robot_model",
                 )
+            if jname in seen_joint_names:
+                raise ContractValidationError(
+                    f"duplicate MJCF joint name {jname!r} in {model_path}.",
+                    key="robot_model",
+                )
+            seen_joint_names.add(jname)
             qpos_joint_order.append((jname, jtype))
-            axis = (
+            raw_axis = (
                 _floats(j_attrs.get("axis"), 3)
                 if "axis" in j_attrs
                 else [0.0, 0.0, 1.0]
             )
+            unit_axis = _unit_vec3((raw_axis[0], raw_axis[1], raw_axis[2]))
+            if unit_axis is None:
+                raise ValueError(
+                    f"MJCF joint {jname!r} requires finite non-zero axis, got "
+                    f"{tuple(raw_axis)!r}."
+                )
+            axis = list(unit_axis)
             jpos = (
                 _floats(j_attrs.get("pos"), 3) if "pos" in j_attrs else [0.0, 0.0, 0.0]
             )
+            if not all(math.isfinite(v) for v in jpos):
+                raise ValueError(
+                    f"MJCF joint {jname!r} requires finite pos, got {tuple(jpos)!r}."
+                )
             damping = float(j_attrs.get("damping", "0.0"))
+            if not math.isfinite(damping) or damping < 0.0:
+                raise ValueError(
+                    f"MJCF joint {jname!r} requires finite non-negative damping, got "
+                    f"{damping!r}."
+                )
             friction = float(j_attrs.get("frictionloss", "0.0"))
+            if not math.isfinite(friction) or friction < 0.0:
+                raise ValueError(
+                    f"MJCF joint {jname!r} requires finite non-negative frictionloss, "
+                    f"got {friction!r}."
+                )
             has_range = "range" in j_attrs
             if has_range:
                 lo, hi = _floats(j_attrs["range"], 2)
+                if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+                    raise ValueError(
+                        f"MJCF joint {jname!r} requires finite range lo <= hi, got "
+                        f"{j_attrs['range']!r}."
+                    )
                 if angle_deg and jtype == "hinge":
                     lo, hi = math.radians(lo), math.radians(hi)
             else:
@@ -1208,23 +1296,28 @@ def translate_robot(
             ):
                 objtype = s_el.get("objtype", "site")
                 objname = s_el.get("objname") or s_el.get("site") or s_el.get("body")
-                target = (
-                    sites_by_name.get(objname or "")
-                    if objtype == "site"
-                    else bodies_by_name.get(objname or "")
-                )
+                if objtype == "site":
+                    target = sites_by_name.get(objname or "")
+                elif objtype in ("body", "xbody"):
+                    target = bodies_by_name.get(objname or "")
+                else:
+                    target = None
                 if target is not None:
                     entry: dict[str, Any] = {"name": sname, "type": stype, **target}
                     reftype = s_el.get("reftype")
                     refname = s_el.get("refname")
-                    if reftype and refname:
-                        ref_target = (
-                            sites_by_name.get(refname)
-                            if reftype == "site"
-                            else bodies_by_name.get(refname)
-                        )
-                        if ref_target is not None:
-                            entry["ref"] = ref_target
+                    if reftype is not None or refname is not None:
+                        if not reftype or not refname:
+                            continue
+                        if reftype == "site":
+                            ref_target = sites_by_name.get(refname)
+                        elif reftype in ("body", "xbody"):
+                            ref_target = bodies_by_name.get(refname)
+                        else:
+                            ref_target = None
+                        if ref_target is None:
+                            continue
+                        entry["ref"] = ref_target
                     sensors_by_name[sname] = entry
             elif stype == "rangefinder":
                 site_name = s_el.get("site")
@@ -1413,9 +1506,18 @@ def translate_robot(
                     )
                     wquat = new_quat
                 elif jinfo["type"] == "slide":
-                    ax = jinfo["axis"]
+                    ax = _unit_vec3(jinfo["axis"])
+                    if ax is None:
+                        raise ValueError(
+                            f"MJCF slide joint {jinfo['name']!r} has invalid axis "
+                            f"{jinfo['axis']!r}."
+                        )
                     delta = quat_rotate(wquat, (ax[0] * q0, ax[1] * q0, ax[2] * q0))
                     wpos = (wpos[0] + delta[0], wpos[1] + delta[1], wpos[2] + delta[2])
+            if not all(math.isfinite(v) for v in wpos):
+                raise ValueError(
+                    f"MJCF body {nname!r} has non-finite initial world pos {wpos!r}."
+                )
         initial_link_states[nname] = {
             "pos": [float(wpos[0]), float(wpos[1]), float(wpos[2])],
             "quat": [

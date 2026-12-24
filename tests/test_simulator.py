@@ -758,3 +758,79 @@ def test_multiple_actuators_on_same_joint_sum_torques(tmp_path, world_0_2):
     assert abs(q_cancel) < 1e-3
     assert q_single > 0.1
     assert q_sum == pytest.approx(2.0 * q_single, rel=0.05)
+
+
+def test_check_robots_own_model_non_mapping_raises_contract_validation_error():
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo.simulator import _check_robots_own_model
+
+    for bad in ("not-a-mapping", ["list"], 123, None):
+        with pytest.raises(ContractValidationError) as exc_info:
+            _check_robots_own_model(bad)
+        assert exc_info.value.key == "robot_model"
+
+
+def test_read_observation_invalid_json_includes_stderr_tail(tmp_path):
+    import os
+
+    from livingproof_sim_gazebo.simulator import _RobotWorkerSession
+
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("fatal OGRE2 error on stderr\n", encoding="utf-8")
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b"not-valid-json\n")
+    os.close(w_fd)
+    r_file = os.fdopen(r_fd, "r", encoding="utf-8")
+    try:
+
+        class _FakeProc:
+            stdout = r_file
+            stdin = None
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        session = _RobotWorkerSession(_FakeProc(), stderr_path)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="fatal OGRE2 error on stderr"):
+            session.read_observation()
+    finally:
+        r_file.close()
+
+
+def test_robot_loop_checks_nonzero_worker_exit_without_screencast(monkeypatch):
+    from contextlib import contextmanager
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    class _BadExitSession:
+        returncode = 137
+        last_stderr = "worker crashed on shutdown"
+
+        def read_observation(self):
+            return {
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.5],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "joints": {},
+                "sensors": {},
+                "contacts": [],
+            }
+
+        def step(self, targets):
+            return self.read_observation()
+
+    @contextmanager
+    def _fake_open(sdf, meta):
+        yield _BadExitSession()
+
+    monkeypatch.setattr(sim_mod, "_open_robot_session", _fake_open)
+    sim = sim_mod.GazeboSimulator()
+    sim._period_steps = 20
+    sim._timestep = 0.001
+    with pytest.raises(RuntimeError, match="rc=137.*worker crashed on shutdown"):
+        sim._robot_loop("<sdf/>", {}, 0, {}, None)
