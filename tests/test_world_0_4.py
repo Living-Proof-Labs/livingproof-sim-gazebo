@@ -8514,6 +8514,44 @@ def test_cylinder_sat_slab_bool_and_quat_guards(monkeypatch) -> None:
         is None
     )
 
+    # Empty-slab tol_pts must still escalate when z_min/z_max lies near +/-half_len.
+    basis = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            1.0, 0.5, (0.0, 0.0, 1.5 + 5e-10), (0.5, 0.5, 1.0), basis, 0.5, rel_err=1e-9
+        )
+        is worker_mod._CYL_OVERFLOW
+    )
+    es_q = (
+        0.5250216001503025,
+        0.07875806023925147,
+        0.5572529572611165,
+        0.06070734439035497,
+    )
+    es_bc = (36285.84004279021, 870139.5738515174, 227025.2405177421)
+    es_hl = 0.49999999997431804
+    es_box = {"centre": es_bc, "size": (2.0, 2.0, 2.0), "quat": es_q}
+    assert worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 9e5 + 1.0, es_hl, es_q, es_box, tol=0.5
+    ) == worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0), 9e5 + 1.0, es_hl, es_q, es_bc, (2.0, 2.0, 2.0), es_q, 0.5
+    )
+
+    # Near-cusp golden-section refinement stays well within circle_err.
+    eps0 = 1e-10
+    nrm = math.hypot(eps0, 1.0)
+    cusp_got = worker_mod._min_pen_on_circle(
+        (1.0, 0.0, 0.0),
+        (0.0, eps0 / nrm, 1.0 / nrm),
+        (0.5, 0.0, 0.0),
+        basis,
+        (0.0, 0.0, 0.0),
+        1.0,
+        0.0,
+    )
+    cusp_exact = math.sqrt(3.0) * 0.5 * eps0 / nrm
+    assert abs(cusp_got - cusp_exact) < 256.0 * worker_mod._FLOAT64_EPS
+
     obb_calls = 0
     cyl_calls = 0
     cap_calls = 0

@@ -680,8 +680,8 @@ def _min_pen_on_circle(
             fc, fd = eval_angle(c), eval_angle(d)
             if not (math.isfinite(fc) and math.isfinite(fd)):
                 return math.nan
-            for _ in range(48):
-                if b - a <= 1e-10 * max(1.0, abs(a), abs(b)):
+            for _ in range(64):
+                if c <= a or d >= b:
                     break
                 if fc < fd:
                     b, d, fd = d, c, fc
@@ -902,6 +902,13 @@ def _cylinder_box_contact_depth_scaled(
             if (
                 abs(z_min - tol_half) <= corner_err
                 or abs(z_max + tol_half) <= corner_err
+                or (
+                    not slab_pts
+                    and (
+                        abs(z_min - half_len) <= corner_err
+                        or abs(z_max + half_len) <= corner_err
+                    )
+                )
             ):
                 return _CYL_OVERFLOW
             return 0.0
