@@ -698,7 +698,7 @@ def _cylinder_box_contact_depth_scaled(
         dist_2d = math.hypot(closest_2d[0], closest_2d[1])
         if not math.isfinite(dist_2d):
             return _CYL_OVERFLOW
-        if dist_2d <= radius + tol:
+        if dist_2d == 0.0 or dist_2d <= radius + tol:
             if dist_2d > radius or (radius > 0.0 and dist_2d == radius):
                 return 0.0
         elif tol <= 0.0:
@@ -711,6 +711,8 @@ def _cylinder_box_contact_depth_scaled(
         is_disjoint = True
 
     if is_disjoint:
+        if slab_pts and any(ax[0] == 0.0 and ax[1] == 0.0 for ax in box_axes_c):
+            return None
         tol_half = half_len + tol
         if _slab_overflows(corners, tol_half):
             return _CYL_OVERFLOW
@@ -962,7 +964,7 @@ def _cylinder_box_contact_depth_exact(
         closest_q = _closest_point_on_convex_2d_exact(slab_pts)
         d2_sq = closest_q[0] * closest_q[0] + closest_q[1] * closest_q[1]
         r_tol = r_q + tol_q
-        if r_tol >= 0 and d2_sq <= r_tol * r_tol:
+        if d2_sq == 0 or (r_tol >= 0 and d2_sq <= r_tol * r_tol):
             if d2_sq > r_q * r_q or (r_q > 0 and d2_sq == r_q * r_q):
                 return 0.0
         elif tol_q <= 0:
@@ -975,6 +977,8 @@ def _cylinder_box_contact_depth_exact(
         is_disjoint = True
 
     if is_disjoint:
+        if slab_pts and any(ax[0] == 0 and ax[1] == 0 for ax in box_axes_q):
+            return None
         tol_pts = _slab_projection_points_exact(corners_q, hl_q + tol_q)
         if not tol_pts:
             return None
@@ -1445,29 +1449,24 @@ def _capsule_box_contact_depth(
     dist = segment_box_distance(p0f, p1f, norm_box)
     if not math.isfinite(dist):
         return None
-    if dist > r_f + tol_f:
-        return None
     if dist > 0.0:
+        if dist > r_f + tol_f:
+            return None
         return max(0.0, r_f - dist)
 
     hb = (0.5 * bsize[0], 0.5 * bsize[1], 0.5 * bsize[2])
+    hp0 = (0.5 * p0f[0], 0.5 * p0f[1], 0.5 * p0f[2])
+    hp1 = (0.5 * p1f[0], 0.5 * p1f[1], 0.5 * p1f[2])
     if max(abs(v) for v in (*bc, *bsize, *p0f, *p1f, r_f)) > 1e6 or any(
-        2.0 * hb[i] != bsize[i] for i in range(3)
+        2.0 * hb[i] != bsize[i] or 2.0 * hp0[i] != p0f[i] or 2.0 * hp1[i] != p1f[i]
+        for i in range(3)
     ):
         return _capsule_box_contact_depth_exact(
             p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
         )
 
-    mid = (
-        0.5 * p0f[0] + 0.5 * p1f[0],
-        0.5 * p0f[1] + 0.5 * p1f[1],
-        0.5 * p0f[2] + 0.5 * p1f[2],
-    )
-    half_axis = (
-        0.5 * p1f[0] - 0.5 * p0f[0],
-        0.5 * p1f[1] - 0.5 * p0f[1],
-        0.5 * p1f[2] - 0.5 * p0f[2],
-    )
+    mid = (hp0[0] + hp1[0], hp0[1] + hp1[1], hp0[2] + hp1[2])
+    half_axis = (hp1[0] - hp0[0], hp1[1] - hp0[1], hp1[2] - hp0[2])
     delta = (bc[0] - mid[0], bc[1] - mid[1], bc[2] - mid[2])
     if not all(math.isfinite(v) for v in (*mid, *half_axis, *delta)):
         return _capsule_box_contact_depth_exact(

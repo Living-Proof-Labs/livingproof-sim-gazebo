@@ -7313,3 +7313,341 @@ def test_cylinder_tilted_tolerance_and_odd_half_extents():
         )
         is None
     )
+
+
+def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
+    import sys
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    sub = math.nextafter(0.0, 1.0)
+    dbl_min = sys.float_info.min
+    dbl_min_minus_sub = math.nextafter(dbl_min, 0.0)
+    two_min_minus_sub = math.nextafter(2.0 * dbl_min, 0.0)
+    ident = (1.0, 0.0, 0.0, 0.0)
+
+    capsule_cases = [
+        (
+            (sub, 0.0, 0.0),
+            (sub, 0.0, 0.0),
+            0.0,
+            (0.0, 0.0, 0.0),
+            (2.0 * sub, 2.0 * sub, 2.0 * sub),
+            ident,
+            0.0,
+        ),
+        (
+            (sub, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            0.0,
+            (sub, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            ident,
+            0.0,
+        ),
+        (
+            (-sub, 0.0, 0.0),
+            (-sub, 0.0, 0.0),
+            0.0,
+            (0.0, 0.0, 0.0),
+            (2.0 * sub, 2.0 * sub, 2.0 * sub),
+            ident,
+            0.0,
+        ),
+        (
+            (sub, 0.0, 0.0),
+            (sub, 0.0, 0.0),
+            sub,
+            (2.0 * sub, 0.0, 0.0),
+            (2.0 * sub, 2.0 * sub, 2.0 * sub),
+            ident,
+            0.0,
+        ),
+        (
+            (sub, 0.0, 0.0),
+            (sub, 0.0, 0.0),
+            sub,
+            (0.0, 0.0, 0.0),
+            (2.0 * sub, 2.0 * sub, 2.0 * sub),
+            ident,
+            0.0,
+        ),
+        (
+            (two_min_minus_sub, 0.0, 0.0),
+            (two_min_minus_sub, 0.0, 0.0),
+            0.0,
+            (two_min_minus_sub, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            ident,
+            0.0,
+        ),
+        (
+            (two_min_minus_sub, 0.0, 0.0),
+            (two_min_minus_sub, 0.0, 0.0),
+            0.0,
+            (dbl_min, 0.0, 0.0),
+            (2.0 * dbl_min, 2.0 * dbl_min, 2.0 * dbl_min),
+            ident,
+            0.0,
+        ),
+        (
+            (dbl_min_minus_sub, 0.0, 0.0),
+            (dbl_min_minus_sub, 0.0, 0.0),
+            0.0,
+            (0.0, 0.0, 0.0),
+            (2.0 * dbl_min, 2.0 * dbl_min, 2.0 * dbl_min),
+            ident,
+            0.0,
+        ),
+    ]
+    for p0, p1, r, bc, bs, bq, tol in capsule_cases:
+        box = {"centre": bc, "size": bs, "quat": bq}
+        got = worker_mod._capsule_box_contact_depth(p0, p1, r, box, tol=tol)
+        expected = worker_mod._capsule_box_contact_depth_exact(
+            p0, p1, r, bc, bs, bq, tol
+        )
+        assert got == expected
+
+    # Odd box sizes just below DBL_MIN and 2 * DBL_MIN route to exact fallbacks.
+    for size_x in (dbl_min_minus_sub, two_min_minus_sub):
+        half_ceil = 0.5 * math.nextafter(size_x, math.inf)
+        box = {"centre": (0.0, 0.0, 0.0), "size": (size_x, 1.0, 1.0), "quat": ident}
+        assert (
+            realization.ray_box_distance((half_ceil, 0.0, 0.0), (1.0, 0.0, 0.0), box)
+            is None
+        )
+        assert (
+            realization.ray_box_distance(
+                (half_ceil - sub, 0.0, 0.0), (1.0, 0.0, 0.0), box
+            )
+            == 0.0
+        )
+        assert realization.point_box_signed_distance((half_ceil, 0.0, 0.0), box) == 0.0
+        assert (
+            realization.point_box_signed_distance((half_ceil + sub, 0.0, 0.0), box)
+            == 2.0 * sub
+        )
+        assert (
+            realization.segment_box_distance(
+                (half_ceil, 0.0, 0.0), (half_ceil, 0.0, 0.0), box
+            )
+            == 0.0
+        )
+        assert (
+            worker_mod._obb_box_contact_depth(
+                (half_ceil, 0.0, 0.0), (0.0, 0.0, 0.0), ident, box, 0.0
+            )
+            is None
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (half_ceil, 0.0, 0.0), 0.0, 0.0, ident, box, 0.0
+            )
+            is None
+        )
+        assert (
+            worker_mod._capsule_box_contact_depth(
+                (half_ceil, 0.0, 0.0), (half_ceil, 0.0, 0.0), 0.0, box, 0.0
+            )
+            is None
+        )
+
+
+def test_negative_tol_contact_depth_parity():
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    unit_box = {"centre": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "quat": ident}
+    pt_box = {"centre": (0.0, 0.0, 0.0), "size": (0.0, 0.0, 0.0), "quat": ident}
+
+    # Capsule: dist == 0.0 still checks real SAT depth when tol < -radius.
+    for tol, expected in ((-0.5, 0.6), (-1.0, None)):
+        got_c = worker_mod._capsule_box_contact_depth(
+            (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.1, unit_box, tol=tol
+        )
+        got_ce = worker_mod._capsule_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            0.1,
+            (0.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            ident,
+            tol,
+        )
+        if expected is None:
+            assert got_c is None and got_ce is None
+        else:
+            assert got_c == pytest.approx(expected)
+            assert got_ce == pytest.approx(expected)
+
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (0.05, 0.0, 0.0), (0.05, 0.0, 0.0), 0.1, pt_box, tol=-0.15
+        )
+        is None
+    )
+    assert worker_mod._capsule_box_contact_depth(
+        (0.05, 0.0, 0.0), (0.05, 0.0, 0.0), 0.1, pt_box, tol=-0.02
+    ) == pytest.approx(0.05)
+
+    # Cylinder: dist_2d == 0.0 still checks real depth when tol < -radius.
+    for r, tol, expected in (
+        (0.1, -0.15, 0.6),
+        (0.1, -0.5, 0.6),
+        (0.1, -1.0, None),
+        (0.0, -0.5, 0.5),
+    ):
+        got_s = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), r, 0.1, ident, unit_box, tol=tol
+        )
+        got_e = worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0), r, 0.1, ident, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), ident, tol
+        )
+        if expected is None:
+            assert got_s is None and got_e is None
+        else:
+            assert got_s == pytest.approx(expected)
+            assert got_e == pytest.approx(expected)
+
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.55, 0.0, 0.0), 0.1, 0.1, ident, unit_box, tol=-0.15
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.55, 0.0, 0.0),
+            0.1,
+            0.1,
+            ident,
+            (0.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            ident,
+            -0.15,
+        )
+        is None
+    )
+    assert worker_mod._cylinder_box_contact_depth(
+        (0.55, 0.0, 0.0), 0.1, 0.1, ident, unit_box, tol=-0.02
+    ) == pytest.approx(0.05)
+    assert worker_mod._cylinder_box_contact_depth_exact(
+        (0.55, 0.0, 0.0),
+        0.1,
+        0.1,
+        ident,
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        ident,
+        -0.02,
+    ) == pytest.approx(0.05)
+
+
+def test_disjoint_slab_tol_pts_skip_and_tilted_tangent(monkeypatch):
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    yaw_45 = (math.cos(math.pi / 8.0), 0.0, 0.0, math.sin(math.pi / 8.0))
+
+    scaled_calls = 0
+    exact_calls = 0
+    orig_scaled = worker_mod._slab_projection_points
+    orig_exact = worker_mod._slab_projection_points_exact
+
+    def count_scaled(*args, **kwargs):
+        nonlocal scaled_calls
+        scaled_calls += 1
+        return orig_scaled(*args, **kwargs)
+
+    def count_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_slab_projection_points", count_scaled)
+    monkeypatch.setattr(worker_mod, "_slab_projection_points_exact", count_exact)
+
+    # Non-empty-slab disjoint upright boxes (identity and pure yaw) skip tol_pts.
+    for bquat in (ident, yaw_45):
+        scaled_calls = exact_calls = 0
+        box = {"centre": (2.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "quat": bquat}
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0), 0.2, 0.5, ident, box, tol=0.1
+            )
+            is None
+        )
+        assert scaled_calls == 1
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0),
+                0.2,
+                0.5,
+                ident,
+                (2.0, 0.0, 0.0),
+                (1.0, 1.0, 1.0),
+                bquat,
+                0.1,
+            )
+            is None
+        )
+        assert exact_calls == 1
+
+    # Empty-slab upright box still computes tol_pts and finds a near-touch contact.
+    scaled_calls = exact_calls = 0
+    box_above = {"centre": (0.0, 0.0, 1.05), "size": (1.0, 1.0, 1.0), "quat": ident}
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.2, 0.5, ident, box_above, tol=0.1
+        )
+        == 0.0
+    )
+    assert scaled_calls == 2
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.2,
+            0.5,
+            ident,
+            (0.0, 0.0, 1.05),
+            (1.0, 1.0, 1.0),
+            ident,
+            0.1,
+        )
+        == 0.0
+    )
+    assert exact_calls == 2
+
+    # Non-empty-slab tilted box whose expanded slice reaches exact tangent d2_sq == r_q^2.
+    # All inputs are exact dyadic rationals; q=(3, 0, 1, 0) rotates around Y by (cos=4/5, sin=3/5).
+    # In slab [-1.5, 1.5], min x is 4.0 - 0.5 = 3.5 > r + tol = 2.75 (is_disjoint=True);
+    # in expanded slab [-3.75, 3.75], min x is 4.0 - 3.5 = 0.5 == r (exact tangent).
+    tilt_y = (3.0, 0.0, 1.0, 0.0)
+    exact_calls = 0
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.5,
+            1.5,
+            ident,
+            (4.0, 0.0, 4.875),
+            (6.0, 6.0, 6.0),
+            tilt_y,
+            2.25,
+        )
+        == 0.0
+    )
+    assert exact_calls == 2
+    scaled_calls = 0
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            0.5,
+            1.5,
+            ident,
+            {"centre": (4.0, 0.0, 4.875), "size": (6.0, 6.0, 6.0), "quat": tilt_y},
+            tol=2.25,
+        )
+        == 0.0
+    )
+    assert scaled_calls == 2
