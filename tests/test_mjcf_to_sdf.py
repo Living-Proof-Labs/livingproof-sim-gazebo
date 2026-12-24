@@ -1436,3 +1436,125 @@ def test_quat_normalize_handles_extreme_and_nonfinite_inputs(tmp_path):
         keyframe="k",
     )
     assert kf_ok.base_pose[3:] == pytest.approx((0.5, 0.5, 0.5, 0.5))
+
+
+def test_axisangle_zaxis_fromto_and_site_validation(tmp_path):
+    from livingproof_sim_gazebo.mjcf_to_sdf import (
+        _quat_from_z_to,
+        quat_from_axis_angle,
+    )
+
+    s = math.sqrt(0.5)
+    # Non-finite axis or angle returns NaN instead of silently returning identity.
+    for bad_axis, bad_angle in (
+        ((0.0, 0.0, 0.0), math.nan),
+        ((0.0, 0.0, 0.0), math.inf),
+        ((math.nan, 0.0, 0.0), 1.0),
+        ((math.inf, 0.0, 0.0), 1.0),
+    ):
+        assert all(math.isnan(v) for v in quat_from_axis_angle(bad_axis, bad_angle))
+    assert quat_from_axis_angle((0.0, 0.0, 0.0), 0.5) == (1.0, 0.0, 0.0, 0.0)
+    assert quat_from_axis_angle((1e-13, 0.0, 0.0), 0.5) == (1.0, 0.0, 0.0, 0.0)
+    assert quat_from_axis_angle((1e200, 0.0, 0.0), math.pi / 2.0) == pytest.approx(
+        (s, s, 0.0, 0.0)
+    )
+    assert quat_from_axis_angle((1e308, 1e308, 0.0), math.pi / 2.0) == pytest.approx(
+        (s, 0.5, 0.5, 0.0)
+    )
+
+    for bad_dir in (
+        (math.nan, 0.0, 0.0),
+        (math.inf, 0.0, 0.0),
+        (0.0, 0.0, -math.inf),
+    ):
+        assert all(math.isnan(v) for v in _quat_from_z_to(bad_dir))
+    assert _quat_from_z_to((0.0, 0.0, 0.0)) == (1.0, 0.0, 0.0, 0.0)
+    assert _quat_from_z_to((1e-13, 0.0, 0.0)) == (1.0, 0.0, 0.0, 0.0)
+    assert _quat_from_z_to((1e200, 0.0, 0.0)) == pytest.approx((s, 0.0, s, 0.0))
+    assert _quat_from_z_to((1e308, 0.0, 0.0)) == pytest.approx((s, 0.0, s, 0.0))
+
+    def _run(xml: str, *, keyframe=None):
+        p = tmp_path / "orient_case.xml"
+        p.write_text(xml, encoding="utf-8")
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(p),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": keyframe,
+                "actuators": [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    # Reject non-finite axisangle/zaxis attributes instead of silently falling back.
+    for attr in (
+        'axisangle="0 0 0 nan"',
+        'axisangle="0 0 0 inf"',
+        'axisangle="inf 0 0 90"',
+        'axisangle="0 0 1 1e309"',
+        'zaxis="nan 0 0"',
+        'zaxis="inf 0 0"',
+    ):
+        with pytest.raises(ValueError, match="non-finite base pose"):
+            _run(
+                f'<mujoco><worldbody><body name="base" pos="0 0 0.5" {attr}>'
+                "<freejoint/></body></worldbody></mujoco>"
+            )
+
+    # Reject invalid base orientation even when a free-joint keyframe overrides it.
+    with pytest.raises(ValueError, match="non-finite base pose"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5" quat="nan 0 0 0">'
+            "<freejoint/></body></worldbody>"
+            '<keyframe><key name="k" qpos="0 0 0.5 1 0 0 0"/></keyframe></mujoco>',
+            keyframe="k",
+        )
+
+    # Reject non-finite site pos and orientation (including inherited defaults).
+    with pytest.raises(ValueError, match="finite pos"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<site name="imu" pos="nan 0 0"/></body></worldbody></mujoco>'
+        )
+    with pytest.raises(ValueError, match="finite orientation"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<site name="imu" axisangle="0 0 0 nan"/></body></worldbody></mujoco>'
+        )
+    with pytest.raises(ValueError, match="finite orientation"):
+        _run(
+            '<mujoco><default><site zaxis="inf 0 0"/></default>'
+            '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<site name="imu"/></body></worldbody></mujoco>'
+        )
+
+    # Extreme finite axisangle, zaxis, and fromto preserve exact non-identity orientation.
+    aa_ok = _run(
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5" axisangle="1e200 0 0 90">'
+        "<freejoint/></body></worldbody></mujoco>"
+    )
+    assert aa_ok.base_pose[3:] == pytest.approx((s, s, 0.0, 0.0))
+
+    aa_max_ok = _run(
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5" axisangle="1e308 1e308 0 90">'
+        "<freejoint/></body></worldbody></mujoco>"
+    )
+    assert aa_max_ok.base_pose[3:] == pytest.approx((s, 0.5, 0.5, 0.0))
+
+    za_ok = _run(
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5" zaxis="1e200 0 0">'
+        "<freejoint/></body></worldbody></mujoco>"
+    )
+    assert za_ok.base_pose[3:] == pytest.approx((s, 0.0, s, 0.0))
+
+    ft_ok = _run(
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom name="cap" type="capsule" size="0.05" fromto="0 0 0 1e200 0 0"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert ft_ok.colliders[0]["params"]["length"] == pytest.approx(1e200)
+    assert ft_ok.colliders[0]["local_quat"] == pytest.approx((s, 0.0, s, 0.0))

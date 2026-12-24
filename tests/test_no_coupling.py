@@ -111,9 +111,32 @@ def test_livingproof_sim_dependency_floor():
     import re
 
     def _floor(spec: str) -> tuple[int, int, int]:
-        match = re.search(r">=(\d+)\.(\d+)\.(\d+)", spec)
-        assert match is not None, f"expected >=X.Y.Z floor in {spec!r}"
-        return tuple(int(part) for part in match.groups())
+        match = re.search(r">=\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", spec)
+        assert match is not None, f"expected >=X[.Y[.Z]] floor in {spec!r}"
+        major, minor, patch = (
+            int(part) if part is not None else 0 for part in match.groups()
+        )
+        return (major, minor, patch)
+
+    def _normalize_spec(spec: str) -> str:
+        return ",".join(
+            sorted(
+                re.sub(r"\s+", "", clause)
+                for clause in spec.split(",")
+                if clause.strip()
+            )
+        )
+
+    def _requirement_spec(req: str) -> str:
+        head = req.split(";", 1)[0].strip()
+        rest = re.sub(
+            r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?",
+            "",
+            head,
+            count=1,
+        ).strip()
+        rest = re.sub(r"^\[[^\]]*\]", "", rest, count=1).strip()
+        return _normalize_spec(rest)
 
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     sim_reqs = [
@@ -129,11 +152,11 @@ def test_livingproof_sim_dependency_floor():
         pkg for pkg in lock["package"] if pkg["name"] == "livingproof-sim-gazebo"
     )
     lock_reqs = [
-        req["specifier"]
+        _normalize_spec(req["specifier"])
         for req in root_pkg["metadata"]["requires-dist"]
         if req["name"] == "livingproof-sim"
     ]
-    assert lock_reqs == [sim_reqs[0].removeprefix("livingproof-sim").strip()]
+    assert lock_reqs == [_requirement_spec(sim_reqs[0])]
 
 
 def test_sources_do_not_name_retired_pipelines():
