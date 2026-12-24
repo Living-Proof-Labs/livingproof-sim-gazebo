@@ -5997,3 +5997,123 @@ def test_slab_projection_straddling_edges_and_cylinder_depth():
             and y == pytest.approx(abs(bz) / math.sqrt(0.5), rel=1e-12, abs=0.0)
             for x, y in pts
         )
+
+
+def test_scale_invariant_convex_hull_and_cylinder_contact():
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    # 1. _convex_hull_2d preserves extreme vertices even when raw float cross
+    # products would underflow to 0.0 (<= 1e-162).
+    for scale in (1e-16, 1e-200, 1e-320):
+        diamond = [
+            (-2.0 * scale, 1.0 * scale),
+            (0.0, 3.0 * scale),
+            (2.0 * scale, 1.0 * scale),
+            (0.0, -1.0 * scale),
+        ]
+        assert len(worker_mod._convex_hull_2d(diamond)) == 4
+        assert worker_mod._closest_point_on_convex_2d_to_origin(diamond) == (0.0, 0.0)
+
+        # Tiny segment straddling the y-axis: previously collapsed to (-scale, scale).
+        seg = [(-scale, scale), (scale, scale)]
+        cp = worker_mod._closest_point_on_convex_2d_to_origin(seg)
+        assert cp[0] == pytest.approx(0.0, abs=1e-15 * scale)
+        assert cp[1] == pytest.approx(scale, rel=1e-12, abs=0.0)
+
+        # Exterior triangle in quadrant 1 must not be misclassified as containing origin.
+        tri_q1 = [
+            (scale, scale),
+            (2.0 * scale, scale),
+            (scale, 2.0 * scale),
+        ]
+        assert worker_mod._closest_point_on_convex_2d_to_origin(tri_q1) == (
+            scale,
+            scale,
+        )
+
+    # 2. Tiny edge inside a unit-scale segment still projects instead of collapsing.
+    unit_tiny_edge = [(0.0, 1.0), (1e-16, 1.0)]
+    assert worker_mod._closest_point_on_convex_2d_to_origin(unit_tiny_edge) == (
+        0.0,
+        1.0,
+    )
+    shifted_tiny_edge = [(-0.5e-16, 1.0), (0.5e-16, 1.0)]
+    cp_shifted = worker_mod._closest_point_on_convex_2d_to_origin(shifted_tiny_edge)
+    assert cp_shifted[0] == pytest.approx(0.0, abs=1e-30)
+    assert cp_shifted[1] == 1.0
+
+    # 3. _cylinder_box_contact_depth detects real overlaps and avoids false
+    # positives across small finite scales (including previously missed 1e-16..1e-200).
+    for scale in (1e-13, 1e-16, 1e-20, 1e-100, 1e-200):
+        box = {
+            "centre": [0.0, 1.5 * scale, 0.0],
+            "size": [2.0 * scale, 1.0 * scale, 2.0 * scale],
+            "quat": (1.0, 0.0, 0.0, 0.0),
+        }
+        depth = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            1.2 * scale,
+            1.0 * scale,
+            (1.0, 0.0, 0.0, 0.0),
+            box,
+            tol=0.0,
+        )
+        assert depth is not None
+        assert depth == pytest.approx(0.2 * scale, rel=1e-12, abs=0.0)
+
+        rot_in = {
+            "centre": [0.0, 0.5 * scale, 0.0],
+            "size": [4.0 * scale, 3.0 * scale, 2.0 * scale],
+            "quat": (
+                math.cos(0.39269908169872414),
+                0.0,
+                0.0,
+                math.sin(0.39269908169872414),
+            ),
+        }
+        depth_in = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            0.1 * scale,
+            1.0 * scale,
+            (1.0, 0.0, 0.0, 0.0),
+            rot_in,
+            tol=0.0,
+        )
+        assert depth_in is not None
+        assert depth_in > 0.0
+
+        rot_out = {
+            "centre": [1.5 * scale, 1.5 * scale, 0.0],
+            "size": [1.0 * scale, 1.0 * scale, 1.0 * scale],
+            "quat": (math.cos(0.15), 0.0, 0.0, math.sin(0.15)),
+        }
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0),
+                0.1 * scale,
+                1.0 * scale,
+                (1.0, 0.0, 0.0, 0.0),
+                rot_out,
+                tol=0.0,
+            )
+            is None
+        )
+
+    # 4. _min_pen_on_circle scales cleanly across magnitudes.
+    v1 = (1.0, 0.0, 0.0)
+    v2 = (0.0, 0.0, 1.0)
+    axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    unit_pen = worker_mod._min_pen_on_circle(
+        v1, v2, (0.3, 0.0, 0.2), axes, (0.5, 0.5, 0.5), 0.4, 0.3
+    )
+    for scale in (1e-16, 1e-200):
+        tiny_pen = worker_mod._min_pen_on_circle(
+            v1,
+            v2,
+            (0.3 * scale, 0.0, 0.2 * scale),
+            axes,
+            (0.5 * scale, 0.5 * scale, 0.5 * scale),
+            0.4 * scale,
+            0.3 * scale,
+        )
+        assert tiny_pen == pytest.approx(unit_pen * scale, rel=1e-12, abs=0.0)

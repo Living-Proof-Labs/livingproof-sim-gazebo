@@ -353,12 +353,18 @@ def _obb_box_contact_depth(
     return max(0.0, -best_gap)
 
 
+def _pow2_scale(value: float) -> float:
+    return math.ldexp(1.0, math.frexp(value)[1]) if value > 0.0 else 1.0
+
+
 def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
     pts = sorted(set(points))
     if len(pts) <= 2:
         return pts
     all_finite = all(math.isfinite(x) and math.isfinite(y) for x, y in pts)
-    use_exact = all_finite and max(max(abs(x), abs(y)) for x, y in pts) > 1e6
+    max_coord = max(max(abs(x), abs(y)) for x, y in pts) if all_finite else 0.0
+    use_exact = all_finite and max_coord > 1e6
+    scale = _pow2_scale(max_coord) if (all_finite and not use_exact) else 1.0
 
     def cross(
         o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
@@ -368,7 +374,10 @@ def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, floa
             return (Fraction(a[0]) - ox) * (Fraction(b[1]) - oy) - (
                 Fraction(a[1]) - oy
             ) * (Fraction(b[0]) - ox)
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+        ox, oy = o[0] / scale, o[1] / scale
+        return (a[0] / scale - ox) * (b[1] / scale - oy) - (a[1] / scale - oy) * (
+            b[0] / scale - ox
+        )
 
     lower: list[tuple[float, float]] = []
     for p in pts:
@@ -390,7 +399,14 @@ def _closest_point_on_convex_2d_to_origin(
     if len(hull) == 1:
         return hull[0]
     all_finite = all(math.isfinite(x) and math.isfinite(y) for x, y in hull)
-    use_exact = all_finite and max(max(abs(x), abs(y)) for x, y in hull) > 1e6
+    max_coord = max(max(abs(x), abs(y)) for x, y in hull) if all_finite else 0.0
+    use_exact = all_finite and max_coord > 1e6
+    scale = _pow2_scale(max_coord) if (all_finite and not use_exact) else 1.0
+    sh = (
+        [(x / scale, y / scale) for x, y in hull]
+        if (all_finite and not use_exact)
+        else hull
+    )
     if len(hull) >= 3:
         if use_exact:
             fh = [(Fraction(x), Fraction(y)) for x, y in hull]
@@ -402,17 +418,17 @@ def _closest_point_on_convex_2d_to_origin(
             )
         else:
             inside = all(
-                hull[i][0] * hull[(i + 1) % len(hull)][1]
-                - hull[i][1] * hull[(i + 1) % len(hull)][0]
+                sh[i][0] * sh[(i + 1) % len(sh)][1]
+                - sh[i][1] * sh[(i + 1) % len(sh)][0]
                 >= 0.0
-                for i in range(len(hull))
+                for i in range(len(sh))
             )
         if inside:
             return (0.0, 0.0)
     edges = (
-        [(hull[0], hull[1])]
-        if len(hull) == 2
-        else [(hull[i], hull[(i + 1) % len(hull)]) for i in range(len(hull))]
+        [(sh[0], sh[1])]
+        if len(sh) == 2
+        else [(sh[i], sh[(i + 1) % len(sh)]) for i in range(len(sh))]
     )
     if use_exact:
         best_sq_exact: Fraction | None = None
@@ -438,21 +454,34 @@ def _closest_point_on_convex_2d_to_origin(
         return (float(best_pt_exact[0]), float(best_pt_exact[1]))
     best_dist = math.inf
     best_pt = hull[0]
-    for a, b in edges:
+    for idx, (a, b) in enumerate(edges):
         dx = b[0] - a[0]
         dy = b[1] - a[1]
-        denom = dx * dx + dy * dy
-        t = (
-            0.0
-            if denom <= 1e-30
-            else max(0.0, min(1.0, -(a[0] * dx + a[1] * dy) / denom))
-        )
+        edge_scale = max(abs(dx), abs(dy))
+        if edge_scale == 0.0:
+            t = 0.0
+        else:
+            dsx = dx / edge_scale
+            dsy = dy / edge_scale
+            denom = dsx * dsx + dsy * dsy
+            proj = -(a[0] * dsx + a[1] * dsy) / denom
+            if proj <= 0.0:
+                t = 0.0
+            elif proj >= edge_scale:
+                t = 1.0
+            else:
+                t = proj / edge_scale
         px = a[0] + t * dx
         py = a[1] + t * dy
         dist = math.hypot(px, py)
         if dist < best_dist:
             best_dist = dist
-            best_pt = (px, py)
+            if t == 0.0:
+                best_pt = hull[idx]
+            elif t == 1.0:
+                best_pt = hull[(idx + 1) % len(hull)]
+            else:
+                best_pt = (px * scale, py * scale)
     return best_pt
 
 
@@ -533,9 +562,13 @@ def _min_pen_on_circle(
     # (the sharp hypot(nx, ny) cusp / peak-curvature point) so each arc is smooth.
     cuts = [0.0, math.pi]
     for vec in (*box_axes_c, (0.0, 0.0, 1.0), bc_c):
+        vec_scale = max(abs(vec[0]), abs(vec[1]), abs(vec[2]))
+        if vec_scale == 0.0:
+            continue
         a = _dot(vec, v1)
         b = _dot(vec, v2)
-        if abs(a) > 1e-12 or abs(b) > 1e-12:
+        cut_tol = 1e-12 * vec_scale
+        if abs(a) > cut_tol or abs(b) > cut_tol:
             cuts.append(math.atan2(-a, b) % math.pi)
     if abs(v1[2]) > 1e-12 or abs(v2[2]) > 1e-12:
         cuts.append(math.atan2(v2[2], v1[2]) % math.pi)
@@ -558,7 +591,8 @@ def _min_pen_on_circle(
         prev_val = vals[(idx - 1) % count][1]
         cur_val = vals[idx][1]
         next_val = vals[(idx + 1) % count][1]
-        if cur_val <= prev_val + 1e-12 and cur_val <= next_val + 1e-12:
+        val_tol = 1e-12 * max(abs(prev_val), abs(cur_val), abs(next_val))
+        if cur_val <= prev_val + val_tol and cur_val <= next_val + val_tol:
             a = vals[idx - 1][0] if idx > 0 else vals[-2][0] - math.pi
             b = vals[idx + 1][0]
             c = b - phi * (b - a)
@@ -676,7 +710,7 @@ def _cylinder_box_contact_depth_scaled(
                 if not math.isfinite(cand):
                     return _CYL_OVERFLOW
                 best = min(best, cand)
-        if dist_2d > 1e-12:
+        if dist_2d > 0.0:
             rad_axis = (closest_2d[0] / dist_2d, closest_2d[1] / dist_2d, 0.0)
             cand = _cylinder_box_penetration(
                 rad_axis, bc_c, box_axes_c, hb, radius, half_len
@@ -698,10 +732,12 @@ def _cylinder_box_contact_depth_scaled(
             if best < -tol:
                 return None
         # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
+        max_extent = max(max(abs(v) for v in corner) for corner in corners)
+        rho_tol = 1e-12 * max_extent
         seen_azimuths: list[tuple[float, float]] = []
         for corner in corners:
             rho = math.hypot(corner[0], corner[1])
-            if rho <= 1e-12:
+            if rho <= rho_tol:
                 continue
             rx, ry = corner[0] / rho, corner[1] / rho
             if rx < -1e-9 or (abs(rx) <= 1e-9 and ry < 0.0):
