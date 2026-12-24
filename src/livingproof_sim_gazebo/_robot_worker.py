@@ -430,13 +430,27 @@ def _slab_projection_points(
     planes = (0.0,) if half_z == 0.0 else (-half_z, half_z)
     for i, j in _BOX_EDGES:
         ca, cb = corners[i], corners[j]
-        dz = cb[2] - ca[2]
+        az, bz = ca[2], cb[2]
+        dz = bz - az
         if dz == 0.0:
             continue
         for plane in planes:
-            t = (plane - ca[2]) / dz
-            if math.isfinite(t) and 0.0 < t < 1.0:
-                pts.append((ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1])))
+            # Test strict straddling directly so rounding of t to 0.0 or 1.0
+            # cannot drop an edge crossing; interpolate from the closer endpoint
+            # to preserve float64 precision near the plane.
+            if (az < plane < bz) or (bz < plane < az):
+                if abs(plane - az) <= abs(plane - bz):
+                    t = (plane - az) / dz
+                    if math.isfinite(t):
+                        pts.append(
+                            (ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1]))
+                        )
+                else:
+                    t = (plane - bz) / (-dz)
+                    if math.isfinite(t):
+                        pts.append(
+                            (cb[0] + t * (ca[0] - cb[0]), cb[1] + t * (ca[1] - cb[1]))
+                        )
     return pts
 
 

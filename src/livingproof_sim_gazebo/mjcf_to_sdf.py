@@ -312,6 +312,17 @@ def _expand_includes(element: ET.Element, base_dir: Path) -> None:
             i += 1
 
 
+def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
+    """Update attributes, letting a single range mode override an inherited one."""
+    has_ctrl = "ctrlrange" in src
+    has_inh = "inheritrange" in src
+    if has_ctrl and not has_inh:
+        dst.pop("inheritrange", None)
+    elif has_inh and not has_ctrl:
+        dst.pop("ctrlrange", None)
+    dst.update(src)
+
+
 def _collect_defaults(
     root: ET.Element,
 ) -> dict[str, dict[str, dict[str, str]]]:
@@ -324,12 +335,12 @@ def _collect_defaults(
             if child.tag == "default":
                 continue
             merged = dict(current.get(child.tag, {}))
-            merged.update(child.attrib)
+            _update_attrs(merged, child.attrib)
             current[child.tag] = merged
         cls = node.get("class", "")
         if cls in defaults:
             for tag, attrs in current.items():
-                defaults[cls].setdefault(tag, {}).update(attrs)
+                _update_attrs(defaults[cls].setdefault(tag, {}), attrs)
         else:
             defaults[cls] = current
         for child in node:
@@ -350,8 +361,8 @@ def _merged_attrs(
     cls = element.get("class") or active_class
     base = dict(defaults.get("", {}).get(tag, {}))
     if cls and cls in defaults:
-        base.update(defaults[cls].get(tag, {}))
-    base.update(element.attrib)
+        _update_attrs(base, defaults[cls].get(tag, {}))
+    _update_attrs(base, element.attrib)
     return base
 
 
@@ -1056,7 +1067,12 @@ def translate_robot(
         attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
         aname = attrs.get("name")
         jname = attrs.get("joint")
-        if not aname or not jname or jname not in joints_by_name:
+        if (
+            not aname
+            or aname not in requested_act_set
+            or not jname
+            or jname not in joints_by_name
+        ):
             continue
         kind = act_el.tag
         if kind not in supported_actuator_kinds:
@@ -1074,6 +1090,11 @@ def translate_robot(
             allow_auto=True,
         )
         cand_ctrl: tuple[float, float] | None = None
+        if "ctrlrange" in attrs and "inheritrange" in attrs:
+            raise ValueError(
+                f"MJCF actuator {aname!r} cannot specify both ctrlrange and "
+                "inheritrange."
+            )
         if "ctrlrange" in attrs:
             cand_ctrl = _parse_range(
                 attrs["ctrlrange"],
