@@ -1454,7 +1454,9 @@ def test_axisangle_zaxis_fromto_and_site_validation(tmp_path):
     ):
         assert all(math.isnan(v) for v in quat_from_axis_angle(bad_axis, bad_angle))
     assert quat_from_axis_angle((0.0, 0.0, 0.0), 0.5) == (1.0, 0.0, 0.0, 0.0)
-    assert quat_from_axis_angle((1e-13, 0.0, 0.0), 0.5) == (1.0, 0.0, 0.0, 0.0)
+    assert quat_from_axis_angle((1e-13, 0.0, 0.0), 0.5) == pytest.approx(
+        (math.cos(0.25), math.sin(0.25), 0.0, 0.0)
+    )
     assert quat_from_axis_angle((1e200, 0.0, 0.0), math.pi / 2.0) == pytest.approx(
         (s, s, 0.0, 0.0)
     )
@@ -1469,7 +1471,7 @@ def test_axisangle_zaxis_fromto_and_site_validation(tmp_path):
     ):
         assert all(math.isnan(v) for v in _quat_from_z_to(bad_dir))
     assert _quat_from_z_to((0.0, 0.0, 0.0)) == (1.0, 0.0, 0.0, 0.0)
-    assert _quat_from_z_to((1e-13, 0.0, 0.0)) == (1.0, 0.0, 0.0, 0.0)
+    assert _quat_from_z_to((1e-13, 0.0, 0.0)) == pytest.approx((s, 0.0, s, 0.0))
     assert _quat_from_z_to((1e200, 0.0, 0.0)) == pytest.approx((s, 0.0, s, 0.0))
     assert _quat_from_z_to((1e308, 0.0, 0.0)) == pytest.approx((s, 0.0, s, 0.0))
 
@@ -2338,3 +2340,287 @@ def test_non_finite_free_keyframe_qpos_is_rejected(tmp_path):
                 f'<keyframe><key name="k" qpos="{qpos}"/></keyframe></mujoco>',
                 keyframe="k",
             )
+
+
+# --- #255 PR 2 parity: Keel xyaxes + Medium (#4-#10) + Low (#11) --------------
+
+
+def test_xyaxes_scale_invariant_collinearity_and_rescaling(tmp_path):
+    # Collinear y vectors at any scale (positive or negative) must be rejected.
+    for scale in (1, 1e4, 1e6, 1e100, -1, -1e4, -1e6, -1e100):
+        xyaxes = f"1 1 1 {scale} {scale} {scale}"
+        with pytest.raises(ValueError, match="parallel"):
+            _translate_xml(
+                tmp_path,
+                f'<mujoco><worldbody><body name="base" pos="0 0 0.5" xyaxes="{xyaxes}">'
+                "<freejoint/></body></worldbody></mujoco>",
+            )
+
+    # Valid non-collinear rescalings preserve the exact reference rotation.
+    rescaled_cases = {
+        "1e6 2e6 3e6 4e100 5e100 6e100": (0.518949, -0.603592, -0.582925, -0.162997),
+        "1e-100 0 0 0 1e100 0": (1.0, 0.0, 0.0, 0.0),
+        "1e4 1e4 0 0 0 1e100": (0.653281, 0.653281, 0.270598, 0.270598),
+        "0 1e50 0 -1e-50 0 0": (_S2, 0.0, 0.0, _S2),
+    }
+    for xyaxes, expected in rescaled_cases.items():
+        t = _translate_xml(
+            tmp_path,
+            f'<mujoco><worldbody><body name="base" pos="0 0 0.5" xyaxes="{xyaxes}">'
+            "<freejoint/></body></worldbody></mujoco>",
+        )
+        assert _same_rotation(t.base_pose[3:], expected), (xyaxes, t.base_pose)
+
+
+def test_actuator_force_and_joint_torque_reject_nonfinite_results():
+    from livingproof_sim_gazebo._robot_worker import compute_joint_torques
+
+    # kv=1e308, gear=0.0 with forcelimited=False -> 0.0 * inf -> nan (must reject).
+    vel_nan = {
+        "name": "v",
+        "kind": "velocity",
+        "joint": "j",
+        "kv": 1e308,
+        "gear": 0.0,
+        "ctrllimited": False,
+        "forcelimited": False,
+    }
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_actuator_force(vel_nan, 10.0, 0.0, 0.0)
+
+    # kp=1e308, kv=1e308 -> inf - inf -> nan (even if forcelimited=True).
+    pos_nan = {
+        "name": "p",
+        "kind": "position",
+        "joint": "j",
+        "kp": 1e308,
+        "kv": 1e308,
+        "ctrllimited": False,
+        "forcelimited": True,
+        "forcerange": [-100.0, 100.0],
+    }
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_actuator_force(pos_nan, 10.0, 0.0, 10.0)
+
+    # Overflowing finite force with forcelimited=False -> inf (must reject).
+    pos_inf = {
+        "name": "p_inf",
+        "kind": "position",
+        "joint": "j",
+        "kp": 1e308,
+        "kv": 0.0,
+        "ctrllimited": False,
+        "forcelimited": False,
+    }
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_actuator_force(pos_inf, 10.0, 0.0, 0.0)
+
+    # Multi-actuator sum overflow -> inf (must reject).
+    acts = [
+        {
+            "name": "m1",
+            "kind": "motor",
+            "joint": "j",
+            "ctrllimited": False,
+            "forcelimited": False,
+        },
+        {
+            "name": "m2",
+            "kind": "motor",
+            "joint": "j",
+            "ctrllimited": False,
+            "forcelimited": False,
+        },
+    ]
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_joint_torques(acts, {"m1": 1e308, "m2": 1e308}, {"j": (0.0, 0.0)})
+
+    # Valid finite sum still works.
+    assert compute_joint_torques(acts, {"m1": 3.5, "m2": -1.25}, {"j": (0.0, 0.0)}) == {
+        "j": pytest.approx(2.25)
+    }
+
+
+def test_accumulated_body_pos_and_slide_fk_overflow_rejected(tmp_path):
+    xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="a" pos="1e308 0 0">'
+        '<body name="b" pos="1e308 0 0"/>'
+        "</body></body></worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="non-finite pos"):
+        _translate_xml(tmp_path, xml)
+
+    fk_overflow_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="a" pos="1e308 0 0"><joint name="s" type="slide" axis="1 0 0"/></body>'
+        "</body></worldbody>"
+        '<keyframe><key name="home" qpos="0 0 0.5 1 0 0 0 1e308"/></keyframe>'
+        "</mujoco>"
+    )
+    with pytest.raises(ValueError, match="non-finite initial world pos"):
+        _translate_xml(tmp_path, fk_overflow_xml, keyframe="home")
+
+
+def test_joint_attributes_and_inertial_signs_validated(tmp_path):
+    bad_joint_attrs = (
+        ('pos="nan 0 0"', "finite pos"),
+        ('pos="inf 0 0"', "finite pos"),
+        ('axis="0 0 0"', "finite non-zero axis"),
+        ('axis="nan 0 1"', "finite non-zero axis"),
+        ('damping="-0.1"', "non-negative damping"),
+        ('damping="nan"', "non-negative damping"),
+        ('frictionloss="-0.1"', "non-negative frictionloss"),
+        ('frictionloss="inf"', "non-negative frictionloss"),
+        ('range="2 -2"', "finite range lo <= hi"),
+        ('range="nan 1"', "finite range lo <= hi"),
+        ('range="0 inf"', "finite range lo <= hi"),
+    )
+    for attr, pat in bad_joint_attrs:
+        xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            f'<body name="child" pos="0 0 0.1"><joint name="j" type="hinge" {attr}/></body>'
+            "</body></worldbody></mujoco>"
+        )
+        with pytest.raises(ValueError, match=pat):
+            _translate_xml(tmp_path, xml)
+
+    bad_inertials = (
+        ('diaginertia="0 0.01 0.01"', "diaginertia"),
+        ('diaginertia="-0.01 0.01 0.01"', "diaginertia"),
+        ('fullinertia="-1 1 1 0 0 0"', "fullinertia"),
+        ('fullinertia="1 1 1 2 0 0"', "positive definite"),
+        ('fullinertia="1 1 1 1 0 0"', "positive definite"),
+    )
+    for attr, pat in bad_inertials:
+        xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            f'<inertial pos="0 0 0" mass="1.0" {attr}/>'
+            "</body></worldbody></mujoco>"
+        )
+        with pytest.raises(ValueError, match=pat):
+            _translate_xml(tmp_path, xml)
+
+    # Valid positive-definite fullinertia succeeds.
+    good_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<inertial pos="0 0 0" mass="1.0" fullinertia="2 2 2 0.5 0.1 0.2"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert _translate_xml(tmp_path, good_xml).base_body == "base"
+
+
+def test_duplicate_joint_and_geom_names_rejected(tmp_path):
+    dup_joint_same_body = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="child" pos="0 0 0.1">'
+        '<joint name="j1" type="hinge" axis="0 1 0"/>'
+        '<joint name="j1" type="hinge" axis="1 0 0"/>'
+        "</body></body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF joint name"):
+        _translate_xml(tmp_path, dup_joint_same_body)
+
+    dup_joint_diff_body = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="a" pos="0 0 0.1"><joint name="j1" type="hinge" axis="0 1 0"/></body>'
+        '<body name="b" pos="0 0 0.2"><joint name="j1" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF joint name"):
+        _translate_xml(tmp_path, dup_joint_diff_body)
+
+    dup_geom_same_body = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom name="g1" type="sphere" size="0.05"/>'
+        '<geom name="g1" type="sphere" size="0.05"/>'
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF geom name"):
+        _translate_xml(tmp_path, dup_geom_same_body)
+
+
+def test_slide_joint_fk_normalizes_axis(tmp_path):
+    xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="slider" pos="0 0 0">'
+        '<joint name="s" type="slide" axis="3 4 0"/>'
+        "</body></body></worldbody>"
+        '<keyframe><key name="moved" qpos="0 0 0.5 1 0 0 0 2.0"/></keyframe>'
+        "</mujoco>"
+    )
+    tr = _translate_xml(tmp_path, xml, keyframe="moved")
+    # Unit axis is (0.6, 0.8, 0.0), so qpos=2.0 moves slider by (1.2, 1.6, 0.0).
+    assert tr.initial_link_states["slider"]["pos"] == pytest.approx([1.2, 1.6, 0.5])
+
+
+def test_compiler_merges_across_include_and_rejects_invalid_angle(tmp_path):
+    inc = tmp_path / "inc.xml"
+    inc.write_text(
+        '<mujoco><compiler angle="degree" eulerseq="xyz"/></mujoco>', encoding="utf-8"
+    )
+    main_xml = (
+        "<mujoco>"
+        '<include file="inc.xml"/>'
+        '<compiler angle="radian" eulerseq="zyx"/>'
+        '<worldbody><body name="base" pos="0 0 0.5" euler="0.5 0 0"><freejoint/>'
+        "</body></worldbody></mujoco>"
+    )
+    tr = _translate_xml(tmp_path, main_xml)
+    # In radian mode with eulerseq="zyx", euler=(0.5, 0, 0) rotates 0.5 rad about Z.
+    expected = (math.cos(0.25), 0.0, 0.0, math.sin(0.25))
+    assert _same_rotation(tr.base_pose[3:], expected), tr.base_pose
+
+    for bad_angle in ("degrees", "rad", "bogus", ""):
+        bad_xml = (
+            f'<mujoco><compiler angle="{bad_angle}"/>'
+            '<worldbody><body name="base" pos="0 0 0.5"><freejoint/></body>'
+            "</worldbody></mujoco>"
+        )
+        with pytest.raises(ValueError, match="MJCF compiler angle"):
+            _translate_xml(tmp_path, bad_xml)
+
+
+def test_framepos_rejects_invalid_objtype_reftype_and_missing_refname(tmp_path):
+    base_body = (
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<site name="s1" pos="0.1 0 0"/>'
+        '<geom name="g1" type="sphere" size="0.05"/>'
+        "</body></worldbody>"
+    )
+    invalid_sensors = (
+        # Unsupported objtype="geom" must not fall through to bodies_by_name.
+        '<framepos name="fp" objtype="geom" objname="base"/>',
+        # Missing refname target must not silently drop ref.
+        '<framepos name="fp" objtype="site" objname="s1" reftype="site" refname="missing"/>',
+        # Unsupported reftype="geom" must not fall through to bodies_by_name.
+        '<framepos name="fp" objtype="site" objname="s1" reftype="geom" refname="base"/>',
+        # refname without reftype must not silently drop ref.
+        '<framepos name="fp" objtype="site" objname="s1" refname="base"/>',
+    )
+    for sensor_xml in invalid_sensors:
+        xml = f"<mujoco>{base_body}<sensor>{sensor_xml}</sensor></mujoco>"
+        with pytest.raises(ContractValidationError, match="sensor 'fp'"):
+            _translate_xml(tmp_path, xml, sensors=["fp"])
+
+    valid_xml = (
+        f"<mujoco>{base_body}<sensor>"
+        '<framepos name="fp" objtype="site" objname="s1" reftype="body" refname="base"/>'
+        "</sensor></mujoco>"
+    )
+    tr = _translate_xml(tmp_path, valid_xml, sensors=["fp"])
+    assert tr.sensors[0]["ref"]["link"] == "base"
+
+
+def test_sub_1e12_nonzero_quats_and_vectors_not_collapsed():
+    from livingproof_sim_gazebo.mjcf_to_sdf import _normalize_vec3, quat_normalize
+
+    assert quat_normalize((0.0, 0.0, 0.0, 0.0)) == (1.0, 0.0, 0.0, 0.0)
+    assert quat_normalize((0.0, 1e-15, 0.0, 0.0)) == pytest.approx((0.0, 1.0, 0.0, 0.0))
+    assert quat_normalize((0.0, 0.0, 1e-320, 0.0)) == pytest.approx(
+        (0.0, 0.0, 1.0, 0.0)
+    )
+
+    assert _normalize_vec3((0.0, 0.0, 0.0)) == (0.0, 0.0, 0.0)
+    assert _normalize_vec3((0.0, 1e-15, 0.0)) == pytest.approx((0.0, 1.0, 0.0))
+    assert _normalize_vec3((0.0, 0.0, 1e-320)) == pytest.approx((0.0, 0.0, 1.0))

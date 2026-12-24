@@ -95,7 +95,14 @@ class _RobotWorkerSession:
                 f"Gazebo robot worker exited unexpectedly (rc={rc}): "
                 f"{self._stderr_tail()}"
             )
-        payload = json.loads(line)
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError as exc:
+            tail = self._stderr_tail().strip()
+            suffix = f"; worker stderr: {tail[-800:]}" if tail else ""
+            raise RuntimeError(
+                f"Gazebo robot worker emitted invalid JSON: {line[:200]!r}{suffix}"
+            ) from exc
         if not payload.get("ok"):
             detail = str(payload.get("error"))
             tail = self._stderr_tail().strip()
@@ -442,12 +449,12 @@ class GazeboSimulator:
                     SimulationObservation(step=tick, time_s=time_s, values=values)
                 )
         rc = getattr(session, "returncode", None)
-        if meta.get("screencast") and rc not in (None, 0):
+        if rc not in (None, 0):
             detail = getattr(session, "last_stderr", "")
             suffix = f"; worker stderr: {detail[-800:]}" if detail else ""
+            context = " while finishing screencast" if meta.get("screencast") else ""
             raise RuntimeError(
-                f"Gazebo robot worker exited with rc={rc} while finishing "
-                f"screencast{suffix}"
+                f"Gazebo robot worker exited with rc={rc}{context}{suffix}"
             )
         return observations
 
@@ -480,8 +487,9 @@ def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:
 
 def _check_robots_own_model(described: Any) -> None:
     if not isinstance(described, Mapping):
-        raise TypeError(
-            "robot.model().to_config() must return the robot_model mapping."
+        raise ContractValidationError(
+            "robot.model().to_config() must return the robot_model mapping.",
+            key="robot_model",
         )
     validate_setup(
         {

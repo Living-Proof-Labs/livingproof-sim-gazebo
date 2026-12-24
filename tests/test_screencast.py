@@ -882,3 +882,74 @@ def test_trial_without_control_steps_records_the_start_pose_frame(
     assert (codec, width, height) == ("vp9", 640, 480)
     assert len(frames) == ref["frames"] >= 1
     assert not any(_is_blank(frame) for frame in frames)
+
+
+def test_screencast_recorder_aborts_encoder_when_camera_init_fails(
+    tmp_path, monkeypatch
+):
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text(
+        '<sdf version="1.9"><world name="w"></world></sdf>', encoding="utf-8"
+    )
+    media = tmp_path / "media"
+    media.mkdir()
+
+    aborted = []
+
+    class _FakeEncoder:
+        def __init__(self, directory, name):
+            self.directory = directory
+            self.name = name
+
+        def abort(self):
+            aborted.append(self.name)
+
+    monkeypatch.setattr(screencast, "Encoder", _FakeEncoder)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("camera feed failed")
+
+    monkeypatch.setattr(screencast, "CameraFeed", _boom)
+
+    with pytest.raises(RuntimeError, match="camera feed failed"):
+        ScreencastRecorder(
+            sdf,
+            {
+                "media_dir": str(media),
+                "file_name": "fail.webm",
+                "result_path": str(tmp_path / "media.json"),
+                "period_s": 0.02,
+            },
+        )
+    assert aborted == ["fail.webm"]
+
+
+def test_stop_topic_echo_waits_after_kill():
+    import subprocess
+
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    events = []
+
+    class _StubbornProc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            events.append("terminate")
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            if len([e for e in events if isinstance(e, tuple)]) == 1:
+                raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout)
+            return -9
+
+        def kill(self):
+            events.append("kill")
+
+    rec = object.__new__(ScreencastRecorder)
+    rec._topic_echo = _StubbornProc()
+    rec._stop_topic_echo()
+    assert events == ["terminate", ("wait", 2), "kill", ("wait", 2)]
