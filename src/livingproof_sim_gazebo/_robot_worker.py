@@ -354,7 +354,14 @@ def _obb_box_contact_depth(
 
 
 def _pow2_scale(value: float) -> float:
-    return math.ldexp(1.0, math.frexp(value)[1]) if value > 0.0 else 1.0
+    return math.ldexp(1.0, math.frexp(value)[1] - 1) if value > 0.0 else 1.0
+
+
+def _unit_xy(x: float, y: float) -> tuple[float, float]:
+    s = _pow2_scale(max(abs(x), abs(y)))
+    xs, ys = x / s, y / s
+    n = math.hypot(xs, ys)
+    return (xs / n, ys / n)
 
 
 def _convex_hull_2d(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
@@ -711,9 +718,9 @@ def _cylinder_box_contact_depth_scaled(
                     return _CYL_OVERFLOW
                 best = min(best, cand)
         if dist_2d > 0.0:
-            rad_axis = (closest_2d[0] / dist_2d, closest_2d[1] / dist_2d, 0.0)
+            rx_axis, ry_axis = _unit_xy(closest_2d[0], closest_2d[1])
             cand = _cylinder_box_penetration(
-                rad_axis, bc_c, box_axes_c, hb, radius, half_len
+                (rx_axis, ry_axis, 0.0), bc_c, box_axes_c, hb, radius, half_len
             )
             if not math.isfinite(cand):
                 return _CYL_OVERFLOW
@@ -739,7 +746,7 @@ def _cylinder_box_contact_depth_scaled(
             rho = math.hypot(corner[0], corner[1])
             if rho <= rho_tol:
                 continue
-            rx, ry = corner[0] / rho, corner[1] / rho
+            rx, ry = _unit_xy(corner[0], corner[1])
             if rx < -1e-9 or (abs(rx) <= 1e-9 and ry < 0.0):
                 rx, ry = -rx, -ry
             if any(

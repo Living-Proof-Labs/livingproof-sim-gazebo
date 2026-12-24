@@ -6000,10 +6000,32 @@ def test_slab_projection_straddling_edges_and_cylinder_depth():
 
 
 def test_scale_invariant_convex_hull_and_cylinder_contact():
+    from unittest.mock import patch
+
     import livingproof_sim_gazebo._robot_worker as worker_mod
 
-    # 1. _convex_hull_2d preserves extreme vertices even when raw float cross
-    # products would underflow to 0.0 (<= 1e-162).
+    # 1. _pow2_scale maps [1, 2) to 1.0, handles 1e308 without OverflowError,
+    #    and preserves minimum subnormals when max_coord == 1.0.
+    assert worker_mod._pow2_scale(1.0) == 1.0
+    assert math.isfinite(worker_mod._pow2_scale(1e308))
+    assert (
+        len(worker_mod._convex_hull_2d([(1.0, 0.0), (-1.0, 0.0), (0.0, 5e-324)])) == 3
+    )
+    assert worker_mod._closest_point_on_convex_2d_to_origin(
+        [(1.0, 5e-324), (-1.0, 5e-324), (0.0, 1e-323)]
+    ) == (0.0, 5e-324)
+    assert worker_mod._closest_point_on_convex_2d_to_origin(
+        [(1.0, 5e-324), (1.0, -5e-324)]
+    ) == (1.0, 0.0)
+    assert worker_mod._closest_point_on_convex_2d_to_origin(
+        [(-5e-324, 1.0), (1e-323, 1.0)]
+    ) == (0.0, 1.0)
+    for sub_xy in ((5e-324, 5e-324), (1e-323, 1e-323), (1e-320, 1e-320)):
+        ux, uy = worker_mod._unit_xy(*sub_xy)
+        assert math.hypot(ux, uy) == pytest.approx(1.0, rel=1e-12, abs=0.0)
+
+    # 2. _convex_hull_2d preserves extreme vertices even when raw float cross
+    #    products would underflow to 0.0 (<= 1e-162).
     for scale in (1e-16, 1e-200, 1e-320):
         diamond = [
             (-2.0 * scale, 1.0 * scale),
@@ -6031,19 +6053,19 @@ def test_scale_invariant_convex_hull_and_cylinder_contact():
             scale,
         )
 
-    # 2. Tiny edge inside a unit-scale segment still projects instead of collapsing.
-    unit_tiny_edge = [(0.0, 1.0), (1e-16, 1.0)]
-    assert worker_mod._closest_point_on_convex_2d_to_origin(unit_tiny_edge) == (
-        0.0,
-        1.0,
-    )
-    shifted_tiny_edge = [(-0.5e-16, 1.0), (0.5e-16, 1.0)]
-    cp_shifted = worker_mod._closest_point_on_convex_2d_to_origin(shifted_tiny_edge)
-    assert cp_shifted[0] == pytest.approx(0.0, abs=1e-30)
-    assert cp_shifted[1] == 1.0
+    # 3. Tiny asymmetric edge inside a unit-scale segment projects to 0 < t < 1,
+    #    and max_coord == 1e6 vs > 1e6 boundaries behave consistently.
+    asym_tiny_edge = [(-0.25e-16, 1.0), (0.75e-16, 1.0)]
+    cp_asym = worker_mod._closest_point_on_convex_2d_to_origin(asym_tiny_edge)
+    assert cp_asym[0] == pytest.approx(0.0, abs=1e-30)
+    assert cp_asym[1] == 1.0
+    for bound in (1e6, 1e6 + 1.0):
+        assert worker_mod._closest_point_on_convex_2d_to_origin(
+            [(-bound, 0.5 * bound), (bound, 0.5 * bound)]
+        ) == (0.0, 0.5 * bound)
 
-    # 3. _cylinder_box_contact_depth detects real overlaps and avoids false
-    # positives across small finite scales (including previously missed 1e-16..1e-200).
+    # 4. _cylinder_box_contact_depth detects real overlaps, matches exact
+    #    analytical depth, and avoids false positives across small finite scales.
     for scale in (1e-13, 1e-16, 1e-20, 1e-100, 1e-200):
         box = {
             "centre": [0.0, 1.5 * scale, 0.0],
@@ -6080,7 +6102,9 @@ def test_scale_invariant_convex_hull_and_cylinder_contact():
             tol=0.0,
         )
         assert depth_in is not None
-        assert depth_in > 0.0
+        assert depth_in == pytest.approx(
+            (1.5 + 0.1 - 0.5 * math.sqrt(0.5)) * scale, rel=1e-12, abs=0.0
+        )
 
         rot_out = {
             "centre": [1.5 * scale, 1.5 * scale, 0.0],
@@ -6099,21 +6123,72 @@ def test_scale_invariant_convex_hull_and_cylinder_contact():
             is None
         )
 
-    # 4. _min_pen_on_circle scales cleanly across magnitudes.
+    # 5. Tilted box at 1e-16 exercises scaled rad_axis and corner-azimuth checks
+    #    (base 494bb29 over-reported depth as 0.26366*1e-16 vs exact 0.20668*1e-16).
+    q_tilted = worker_mod.quat_mul(
+        (math.cos(0.115), 0.0, 0.0, math.sin(0.115)),
+        (math.cos(0.59), math.sin(0.59), 0.0, 0.0),
+    )
+    tilted_unit = worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0),
+        0.6,
+        0.4,
+        (1.0, 0.0, 0.0, 0.0),
+        {"centre": (0.45, 0.65, 0.29), "size": (0.5, 0.5, 0.5), "quat": q_tilted},
+        tol=0.0,
+    )
+    assert tilted_unit is not None
+    tilted_tiny = worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0),
+        0.6 * 1e-16,
+        0.4 * 1e-16,
+        (1.0, 0.0, 0.0, 0.0),
+        {
+            "centre": (0.45 * 1e-16, 0.65 * 1e-16, 0.29 * 1e-16),
+            "size": (0.5 * 1e-16, 0.5 * 1e-16, 0.5 * 1e-16),
+            "quat": q_tilted,
+        },
+        tol=0.0,
+    )
+    assert tilted_tiny is not None
+    assert tilted_tiny == pytest.approx(tilted_unit * 1e-16, rel=1e-12, abs=0.0)
+
+    # 6. _min_pen_on_circle evaluates the same bc_c cusp cut and call count at
+    #    1e-16 and 1e-200 as at unit scale.
     v1 = (1.0, 0.0, 0.0)
     v2 = (0.0, 0.0, 1.0)
     axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-    unit_pen = worker_mod._min_pen_on_circle(
-        v1, v2, (0.3, 0.0, 0.2), axes, (0.5, 0.5, 0.5), 0.4, 0.3
-    )
+    orig_pen = worker_mod._cylinder_box_penetration
+
+    def _run_circle(
+        scale: float,
+    ) -> tuple[float, int, list[tuple[float, float, float]]]:
+        normals: list[tuple[float, float, float]] = []
+
+        def _spy(normal, *args, **kwargs):
+            normals.append(normal)
+            return orig_pen(normal, *args, **kwargs)
+
+        with patch.object(worker_mod, "_cylinder_box_penetration", _spy):
+            val = worker_mod._min_pen_on_circle(
+                v1,
+                v2,
+                (0.3 * scale, 0.0, 0.2 * scale),
+                axes,
+                (0.5 * scale, 0.5 * scale, 0.5 * scale),
+                0.4 * scale,
+                0.3 * scale,
+            )
+        return val, len(normals), normals
+
+    unit_pen, unit_calls, _ = _run_circle(1.0)
+    cusp_theta = math.atan2(-0.3, 0.2) % math.pi
+    cusp_normal = (math.cos(cusp_theta), 0.0, math.sin(cusp_theta))
     for scale in (1e-16, 1e-200):
-        tiny_pen = worker_mod._min_pen_on_circle(
-            v1,
-            v2,
-            (0.3 * scale, 0.0, 0.2 * scale),
-            axes,
-            (0.5 * scale, 0.5 * scale, 0.5 * scale),
-            0.4 * scale,
-            0.3 * scale,
-        )
+        tiny_pen, tiny_calls, tiny_normals = _run_circle(scale)
         assert tiny_pen == pytest.approx(unit_pen * scale, rel=1e-12, abs=0.0)
+        assert tiny_calls == unit_calls
+        assert any(
+            math.hypot(n[0] - cusp_normal[0], n[2] - cusp_normal[2]) < 1e-12
+            for n in tiny_normals
+        )
