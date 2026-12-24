@@ -68,11 +68,12 @@ Explicit `*.gazebo.json` files still take precedence and cannot be bypassed by
 
 Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 
-- Raised axis-aligned box roles standing on `z = 0` below `wall_height`:
+- Raised axis-aligned box roles standing on `z = 0` (within `1e-6` m floor
+  tolerance) below `wall_height` (with `1e-9` m margin):
   `threshold`, `coaming`, `obstacle`, and `step`.
 - Pitched ramps (`role: "ramp"`, `type: "box"`): `size` is
   `[length, width, thickness]` along the ramp's own frame (`length` along
-  `axis`), pitched by `pitch_deg` (`0 < |pitch_deg| <= 45`) so positive
+  `axis`), pitched by `pitch_deg` (`1e-9 < |pitch_deg| <= 45`) so positive
   `pitch_deg` raises the `+axis` end. Translated as an oriented static box
   (`roll = +pitch_deg` for `axis: "y"` with swapped `x`/`y` local box size;
   `pitch = -pitch_deg` for `axis: "x"`).
@@ -81,9 +82,9 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   named after the ramp (`collision` names `step-1` .. `step-N`). `steps` is
   capped at `MAX_RAMP_STEPS` (`1024`), a defensive simulator bound tighter than
   `world-0.4.schema.json`, which sets no `maximum`.
-- Elevated `region` places with optional `z` (`0 <= z < wall_height`, default
-  `0.0`); `pose`, `segment`, and `polyline` points/references also require
-  `0 <= z < wall_height`.
+- Elevated `region` places with optional `z` (`0 <= z < wall_height - 1e-9`,
+  default `0.0`); `pose`, `segment`, and `polyline` points/references also
+  require `0 <= z < wall_height - 1e-9`.
 - Contacts for every geometry item (including `threshold`, `coaming`,
   `obstacle`, `step`, pitched `ramp`, and stepped `ramp`) are reported in
   `values["contacts"]` under the geometry's declared `name`, keeping hazard
@@ -135,15 +136,18 @@ with the same shape of example. Gazebo is not started in that case either.
   convention (all corner coordinates must remain finite); stepped ramps become
   static models with one box collision and visual per step inside link `link`
   (all step centres, sizes, and offsets must remain finite, all step sizes must
-  remain positive, consecutive step centres along the ramp axis must remain
-  distinct, and adjacent step bounds and overall span must match the declared
-  ramp bounds within `1e-6 * run`).
+  remain positive, consecutive step centres along the ramp axis and vertically
+  must remain distinct with strictly increasing step tops, adjacent step bounds
+  and overall horizontal span must match the declared ramp bounds within
+  `1e-6 * run`, and step bases and top must match the declared vertical bounds
+  within `1e-6 * rise`).
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name (with `/` replaced by `--`).
   Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes
   `<place>--min` and `<place>--max` at the region's `z` (default `0.0`), with a
-  visual slab `region-visual--<place>` at `z + 0.0006`. Generated link names
-  inside `places` must be unique.
+  visual slab `region-visual--<place>` at `z + 0.0006` (keeping any `/` in
+  `<place>` unchanged, unlike marker links). Generated link names inside
+  `places` must be unique.
 - The world SDF has no robot and no probe. A probe is added only when a check
   asks for one.
 - `gz sdf -k` must accept the SDF. The test suite runs that check.
@@ -187,10 +191,12 @@ The probe is a sliding sphere: three prismatic joints and no rotation. Its
 radius, density, friction, and speed limit come from the realization. It starts
 at the requested `start` pose place (or `spawn-centre`, falling back to the
 first `pose` place when `start` is omitted), offset by one radius along the
-supporting surface normal (straight up on flat floors, stepped ramps, and
-flat-to-ramp junctions, or perpendicular to the top face when that pose lies
-solely on a pitched ramp so there is no initial penetration; at a ramp-to-ramp
-seam the candidate normal with greatest clearance is chosen). Joint velocity
+supporting surface normal (straight up on flat floors, steps, stepped ramps,
+and flat-to-ramp junctions, ignoring non-walkable `wall`, `threshold`,
+`coaming`, and `obstacle` tops, or perpendicular to the top face when that
+pose lies solely on a pitched ramp so there is no initial penetration; at a
+ramp-to-ramp seam the candidate normal with greatest signed clearance is
+chosen). Joint velocity
 commands drive it. It is not teleported.
 
 Gazebo Sim 8 with dartsim cannot reset in-process. The reset check is a reload:
