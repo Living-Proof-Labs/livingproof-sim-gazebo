@@ -641,7 +641,7 @@ _FLOAT64_EPS = math.ldexp(1.0, -52)
 
 
 def _two_sum_err(a: float, b: float) -> float:
-    """Rounding error of IEEE-754 ``a + b`` for finite inputs (``inf`` on overflow)."""
+    """Rounding error of IEEE-754 ``a + b`` (``inf`` on overflow or non-finite inputs)."""
     s = a + b
     b_virt = s - a
     a_virt = s - b_virt
@@ -759,6 +759,8 @@ def point_box_signed_distance(
     if any(s < 0.0 for s in sf):
         return math.nan
     qf = _normalize_quat_float(qf_raw)
+    if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
+        return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
     rel_in = (pf[0] - cf[0], pf[1] - cf[1], pf[2] - cf[2])
     half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
     if (
@@ -775,8 +777,10 @@ def point_box_signed_distance(
     )
     if qf != _IDENTITY_QUAT:
         rel = _quat_rotate(_quat_conj(qf), rel_in)
-        if not all(math.isfinite(v) for v in (*sub_errs, *rel)) or _has_subnormal(
-            (*pf, *cf, *sf, *rel_in, *rel, *half, *qf_raw)
+        if (
+            not all(math.isfinite(v) for v in (*sub_errs, *rel))
+            or max(abs(v) for v in (*rel, *half)) > 1e6
+            or _has_subnormal((*pf, *cf, *sf, *rel_in, *rel, *half, *qf_raw, *qf))
         ):
             return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
         rel_mag = max(abs(v) for v in (*rel_in, *rel))
@@ -802,10 +806,8 @@ def point_box_signed_distance(
             return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
         return 0.0 if depth == 0.0 else -depth
     dist = _point_aabb_distance(rel, half)
-    max_excess_err = max(
-        (e for m, e in zip(margins, margin_errs) if m < 0.0), default=0.0
-    )
-    if max_excess_err > 0.0 and max_excess_err > 1e-10 * dist:
+    excess_err = math.hypot(*(e for m, e in zip(margins, margin_errs) if m < 0.0))
+    if excess_err > 0.0 and excess_err > 1e-10 * dist:
         return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
     return dist
 
@@ -932,6 +934,8 @@ def segment_box_distance(
     if any(s < 0.0 for s in sf):
         return math.nan
     qf = _normalize_quat_float(qf_raw)
+    if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
+        return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
     a_in = (p0f[0] - cf[0], p0f[1] - cf[1], p0f[2] - cf[2])
     b_in = (p1f[0] - cf[0], p1f[1] - cf[1], p1f[2] - cf[2])
     half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
@@ -959,7 +963,7 @@ def segment_box_distance(
         if not all(
             math.isfinite(v) for v in (*a_sub_errs, *b_sub_errs, *d_sub_errs)
         ) or _has_subnormal(
-            (*p0f, *p1f, *cf, *sf, *a_in, *b_in, *a, *b, *d, *half, *qf_raw)
+            (*p0f, *p1f, *cf, *sf, *a_in, *b_in, *a, *b, *d, *half, *qf_raw, *qf)
         ):
             return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
         ab_mag = max(abs(v) for v in (*a_in, *b_in, *a, *b))
@@ -1148,6 +1152,8 @@ def ray_box_distance(
     if all(d == 0.0 for d in df):
         return None
     qf = _normalize_quat_float(qf_raw)
+    if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
+        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
     rel_o_in = (of[0] - cf[0], of[1] - cf[1], of[2] - cf[2])
     rel_o = rel_o_in
     rel_d = df
@@ -1169,7 +1175,7 @@ def ray_box_distance(
         or (
             qf != _IDENTITY_QUAT
             and _has_subnormal(
-                (*of, *df, *cf, *sf, *rel_o_in, *rel_o, *rel_d, *half, *qf_raw)
+                (*of, *df, *cf, *sf, *rel_o_in, *rel_o, *rel_d, *half, *qf_raw, *qf)
             )
         )
     ):
@@ -1194,9 +1200,11 @@ def ray_box_distance(
         o_errs = o_sub_errs
         d_errs = (0.0, 0.0, 0.0)
     tmin = -math.inf
-    tmax = math.inf
-    tmin_err = 0.0
-    tmax_err = 0.0
+    tmin_lo = -math.inf
+    tmin_hi = -math.inf
+    tmax_lo = math.inf
+    tmax_hi = math.inf
+    zero_d_axes: list[tuple[float, float, float, float, float, float]] = []
     for i in range(3):
         lo, hi = -half[i], half[i]
         d = rel_d[i]
@@ -1207,12 +1215,7 @@ def ray_box_distance(
         if not (math.isfinite(o_err_lo) and math.isfinite(o_err_hi)):
             return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
         if d == 0.0:
-            if (o_err_lo > 0.0 and abs(o - lo) <= o_err_lo) or (
-                o_err_hi > 0.0 and abs(o - hi) <= o_err_hi
-            ):
-                return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
-            if o < lo or o > hi:
-                return None
+            zero_d_axes.append((o, lo, hi, o_err_lo, o_err_hi, d_err))
             continue
         if d_err > 0.0 and (abs(d) <= d_err or d_err > 1e-10 * abs(d)):
             return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
@@ -1228,35 +1231,56 @@ def ray_box_distance(
         t2 = num_hi / d
         if not (math.isfinite(t1) and math.isfinite(t2)):
             return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
-        e1 = (o_err_lo + abs(t1) * d_err) / abs(d)
-        e2 = (o_err_hi + abs(t2) * d_err) / abs(d)
+        denom = abs(d) - d_err
+        if not math.isfinite(denom) or denom <= 0.0:
+            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        e1 = (o_err_lo + abs(t1) * d_err) / denom + (math.ulp(t1) if t1 != 0.0 else 0.0)
+        e2 = (o_err_hi + abs(t2) * d_err) / denom + (math.ulp(t2) if t2 != 0.0 else 0.0)
+        if not (math.isfinite(e1) and math.isfinite(e2)):
+            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
         if t1 > t2:
             t1, t2 = t2, t1
             e1, e2 = e2, e1
-        if t1 > tmin:
-            tmin, tmin_err = t1, e1
-        elif t1 == tmin:
-            tmin_err = max(tmin_err, e1)
-        if t2 < tmax:
-            tmax, tmax_err = t2, e2
-        elif t2 == tmax:
-            tmax_err = max(tmax_err, e2)
-        if not (math.isfinite(tmin_err) and math.isfinite(tmax_err)):
+        lo1 = math.nextafter(t1 - e1, -math.inf) if e1 > 0.0 else t1
+        hi1 = math.nextafter(t1 + e1, math.inf) if e1 > 0.0 else t1
+        lo2 = math.nextafter(t2 - e2, -math.inf) if e2 > 0.0 else t2
+        hi2 = math.nextafter(t2 + e2, math.inf) if e2 > 0.0 else t2
+        if not all(math.isfinite(v) for v in (lo1, hi1, lo2, hi2)):
             return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
-        gap_err = tmin_err + tmax_err
-        if tmin > tmax:
-            if gap_err > 0.0 and tmin - tmax <= gap_err:
+        tmin = max(tmin, t1)
+        tmin_lo = max(tmin_lo, lo1)
+        tmin_hi = max(tmin_hi, hi1)
+        tmax_lo = min(tmax_lo, lo2)
+        tmax_hi = min(tmax_hi, hi2)
+    if tmin_lo > tmax_hi:
+        return None
+    if tmin_hi >= tmax_lo:
+        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+    if tmax_hi < 0.0:
+        return None
+    if tmax_lo <= 0.0 <= tmax_hi:
+        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+    for o, lo, hi, o_err_lo, o_err_hi, d_err in zero_d_axes:
+        drift = tmax_hi * d_err
+        if not math.isfinite(drift):
+            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        err_lo = o_err_lo + drift
+        err_hi = o_err_hi + drift
+        if not (math.isfinite(err_lo) and math.isfinite(err_hi)):
+            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        if o < lo:
+            if err_lo > 0.0 and lo - o <= err_lo:
                 return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
             return None
-        if gap_err > 0.0 and tmax - tmin <= gap_err:
+        if o > hi:
+            if err_hi > 0.0 and o - hi <= err_hi:
+                return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return None
+        if (err_lo > 0.0 and o - lo <= err_lo) or (err_hi > 0.0 and hi - o <= err_hi):
             return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
-    if tmax < 0.0:
-        if tmax_err > 0.0 and -tmax <= tmax_err:
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
-        return None
-    if tmin_err > 0.0 and (
-        abs(tmin) <= tmin_err or (tmin > 0.0 and tmin_err > 1e-10 * tmin)
-    ):
+    if tmin_lo < tmin_hi and tmin_lo <= 0.0 <= tmin_hi:
+        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+    if tmin_hi > 0.0 and (tmin_hi - tmin_lo) > 1e-10 * tmin_hi:
         return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
     hit = max(0.0, tmin)
     return hit if math.isfinite(hit) else None

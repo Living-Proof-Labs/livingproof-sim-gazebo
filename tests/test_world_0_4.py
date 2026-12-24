@@ -8138,7 +8138,136 @@ def test_realization_distance_cancellation_tilt_and_fast_path(monkeypatch) -> No
         == 0.0
     )
 
-    # 5. Ordinary robot-scale floor and pitched-ramp poses stay on the float64 fast path.
+    # 5. Review regressions: collapsed/subnormal qf, zero-d drift, div ulp, dropped slab err.
+    q_collapse = (1e308, 0.0, -1e-16, 0.0)
+    assert (
+        realization.ray_box_distance(
+            (1.0, 0.0, 1.0),
+            (0.0, 0.0, -1.0),
+            {"centre": [0.0, 0.0, 0.0], "size": [2.0, 1.0, 1.0], "quat": q_collapse},
+        )
+        == realization._ray_box_distance_exact(
+            (1.0, 0.0, 1.0),
+            (0.0, 0.0, -1.0),
+            (0.0, 0.0, 0.0),
+            (2.0, 1.0, 1.0),
+            q_collapse,
+        )
+        == 1.0
+    )
+    assert (
+        realization.ray_box_distance(
+            (1.0, 0.0, 1.0),
+            (0.0, 0.0, -1.0),
+            {"centre": [0.0, 0.0, 0.0], "size": [2.0, 1.0, 0.0], "quat": q_collapse},
+        )
+        is None
+    )
+    tall_collapse_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 1.0, 2e6],
+        "quat": q_collapse,
+    }
+    assert realization.point_box_signed_distance(
+        (1.0, 0.0, 100.0), tall_collapse_box
+    ) == realization._point_box_signed_distance_exact(
+        (1.0, 0.0, 100.0), (0.0, 0.0, 0.0), (2.0, 1.0, 2e6), q_collapse
+    )
+    assert (
+        realization.point_box_signed_distance((1.0, 0.0, 100.0), tall_collapse_box)
+        > 0.0
+    )
+    assert realization.segment_box_distance(
+        (1.0, 0.0, 100.0), (1.0, 0.0, 100.0), tall_collapse_box
+    ) == realization._segment_box_distance_exact(
+        (1.0, 0.0, 100.0),
+        (1.0, 0.0, 100.0),
+        (0.0, 0.0, 0.0),
+        (2.0, 1.0, 2e6),
+        q_collapse,
+    )
+    assert (
+        realization.segment_box_distance(
+            (1.0, 0.0, 100.0), (1.0, 0.0, 100.0), tall_collapse_box
+        )
+        > 0.0
+    )
+
+    q_sub_norm = (1e308, 0.0, 1.0, 0.0)
+    sub_norm_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 1.0, 1.0],
+        "quat": q_sub_norm,
+    }
+    assert realization.point_box_signed_distance(
+        (1.0, 0.0, 0.0), sub_norm_box
+    ) == realization._point_box_signed_distance_exact(
+        (1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (2.0, 1.0, 1.0), q_sub_norm
+    )
+    assert realization.segment_box_distance(
+        (1.0, 0.0, 0.0), (1.0, 0.0, 0.1), sub_norm_box
+    ) == realization._segment_box_distance_exact(
+        (1.0, 0.0, 0.0),
+        (1.0, 0.0, 0.1),
+        (0.0, 0.0, 0.0),
+        (2.0, 1.0, 1.0),
+        q_sub_norm,
+    )
+    assert realization.ray_box_distance(
+        (-2.0, 0.0, 0.0), (1.0, 0.0, 0.0), sub_norm_box
+    ) == realization._ray_box_distance_exact(
+        (-2.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (2.0, 1.0, 1.0),
+        q_sub_norm,
+    )
+
+    # Finding 2: rotated d == 0.0 with nonzero exact drift into an elongated box.
+    drift_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 2.0, 200.0],
+        "quat": (3.0, 0.0, 4.0, 0.0),
+    }
+    drift_o = (0.2800000000000058, 0.0, 0.9600000000000192)
+    drift_d = (0.96, 0.0, -0.28000000000000025)
+    assert realization.ray_box_distance(
+        drift_o, drift_d, drift_box
+    ) == realization._ray_box_distance_exact(
+        drift_o, drift_d, (0.0, 0.0, 0.0), (2.0, 2.0, 200.0), (3.0, 0.0, 4.0, 0.0)
+    )
+    assert realization.ray_box_distance(drift_o, drift_d, drift_box) is not None
+
+    # Finding 3: IEEE-754 division rounding turning a miss into a false hit.
+    div_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    div_o = (-2.0, 2.220446049250313e-16, 0.0)
+    div_d = (3.0, -3.000000000000001, 0.0)
+    assert (
+        realization.ray_box_distance(div_o, div_d, div_box)
+        == realization._ray_box_distance_exact(
+            div_o, div_d, (0.0, 0.0, 0.0), (2.0, 2.0, 2.0), (1.0, 0.0, 0.0, 0.0)
+        )
+        is None
+    )
+
+    # Finding 4: losing slab candidate with larger error bound must widen tmin interval.
+    slab_q = (0.955336489125606, 0.1, -0.2, 0.29552020666133955)
+    slab_box = {"centre": [0.0, 0.0, 0.0], "size": [2.0, 2.0, 2.0], "quat": slab_q}
+    slab_o = (-2.090947710434738, -0.18446926780569634, -0.7710440009901878)
+    slab_d = (1.065283392352068, 0.7939630982859234, -0.4845554483638455)
+    assert (
+        realization.ray_box_distance(slab_o, slab_d, slab_box)
+        == realization._ray_box_distance_exact(
+            slab_o, slab_d, (0.0, 0.0, 0.0), (2.0, 2.0, 2.0), slab_q
+        )
+        is None
+    )
+
+    # 6. Ordinary robot-scale floor and pitched-ramp poses stay on the float64 fast path.
     pb_calls = 0
     seg_calls = 0
     ray_calls = 0
@@ -8188,12 +8317,32 @@ def test_realization_distance_cancellation_tilt_and_fast_path(monkeypatch) -> No
     assert realization.ray_box_distance(
         (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), floor
     ) == pytest.approx(1.0)
-    assert realization.point_box_signed_distance((2.0, 0.0, 0.8), ramp) > 0.0
-    assert (
-        realization.segment_box_distance((2.0, 0.0, 0.6), (2.2, 0.0, 0.9), ramp) > 0.0
+    got_ramp_pb = realization.point_box_signed_distance((2.0, 0.0, 0.8), ramp)
+    got_ramp_seg = realization.segment_box_distance(
+        (2.0, 0.0, 0.6), (2.2, 0.0, 0.9), ramp
     )
-    assert (
-        realization.ray_box_distance((2.0, 0.0, 1.0), (0.0, 0.0, -1.0), ramp)
-        is not None
-    )
+    got_ramp_ray = realization.ray_box_distance((2.0, 0.0, 1.0), (0.0, 0.0, -1.0), ramp)
     assert (pb_calls, seg_calls, ray_calls) == (0, 0, 0)
+    assert got_ramp_pb == pytest.approx(
+        orig_pb((2.0, 0.0, 0.8), ramp["centre"], ramp["size"], ramp["quat"]), rel=1e-12
+    )
+    assert got_ramp_seg == pytest.approx(
+        orig_seg(
+            (2.0, 0.0, 0.6),
+            (2.2, 0.0, 0.9),
+            ramp["centre"],
+            ramp["size"],
+            ramp["quat"],
+        ),
+        rel=1e-12,
+    )
+    assert got_ramp_ray == pytest.approx(
+        orig_ray(
+            (2.0, 0.0, 1.0),
+            (0.0, 0.0, -1.0),
+            ramp["centre"],
+            ramp["size"],
+            ramp["quat"],
+        ),
+        rel=1e-12,
+    )
