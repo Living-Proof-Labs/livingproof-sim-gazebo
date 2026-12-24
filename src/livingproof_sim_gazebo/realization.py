@@ -1028,6 +1028,13 @@ def ray_box_distance(
         not all(math.isfinite(v) for v in (*rel_o, *rel_d, *half))
         or all(d == 0.0 for d in rel_d)
         or max(abs(v) for v in (*rel_o, *half)) > 1e6
+        or (
+            qf != _IDENTITY_QUAT
+            and any(
+                0.0 < abs(v) < sys.float_info.min
+                for v in (*of, *df, *cf, *sf, *rel_o, *rel_d, *half)
+            )
+        )
     ):
         return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
     tmin = -math.inf
@@ -1054,7 +1061,7 @@ def ray_box_distance(
             return None
     if tmax < 0.0:
         return None
-    hit = max(tmin, 0.0)
+    hit = max(0.0, tmin)
     return hit if math.isfinite(hit) else None
 
 

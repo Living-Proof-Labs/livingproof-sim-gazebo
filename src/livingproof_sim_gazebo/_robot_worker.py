@@ -268,7 +268,8 @@ def _obb_box_contact_depth_exact(
         except OverflowError:
             pen = math.inf if num <= 0 else -math.inf
         if not math.isfinite(pen):
-            pen = math.inf if num <= 0 else 0.0
+            # Line 261 already returned None whenever num > tol * ||axis||.
+            pen = math.inf if num <= 0 else -tol_f
         if pen < -tol:
             return None
         best_pen = min(best_pen, pen)
@@ -959,104 +960,155 @@ def _cylinder_box_contact_depth_exact(
     if d2_sq > r_q * r_q or (r_q > 0 and d2_sq == r_q * r_q):
         return 0.0
 
-    def _unit_fraction_vec(
-        v_q: tuple[Fraction, Fraction, Fraction],
-    ) -> tuple[float, float, float] | None:
-        max_c = max(abs(v_q[0]), abs(v_q[1]), abs(v_q[2]))
-        if max_c == 0:
-            return None
-        vf = (float(v_q[0] / max_c), float(v_q[1] / max_c), float(v_q[2] / max_c))
-        n = math.sqrt(_dot(vf, vf))
-        if n == 0.0:
-            return None
-        return (vf[0] / n, vf[1] / n, vf[2] / n)
+    def _eval_pen_from_ns(
+        num_s: Fraction, ns: tuple[Fraction, Fraction, Fraction]
+    ) -> float:
+        n_sq = _dot_exact(ns, ns)
+        n_len = math.sqrt(float(n_sq))
+        n_len_q = Fraction(n_len)
+        xy_scale = max(abs(ns[0]), abs(ns[1]))
+        if r_q == 0 or xy_scale == 0:
+            try:
+                return float(num_s / n_len_q)
+            except OverflowError:
+                return math.inf if num_s >= 0 else -math.inf
+        xs = ns[0] / xy_scale
+        ys = ns[1] / xy_scale
+        xy_sq_s = xs * xs + ys * ys
+        r_xy_s = r_q * xy_scale
+        if num_s >= 0:
+            s = max(num_s, r_xy_s)
+            total_s = float(num_s / s) + float(r_xy_s / s) * math.sqrt(float(xy_sq_s))
+            try:
+                return float((s * Fraction(total_s)) / n_len_q)
+            except OverflowError:
+                return math.inf
+        # Rationalize num_s + r_xy_s * sqrt(xy_sq_s) when num_s < 0 so huge
+        # cancelling terms subtract exactly in Fraction before float conversion.
+        diff_sq = r_xy_s * r_xy_s * xy_sq_s - num_s * num_s
+        if diff_sq == 0:
+            return 0.0
+        abs_num = -num_s
+        s = max(abs_num, r_xy_s)
+        r_s = r_xy_s / s
+        denom_pos = math.sqrt(float(r_s * r_s * xy_sq_s)) - float(num_s / s)
+        try:
+            return float(((diff_sq / s) / Fraction(denom_pos)) / n_len_q)
+        except OverflowError:
+            return math.inf if diff_sq > 0 else -math.inf
 
     def _pen_exact(n_q: tuple[Fraction, Fraction, Fraction]) -> float:
         max_c = max(abs(n_q[0]), abs(n_q[1]), abs(n_q[2]))
         if max_c == 0:
             return math.inf
         ns = (n_q[0] / max_c, n_q[1] / max_c, n_q[2] / max_c)
-        n_len = math.sqrt(float(_dot_exact(ns, ns)))
-        xy_len = math.hypot(float(ns[0]), float(ns[1]))
         box_minus_centre = sum(
             hb_q[k] * abs(_dot_exact(box_axes_q[k], ns)) for k in range(3)
         ) - abs(_dot_exact(bc_c_q, ns))
         num_s = box_minus_centre + hl_q * abs(ns[2])
-        n_len_q = Fraction(n_len)
-        xy_len_q = Fraction(xy_len)
-        try:
-            return float((num_s + r_q * xy_len_q) / n_len_q)
-        except OverflowError:
-            if num_s >= 0:
-                return math.inf
-            lhs = num_s * num_s
-            rhs = r_q * r_q * (ns[0] * ns[0] + ns[1] * ns[1])
-            if lhs <= rhs:
-                try:
-                    return max(0.0, float(num_s / n_len_q + r_q * (xy_len_q / n_len_q)))
-                except OverflowError:
-                    return math.inf
-            return -math.inf
+        return _eval_pen_from_ns(num_s, ns)
+
+    def _scale_vec_q(
+        v_q: tuple[Fraction, Fraction, Fraction],
+    ) -> tuple[Fraction, Fraction, Fraction]:
+        m = max(abs(v_q[0]), abs(v_q[1]), abs(v_q[2]))
+        return v_q if m == 0 else (v_q[0] / m, v_q[1] / m, v_q[2] / m)
 
     def _min_pen_circle(
-        v1_u: tuple[float, float, float],
-        v2_u: tuple[float, float, float],
+        v1_q: tuple[Fraction, Fraction, Fraction],
+        v2_q: tuple[Fraction, Fraction, Fraction],
     ) -> float:
-        v1_q = (Fraction(v1_u[0]), Fraction(v1_u[1]), Fraction(v1_u[2]))
-        v2_q = (Fraction(v2_u[0]), Fraction(v2_u[1]), Fraction(v2_u[2]))
+        a_proj = [(_dot_exact(ax, v1_q), _dot_exact(ax, v2_q)) for ax in box_axes_q]
+        active_axes = [
+            (hb_q[k], a_proj[k][0], a_proj[k][1])
+            for k in range(3)
+            if a_proj[k][0] != 0 or a_proj[k][1] != 0
+        ]
+        bc_u = _dot_exact(bc_c_q, v1_q)
+        bc_v = _dot_exact(bc_c_q, v2_q)
+        z1, z2 = v1_q[2], v2_q[2]
+        g11 = _dot_exact(v1_q, v1_q)
+        g12 = _dot_exact(v1_q, v2_q)
+        g22 = _dot_exact(v2_q, v2_q)
+
+        def eval_uv(u: Fraction, v: Fraction) -> float:
+            nx = u * v1_q[0] + v * v2_q[0]
+            ny = u * v1_q[1] + v * v2_q[1]
+            nz = u * z1 + v * z2
+            max_c = max(abs(nx), abs(ny), abs(nz))
+            if max_c == 0:
+                return math.inf
+            us = u / max_c
+            vs = v / max_c
+            ns = (nx / max_c, ny / max_c, nz / max_c)
+            box_ext = sum(hb_k * abs(us * pu + vs * pv) for hb_k, pu, pv in active_axes)
+            num_s = box_ext - abs(us * bc_u + vs * bc_v) + hl_q * abs(ns[2])
+            return _eval_pen_from_ns(num_s, ns)
 
         def eval_angle(theta: float) -> float:
-            ct, st = Fraction(math.cos(theta)), Fraction(math.sin(theta))
-            return _pen_exact(
-                (
-                    ct * v1_q[0] + st * v2_q[0],
-                    ct * v1_q[1] + st * v2_q[1],
-                    ct * v1_q[2] + st * v2_q[2],
-                )
-            )
+            return eval_uv(Fraction(math.cos(theta)), Fraction(math.sin(theta)))
 
+        best_c = min(eval_uv(f1, f0), eval_uv(f0, f1))
         cuts = [0.0, math.pi]
-        for vec_q in (*box_axes_q, (f0, f0, f1), bc_c_q):
-            aq = _dot_exact(vec_q, v1_q)
-            bq = _dot_exact(vec_q, v2_q)
-            ab_scale = max(abs(aq), abs(bq))
+        for pu, pv in (*a_proj, (z1, z2), (bc_u, bc_v)):
+            ab_scale = max(abs(pu), abs(pv))
             if ab_scale == 0:
                 continue
-            af, bf = float(aq / ab_scale), float(bq / ab_scale)
+            best_c = min(best_c, eval_uv(pv, -pu))
+            af, bf = float(pu / ab_scale), float(pv / ab_scale)
             cuts.append(math.atan2(-af, bf) % math.pi)
-        if v1_u[2] != 0.0 or v2_u[2] != 0.0:
-            cuts.append(math.atan2(v2_u[2], v1_u[2]) % math.pi)
+        if z1 != 0 or z2 != 0:
+            u_ext = g22 * z1 - g12 * z2
+            v_ext = g11 * z2 - g12 * z1
+            ext_scale = max(abs(u_ext), abs(v_ext))
+            if ext_scale != 0:
+                best_c = min(best_c, eval_uv(u_ext, v_ext))
+                cuts.append(
+                    math.atan2(float(v_ext / ext_scale), float(u_ext / ext_scale))
+                    % math.pi
+                )
         cuts.sort()
         samples: list[float] = []
         for idx in range(len(cuts) - 1):
             lo, hi = cuts[idx], cuts[idx + 1]
-            if hi - lo < 1e-12:
+            if hi <= lo:
                 continue
             for sub in range(4):
                 samples.append(lo + (hi - lo) * (sub / 4.0))
         samples.append(math.pi)
         vals = [(theta, eval_angle(theta)) for theta in samples]
-        best_c = min(val for _, val in vals)
+        best_c = min(best_c, min(val for _, val in vals))
         phi = (math.sqrt(5.0) - 1.0) * 0.5
         count = len(vals) - 1
         for idx in range(count):
             prev_val = vals[(idx - 1) % count][1]
             cur_val = vals[idx][1]
             next_val = vals[(idx + 1) % count][1]
-            if not (
-                math.isfinite(prev_val)
-                and math.isfinite(cur_val)
-                and math.isfinite(next_val)
-            ):
+            if not math.isfinite(cur_val):
                 continue
-            val_tol = 1e-12 * max(abs(prev_val), abs(cur_val), abs(next_val))
-            if cur_val <= prev_val + val_tol and cur_val <= next_val + val_tol:
+            scale_ref = max(
+                abs(v) for v in (prev_val, cur_val, next_val) if math.isfinite(v)
+            )
+            val_tol = 1e-12 * scale_ref
+            prev_ok = (not math.isfinite(prev_val) and prev_val > 0) or (
+                math.isfinite(prev_val) and cur_val <= prev_val + val_tol
+            )
+            next_ok = (not math.isfinite(next_val) and next_val > 0) or (
+                math.isfinite(next_val) and cur_val <= next_val + val_tol
+            )
+            if prev_ok and next_ok:
                 a = vals[idx - 1][0] if idx > 0 else vals[-2][0] - math.pi
                 b = vals[idx + 1][0]
                 c = b - phi * (b - a)
                 d = a + phi * (b - a)
                 fc, fd = eval_angle(c), eval_angle(d)
-                for _ in range(24):
+                for _ in range(36):
+                    if not (math.isfinite(fc) and math.isfinite(fd)):
+                        if math.isfinite(fc):
+                            best_c = min(best_c, fc)
+                        if math.isfinite(fd):
+                            best_c = min(best_c, fd)
+                        break
                     if fc < fd:
                         b, d, fd = d, c, fc
                         c = b - phi * (b - a)
@@ -1065,7 +1117,10 @@ def _cylinder_box_contact_depth_exact(
                         a, c, fc = c, d, fd
                         d = a + phi * (b - a)
                         fd = eval_angle(d)
-                best_c = min(best_c, fc, fd)
+                if math.isfinite(fc):
+                    best_c = min(best_c, fc)
+                if math.isfinite(fd):
+                    best_c = min(best_c, fd)
         return best_c
 
     best = _pen_exact((f0, f0, f1))
@@ -1077,33 +1132,32 @@ def _cylinder_box_contact_depth_exact(
     if d2_sq > 0:
         best = min(best, _pen_exact((closest_q[0], closest_q[1], f0)))
     for edge_q in box_axes_q:
-        edge_u = _unit_fraction_vec(edge_q)
-        if edge_u is None:
+        edge_norm_sq = _dot_exact(edge_q, edge_q)
+        if edge_norm_sq == 0:
             continue
-        ref = (0.0, 0.0, 1.0) if abs(edge_u[2]) < 0.9 else (1.0, 0.0, 0.0)
-        v1 = _cross(edge_u, ref)
-        v1_norm = math.sqrt(_dot(v1, v1))
-        v1_u = (v1[0] / v1_norm, v1[1] / v1_norm, v1[2] / v1_norm)
-        v2_u = _cross(edge_u, v1_u)
-        best = min(best, _min_pen_circle(v1_u, v2_u))
+        ref_q = (
+            (f0, f0, f1)
+            if edge_q[2] * edge_q[2] * 100 < 81 * edge_norm_sq
+            else (f1, f0, f0)
+        )
+        v1_q = _scale_vec_q(_cross_exact(edge_q, ref_q))
+        v2_q = _scale_vec_q(_cross_exact(edge_q, v1_q))
+        best = min(best, _min_pen_circle(v1_q, v2_q))
         if best < -tol_f:
             return None
-    seen_azimuths: list[tuple[float, float]] = []
+    seen_azimuths: set[tuple[Fraction, Fraction]] = set()
     for corner_q in corners_q:
-        cmax = max(abs(corner_q[0]), abs(corner_q[1]))
-        if cmax == 0:
+        cx, cy = corner_q[0], corner_q[1]
+        if cx == 0 and cy == 0:
             continue
-        cx, cy = float(corner_q[0] / cmax), float(corner_q[1] / cmax)
-        rho = math.hypot(cx, cy)
-        if rho == 0.0:
+        if cx < 0 or (cx == 0 and cy < 0):
+            cx, cy = -cx, -cy
+        g = max(abs(cx), abs(cy))
+        key = (cx / g, cy / g)
+        if key in seen_azimuths:
             continue
-        rx, ry = cx / rho, cy / rho
-        if rx < -1e-9 or (abs(rx) <= 1e-9 and ry < 0.0):
-            rx, ry = -rx, -ry
-        if any(abs(rx - ox) < 1e-9 and abs(ry - oy) < 1e-9 for ox, oy in seen_azimuths):
-            continue
-        seen_azimuths.append((rx, ry))
-        best = min(best, _min_pen_circle((rx, ry, 0.0), (0.0, 0.0, 1.0)))
+        seen_azimuths.add(key)
+        best = min(best, _min_pen_circle((key[0], key[1], f0), (f0, f0, f1)))
         if best < -tol_f:
             return None
     if best < -tol_f:
