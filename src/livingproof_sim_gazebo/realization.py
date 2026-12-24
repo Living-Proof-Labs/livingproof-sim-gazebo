@@ -636,6 +636,104 @@ def point_box_distance(
     return _point_aabb_distance(rel, half)
 
 
+def _quat_rotate_rational(
+    q: tuple[Fraction, Fraction, Fraction, Fraction],
+    v: tuple[Fraction, Fraction, Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    """Rotate vector v by non-zero quaternion q using exact rational normalization."""
+    w, x, y, z = q
+    norm_sq = w * w + x * x + y * y + z * z
+    vx, vy, vz = v
+    r00 = w * w + x * x - y * y - z * z
+    r01 = 2 * (x * y - w * z)
+    r02 = 2 * (x * z + w * y)
+    r10 = 2 * (x * y + w * z)
+    r11 = w * w - x * x + y * y - z * z
+    r12 = 2 * (y * z - w * x)
+    r20 = 2 * (x * z - w * y)
+    r21 = 2 * (y * z + w * x)
+    r22 = w * w - x * x - y * y + z * z
+    return (
+        (r00 * vx + r01 * vy + r02 * vz) / norm_sq,
+        (r10 * vx + r11 * vy + r12 * vz) / norm_sq,
+        (r20 * vx + r21 * vy + r22 * vz) / norm_sq,
+    )
+
+
+def _point_box_signed_distance_exact(
+    point: tuple[float, float, float] | list[float],
+    centre: tuple[float, float, float] | list[float],
+    size: tuple[float, float, float] | list[float],
+    quat: tuple[float, float, float, float],
+) -> float:
+    rel = (
+        Fraction(float(point[0])) - Fraction(float(centre[0])),
+        Fraction(float(point[1])) - Fraction(float(centre[1])),
+        Fraction(float(point[2])) - Fraction(float(centre[2])),
+    )
+    if quat != _IDENTITY_QUAT:
+        inv_f = tuple(Fraction(float(v)) for v in _quat_conj(quat))
+        if inv_f != (Fraction(0), Fraction(0), Fraction(0), Fraction(0)):
+            rel = _quat_rotate_rational(inv_f, rel)
+    half = (
+        Fraction(float(size[0])) / 2,
+        Fraction(float(size[1])) / 2,
+        Fraction(float(size[2])) / 2,
+    )
+    margins = tuple(half[i] - abs(rel[i]) for i in range(3))
+    if all(m >= 0 for m in margins):
+        best = min(margins)
+        if best == 0:
+            return 0.0
+        try:
+            return -float(best)
+        except OverflowError:
+            return -math.inf
+    excess = tuple(max(Fraction(0), -m) for m in margins)
+    try:
+        return math.hypot(float(excess[0]), float(excess[1]), float(excess[2]))
+    except OverflowError:
+        return math.inf
+
+
+def point_box_signed_distance(
+    point: tuple[float, float, float] | list[float], box: dict
+) -> float:
+    """Signed distance from a world-frame point to a solid oriented box (negative inside)."""
+    centre = box["centre"]
+    size = box["size"]
+    quat = box.get("quat", _IDENTITY_QUAT)
+    if not all(math.isfinite(float(v)) for v in (*point, *centre, *size, *quat)):
+        return math.nan
+    if any(float(s) < 0.0 for s in size):
+        return math.nan
+    qf = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+    qscale = max(abs(v) for v in qf)
+    if qscale == 0.0:
+        qf = _IDENTITY_QUAT
+    else:
+        qs = (qf[0] / qscale, qf[1] / qscale, qf[2] / qscale, qf[3] / qscale)
+        qnorm = math.sqrt(sum(v * v for v in qs))
+        qf = (qs[0] / qnorm, qs[1] / qnorm, qs[2] / qnorm, qs[3] / qnorm)
+    rel = (
+        float(point[0]) - float(centre[0]),
+        float(point[1]) - float(centre[1]),
+        float(point[2]) - float(centre[2]),
+    )
+    if not all(math.isfinite(v) for v in rel):
+        return _point_box_signed_distance_exact(point, centre, size, qf)
+    if qf != _IDENTITY_QUAT:
+        rel = _quat_rotate(_quat_conj(qf), rel)
+    half = (0.5 * float(size[0]), 0.5 * float(size[1]), 0.5 * float(size[2]))
+    if not all(math.isfinite(v) for v in (*rel, *half)):
+        return _point_box_signed_distance_exact(point, centre, size, qf)
+    margins = tuple(half[i] - abs(rel[i]) for i in range(3))
+    if all(m >= 0.0 for m in margins):
+        depth = min(margins)
+        return 0.0 if depth == 0.0 else -depth
+    return _point_aabb_distance(rel, half)
+
+
 def _quat_rotate_exact(
     q: tuple[Fraction, Fraction, Fraction, Fraction],
     v: tuple[Fraction, Fraction, Fraction],

@@ -315,6 +315,7 @@ def test_run_with_robot_drives_session_and_handles_end_trial(
     assert sent_targets == [{"hip_act": 0.25}] * 3
     assert captured_meta["base_body"] == "trunk"
     assert captured_meta["initial_joint_positions"] == {"hip_joint": 0.2}
+    assert captured_meta["initial_actuator_targets"] == {"hip_act": 0.0}
 
     # EndTrial stops cleanly and preserves recorded observations up to that tick.
     stopping_robot = _FakeRobot(minimal_robot_model, stop_at=2)
@@ -511,3 +512,180 @@ def test_robot_geoms_with_zero_masks_collide_with_world_without_self_collision(
     assert any("floor" in (c["geom_a"], c["geom_b"]) for c in stepped_contacts), (
         "Expected 0/0 robot geom to record floor contact after stepping"
     )
+
+
+@gazebo
+def test_empty_initial_targets_hold_keyframe_ctrl_in_gazebo(tmp_path, world_0_2):
+    """Empty targets and run() actively hold keyframe ctrl (or 0.0) in Gazebo."""
+    xml = """<mujoco model="hold-ctrl-bot">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.25">
+      <inertial pos="0 0 0" mass="20.0" diaginertia="1.0 1.0 1.0"/>
+      <geom name="base_box" type="box" size="0.25 0.25 0.25"/>
+      <site name="imu" pos="0 0 0"/>
+      <body name="arm" pos="0 0 0.15">
+        <inertial pos="0 0 0" mass="0.5" diaginertia="0.002 0.002 0.002"/>
+        <joint name="arm_joint" type="hinge" axis="0 1 0" damping="0.5" range="-1.5 1.5"/>
+        <geom name="arm_box" type="box" pos="0.1 0 0" size="0.03 0.03 0.03"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="arm_act" joint="arm_joint" kp="20" kv="1" forcerange="-10 10" inheritrange="1"/>
+  </actuator>
+  <sensor>
+    <velocimeter site="imu" name="local_linvel"/>
+  </sensor>
+  <keyframe>
+    <key name="bent" qpos="0.0" ctrl="0.8"/>
+    <key name="zero_q" qpos="0.5"/>
+  </keyframe>
+</mujoco>
+"""
+    xml_path = tmp_path / "hold_ctrl.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+
+    def _model(keyframe):
+        return {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "base",
+            "keyframe": keyframe,
+            "actuators": ["arm_act"],
+            "sensors": ["local_linvel"],
+            "control_dt_s": 0.02,
+        }
+
+    # With keyframe ctrl=0.8 and empty targets={}, joint must move toward +0.8.
+    sim_hold = GazeboSimulator()
+    sim_hold.setup(
+        {
+            "trial": "hold-keyframe-ctrl",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "hold-ctrl",
+            "robot_model": _model("bent"),
+        }
+    )
+    obs_empty = sim_hold.run_with_robot(
+        {"name": "hold-keyframe-ctrl", "steps": 25},
+        _FakeRobot(_model("bent"), targets={}),
+    )
+    obs_no_robot = sim_hold.run({"name": "hold-run-only", "steps": 25})
+    sim_hold.stop()
+    assert obs_empty[-1].values["joints"]["arm_joint"]["position"] > 0.5
+    assert obs_no_robot[-1].values["joints"]["arm_joint"]["position"] > 0.5
+
+    # Without keyframe ctrl, empty targets={} actively drive toward ctrl=0.0.
+    sim_zero = GazeboSimulator()
+    sim_zero.setup(
+        {
+            "trial": "hold-zero-ctrl",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "hold-ctrl",
+            "robot_model": _model("zero_q"),
+        }
+    )
+    obs_zero = sim_zero.run_with_robot(
+        {"name": "hold-zero-ctrl", "steps": 25},
+        _FakeRobot(_model("zero_q"), targets={}),
+    )
+    sim_zero.stop()
+    assert obs_zero[-1].values["joints"]["arm_joint"]["position"] < 0.2
+
+
+@gazebo
+def test_velocity_actuators_drive_measured_wheel_velocity_and_base_motion(
+    tmp_path, world_0_2
+):
+    """<velocity> actuators track target wheel speeds and advance the base in Gazebo."""
+    xml = """<mujoco model="velocity-wheel-bot">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.04">
+      <freejoint name="base_joint"/>
+      <inertial pos="0 0 0" mass="0.8" diaginertia="0.005 0.005 0.005"/>
+      <geom name="chassis" type="box" pos="0 0 0.02" size="0.06 0.05 0.02" friction="0.0 0.0 0.0"/>
+      <geom name="caster_front" type="sphere" pos="0.05 0 -0.02" size="0.02" friction="0.0 0.0 0.0"/>
+      <geom name="caster_back" type="sphere" pos="-0.05 0 -0.02" size="0.02" friction="0.0 0.0 0.0"/>
+      <site name="imu" pos="0 0 0"/>
+      <body name="wheel_left_link" pos="0 0.08 0">
+        <inertial pos="0 0 0" mass="0.05" diaginertia="1e-3 1e-3 1e-3"/>
+        <joint name="wheel_left_joint" type="hinge" axis="0 1 0" damping="0.0"/>
+        <geom name="left_tire" type="cylinder" size="0.04 0.01" euler="1.57079632679 0 0" friction="1.0 0.0 0.0"/>
+      </body>
+      <body name="wheel_right_link" pos="0 -0.08 0">
+        <inertial pos="0 0 0" mass="0.05" diaginertia="1e-3 1e-3 1e-3"/>
+        <joint name="wheel_right_joint" type="hinge" axis="0 1 0" damping="0.0"/>
+        <geom name="right_tire" type="cylinder" size="0.04 0.01" euler="1.57079632679 0 0" friction="1.0 0.0 0.0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <velocity name="wheel_left_actuator" ctrllimited="true" ctrlrange="-30.0 30.0" forcerange="-0.5 0.5" gear="1" kv="0.5" joint="wheel_left_joint"/>
+    <velocity name="wheel_right_actuator" ctrllimited="true" ctrlrange="-30.0 30.0" forcerange="-0.5 0.5" gear="1" kv="0.5" joint="wheel_right_joint"/>
+  </actuator>
+  <sensor>
+    <velocimeter site="imu" name="local_linvel"/>
+  </sensor>
+</mujoco>
+"""
+    xml_path = tmp_path / "velocity_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    robot_model = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": digest,
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": ["wheel_left_actuator", "wheel_right_actuator"],
+        "sensors": ["local_linvel"],
+        "control_dt_s": 0.02,
+    }
+    simulator = GazeboSimulator()
+    simulator.setup(
+        {
+            "trial": "velocity-wheel-parity",
+            "world": copy.deepcopy(world_0_2),
+            "robot": "velocity-bot",
+            "robot_model": robot_model,
+            "start": "spawn-entrance",
+        }
+    )
+    obs_fwd = simulator.run_with_robot(
+        {"name": "vel-forward", "steps": 25},
+        _FakeRobot(
+            robot_model,
+            targets={"wheel_left_actuator": 4.0, "wheel_right_actuator": 4.0},
+        ),
+    )
+    obs_zero = simulator.run_with_robot(
+        {"name": "vel-zero", "steps": 25},
+        _FakeRobot(
+            robot_model,
+            targets={"wheel_left_actuator": 0.0, "wheel_right_actuator": 0.0},
+        ),
+    )
+    simulator.stop()
+
+    fwd_left_v = obs_fwd[-1].values["joints"]["wheel_left_joint"]["velocity"]
+    fwd_right_v = obs_fwd[-1].values["joints"]["wheel_right_joint"]["velocity"]
+    zero_left_v = obs_zero[-1].values["joints"]["wheel_left_joint"]["velocity"]
+    zero_right_v = obs_zero[-1].values["joints"]["wheel_right_joint"]["velocity"]
+    fwd_dx = (
+        obs_fwd[-1].values["base_pose"]["position"][0]
+        - obs_fwd[0].values["base_pose"]["position"][0]
+    )
+    zero_dx = (
+        obs_zero[-1].values["base_pose"]["position"][0]
+        - obs_zero[0].values["base_pose"]["position"][0]
+    )
+    assert 2.5 <= fwd_left_v <= 5.0
+    assert 2.5 <= fwd_right_v <= 5.0
+    assert fwd_dx > 0.04
+    assert abs(zero_left_v) < 0.2
+    assert abs(zero_right_v) < 0.2
+    assert abs(zero_dx) < 0.005

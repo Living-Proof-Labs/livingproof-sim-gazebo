@@ -38,6 +38,7 @@ class TranslatedRobot:
     colliders: tuple[dict[str, Any], ...]
     initial_joint_positions: dict[str, float]
     initial_link_states: dict[str, dict[str, Any]]
+    initial_actuator_targets: dict[str, float]
 
 
 def _floats(text: str | None, expected: int | None = None) -> list[float]:
@@ -588,13 +589,28 @@ def translate_robot(
     for act_block in root.findall("actuator"):
         actuator_elements.extend(list(act_block))
 
+    def _parse_gear(attrs: dict[str, str], label: str) -> float:
+        gear_vals = _floats(attrs.get("gear", "1.0"))
+        if (
+            not gear_vals
+            or len(gear_vals) > 6
+            or not all(math.isfinite(v) for v in gear_vals)
+        ):
+            raise ValueError(
+                f"MJCF actuator {label!r} has invalid gear {attrs.get('gear')!r}."
+            )
+        return gear_vals[0]
+
     joint_effort_by_joint: dict[str, float] = {}
     for act_el in actuator_elements:
         attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
         jname = attrs.get("joint")
         if jname and "forcerange" in attrs:
             lo, hi = _floats(attrs["forcerange"], 2)
-            joint_effort_by_joint[jname] = max(abs(lo), abs(hi))
+            effort = max(abs(lo), abs(hi))
+            if act_el.tag == "velocity":
+                effort *= abs(_parse_gear(attrs, attrs.get("name") or jname))
+            joint_effort_by_joint[jname] = effort
 
     def walk_body(
         body_el: ET.Element,
@@ -825,7 +841,12 @@ def translate_robot(
             continue
         kind = act_el.tag
         kp = float(attrs.get("kp", "1.0" if kind == "position" else "0.0"))
-        kv = float(attrs.get("kv", "0.0"))
+        kv = float(attrs.get("kv", "1.0" if kind == "velocity" else "0.0"))
+        if not math.isfinite(kp):
+            raise ValueError(f"MJCF actuator {aname!r} has non-finite kp: {kp!r}.")
+        if not math.isfinite(kv):
+            raise ValueError(f"MJCF actuator {aname!r} has non-finite kv: {kv!r}.")
+        gear = _parse_gear(attrs, aname)
         if "ctrlrange" in attrs:
             c_lo, c_hi = _floats(attrs["ctrlrange"], 2)
         elif attrs.get("inheritrange") in ("1", "true") or kind == "position":
@@ -842,6 +863,7 @@ def translate_robot(
             "kind": kind,
             "kp": kp,
             "kv": kv,
+            "gear": gear,
             "ctrlrange": [c_lo, c_hi],
             "forcerange": [f_lo, f_hi],
         }
@@ -937,6 +959,10 @@ def translate_robot(
             f"{base_quat!r}."
         )
     initial_joint_positions: dict[str, float] = {j["name"]: 0.0 for j in joints_meta}
+    requested_actuator_names = {act["name"] for act in requested_actuators}
+    initial_actuator_targets: dict[str, float] = {
+        act["name"]: 0.0 for act in requested_actuators
+    }
 
     keyframe_name = robot_model.get("keyframe")
     if keyframe_name is not None:
@@ -987,6 +1013,24 @@ def translate_robot(
                     )
                 initial_joint_positions[jname] = qpos_vals[cursor]
                 cursor += 1
+        if key_el.get("ctrl") is not None:
+            ctrl_vals = _floats(key_el.get("ctrl"))
+            if len(ctrl_vals) < len(actuator_elements):
+                raise ContractValidationError(
+                    f"keyframe {keyframe_name!r} ctrl too short for "
+                    f"{len(actuator_elements)} actuators (got {len(ctrl_vals)}).",
+                    key="robot_model",
+                )
+            for idx, val in enumerate(ctrl_vals):
+                if not math.isfinite(val):
+                    raise ValueError(
+                        f"MJCF keyframe {keyframe_name!r} has non-finite ctrl at "
+                        f"index {idx}: {val!r}."
+                    )
+            for idx, act_el in enumerate(actuator_elements):
+                aname = _merged_attrs(act_el, act_el.tag, defaults, "").get("name")
+                if aname in requested_actuator_names:
+                    initial_actuator_targets[aname] = ctrl_vals[idx]
     if not all(math.isfinite(v) for v in (*base_pos, *base_quat)):
         raise ValueError(
             f"MJCF base body {base_name!r} has non-finite base pose "
@@ -1092,4 +1136,5 @@ def translate_robot(
         colliders=tuple(colliders),
         initial_joint_positions=initial_joint_positions,
         initial_link_states=initial_link_states,
+        initial_actuator_targets=initial_actuator_targets,
     )

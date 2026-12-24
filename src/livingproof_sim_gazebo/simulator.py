@@ -357,6 +357,7 @@ class GazeboSimulator:
             "period_steps": self._period_steps,
             "timestep": self._timestep,
             "initial_joint_positions": dict(self._translated.initial_joint_positions),
+            "initial_actuator_targets": dict(self._translated.initial_actuator_targets),
             "initial_link_states": copy.deepcopy(self._translated.initial_link_states),
         }
         observations: list[SimulationObservation] = []
@@ -617,9 +618,13 @@ def _contacts(
     for item in geometry:
         best_depth: float | None = None
         for prim in realization.geometry_primitives([item]):
-            distance = realization.point_box_distance(centre, prim)
+            distance = realization.point_box_signed_distance(centre, prim)
             depth = radius - distance
-            if depth >= -1e-6 and (best_depth is None or depth > best_depth):
+            if (
+                math.isfinite(depth)
+                and depth >= -1e-6
+                and (best_depth is None or depth > best_depth)
+            ):
                 best_depth = depth
         if best_depth is not None:
             geom_a, geom_b = sorted((PROBE, item["name"]))

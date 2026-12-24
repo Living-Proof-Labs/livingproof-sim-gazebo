@@ -340,7 +340,6 @@ def test_step_control_period_rejects_non_advancing_and_short_steps():
     def _fresh_state():
         return {
             "targets": {},
-            "has_targets": False,
             "snapshot": None,
             "error": None,
             "iterations": 0,
@@ -514,7 +513,6 @@ def test_post_update_evaluates_sensors_and_contacts_only_when_due(monkeypatch):
     joint = FakeJoint()
     state = {
         "targets": {},
-        "has_targets": False,
         "snapshot": None,
         "error": None,
         "iterations": 0,
@@ -1558,3 +1556,207 @@ def test_axisangle_zaxis_fromto_and_site_validation(tmp_path):
     )
     assert ft_ok.colliders[0]["params"]["length"] == pytest.approx(1e200)
     assert ft_ok.colliders[0]["local_quat"] == pytest.approx((s, 0.0, s, 0.0))
+
+
+def test_velocity_actuator_translation_and_force(tmp_path):
+    xml = """<mujoco model="vel-bot">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.1">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+      <body name="wheel_l" pos="0 0.1 0">
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+        <joint name="j_l" type="hinge" axis="0 1 0"/>
+      </body>
+      <body name="wheel_r" pos="0 -0.1 0">
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-4 1e-4 1e-4"/>
+        <joint name="j_r" type="hinge" axis="0 1 0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <velocity name="act_l" joint="j_l" ctrllimited="true" ctrlrange="-30 30"/>
+    <velocity name="act_r" joint="j_r" kv="2.5" gear="2.0 0 0 0 0 0" ctrlrange="-10 10" forcerange="-8 8"/>
+  </actuator>
+</mujoco>
+"""
+    xml_path = tmp_path / "vel_bot.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": digest,
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": ["act_l", "act_r"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+    act_l, act_r = translated.actuators
+    # Default kv=1.0 and gear=1.0 on <velocity>.
+    assert act_l["kind"] == "velocity"
+    assert act_l["kv"] == pytest.approx(1.0)
+    assert act_l["gear"] == pytest.approx(1.0)
+    assert translated.initial_actuator_targets == {"act_l": 0.0, "act_r": 0.0}
+    assert compute_actuator_force(act_l, 5.0, 123.0, 1.0) == pytest.approx(4.0)
+    assert compute_actuator_force(act_l, 0.0, 0.0, 2.5) == pytest.approx(-2.5)
+    assert compute_actuator_force(act_l, 50.0, 0.0, 0.0) == pytest.approx(30.0)
+
+    # Non-unit gear scales joint velocity and clamps actuator force before multiplying.
+    assert act_r["kv"] == pytest.approx(2.5)
+    assert act_r["gear"] == pytest.approx(2.0)
+    # raw = 2.5 * (3.0 - 2.0 * 1.0) = 2.5 (within [-8, 8]); tau = 2.0 * 2.5 = 5.0.
+    assert compute_actuator_force(act_r, 3.0, 0.0, 1.0) == pytest.approx(5.0)
+    # Equilibrium when gear * velocity == target.
+    assert compute_actuator_force(act_r, 4.0, 99.0, 2.0) == pytest.approx(0.0)
+    # raw = 2.5 * (10.0 - 0.0) = 25 -> clamped to 8 -> tau = 2.0 * 8 = 16.0.
+    assert compute_actuator_force(act_r, 10.0, 0.0, 0.0) == pytest.approx(16.0)
+    # Negative gear reverses sign consistently.
+    neg_gear = {**act_r, "gear": -2.0}
+    assert compute_actuator_force(neg_gear, 3.0, 0.0, 1.0) == pytest.approx(-16.0)
+
+    for idx, (bad_attr, msg) in enumerate(
+        (
+            ('kv="nan"', "non-finite kv"),
+            ('kp="inf"', "non-finite kp"),
+            ('gear="nan"', "invalid gear"),
+            ('gear="inf"', "invalid gear"),
+            ('gear=""', "invalid gear"),
+            ('gear="1 2 3 4 5 6 7"', "invalid gear"),
+        )
+    ):
+        bad_path = tmp_path / f"bad_{idx}.xml"
+        bad_path.write_text(
+            f'<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+            f'<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+            f'</body></worldbody><actuator><velocity name="a" joint="j" {bad_attr}/>'
+            f"</actuator></mujoco>",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=msg):
+            translate_robot(
+                {
+                    "format": "mjcf",
+                    "path": str(bad_path),
+                    "sha256": hashlib.sha256(bad_path.read_bytes()).hexdigest(),
+                    "base_body": "base",
+                    "keyframe": None,
+                    "actuators": ["a"],
+                    "sensors": [],
+                    "control_dt_s": 0.02,
+                }
+            )
+
+    # Zero gear yields zero torque regardless of target/velocity; velocity SDF effort scales by |gear|.
+    zero_gear = {**act_r, "gear": 0.0}
+    assert compute_actuator_force(zero_gear, 10.0, 0.0, 5.0) == 0.0
+    assert (
+        "<effort>16</effort>" in translated.sdf
+        or "<effort>16.0</effort>" in translated.sdf
+    )
+
+
+def test_keyframe_ctrl_parsing_and_validation(tmp_path):
+    def _run(xml: str, keyframe: str | None, actuators: list[str]):
+        xml_path = tmp_path / "kf_ctrl.xml"
+        xml_path.write_text(xml, encoding="utf-8")
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(xml_path),
+                "sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "keyframe": keyframe,
+                "actuators": actuators,
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    base = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.2"><freejoint/>'
+        '<body name="a"><joint name="ja" type="hinge" axis="0 1 0"/></body>'
+        '<body name="b"><joint name="jb" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody><actuator>"
+        '<position name="act_a" joint="ja" kp="10"/>'
+        '<position name="act_b" joint="jb" kp="10"/>'
+        "</actuator>"
+    )
+    ok = _run(
+        base
+        + '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.1 -0.2" ctrl="0.3 -0.4"/></keyframe></mujoco>',
+        "k",
+        ["act_b"],
+    )
+    # Alignment preserves actuator declaration order even when only a subset is requested.
+    assert ok.initial_actuator_targets == {"act_b": -0.4}
+
+    omitted = _run(
+        base
+        + '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.1 -0.2"/></keyframe></mujoco>',
+        "k",
+        ["act_a", "act_b"],
+    )
+    assert omitted.initial_actuator_targets == {"act_a": 0.0, "act_b": 0.0}
+
+    # Extra finite ctrl entries follow existing qpos behavior (accepted, aligned by index).
+    extra = _run(
+        base
+        + '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.1 -0.2" ctrl="0.3 -0.4 0.9"/></keyframe></mujoco>',
+        "k",
+        ["act_a", "act_b"],
+    )
+    assert extra.initial_actuator_targets == {"act_a": 0.3, "act_b": -0.4}
+
+    with pytest.raises(ContractValidationError, match="ctrl too short"):
+        _run(
+            base
+            + '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.1 -0.2" ctrl="0.3"/></keyframe></mujoco>',
+            "k",
+            ["act_a", "act_b"],
+        )
+
+    with pytest.raises(ValueError, match="non-finite ctrl"):
+        _run(
+            base
+            + '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.1 -0.2" ctrl="0.3 nan"/></keyframe></mujoco>',
+            "k",
+            ["act_a", "act_b"],
+        )
+
+
+def test_step_control_period_target_retention_and_partial_overwrite():
+    class FakeServer:
+        def __init__(self, state):
+            self._state = state
+
+        def run(self, _blocking, n, _paused):
+            self._state["iterations"] += n
+            self._state["sim_time_s"] += n * 0.002
+            self._state["step_updates"] += n
+            self._state["snapshot"] = {"targets": dict(self._state["targets"])}
+            return True
+
+    state = {
+        "targets": {"act_a": 0.3, "act_b": -0.4},
+        "snapshot": None,
+        "error": None,
+        "iterations": 0,
+        "sim_time_s": 0.0,
+        "step_updates": 0,
+    }
+    server = FakeServer(state)
+    # Initial empty targets preserve initial keyframe ctrl values.
+    assert step_control_period(server, state, 1, {}) == {
+        "targets": {"act_a": 0.3, "act_b": -0.4}
+    }
+    # Partial non-empty targets replace the dict (omitted actuators default to 0.0 in pre()).
+    assert step_control_period(server, state, 1, {"act_a": 0.8}) == {
+        "targets": {"act_a": 0.8}
+    }
+    # Subsequent empty targets retain the previous targets mapping.
+    assert step_control_period(server, state, 1, {}) == {"targets": {"act_a": 0.8}}
