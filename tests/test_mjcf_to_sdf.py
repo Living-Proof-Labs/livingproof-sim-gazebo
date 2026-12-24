@@ -1290,3 +1290,92 @@ def test_translate_robot_accepts_start_pose_with_joint_type_free(tmp_path):
         start_pose=(1.0, 2.0, 0.3, 90.0),
     )
     assert translated.base_pose[:3] == pytest.approx((1.0, 2.0, 0.8))
+
+
+def test_translate_robot_review_delta_cases(tmp_path):
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_normalize
+
+    assert quat_normalize((1e200, 0.0, 0.0, 0.0)) == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+    def _run(xml: str, *, keyframe=None, start_pose=None):
+        p = tmp_path / "case.xml"
+        p.write_text(xml, encoding="utf-8")
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(p),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": keyframe,
+                "actuators": [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            },
+            start_pose=start_pose,
+        )
+
+    # Non-finite keyframe joint qpos
+    with pytest.raises(ValueError, match="non-finite qpos"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<body name="c"><joint name="j" type="hinge"/></body></body></worldbody>'
+            '<keyframe><key name="k" qpos="0 0 0.5 1 0 0 0 nan"/></keyframe></mujoco>',
+            keyframe="k",
+        )
+    # Non-finite base_quat without keyframe
+    with pytest.raises(ValueError, match="non-finite base pose"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5" quat="nan 0 0 0">'
+            "<freejoint/></body></worldbody></mujoco>"
+        )
+    # Non-finite keyframe quaternion
+    with pytest.raises(ValueError, match="non-finite base pose"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/></body></worldbody>'
+            '<keyframe><key name="k" qpos="0 0 0.5 nan 0 0 0"/></keyframe></mujoco>',
+            keyframe="k",
+        )
+    # Direct start_pose non-finite and z overflow
+    valid_free = '<mujoco><worldbody><body name="base" pos="0 0 1e308"><freejoint/></body></worldbody></mujoco>'
+    with pytest.raises(ValueError, match="start_pose requires finite"):
+        _run(valid_free, start_pose=(float("nan"), 0.0, 0.0))
+    with pytest.raises(ValueError, match="overflows base pose z"):
+        _run(valid_free, start_pose=(0.0, 0.0, 1e308, 0.0))
+    # Child body freejoint does not satisfy base_has_freejoint
+    with pytest.raises(ContractValidationError, match="no free joint") as exc_info:
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5">'
+            '<body name="child"><freejoint/></body></body></worldbody></mujoco>',
+            start_pose=(1.0, 0.0, 0.0),
+        )
+    assert exc_info.value.key == "start"
+    # Default-inherited joint type="free" satisfies base_has_freejoint
+    translated = _run(
+        '<mujoco><default><joint type="free"/></default><worldbody>'
+        '<body name="base" pos="0 0 0.5"><joint name="root"/></body></worldbody></mujoco>',
+        start_pose=(1.0, 2.0, 0.0),
+    )
+    assert translated.base_pose[:2] == pytest.approx((1.0, 2.0))
+    # Non-finite fullinertia and negative pair friction rejected
+    with pytest.raises(ValueError, match="finite inertia"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<inertial mass="1.0" fullinertia="1 1 1 0 inf 0"/></body></worldbody></mujoco>'
+        )
+    with pytest.raises(ValueError, match="finite non-negative friction"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<geom name="f" type="sphere" size="0.05"/></body></worldbody>'
+            '<contact><pair geom1="f" geom2="floor" friction="0.5 -0.1"/></contact></mujoco>'
+        )
+    # Valid edge values: mass="0", friction="0", fromto with inherited 1-element size
+    ok = _run(
+        '<mujoco><default><geom size="0.05"/></default><worldbody>'
+        '<body name="base" pos="0 0 0.5"><freejoint/>'
+        '<inertial mass="0" diaginertia="0.01 0.01 0.01"/>'
+        '<geom name="g" type="capsule" fromto="0 0 0 0 0 0.2" friction="0 0 0"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert "<mass>0.0001</mass>" in ok.sdf
+    assert "<mu>0.0</mu>" in ok.sdf

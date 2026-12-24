@@ -53,7 +53,7 @@ def quat_normalize(
     q: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
     w, x, y, z = q
-    norm = math.sqrt(w * w + x * x + y * y + z * z)
+    norm = math.hypot(w, x, y, z)
     if norm < _EPS:
         return (1.0, 0.0, 0.0, 0.0)
     return (w / norm, x / norm, y / norm, z / norm)
@@ -933,12 +933,18 @@ def translate_robot(
                         f"keyframe {keyframe_name!r} qpos too short for joint {jname!r}.",
                         key="robot_model",
                     )
+                if not math.isfinite(qpos_vals[cursor]):
+                    raise ValueError(
+                        f"MJCF keyframe {keyframe_name!r} has non-finite qpos for joint "
+                        f"{jname!r}: {qpos_vals[cursor]!r}."
+                    )
                 initial_joint_positions[jname] = qpos_vals[cursor]
                 cursor += 1
-        if not all(math.isfinite(v) for v in (*base_pos, *base_quat)):
-            raise ValueError(
-                f"MJCF keyframe {keyframe_name!r} has non-finite base pose."
-            )
+    if not all(math.isfinite(v) for v in (*base_pos, *base_quat)):
+        raise ValueError(
+            f"MJCF base body {base_name!r} has non-finite base pose "
+            f"{(*base_pos, *base_quat)!r}."
+        )
 
     if start_pose is not None:
         if not base_has_freejoint:
@@ -947,12 +953,16 @@ def translate_robot(
                 "joint to place.",
                 key="start",
             )
+        if not all(math.isfinite(float(v)) for v in start_pose):
+            raise ValueError(f"start_pose requires finite numbers, got {start_pose!r}.")
         if len(start_pose) == 4:
             sx, sy, sz, syaw_deg = start_pose
         else:
             sx, sy, syaw_deg = start_pose
             sz = 0.0
         base_pos = (float(sx), float(sy), base_pos[2] + float(sz))
+        if not all(math.isfinite(v) for v in base_pos):
+            raise ValueError(f"start_pose overflows base pose z: {base_pos!r}.")
         base_quat = quat_normalize(
             quat_mul(quat_from_yaw(math.radians(float(syaw_deg))), base_quat)
         )

@@ -790,3 +790,59 @@ def test_robot_loop_preserves_original_exception_when_screencast_worker_also_fai
     meta = {"screencast": {"media_dir": str(tmp_path)}}
     with pytest.raises(RuntimeError, match="step exploded"):
         sim._robot_loop("<sdf/>", meta, 1, {}, None)
+
+
+def test_robot_loop_returns_partial_obs_when_end_trial_finishes_cleanly(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    class _CleanScreencastSession:
+        def __init__(self):
+            self.returncode = None
+            self.last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def step(self, _targets):
+            raise AssertionError("step should not run on EndTrial@1")
+
+        def close(self):
+            self.returncode = 0
+
+    @contextmanager
+    def fake_open(_sdf, _meta):
+        session = _CleanScreencastSession()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", fake_open
+    )
+
+    class _StopRobot:
+        def control(self, _sensors, _command):
+            raise EndTrial(EndRequest(reason="stopped", tick=1))
+
+    sim = GazeboSimulator()
+    sim._period_steps = 1
+    sim._timestep = 0.02
+    sim._robot_model = {"actuators": []}
+    obs = sim._robot_loop(
+        "<sdf/>", {"screencast": {"media_dir": str(tmp_path)}}, 3, {}, _StopRobot()
+    )
+    assert len(obs) == 1
+    assert obs[0].step == 0
