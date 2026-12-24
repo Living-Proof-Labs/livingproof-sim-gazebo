@@ -217,10 +217,10 @@ def _quat_needs_exact(
     q_raw: tuple[float, float, float, float],
     q_norm: tuple[float, float, float, float],
 ) -> bool:
-    """Return True when float quaternion normalization collapsed tilt or produced subnormals."""
-    return (
-        q_norm == (1.0, 0.0, 0.0, 0.0) and any(v != 0.0 for v in q_raw[1:])
-    ) or _has_subnormal((*q_raw, *q_norm))
+    """Return True when float quaternion normalization collapsed a component or produced subnormals."""
+    return any(a != 0.0 and b == 0.0 for a, b in zip(q_raw, q_norm)) or _has_subnormal(
+        (*q_raw, *q_norm)
+    )
 
 
 def _sat_needs_exact(pen: float, tol_f: float, err_bound: float) -> bool:
@@ -680,7 +680,9 @@ def _min_pen_on_circle(
             fc, fd = eval_angle(c), eval_angle(d)
             if not (math.isfinite(fc) and math.isfinite(fd)):
                 return math.nan
-            for _ in range(24):
+            for _ in range(48):
+                if b - a <= 1e-10 * max(1.0, abs(a), abs(b)):
+                    break
                 if fc < fd:
                     b, d, fd = d, c, fc
                     c = b - phi * (b - a)
@@ -715,7 +717,12 @@ def _slab_overflows(corners: list[tuple[float, float, float]], half_z: float) ->
 def _slab_projection_err(
     corners: list[tuple[float, float, float]], half_z: float, corner_err: float
 ) -> float:
-    """Upper bound on 2D slab-intersection shift caused by corner/plane rounding."""
+    """Upper bound on 2D slab-intersection shift caused by corner/plane rounding.
+
+    Caller provides ``corner_err`` with slack for per-coordinate rounding, 2D
+    Euclidean norm, and float subtraction (inside ``_cylinder_box_contact_depth_scaled``,
+    cushioned by ``rel_err`` and ``64 * eps``).
+    """
     if not math.isfinite(corner_err):
         return math.inf
     if corner_err <= 0.0:
@@ -810,14 +817,11 @@ def _cylinder_box_contact_depth_scaled(
         return _CYL_OVERFLOW
     z_min = min(c[2] for c in corners)
     z_max = max(c[2] for c in corners)
-    if (
-        abs(z_min - (half_len + tol)) <= corner_err
-        or abs(z_max + (half_len + tol)) <= corner_err
-        or abs(z_min - half_len) <= corner_err
-        or abs(z_max + half_len) <= corner_err
-    ):
-        return _CYL_OVERFLOW
     if z_min > half_len + tol or z_max < -half_len - tol:
+        if (z_min > half_len + tol and z_min - (half_len + tol) <= corner_err) or (
+            z_max < -half_len - tol and (-half_len - tol) - z_max <= corner_err
+        ):
+            return _CYL_OVERFLOW
         return None
     if _slab_overflows(corners, half_len):
         return _CYL_OVERFLOW
@@ -839,6 +843,13 @@ def _cylinder_box_contact_depth_scaled(
             return _CYL_OVERFLOW
         if dist_2d == 0.0 or dist_2d <= radius + tol:
             if dist_2d > radius or (radius > 0.0 and dist_2d == radius):
+                if (
+                    abs(z_min - (half_len + tol)) <= corner_err
+                    or abs(z_max + (half_len + tol)) <= corner_err
+                    or abs(z_min - half_len) <= corner_err
+                    or abs(z_max + half_len) <= corner_err
+                ):
+                    return _CYL_OVERFLOW
                 return 0.0
         elif tol <= 0.0:
             return None
@@ -888,17 +899,18 @@ def _cylinder_box_contact_depth_scaled(
         if dist_2d > radius + tol:
             return None
         if dist_2d <= radius:
+            if (
+                abs(z_min - tol_half) <= corner_err
+                or abs(z_max + tol_half) <= corner_err
+            ):
+                return _CYL_OVERFLOW
             return 0.0
 
-    max_sat_term = base_scale
-
-    def _update_axis_err(normal: tuple[float, float, float]) -> float:
-        nonlocal max_sat_term
+    def _axis_err(normal: tuple[float, float, float]) -> float:
         box_ext = sum(hb[k] * abs(_dot(box_axes_c[k], normal)) for k in range(3))
         cyl_ext = radius * math.hypot(normal[0], normal[1]) + half_len * abs(normal[2])
         cen_ext = abs(_dot(bc_c, normal))
         axis_scale = max(box_ext, cyl_ext, cen_ext, base_scale)
-        max_sat_term = max(max_sat_term, axis_scale)
         return rel_err + 64.0 * _FLOAT64_EPS * axis_scale
 
     circle_scale = max(
@@ -908,7 +920,7 @@ def _cylinder_box_contact_depth_scaled(
         base_scale,
     )
     circle_err = (
-        rel_err + 64.0 * _FLOAT64_EPS * circle_scale
+        rel_err + 256.0 * _FLOAT64_EPS * circle_scale
         if math.isfinite(circle_scale)
         else math.inf
     )
@@ -922,19 +934,20 @@ def _cylinder_box_contact_depth_scaled(
     best = _cylinder_box_penetration(axis0, bc_c, box_axes_c, hb, radius, half_len)
     if not math.isfinite(best):
         return _CYL_OVERFLOW
-    axis_err = _update_axis_err(axis0)
+    best_err = _axis_err(axis0)
     if best < -tol:
-        return _CYL_OVERFLOW if _early_sep_needs_exact(best, axis_err) else None
+        return _CYL_OVERFLOW if _early_sep_needs_exact(best, best_err) else None
     for axis in box_axes_c:
         cand = _cylinder_box_penetration(axis, bc_c, box_axes_c, hb, radius, half_len)
         if not math.isfinite(cand):
             return _CYL_OVERFLOW
-        axis_err = _update_axis_err(axis)
+        axis_err = _axis_err(axis)
         if cand < -tol:
             return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
-        best = min(best, cand)
+        if cand < best:
+            best, best_err = cand, axis_err
         cross_norm = math.hypot(axis[0], axis[1])
-        if cross_norm > 1e-12:
+        if cross_norm > 1e-9:
             caxis = (-axis[1] / cross_norm, axis[0] / cross_norm, 0.0)
             cand = _cylinder_box_penetration(
                 caxis,
@@ -946,10 +959,11 @@ def _cylinder_box_contact_depth_scaled(
             )
             if not math.isfinite(cand):
                 return _CYL_OVERFLOW
-            axis_err = _update_axis_err(caxis)
+            axis_err = _axis_err(caxis)
             if cand < -tol:
                 return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
-            best = min(best, cand)
+            if cand < best:
+                best, best_err = cand, axis_err
         elif quats is None or not _is_relative_upright_exact(quats[0], quats[1]):
             return _CYL_OVERFLOW
     if dist_2d > 0.0:
@@ -958,10 +972,11 @@ def _cylinder_box_contact_depth_scaled(
         cand = _cylinder_box_penetration(raxis, bc_c, box_axes_c, hb, radius, half_len)
         if not math.isfinite(cand):
             return _CYL_OVERFLOW
-        axis_err = _update_axis_err(raxis)
+        axis_err = _axis_err(raxis)
         if cand < -tol:
             return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
-        best = min(best, cand)
+        if cand < best:
+            best, best_err = cand, axis_err
     # Rim-vs-edge critical directions lie perpendicular to each box edge axis.
     for edge in box_axes_c:
         ref = (0.0, 0.0, 1.0) if abs(edge[2]) < 0.9 else (1.0, 0.0, 0.0)
@@ -972,10 +987,12 @@ def _cylinder_box_contact_depth_scaled(
         cand = _min_pen_on_circle(v1, v2, bc_c, box_axes_c, hb, radius, half_len)
         if not math.isfinite(cand):
             return _CYL_OVERFLOW
-        max_sat_term = max(max_sat_term, circle_scale)
+        if _early_sep_needs_exact(cand, circle_err):
+            return _CYL_OVERFLOW
         if cand < -tol:
-            return _CYL_OVERFLOW if _early_sep_needs_exact(cand, circle_err) else None
-        best = min(best, cand)
+            return None
+        if cand < best:
+            best, best_err = cand, max(best_err, circle_err)
     # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
     max_extent = max(max(abs(v) for v in corner) for corner in corners)
     rho_tol = 1e-12 * max_extent
@@ -1001,16 +1018,17 @@ def _cylinder_box_contact_depth_scaled(
         )
         if not math.isfinite(cand):
             return _CYL_OVERFLOW
-        max_sat_term = max(max_sat_term, circle_scale)
+        if _early_sep_needs_exact(cand, circle_err):
+            return _CYL_OVERFLOW
         if cand < -tol:
-            return _CYL_OVERFLOW if _early_sep_needs_exact(cand, circle_err) else None
-        best = min(best, cand)
-    err_bound = rel_err + 64.0 * _FLOAT64_EPS * max_sat_term
+            return None
+        if cand < best:
+            best, best_err = cand, max(best_err, circle_err)
     if is_disjoint:
-        if _early_sep_needs_exact(best, err_bound):
+        if _early_sep_needs_exact(best, best_err):
             return _CYL_OVERFLOW
         return 0.0
-    if not math.isfinite(err_bound) or _sat_needs_exact(best, tol, err_bound):
+    if not math.isfinite(best_err) or _sat_needs_exact(best, tol, best_err):
         return _CYL_OVERFLOW
     return max(0.0, best)
 

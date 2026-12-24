@@ -8445,7 +8445,28 @@ def test_cylinder_sat_slab_bool_and_quat_guards(monkeypatch) -> None:
     # 4. Collapsed/subnormal quaternions escalate to exact in OBB, cylinder, and capsule SAT.
     q_subn = (1e308, 0.0, 1.0, 0.0)
     q_col = (1e308, 0.0, -1e-16, 0.0)
+    for q_collapsed in (
+        q_col,
+        (-1e308, 0.0, -1e-16, 0.0),
+        (-1e200, 0.0, 1e-130, 0.0),
+        (1e-130, 1e200, 0.0, 0.0),
+        (1e-16, 0.0, 1e308, 0.0),
+        (1e200, 1e200, 1e-130, 0.0),
+    ):
+        assert (
+            worker_mod._quat_needs_exact(
+                q_collapsed, realization._normalize_quat_float(q_collapsed)
+            )
+            is True
+        )
+    assert worker_mod._quat_needs_exact((0.0, 0.0, 0.0, 0.0), ident) is False
+    assert worker_mod._quat_needs_exact((-0.0, 0.0, 0.0, 0.0), ident) is False
     sub_box = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": q_subn}
+    neg_col_box = {
+        "centre": (0.0, 0.0, 0.0),
+        "size": (2.0, 2.0, 2.0),
+        "quat": (-1e200, 0.0, 1e-130, 0.0),
+    }
     unit_box = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": ident}
     assert (
         worker_mod._capsule_box_contact_depth(
@@ -8453,6 +8474,46 @@ def test_cylinder_sat_slab_bool_and_quat_guards(monkeypatch) -> None:
         )
         == 0.6
     )
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (0.5, 0.0, 0.0), (0.5, 0.0, 0.0), 0.1, neg_col_box, tol=0.0
+        )
+        == 0.6
+    )
+    # Golden-section refinement + circle_err prevent false-positive 0.0 vs None.
+    gs_hb = (4.3554531328131425, 1.0271759507447153, 1.9117667028486443)
+    gs_size = (2.0 * gs_hb[0], 2.0 * gs_hb[1], 2.0 * gs_hb[2])
+    gs_bc = (-1.6519398392899012, 3.920618762688086, -3.254703813337927)
+    gs_qb = (
+        0.9856736933699799,
+        0.15998105706783816,
+        -0.008558010088088508,
+        0.0527275264086223,
+    )
+    gs_tol = 1.9529543830805607
+    gs_box = {"centre": gs_bc, "size": gs_size, "quat": gs_qb}
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            0.5872653127061657,
+            1.2851729020689835,
+            ident,
+            gs_box,
+            tol=gs_tol,
+        )
+        == worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.5872653127061657,
+            1.2851729020689835,
+            ident,
+            gs_bc,
+            gs_size,
+            gs_qb,
+            gs_tol,
+        )
+        is None
+    )
+
     obb_calls = 0
     cyl_calls = 0
     cap_calls = 0
@@ -8490,7 +8551,7 @@ def test_cylinder_sat_slab_bool_and_quat_guards(monkeypatch) -> None:
     )
     assert (obb_calls, cyl_calls, cap_calls) == (1, 1, 1)
 
-    # 5. Ordinary robot-scale floor and pitched-ramp cylinder contacts stay on the fast path.
+    # 5. Ordinary robot-scale floor, distant flush, and pitched-ramp cylinder contacts stay fast.
     cyl_calls = 0
     floor = {"centre": (0.0, 0.0, -0.05), "size": (10.0, 10.0, 0.1), "quat": ident}
     ramp = {
@@ -8501,6 +8562,12 @@ def test_cylinder_sat_slab_bool_and_quat_guards(monkeypatch) -> None:
     assert worker_mod._cylinder_box_contact_depth(
         (1.0, 0.2, 0.14), 0.05, 0.15, ident, floor, tol=1e-6
     ) == pytest.approx(0.01)
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (50.0, 0.0, 0.15), 0.05, 0.15, ident, floor, tol=1e-6
+        )
+        is None
+    )
     assert (
         worker_mod._cylinder_box_contact_depth(
             (0.0, 0.0, 0.19), 0.05, 0.15, ident, ramp, tol=1e-6
