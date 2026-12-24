@@ -5474,9 +5474,10 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
         realization.ray_box_distance((0.0, 0.0, 0.0), (1e-11, 0.0, 0.0), unit_box)
         == 0.0
     )
+    # Nonzero tiny directions are preserved (no unscaled 1e-12 cutoff), matching segment_box_distance.
     assert (
         realization.ray_box_distance((0.0, 0.0, 0.0), (9e-13, 9e-13, 9e-13), unit_box)
-        is None
+        == 0.0
     )
     assert (
         realization.ray_box_distance(
@@ -6622,3 +6623,367 @@ def test_stepped_ramp_expanded_name_collisions_refused():
         bad_doc, bad_ext, _ = _doc(bad_geoms)
         with pytest.raises(realization.Unsupported, match="positive"):
             realization.supported(bad_doc, bad_ext)
+
+
+def test_exact_large_coord_contacts_and_ray_cutoffs() -> None:
+    """Exact Fraction fallbacks prevent cancellation, and ray_box_distance keeps tiny directions."""
+    from fractions import Fraction
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    unit_box = {"centre": [0.0, 0.0, 0.0], "size": [2.0, 2.0, 2.0], "quat": ident}
+
+    # 1. ray_box_distance preserves tiny nonzero and grazing directions.
+    assert (
+        realization.ray_box_distance((-5.0, 0.0, 0.0), (0.0, 0.0, 0.0), unit_box)
+        is None
+    )
+    assert realization.ray_box_distance(
+        (-5.0, 0.0, 0.0), (1e-13, 0.0, 0.0), unit_box
+    ) == pytest.approx(4e13, rel=1e-12, abs=0.0)
+    far_box = {"centre": [1e6, 0.0, 0.0], "size": [2.0, 2.0, 2.0], "quat": ident}
+    assert realization.ray_box_distance(
+        (0.0, 0.0, 1.0 + 1e-7), (1.0, 0.0, -5e-13), far_box
+    ) == pytest.approx(999999.0, rel=1e-12, abs=0.0)
+    assert (
+        realization.ray_box_distance(
+            (-5.0, 0.0, 1.0 + 1e-10), (1.0, 0.0, -1e-13), unit_box
+        )
+        is None
+    )
+    assert realization.ray_box_distance(
+        (1e100, 0.0, 0.0), (-1.0, 0.0, 0.0), unit_box
+    ) == pytest.approx(1e100, rel=1e-12, abs=0.0)
+    assert (
+        realization.ray_box_distance(
+            (1e307, 0.0, 0.0),
+            (-1.0, 0.0, 0.0),
+            {"centre": [-1e307, 0.0, 0.0], "size": [2.0, 2.0, 2.0], "quat": ident},
+        )
+        == 2e307
+    )
+    assert (
+        realization.ray_box_distance((0.0, 0.0, 0.0), (1e-320, 0.0, 0.0), unit_box)
+        == 0.0
+    )
+    assert (
+        realization.ray_box_distance((-2.0, 0.0, 0.0), (1e-320, 0.0, 0.0), unit_box)
+        is None
+    )
+    q45_z = (math.cos(math.pi / 8.0), 0.0, 0.0, math.sin(math.pi / 8.0))
+    normal_tiny_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [1e-300, 1e-300, 1e-300],
+        "quat": q45_z,
+    }
+    assert realization.ray_box_distance(
+        (-1e-300, 0.0, 0.0), (1e-300, 0.0, 0.0), normal_tiny_box
+    ) == pytest.approx(1.0 - math.sqrt(0.5), rel=1e-12, abs=0.0)
+    tiny_rot_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [1e-320, 1e-320, 1e-320],
+        "quat": q45_z,
+    }
+    tiny_rot_hit = realization.ray_box_distance(
+        (-1e-320, 0.0, 0.0), (1e-320, 0.0, 0.0), tiny_rot_box
+    )
+    assert tiny_rot_hit is not None
+    # Subnormal 1e-320 has reduced float mantissa precision after rotation;
+    # the exact helper matches 1 - sqrt(0.5) to full float precision.
+    assert tiny_rot_hit == pytest.approx(1.0 - math.sqrt(0.5), rel=1e-2, abs=0.0)
+    assert realization._ray_box_distance_exact(
+        (-1e-320, 0.0, 0.0),
+        (1e-320, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        (1e-320, 1e-320, 1e-320),
+        q45_z,
+    ) == pytest.approx(1.0 - math.sqrt(0.5), rel=1e-12, abs=0.0)
+
+    # 2. _obb_box_contact_depth and _cylinder_box_contact_depth avoid large-box cancellation.
+    for exp in (7, 8, 10, 12, 100, 307):
+        span = 10.0**exp
+        huge_box = {
+            "centre": [span, 0.0, 0.0],
+            "size": [2.0 * span, 2.0, 2.0],
+            "quat": ident,
+        }
+        obb_depth = worker_mod._obb_box_contact_depth(
+            (0.0, 0.0, 0.0), (0.5, 0.5, 0.5), ident, huge_box
+        )
+        assert obb_depth == 0.5
+        cyl_depth = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.1, 0.5, ident, huge_box
+        )
+        assert cyl_depth == 0.1
+
+    # Non-power-of-two depth matches exact Fraction arithmetic at 1e12.
+    box_12 = {
+        "centre": [1e12 + 0.1 - 0.0001, 0.0, 0.0],
+        "size": [2e12, 2.0, 2.0],
+        "quat": ident,
+    }
+    expected_12 = float(
+        (Fraction(0.1) + Fraction(2e12) / 2) - Fraction(box_12["centre"][0])
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth((0.0, 0.0, 0.0), 0.1, 0.5, ident, box_12)
+        == expected_12
+    )
+
+    # 3. OBB boundary around 1e6 vs 1e6 + 1.0 remains consistent.
+    for bound in (1e6, 1e6 + 1.0):
+        b = {
+            "centre": [bound, 0.0, 0.0],
+            "size": [2.0 * bound, 2.0, 2.0],
+            "quat": ident,
+        }
+        assert (
+            worker_mod._obb_box_contact_depth(
+                (0.0, 0.0, 0.0), (0.5, 0.5, 0.5), ident, b
+            )
+            == 0.5
+        )
+
+    # 4. Tilted cylinder against 2e100 shifted box matches exact analytic penetration.
+    q45_y = (math.cos(math.pi / 8.0), 0.0, math.sin(math.pi / 8.0), 0.0)
+    huge_shift = {"centre": [1e100, 0.0, 0.0], "size": [2e100, 2.0, 2.0], "quat": ident}
+    assert worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.1, 0.5, q45_y, huge_shift, 1e-6
+    ) == pytest.approx(0.6 * math.sqrt(0.5), rel=1e-12, abs=0.0)
+
+    # 5. Fast path matches exact Fraction path on a tilted cylinder and rotated box.
+    tilted_box = {"centre": [0.25, -0.1, 0.15], "size": [0.8, 0.6, 0.5], "quat": q45_z}
+    d_fast = worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.2, 0.4, q45_y, tilted_box, 1e-6
+    )
+    d_exact = worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        0.2,
+        0.4,
+        q45_y,
+        (0.25, -0.1, 0.15),
+        (0.8, 0.6, 0.5),
+        q45_z,
+        1e-6,
+    )
+    assert d_fast is not None and d_exact is not None
+    assert d_fast == pytest.approx(d_exact, rel=1e-12, abs=1e-12)
+
+    # 6. Empty-slab exact tolerance boundaries and zero-radius cylinder contact.
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.1,
+            0.5,
+            ident,
+            (0.0, 0.0, 1.0 + 0.5e-6),
+            (1.0, 1.0, 1.0),
+            ident,
+            1e-6,
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.1,
+            0.5,
+            ident,
+            (0.6 + 0.8e-6, 0.0, 1.0 + 0.8e-6),
+            (1.0, 1.0, 1.0),
+            ident,
+            1e-6,
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.1,
+            0.5,
+            ident,
+            (0.6 + 0.6e-6, 0.0, 1.0 + 0.6e-6),
+            (1.0, 1.0, 1.0),
+            ident,
+            1e-6,
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.0,
+            0.5,
+            ident,
+            (1e100, 0.0, 0.0),
+            (2e100, 2.0, 2.0),
+            ident,
+            1e-6,
+        )
+        == 0.0
+    )
+
+    # 7. compute_sensor_values rangefinder sees grazing ray hit on a box at 1e6.
+    # Rotate slightly past +x around +y so z component is -5e-13 while x is ~1.0.
+    half_down = 0.5 * math.atan2(1.0, -5e-13)
+    sensors = [
+        {
+            "name": "rf",
+            "type": "rangefinder",
+            "link": "base",
+            "local_pos": [0.0, 0.0, 1.0 + 1e-7],
+            "local_quat": [math.cos(half_down), 0.0, math.sin(half_down), 0.0],
+        }
+    ]
+    link_states = {
+        "base": {
+            "pos": [0.0, 0.0, 0.0],
+            "quat": list(ident),
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+    }
+    rf_geom = [
+        {
+            "name": "target",
+            "type": "box",
+            "role": "obstacle",
+            "centre": [1e6, 0.0, 0.0],
+            "size": [2.0, 2.0, 2.0],
+        }
+    ]
+    reading = worker_mod.compute_sensor_values(
+        sensors, link_states, (0.0, 0.0, -9.81), rf_geom
+    )
+    assert reading["rf"][0] == pytest.approx(999999.0, rel=1e-12, abs=0.0)
+
+    # 8. Rotated subnormal ray direction flips and +0.0 sign normalization.
+    for ox, oy, expected_hit in (
+        (-1e-322, 0.0, 5.85786437626905),
+        (-1.5e-322, 0.0, 15.85786437626905),
+        (-1e-322, -5e-323, 15.857864376269049),
+    ):
+        got_sub = realization.ray_box_distance(
+            (ox, oy, 0.0),
+            (5e-324, 0.0, 0.0),
+            {
+                "centre": [0.0, 0.0, 0.0],
+                "size": [1e-322, 1e-322, 1e-322],
+                "quat": q45_z,
+            },
+        )
+        assert got_sub == pytest.approx(expected_hit, rel=1e-12, abs=0.0)
+    zero_box = {"centre": [0.0, 0.0, 0.0], "size": [0.0, 0.0, 0.0], "quat": ident}
+    zero_hit = realization.ray_box_distance((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), zero_box)
+    assert zero_hit == 0.0 and math.copysign(1.0, zero_hit) > 0.0
+
+    # 9. Large-radius cylinder vs rotated box avoids 53-bit xy_len cancellation.
+    baxes_q45 = tuple(
+        realization._quat_rotate_rational(tuple(Fraction(v) for v in q45_z), e)
+        for e in (
+            (Fraction(1), Fraction(0), Fraction(0)),
+            (Fraction(0), Fraction(1), Fraction(0)),
+            (Fraction(0), Fraction(0), Fraction(1)),
+        )
+    )
+    b0 = baxes_q45[0]
+    b0_xy_sq = b0[0] * b0[0] + b0[1] * b0[1]
+    for r_val in (1e10, 1e16, 1e20, 1e50, 1e100):
+        c_val = (r_val + 0.5) / math.sqrt(2.0)
+        box_lr = {"centre": [c_val, c_val, 0.0], "size": [2.0, 2.0, 2.0], "quat": q45_z}
+        got_lr = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), r_val, r_val, ident, box_lr, 1e-6
+        )
+        bc_q = (Fraction(c_val), Fraction(c_val), Fraction(0))
+        num_q = Fraction(1) - abs(worker_mod._dot_exact(bc_q, b0))
+        r_q = Fraction(r_val)
+        diff_q = r_q * r_q * b0_xy_sq - num_q * num_q
+        s_q = max(abs(num_q), r_q)
+        denom_q = math.sqrt(float((r_q / s_q) ** 2 * b0_xy_sq)) - float(num_q / s_q)
+        exp_lr = float((diff_q / s_q) / Fraction(denom_q))
+        assert got_lr is not None
+        assert got_lr == pytest.approx(exp_lr, rel=1e-12, abs=0.0)
+
+    # 10. Non-axis-aligned long box (2e16 and 2e100) preserves exact rim-vs-edge orthogonality.
+    q_arb1 = (
+        math.cos(0.37),
+        0.1 * math.sin(0.37),
+        0.2 * math.sin(0.37),
+        math.sqrt(0.95) * math.sin(0.37),
+    )
+    q_arb1_f = tuple(Fraction(v) for v in q_arb1)
+    arb_axes = tuple(
+        realization._quat_rotate_rational(q_arb1_f, e)
+        for e in (
+            (Fraction(1), Fraction(0), Fraction(0)),
+            (Fraction(0), Fraction(1), Fraction(0)),
+            (Fraction(0), Fraction(0), Fraction(1)),
+        )
+    )
+    n_ex = tuple(arb_axes[1][i] + arb_axes[2][i] for i in range(3))
+    n_ex_len = math.sqrt(float(worker_mod._dot_exact(n_ex, n_ex)))
+    n_ex_u = tuple(float(c) / n_ex_len for c in n_ex)
+    cext = 0.5 * math.hypot(n_ex_u[0], n_ex_u[1]) + 0.5 * abs(n_ex_u[2])
+    edge_pt = tuple(arb_axes[1][i] + arb_axes[2][i] for i in range(3))
+    cyl_pos = tuple(float(edge_pt[i]) + (cext - 0.15) * n_ex_u[i] for i in range(3))
+    # Compare against a dense scan on the exact (arb_axes[1], arb_axes[2]) circle.
+    dense_min = math.inf
+    for k in range(3600):
+        th = math.pi * k / 3600.0
+        n_sc = tuple(
+            math.cos(th) * float(arb_axes[1][i]) + math.sin(th) * float(arb_axes[2][i])
+            for i in range(3)
+        )
+        be_sc = abs(sum(float(arb_axes[1][i]) * n_sc[i] for i in range(3))) + abs(
+            sum(float(arb_axes[2][i]) * n_sc[i] for i in range(3))
+        )
+        ce_sc = 0.5 * math.hypot(n_sc[0], n_sc[1]) + 0.5 * abs(n_sc[2])
+        dense_min = min(
+            dense_min,
+            be_sc + ce_sc - abs(sum((-cyl_pos[i]) * n_sc[i] for i in range(3))),
+        )
+    got_longs = []
+    for long_len in (2e16, 2e100):
+        long_box = {
+            "centre": [0.0, 0.0, 0.0],
+            "size": [long_len, 2.0, 2.0],
+            "quat": q_arb1,
+        }
+        got_long = worker_mod._cylinder_box_contact_depth(
+            cyl_pos, 0.5, 0.5, ident, long_box, 1e-6
+        )
+        assert got_long is not None
+        assert got_long <= dense_min + 1e-12
+        assert got_long == pytest.approx(dense_min, rel=1e-6, abs=0.0)
+        assert got_long < 0.15  # strictly below edge direction and 0.16488 face normal
+        got_longs.append(got_long)
+    assert got_longs[0] == got_longs[1]
+
+    # 11. OBB boundary around 1e6 vs 1e6 + 1.0 remains consistent for tol == 0.0.
+    for bound in (1e6, 1e6 + 1.0):
+        rot_box = {
+            "centre": [bound, 0.0, 0.0],
+            "size": [bound, bound, bound],
+            "quat": q45_z,
+        }
+        cx_sep = bound - 0.5 * bound * math.sqrt(2.0) - 0.5
+        if bound > 1e6:
+            assert (
+                worker_mod._obb_box_contact_depth(
+                    (cx_sep, 0.0, 0.0), (0.5, 0.5, 0.5), ident, rot_box, 0.0
+                )
+                is None
+            )
+
+    # 12. Distinct narrow corner azimuths (1e10, +-4, z) are not merged by a 1e-9 tolerance.
+    narrow_box = {
+        "centre": [1e10, 0.0, 0.0],
+        "size": [2e10 - 2.0, 8.0, 2.0],
+        "quat": ident,
+    }
+    narrow_depth = worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 1.5, 0.5, ident, narrow_box, 1e-6
+    )
+    assert narrow_depth == pytest.approx(0.5, rel=1e-12, abs=0.0)
