@@ -8030,3 +8030,170 @@ def test_review_counterexamples_obb_sat_and_cylinder_slope():
         )
         is worker_mod._CYL_OVERFLOW
     )
+
+
+def test_realization_distance_cancellation_tilt_and_fast_path(monkeypatch) -> None:
+    """Realization distance helpers guard bool, cancellation, tiny tilts, subnormals, and overflow."""
+    # 1. _safe_float rejects booleans while preserving numeric scalars.
+    assert realization._safe_float(True) is None
+    assert realization._safe_float(False) is None
+    assert realization._safe_float(1) == 1.0
+    assert realization._safe_float(2.5) == 2.5
+
+    # 2. ray_box_distance: 11% error on a standard box with a 1e-16 tilt.
+    q_ray = (1.0, 0.0, -1e-16, 0.0)
+    box_ray = {"centre": [0.0, 0.0, 0.0], "size": [2.0, 1.0, 1.0], "quat": q_ray}
+    assert realization.ray_box_distance(
+        (1.0, 0.0, 1.0), (0.0, 0.0, -1.0), box_ray
+    ) == realization._ray_box_distance_exact(
+        (1.0, 0.0, 1.0), (0.0, 0.0, -1.0), (0.0, 0.0, 0.0), (2.0, 1.0, 1.0), q_ray
+    )
+
+    # 3. Robot-scale near-face sign flip, false-zero segment, and false-hit ray cases.
+    cases = [
+        (
+            [48.84321369958755, 0.0, 100.0],
+            [0.03, 10.0, 100.0],
+            (0.9514110162121672, 0.30792381887429787, 0.0, 0.0),
+            [48.83527198837343, 21.344339553685092, 79.01311609340323],
+            [49.03527198837343, 21.34433955368609, 79.21311609340323],
+            [1.0, 1.0, 1.0],
+        ),
+        (
+            [0.0, 0.0, 0.0],
+            [2.0, 1.0, 0.1],
+            (0.9992547982473473, 0.038598551522734795, 0.0, 0.0),
+            [0.8147662776617828, -0.11620261281724824, 0.0411588205480391],
+            [0.8147662776617828, -0.31620261281724826, 0.0411588205490391],
+            [1.0, 0.0, 0.0],
+        ),
+    ]
+    for centre, size, quat, p0, p1, direction in cases:
+        box = {"centre": centre, "size": size, "quat": quat}
+        exp_pb = realization._point_box_signed_distance_exact(p0, centre, size, quat)
+        got_pb = realization.point_box_signed_distance(p0, box)
+        assert got_pb == exp_pb
+        assert exp_pb > 0.0
+
+        exp_seg = realization._segment_box_distance_exact(p0, p1, centre, size, quat)
+        got_seg = realization.segment_box_distance(p0, p1, box)
+        assert got_seg == exp_seg
+        assert exp_seg > 0.0
+
+        assert (
+            realization.ray_box_distance(p0, direction, box)
+            == realization._ray_box_distance_exact(p0, direction, centre, size, quat)
+            is None
+        )
+
+    # 4. Mixed-magnitude 1e5-scale segment, 1e6-scale point, subnormal quat, and 1e308 overflow.
+    mix_box = {
+        "centre": [0.0, 100000.0, 3.400341005454605],
+        "size": [1.0, 1e-12, 100000.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    mix_p0 = [-0.499999999999, 100000.0, 50003.40034100546]
+    mix_p1 = [-0.49999899999900005, 100001.0, 50003.40034100546]
+    assert realization.segment_box_distance(
+        mix_p0, mix_p1, mix_box
+    ) == realization._segment_box_distance_exact(
+        mix_p0, mix_p1, mix_box["centre"], mix_box["size"], mix_box["quat"]
+    )
+    assert realization.segment_box_distance(mix_p0, mix_p1, mix_box) > 0.0
+
+    big_pt_box = {
+        "centre": [-1000000.0, 3.4843276185579573, -4.437537645382591],
+        "size": [100000.0, 1e-6, 1000000.0],
+        "quat": (1.0, 0.0, 5e-17, 0.0),
+    }
+    big_pt = [-950000.0, 3.4843281175579572, 499995.5624623546]
+    assert realization.point_box_signed_distance(
+        big_pt, big_pt_box
+    ) == realization._point_box_signed_distance_exact(
+        big_pt, big_pt_box["centre"], big_pt_box["size"], big_pt_box["quat"]
+    )
+    assert realization.point_box_signed_distance(big_pt, big_pt_box) < 0.0
+
+    q_sub = (1e-320, 0.0, 1e-320, 0.0)
+    sub_box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0], "quat": q_sub}
+    assert realization.point_box_signed_distance((1.0, 0.0, 0.0), sub_box) == 0.5
+    assert realization.ray_box_distance((-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), sub_box) == (
+        realization._ray_box_distance_exact(
+            (-1.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), q_sub
+        )
+    )
+
+    huge_box = {
+        "centre": (1e308, 0.0, 0.0),
+        "size": (2.0, 2.0, 2.0),
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    assert realization.point_box_signed_distance((1e308, 0.0, 0.0), huge_box) == -1.0
+    assert (
+        realization.segment_box_distance((1e308, 0.0, 0.0), (1e308, 1.0, 0.0), huge_box)
+        == 0.0
+    )
+    assert (
+        realization.ray_box_distance((1e308, 0.0, 0.0), (1.0, 0.0, 0.0), huge_box)
+        == 0.0
+    )
+
+    # 5. Ordinary robot-scale floor and pitched-ramp poses stay on the float64 fast path.
+    pb_calls = 0
+    seg_calls = 0
+    ray_calls = 0
+    orig_pb = realization._point_box_signed_distance_exact
+    orig_seg = realization._segment_box_distance_exact
+    orig_ray = realization._ray_box_distance_exact
+
+    def _count_pb(*args):
+        nonlocal pb_calls
+        pb_calls += 1
+        return orig_pb(*args)
+
+    def _count_seg(*args):
+        nonlocal seg_calls
+        seg_calls += 1
+        return orig_seg(*args)
+
+    def _count_ray(*args):
+        nonlocal ray_calls
+        ray_calls += 1
+        return orig_ray(*args)
+
+    monkeypatch.setattr(realization, "_point_box_signed_distance_exact", _count_pb)
+    monkeypatch.setattr(realization, "_segment_box_distance_exact", _count_seg)
+    monkeypatch.setattr(realization, "_ray_box_distance_exact", _count_ray)
+
+    floor = {
+        "centre": [0.0, 0.0, -0.05],
+        "size": [10.0, 2.0, 0.1],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    ramp = {
+        "centre": [2.0, 0.0, 0.3],
+        "size": [3.0, 1.5, 0.2],
+        "quat": (math.cos(0.1), 0.0, -math.sin(0.1), 0.0),
+    }
+    assert realization.point_box_signed_distance(
+        (0.0, 0.0, 0.1), floor
+    ) == pytest.approx(0.1)
+    assert realization.segment_box_distance(
+        (0.0, 0.0, 0.05), (0.0, 0.0, 0.35), floor
+    ) == pytest.approx(0.05)
+    assert (
+        realization.segment_box_distance((0.0, 0.0, -0.05), (0.2, 0.0, -0.05), floor)
+        == 0.0
+    )
+    assert realization.ray_box_distance(
+        (0.0, 0.0, 1.0), (0.0, 0.0, -1.0), floor
+    ) == pytest.approx(1.0)
+    assert realization.point_box_signed_distance((2.0, 0.0, 0.8), ramp) > 0.0
+    assert (
+        realization.segment_box_distance((2.0, 0.0, 0.6), (2.2, 0.0, 0.9), ramp) > 0.0
+    )
+    assert (
+        realization.ray_box_distance((2.0, 0.0, 1.0), (0.0, 0.0, -1.0), ramp)
+        is not None
+    )
+    assert (pb_calls, seg_calls, ray_calls) == (0, 0, 0)
