@@ -1619,13 +1619,17 @@ def test_velocity_actuator_translation_and_force(tmp_path):
     neg_gear = {**act_r, "gear": -2.0}
     assert compute_actuator_force(neg_gear, 3.0, 0.0, 1.0) == pytest.approx(-16.0)
 
-    for bad_attr, msg in (
-        ('kv="nan"', "non-finite kv"),
-        ('kp="inf"', "non-finite kp"),
-        ('gear="nan"', "invalid gear"),
-        ('gear="1 2 3 4 5 6 7"', "invalid gear"),
+    for idx, (bad_attr, msg) in enumerate(
+        (
+            ('kv="nan"', "non-finite kv"),
+            ('kp="inf"', "non-finite kp"),
+            ('gear="nan"', "invalid gear"),
+            ('gear="inf"', "invalid gear"),
+            ('gear=""', "invalid gear"),
+            ('gear="1 2 3 4 5 6 7"', "invalid gear"),
+        )
     ):
-        bad_path = tmp_path / f"bad_{abs(hash(bad_attr))}.xml"
+        bad_path = tmp_path / f"bad_{idx}.xml"
         bad_path.write_text(
             f'<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
             f'<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
@@ -1646,6 +1650,14 @@ def test_velocity_actuator_translation_and_force(tmp_path):
                     "control_dt_s": 0.02,
                 }
             )
+
+    # Zero gear yields zero torque regardless of target/velocity; velocity SDF effort scales by |gear|.
+    zero_gear = {**act_r, "gear": 0.0}
+    assert compute_actuator_force(zero_gear, 10.0, 0.0, 5.0) == 0.0
+    assert (
+        "<effort>16</effort>" in translated.sdf
+        or "<effort>16.0</effort>" in translated.sdf
+    )
 
 
 def test_keyframe_ctrl_parsing_and_validation(tmp_path):
@@ -1691,6 +1703,15 @@ def test_keyframe_ctrl_parsing_and_validation(tmp_path):
     )
     assert omitted.initial_actuator_targets == {"act_a": 0.0, "act_b": 0.0}
 
+    # Extra finite ctrl entries follow existing qpos behavior (accepted, aligned by index).
+    extra = _run(
+        base
+        + '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.1 -0.2" ctrl="0.3 -0.4 0.9"/></keyframe></mujoco>',
+        "k",
+        ["act_a", "act_b"],
+    )
+    assert extra.initial_actuator_targets == {"act_a": 0.3, "act_b": -0.4}
+
     with pytest.raises(ContractValidationError, match="ctrl too short"):
         _run(
             base
@@ -1706,3 +1727,36 @@ def test_keyframe_ctrl_parsing_and_validation(tmp_path):
             "k",
             ["act_a", "act_b"],
         )
+
+
+def test_step_control_period_target_retention_and_partial_overwrite():
+    class FakeServer:
+        def __init__(self, state):
+            self._state = state
+
+        def run(self, _blocking, n, _paused):
+            self._state["iterations"] += n
+            self._state["sim_time_s"] += n * 0.002
+            self._state["step_updates"] += n
+            self._state["snapshot"] = {"targets": dict(self._state["targets"])}
+            return True
+
+    state = {
+        "targets": {"act_a": 0.3, "act_b": -0.4},
+        "snapshot": None,
+        "error": None,
+        "iterations": 0,
+        "sim_time_s": 0.0,
+        "step_updates": 0,
+    }
+    server = FakeServer(state)
+    # Initial empty targets preserve initial keyframe ctrl values.
+    assert step_control_period(server, state, 1, {}) == {
+        "targets": {"act_a": 0.3, "act_b": -0.4}
+    }
+    # Partial non-empty targets replace the dict (omitted actuators default to 0.0 in pre()).
+    assert step_control_period(server, state, 1, {"act_a": 0.8}) == {
+        "targets": {"act_a": 0.8}
+    }
+    # Subsequent empty targets retain the previous targets mapping.
+    assert step_control_period(server, state, 1, {}) == {"targets": {"act_a": 0.8}}

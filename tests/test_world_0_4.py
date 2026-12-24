@@ -4973,3 +4973,85 @@ def test_point_box_signed_distance_and_capsule_box_contact_depth():
             + 1e-9
             for d in (*baxes, *normed)
         )
+
+    # Overflow, huge coordinates, non-unit quat, negative size, and -0.0 cases.
+    assert (
+        realization.point_box_signed_distance(
+            [1e308, 0.0, 0.0], {"centre": [-1e308, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
+        )
+        == math.inf
+    )
+    assert math.isnan(
+        realization.point_box_signed_distance(
+            [0.0, 0.0, 0.0], {"centre": [0.0, 0.0, 0.0], "size": [-1.0, 1.0, 1.0]}
+        )
+    )
+    on_face = realization.point_box_signed_distance([0.1, 0.0, 0.0], unit_box)
+    assert on_face == 0.0 and not math.copysign(1.0, on_face) < 0.0
+    non_unit_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [0.2, 2.0, 2.0],
+        "quat": [
+            2.0 * math.cos(math.pi / 4.0),
+            2.0 * math.sin(math.pi / 4.0),
+            0.0,
+            0.0,
+        ],
+    }
+    assert realization.point_box_signed_distance(
+        [0.0, 0.0, 0.0], non_unit_box
+    ) == pytest.approx(-0.1, abs=1e-12)
+    assert _capsule_box_contact_depth(
+        (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.05, non_unit_box
+    ) == pytest.approx(0.15, abs=1e-12)
+
+    s45 = math.sqrt(0.5)
+    rot_y45 = (s45, 0.0, s45, 0.0)
+    corner_box = {"centre": [0.0, 0.0, 0.0], "size": [2.0, 2.0, 2.0]}
+    # 1e155 axis-aligned capsule offset orthogonally at x=0.95 avoids float64 loss of 0.95.
+    assert _capsule_box_contact_depth(
+        (0.95, 0.0, -1e155),
+        (0.95, 0.0, 1e155),
+        0.1,
+        corner_box,
+    ) == pytest.approx(0.15, abs=1e-9)
+    # 2e6 tilted 45 deg capsule enters exact rational path while keeping 0.95 precise.
+    h2e6 = (s45 * 2e6, 0.0, -s45 * 2e6)
+    assert _capsule_box_contact_depth(
+        (0.95 - h2e6[0], 0.0, 0.95 - h2e6[2]),
+        (0.95 + h2e6[0], 0.0, 0.95 + h2e6[2]),
+        0.1,
+        corner_box,
+    ) == pytest.approx(0.1 + 0.1 * s45, abs=1e-6)
+    assert _capsule_box_contact_depth(
+        (1e308, 0.0, 0.0),
+        (1e308, 0.0, 0.0),
+        0.05,
+        {"centre": [1e308, 0.0, 0.0], "size": [2.0, 2.0, 2.0]},
+    ) == pytest.approx(1.05, abs=1e-9)
+    assert _capsule_box_contact_depth(
+        (-1e308, 0.0, 0.0),
+        (1e308, 0.0, 0.0),
+        0.05,
+        corner_box,
+    ) == pytest.approx(1.05, abs=1e-9)
+    # Asymmetric huge tilted segment matches exact edge-cross MTV (u x b_1).
+    u_len = math.hypot(0.3, 0.5, 0.8)
+    ha_huge = (0.3 / u_len * 1e307, 0.5 / u_len * 1e307, 0.8 / u_len * 1e307)
+    huge_res = _capsule_box_contact_depth(
+        (-ha_huge[0], -ha_huge[1], -ha_huge[2]),
+        (ha_huge[0], ha_huge[1], ha_huge[2]),
+        0.1,
+        corner_box,
+    )
+    assert huge_res == pytest.approx(1.1 / math.hypot(0.8, 0.3) + 0.1, abs=1e-9)
+    # Large-coordinate rotated box intersection (1e10) uses exact rational fallback.
+    offset = 1e10
+    far_rot_box = {
+        "centre": [offset, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
+        "quat": list(rot_y45),
+    }
+    assert _capsule_box_contact_depth(
+        (offset - 0.1, 0.0, 0.0), (offset + 0.1, 0.0, 0.0), 0.05, far_rot_box
+    ) == pytest.approx(1.05, abs=1e-9)

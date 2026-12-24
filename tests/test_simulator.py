@@ -612,20 +612,20 @@ def test_velocity_actuators_drive_measured_wheel_velocity_and_base_motion(
       <geom name="caster_back" type="sphere" pos="-0.05 0 -0.02" size="0.02" friction="0.0 0.0 0.0"/>
       <site name="imu" pos="0 0 0"/>
       <body name="wheel_left_link" pos="0 0.08 0">
-        <inertial pos="0 0 0" mass="0.05" diaginertia="5e-5 5e-5 5e-5"/>
+        <inertial pos="0 0 0" mass="0.05" diaginertia="1e-3 1e-3 1e-3"/>
         <joint name="wheel_left_joint" type="hinge" axis="0 1 0" damping="0.0"/>
         <geom name="left_tire" type="cylinder" size="0.04 0.01" euler="1.57079632679 0 0" friction="1.0 0.0 0.0"/>
       </body>
       <body name="wheel_right_link" pos="0 -0.08 0">
-        <inertial pos="0 0 0" mass="0.05" diaginertia="5e-5 5e-5 5e-5"/>
+        <inertial pos="0 0 0" mass="0.05" diaginertia="1e-3 1e-3 1e-3"/>
         <joint name="wheel_right_joint" type="hinge" axis="0 1 0" damping="0.0"/>
         <geom name="right_tire" type="cylinder" size="0.04 0.01" euler="1.57079632679 0 0" friction="1.0 0.0 0.0"/>
       </body>
     </body>
   </worldbody>
   <actuator>
-    <velocity name="wheel_left_actuator" ctrllimited="true" ctrlrange="-30.0 30.0" gear="1" kv="1.0" joint="wheel_left_joint"/>
-    <velocity name="wheel_right_actuator" ctrllimited="true" ctrlrange="-30.0 30.0" gear="1" kv="1.0" joint="wheel_right_joint"/>
+    <velocity name="wheel_left_actuator" ctrllimited="true" ctrlrange="-30.0 30.0" forcerange="-0.5 0.5" gear="1" kv="0.5" joint="wheel_left_joint"/>
+    <velocity name="wheel_right_actuator" ctrllimited="true" ctrlrange="-30.0 30.0" forcerange="-0.5 0.5" gear="1" kv="0.5" joint="wheel_right_joint"/>
   </actuator>
   <sensor>
     <velocimeter site="imu" name="local_linvel"/>
@@ -673,6 +673,8 @@ def test_velocity_actuators_drive_measured_wheel_velocity_and_base_motion(
 
     fwd_left_v = obs_fwd[-1].values["joints"]["wheel_left_joint"]["velocity"]
     fwd_right_v = obs_fwd[-1].values["joints"]["wheel_right_joint"]["velocity"]
+    zero_left_v = obs_zero[-1].values["joints"]["wheel_left_joint"]["velocity"]
+    zero_right_v = obs_zero[-1].values["joints"]["wheel_right_joint"]["velocity"]
     fwd_dx = (
         obs_fwd[-1].values["base_pose"]["position"][0]
         - obs_fwd[0].values["base_pose"]["position"][0]
@@ -681,7 +683,9 @@ def test_velocity_actuators_drive_measured_wheel_velocity_and_base_motion(
         obs_zero[-1].values["base_pose"]["position"][0]
         - obs_zero[0].values["base_pose"]["position"][0]
     )
-    assert fwd_left_v > 1.0
-    assert fwd_right_v > 1.0
-    assert fwd_dx > 0.03
+    assert 2.5 <= fwd_left_v <= 5.0
+    assert 2.5 <= fwd_right_v <= 5.0
+    assert fwd_dx > 0.04
+    assert abs(zero_left_v) < 0.2
+    assert abs(zero_right_v) < 0.2
     assert abs(zero_dx) < 0.005

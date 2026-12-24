@@ -589,13 +589,28 @@ def translate_robot(
     for act_block in root.findall("actuator"):
         actuator_elements.extend(list(act_block))
 
+    def _parse_gear(attrs: dict[str, str], label: str) -> float:
+        gear_vals = _floats(attrs.get("gear", "1.0"))
+        if (
+            not gear_vals
+            or len(gear_vals) > 6
+            or not all(math.isfinite(v) for v in gear_vals)
+        ):
+            raise ValueError(
+                f"MJCF actuator {label!r} has invalid gear {attrs.get('gear')!r}."
+            )
+        return gear_vals[0]
+
     joint_effort_by_joint: dict[str, float] = {}
     for act_el in actuator_elements:
         attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
         jname = attrs.get("joint")
         if jname and "forcerange" in attrs:
             lo, hi = _floats(attrs["forcerange"], 2)
-            joint_effort_by_joint[jname] = max(abs(lo), abs(hi))
+            effort = max(abs(lo), abs(hi))
+            if act_el.tag == "velocity":
+                effort *= abs(_parse_gear(attrs, attrs.get("name") or jname))
+            joint_effort_by_joint[jname] = effort
 
     def walk_body(
         body_el: ET.Element,
@@ -831,16 +846,7 @@ def translate_robot(
             raise ValueError(f"MJCF actuator {aname!r} has non-finite kp: {kp!r}.")
         if not math.isfinite(kv):
             raise ValueError(f"MJCF actuator {aname!r} has non-finite kv: {kv!r}.")
-        gear_vals = _floats(attrs.get("gear", "1.0"))
-        if (
-            not gear_vals
-            or len(gear_vals) > 6
-            or not all(math.isfinite(v) for v in gear_vals)
-        ):
-            raise ValueError(
-                f"MJCF actuator {aname!r} has invalid gear {attrs.get('gear')!r}."
-            )
-        gear = gear_vals[0]
+        gear = _parse_gear(attrs, aname)
         if "ctrlrange" in attrs:
             c_lo, c_hi = _floats(attrs["ctrlrange"], 2)
         elif attrs.get("inheritrange") in ("1", "true") or kind == "position":
@@ -1022,7 +1028,7 @@ def translate_robot(
                         f"index {idx}: {val!r}."
                     )
             for idx, act_el in enumerate(actuator_elements):
-                aname = act_el.get("name")
+                aname = _merged_attrs(act_el, act_el.tag, defaults, "").get("name")
                 if aname in requested_actuator_names:
                     initial_actuator_targets[aname] = ctrl_vals[idx]
     if not all(math.isfinite(v) for v in (*base_pos, *base_quat)):
