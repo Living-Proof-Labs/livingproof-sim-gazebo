@@ -5929,3 +5929,71 @@ def test_world_04_contact_depth_edge_cases() -> None:
             short_circuited += 1
         assert math.isnan(got)
     assert short_circuited > 0
+
+
+def test_slab_projection_straddling_edges_and_cylinder_depth():
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    q45 = (math.cos(math.pi / 8.0), 0.0, math.sin(math.pi / 8.0), 0.0)
+    ramp = {"centre": (0.0, 0.0, 0.5), "size": (1.0, 1.0, 1.0), "quat": q45}
+    for hl in (0.0, 1e-17, 1e-16):
+        depth = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.5), 0.5, hl, (1.0, 0.0, 0.0, 0.0), ramp, 1e-6
+        )
+        assert depth is not None
+        assert depth == pytest.approx(math.sqrt(0.5), abs=1e-12)
+
+    # Ordinary non-degenerate cylinder inside a huge 45-degree rotated box:
+    # overflow rescaling produces a tiny half_len that previously dropped slab points.
+    huge = {"centre": (0.0, 0.0, 0.0), "size": (1e200, 1e200, 1e200), "quat": q45}
+    huge_depth = worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), 0.2, 0.2, (1.0, 0.0, 0.0, 0.0), huge, 1e-6
+    )
+    assert huge_depth is not None
+    assert huge_depth == pytest.approx(0.5e200, rel=1e-12)
+
+    # Tilted thin cylinder centered inside an axis-aligned unit cube.
+    cube = {
+        "centre": (0.0, 0.0, 0.0),
+        "size": (1.0, 1.0, 1.0),
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    for hl in (0.0, 1e-17):
+        tilted_depth = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.2, hl, q45, cube, 1e-6
+        )
+        assert tilted_depth is not None
+        assert tilted_depth == pytest.approx(0.5 + 0.2 * math.sqrt(0.5), abs=1e-12)
+
+    # Offset 45-degree rotated cube overlapping upright thin cylinder.
+    offcube = {"centre": (-0.6, 0.0, 0.0), "size": (1.0, 1.0, 1.0), "quat": q45}
+    for hl in (0.0, 1e-17, 1e-16):
+        off_depth = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, 0.0), 0.5, hl, (1.0, 0.0, 0.0, 0.0), offcube, 1e-6
+        )
+        assert off_depth is not None
+        assert off_depth == pytest.approx(
+            0.5 + (0.5 - 0.6) * math.sqrt(0.5),
+            abs=1e-12,
+        )
+
+    # Direct closer-endpoint checks: bz=-1e-17 rounds t from ca to 1.0 (dropped
+    # pre-PR), and bz=-0.5*ulp(sqrt(0.5)) loses precision without closer-endpoint
+    # interpolation (~1.11e-16 vs exact ~7.85e-17).
+    for bz in (-1e-17, -5.551115123125783e-17):
+        corners = [
+            (0.0, 1.0, math.sqrt(0.5)),
+            (1.0, 0.0, bz),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+            (0.0, 0.0, 1.0),
+        ]
+        pts = worker_mod._slab_projection_points(corners, 0.0)
+        assert any(
+            abs(x - 1.0) < 1e-15
+            and y == pytest.approx(abs(bz) / math.sqrt(0.5), rel=1e-12, abs=0.0)
+            for x, y in pts
+        )

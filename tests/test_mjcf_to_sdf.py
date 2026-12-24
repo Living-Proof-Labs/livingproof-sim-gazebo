@@ -1985,6 +1985,104 @@ def test_actuator_limits_inheritrange_and_autolimits_parity(tmp_path):
     with pytest.raises(ValueError, match="autolimits must be 'true' or 'false'"):
         _tr(bad_comp, ["a"])
 
+    # Element inheritrange overrides <default> ctrlrange, and vice versa; nested
+    # defaults keep the more specific mode while unrelated overrides preserve it.
+    override_xml = (
+        '<mujoco><compiler angle="degree"/><default>'
+        '<position ctrlrange="-1 1"/>'
+        '<default class="sub"><position inheritrange="0.5"/></default>'
+        '<default class="keep"><position kp="10"/></default>'
+        '<default class="inh_parent"><position inheritrange="0.5"/>'
+        '<default class="sub_ctrl"><position ctrlrange="-2 2"/></default></default>'
+        '<default class="both"><position ctrlrange="-1 1" inheritrange="0.5"/></default>'
+        '</default><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0" range="-30 30"/></body>'
+        "</body></worldbody><actuator>"
+        '<position name="p_elem_inh" joint="j" inheritrange="0.5"/>'
+        '<position name="p_sub_inh" class="sub" joint="j"/>'
+        '<position name="p_keep_ctrl" class="keep" joint="j"/>'
+        '<position name="p_elem_ctrl" class="inh_parent" joint="j" ctrlrange="-2 2"/>'
+        '<position name="p_sub_ctrl" class="sub_ctrl" joint="j"/>'
+        '<position name="p_override_both" class="both" joint="j" ctrlrange="-2 2"/>'
+        "</actuator></mujoco>"
+    )
+    tr_ovr = _tr(
+        override_xml,
+        [
+            "p_elem_inh",
+            "p_sub_inh",
+            "p_keep_ctrl",
+            "p_elem_ctrl",
+            "p_sub_ctrl",
+            "p_override_both",
+        ],
+    )
+    ovr_map = {a["name"]: a for a in tr_ovr.actuators}
+    expected_inh = [-math.pi / 12.0, math.pi / 12.0]
+    assert ovr_map["p_elem_inh"]["ctrlrange"] == pytest.approx(expected_inh)
+    assert ovr_map["p_sub_inh"]["ctrlrange"] == pytest.approx(expected_inh)
+    assert ovr_map["p_keep_ctrl"]["ctrlrange"] == pytest.approx([-1.0, 1.0])
+    assert ovr_map["p_elem_ctrl"]["ctrlrange"] == pytest.approx([-2.0, 2.0])
+    assert ovr_map["p_sub_ctrl"]["ctrlrange"] == pytest.approx([-2.0, 2.0])
+    assert ovr_map["p_override_both"]["ctrlrange"] == pytest.approx([-2.0, 2.0])
+
+    # Re-declaring a <default class="..."> with an unrelated attribute preserves its
+    # explicit range mode rather than re-inheriting root defaults.
+    for root_attr, class_attr, expected in (
+        ('ctrlrange="-1 1"', 'inheritrange="0.5"', [-2.0, 2.0]),
+        ('inheritrange="0.5"', 'ctrlrange="-1 1"', [-1.0, 1.0]),
+        ('ctrlrange="-1 1" inheritrange="0.5"', 'ctrlrange="-2 2"', [-2.0, 2.0]),
+    ):
+        redecl_xml = (
+            '<mujoco><compiler angle="radian"/>'
+            f"<default><position {root_attr}/>"
+            f'<default class="a"><position {class_attr}/></default>'
+            "</default>"
+            '<default class="a"><position kp="10"/></default>'
+            '<worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+            '<body name="w"><joint name="j" type="hinge" axis="0 1 0" range="-4 4"/></body>'
+            '</body></worldbody><actuator><position name="p" class="a" joint="j"/></actuator>'
+            "</mujoco>"
+        )
+        assert _tr(redecl_xml, ["p"]).actuators[0]["ctrlrange"] == pytest.approx(
+            expected
+        )
+
+    # Simultaneous ctrlrange and inheritrange on the same element or effective default fails.
+    for act_xml in (
+        '<position name="p" joint="j" ctrlrange="-2 2" inheritrange="badvalue"/>',
+        '<position name="p" joint="j" ctrlrange="badvalue" inheritrange="0.5"/>',
+        '<position name="p" joint="j" ctrlrange="-2 2" inheritrange="0.5"/>',
+        '<position name="p" joint="j" ctrlrange="-2 2" inheritrange="0"/>',
+        '<position name="p" class="both" joint="j"/>',
+    ):
+        conflict_xml = (
+            '<mujoco><compiler angle="radian"/><default>'
+            '<default class="both"><position ctrlrange="-1 1" inheritrange="0.5"/></default>'
+            '</default><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+            '<body name="w"><joint name="j" type="hinge" axis="0 1 0" range="-1 1"/></body>'
+            f"</body></worldbody><actuator>{act_xml}</actuator></mujoco>"
+        )
+        with pytest.raises(
+            ValueError, match="cannot specify both ctrlrange and inheritrange"
+        ):
+            _tr(conflict_xml, ["p"])
+
+    # Unrequested actuators are skipped consistently whether or not their joint exists.
+    unused_xml = (
+        '<mujoco><compiler angle="radian"/><worldbody>'
+        '<body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0" range="-1 1"/></body>'
+        "</body></worldbody><actuator>"
+        '<motor name="m" joint="j" ctrlrange="-1 1"/>'
+        '<velocity name="u_forcelim" joint="j" forcelimited="true"/>'
+        '<position name="u_conflict" joint="j" ctrlrange="-2 2" inheritrange="bad"/>'
+        '<velocity name="u_missing_joint" joint="missing_joint" forcelimited="true"/>'
+        "</actuator></mujoco>"
+    )
+    tr_unused = _tr(unused_xml, ["m"])
+    assert [a["name"] for a in tr_unused.actuators] == ["m"]
+
 
 def test_multi_actuator_same_joint_sums_sdf_effort_and_rejects_duplicates(tmp_path):
     xml = (
