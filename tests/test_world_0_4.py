@@ -5461,6 +5461,14 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
         realization.ray_box_distance((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), unit_box) is None
     )
     assert (
+        realization.ray_box_distance((0.0, 0.0, 0.0), (1e-11, 0.0, 0.0), unit_box)
+        == 0.0
+    )
+    assert (
+        realization.ray_box_distance((0.0, 0.0, 0.0), (9e-13, 9e-13, 9e-13), unit_box)
+        is None
+    )
+    assert (
         realization.ray_box_distance(
             (0.0, 0.0, 0.0),
             (1e-11, 0.0, 0.0),
@@ -5469,7 +5477,33 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
         is None
     )
 
-    # 8. Stepped-ramp z-axis collapse is rejected.
+    # Rotated huge-coordinate OBB exact fallback and negative-tolerance separation.
+    # rot_345 rotates (1, 0, 0) to (0.8, 0.6, 0); with s = 2**1021, delta_x overflows
+    # float64 while delta . (-0.6, 0.8, 0) is exactly 0 in rational arithmetic.
+    rot_345 = (3.0, 0.0, 0.0, 1.0)
+    s_obb = 2.0**1021
+    assert _obb_box_contact_depth(
+        (4.0 * s_obb, 3.0 * s_obb, 0.0),
+        (7.0 * s_obb, 2.0, 2.0),
+        rot_345,
+        {
+            "centre": (-4.0 * s_obb, -3.0 * s_obb, 0.0),
+            "size": (7.0 * s_obb, 4.0, 4.0),
+            "quat": rot_345,
+        },
+    ) == pytest.approx(4.0, rel=1e-12)
+    assert (
+        _obb_box_contact_depth(
+            (0.9e308, 0.0, 0.0),
+            (1.0e308, 1.0, 1.0),
+            ident,
+            {"centre": (-0.9e308, 0.0, 0.0), "size": (1.7e308, 2.0, 2.0)},
+            tol=-1e307,
+        )
+        is None
+    )
+
+    # 8. Stepped-ramp z-axis collapse is rejected; valid near-floor 1024-step ramp passes.
     tiny_z = {
         "name": "tiny-z",
         "type": "steps",
@@ -5482,6 +5516,17 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
     }
     problem = realization._world_04_geometry_problem(tiny_z, 2.0)
     assert problem is not None and "collapse" in problem
+    valid_dense = {
+        "name": "dense-ramp",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5 + 5e-7],
+        "size": [10.0, 1.0, 1.0],
+        "axis": "x",
+        "steps": 1024,
+        "uphill": "+",
+    }
+    assert realization._world_04_geometry_problem(valid_dense, 2.0) is None
 
     # 9. Omitted region z is checked against wall_height - _BOUND_EPS.
     assert (
@@ -5489,6 +5534,12 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
             [{"name": "reg", "type": "region", "x": [0, 1], "y": [0, 1]}], 5e-10
         )
         == "place 'reg' z 0.0"
+    )
+    assert (
+        realization._world_04_places_problem(
+            [{"name": "reg", "type": "region", "x": [0, 1], "y": [0, 1]}], 1.0
+        )
+        is None
     )
 
     # 10. Invalid XML 1.0 control characters are rejected before SDF emission.

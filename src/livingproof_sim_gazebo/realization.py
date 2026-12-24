@@ -1910,12 +1910,12 @@ def _surface_normal_at(
 ) -> tuple[float, float, float]:
     """Upward unit normal for the supporting surface at ``point``, else +z.
 
-    Flat tops (floor, threshold, coaming, obstacle, step, stepped ramp) take
-    priority over pitched ramps so a probe spawned at a ramp-floor or
-    ramp-landing junction lifts vertically rather than sinking into the flat
-    surface. When multiple pitched ramps support ``point``, selects the
-    candidate normal (including +z) with greatest minimum clearance across all
-    world geometry.
+    Walkable flat tops (floor, step, stepped ramp) take priority over pitched
+    ramps so a probe spawned at a ramp-floor or ramp-landing junction lifts
+    vertically rather than sinking into the flat surface. Non-walkable roles
+    (wall, threshold, coaming, obstacle) are ignored. When multiple pitched
+    ramps support ``point``, selects the candidate normal (including +z) with
+    greatest minimum signed clearance across all world geometry.
     """
     candidates: list[tuple[float, float, float]] = []
     for item in geometry:

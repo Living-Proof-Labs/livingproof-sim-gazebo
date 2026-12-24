@@ -186,7 +186,10 @@ def _obb_box_contact_depth_exact(
     quat_b: tuple[float, float, float, float],
     tol: float,
 ) -> float | None:
-    """Exact rational 15-axis SAT fallback when float intermediates overflow."""
+    """Exact rational 15-axis SAT fallback when float intermediates overflow.
+
+    Callers must pass non-zero quaternions (guaranteed by _obb_box_contact_depth).
+    """
     from livingproof_sim_gazebo.realization import _quat_rotate_rational
 
     c_f = tuple(Fraction(v) for v in centre)
@@ -221,7 +224,7 @@ def _obb_box_contact_depth_exact(
         ra = sum(ha_f[i] * abs(_dot_exact(axes_a[i], axis)) for i in range(3))
         rb = sum(hb_f[i] * abs(_dot_exact(axes_b[i], axis)) for i in range(3))
         num = abs(_dot_exact(delta_f, axis)) - (ra + rb)
-        if num > 0 and num * num > tol_f * tol_f * axis_norm_sq:
+        if num > 0 and (tol_f < 0 or num * num > tol_f * tol_f * axis_norm_sq):
             return None
         max_c = max(abs(axis[0]), abs(axis[1]), abs(axis[2]))
         axis_s = (axis[0] / max_c, axis[1] / max_c, axis[2] / max_c)
@@ -266,18 +269,22 @@ def _obb_box_contact_depth(
         return None
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
     haf: tuple[float, float, float] = ha_vals  # type: ignore[assignment]
-    qaf: tuple[float, float, float, float] = qa_vals  # type: ignore[assignment]
     bcf: tuple[float, float, float] = bc_vals  # type: ignore[assignment]
     bsf: tuple[float, float, float] = bs_vals  # type: ignore[assignment]
-    qbf: tuple[float, float, float, float] = qb_vals  # type: ignore[assignment]
+    qaf_raw: tuple[float, float, float, float] = qa_vals  # type: ignore[assignment]
+    qbf_raw: tuple[float, float, float, float] = qb_vals  # type: ignore[assignment]
+    qaf_exact = qaf_raw if any(qaf_raw) else (1.0, 0.0, 0.0, 0.0)
+    qbf_exact = qbf_raw if any(qbf_raw) else (1.0, 0.0, 0.0, 0.0)
     if any(s < 0.0 for s in (*haf, *bsf)):
         return None
-    qaf = _normalize_quat_float(qaf)
-    qbf = _normalize_quat_float(qbf)
+    qaf = _normalize_quat_float(qaf_raw)
+    qbf = _normalize_quat_float(qbf_raw)
     half_b = (0.5 * bsf[0], 0.5 * bsf[1], 0.5 * bsf[2])
     delta = (bcf[0] - cf[0], bcf[1] - cf[1], bcf[2] - cf[2])
     if not all(math.isfinite(v) for v in (*delta, *half_b)):
-        return _obb_box_contact_depth_exact(cf, haf, qaf, bcf, bsf, qbf, tol_f)
+        return _obb_box_contact_depth_exact(
+            cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
+        )
     axes_a = (
         quat_rotate(qaf, (1.0, 0.0, 0.0)),
         quat_rotate(qaf, (0.0, 1.0, 0.0)),
@@ -301,7 +308,9 @@ def _obb_box_contact_depth(
         rb = sum(half_b[i] * abs(_dot(axes_b[i], axis)) for i in range(3))
         gap = abs(_dot(delta, axis)) - (ra + rb)
         if not math.isfinite(gap):
-            return _obb_box_contact_depth_exact(cf, haf, qaf, bcf, bsf, qbf, tol_f)
+            return _obb_box_contact_depth_exact(
+                cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
+            )
         if gap > tol_f:
             return None
         if best_gap is None or gap > best_gap:
@@ -517,6 +526,9 @@ def _min_pen_on_circle(
     return best
 
 
+_CYL_OVERFLOW = object()
+
+
 def _cylinder_box_contact_depth_scaled(
     radius: float,
     half_len: float,
@@ -528,7 +540,7 @@ def _cylinder_box_contact_depth_scaled(
         tuple[float, float, float],
     ],
     tol: float,
-) -> float | None:
+) -> float | None | object:
     corners: list[tuple[float, float, float]] = []
     for mask in range(8):
         sx = hb[0] if (mask & 1) else -hb[0]
@@ -551,7 +563,7 @@ def _cylinder_box_contact_depth_scaled(
             )
         )
     if not all(math.isfinite(v) for c in corners for v in c):
-        return None
+        return _CYL_OVERFLOW
     z_min = min(c[2] for c in corners)
     z_max = max(c[2] for c in corners)
     if z_min > half_len + tol or z_max < -half_len - tol:
@@ -561,7 +573,7 @@ def _cylinder_box_contact_depth_scaled(
         closest_2d = _closest_point_on_convex_2d_to_origin(slab_pts)
         dist_2d = math.hypot(closest_2d[0], closest_2d[1])
         if not math.isfinite(dist_2d):
-            return None
+            return _CYL_OVERFLOW
         if dist_2d > radius + tol:
             return None
         if dist_2d >= radius:
@@ -569,32 +581,36 @@ def _cylinder_box_contact_depth_scaled(
         best = _cylinder_box_penetration(
             (0.0, 0.0, 1.0), bc_c, box_axes_c, hb, radius, half_len
         )
+        if not math.isfinite(best):
+            return _CYL_OVERFLOW
         for axis in box_axes_c:
-            best = min(
-                best,
-                _cylinder_box_penetration(axis, bc_c, box_axes_c, hb, radius, half_len),
+            cand = _cylinder_box_penetration(
+                axis, bc_c, box_axes_c, hb, radius, half_len
             )
+            if not math.isfinite(cand):
+                return _CYL_OVERFLOW
+            best = min(best, cand)
             cross_norm = math.hypot(axis[0], axis[1])
             if cross_norm > 1e-12:
-                best = min(
-                    best,
-                    _cylinder_box_penetration(
-                        (-axis[1] / cross_norm, axis[0] / cross_norm, 0.0),
-                        bc_c,
-                        box_axes_c,
-                        hb,
-                        radius,
-                        half_len,
-                    ),
+                cand = _cylinder_box_penetration(
+                    (-axis[1] / cross_norm, axis[0] / cross_norm, 0.0),
+                    bc_c,
+                    box_axes_c,
+                    hb,
+                    radius,
+                    half_len,
                 )
+                if not math.isfinite(cand):
+                    return _CYL_OVERFLOW
+                best = min(best, cand)
         if dist_2d > 1e-12:
             rad_axis = (closest_2d[0] / dist_2d, closest_2d[1] / dist_2d, 0.0)
-            best = min(
-                best,
-                _cylinder_box_penetration(
-                    rad_axis, bc_c, box_axes_c, hb, radius, half_len
-                ),
+            cand = _cylinder_box_penetration(
+                rad_axis, bc_c, box_axes_c, hb, radius, half_len
             )
+            if not math.isfinite(cand):
+                return _CYL_OVERFLOW
+            best = min(best, cand)
         # Rim-vs-edge critical directions lie perpendicular to each box edge axis.
         for edge in box_axes_c:
             ref = (0.0, 0.0, 1.0) if abs(edge[2]) < 0.9 else (1.0, 0.0, 0.0)
@@ -602,12 +618,10 @@ def _cylinder_box_contact_depth_scaled(
             v1_norm = math.sqrt(_dot(v1, v1))
             v1 = (v1[0] / v1_norm, v1[1] / v1_norm, v1[2] / v1_norm)
             v2 = _cross(edge, v1)
-            best = min(
-                best,
-                _min_pen_on_circle(v1, v2, bc_c, box_axes_c, hb, radius, half_len),
-            )
-            if math.isnan(best):
-                return None
+            cand = _min_pen_on_circle(v1, v2, bc_c, box_axes_c, hb, radius, half_len)
+            if not math.isfinite(cand):
+                return _CYL_OVERFLOW
+            best = min(best, cand)
             if best < -tol:
                 return None
         # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
@@ -624,24 +638,20 @@ def _cylinder_box_contact_depth_scaled(
             ):
                 continue
             seen_azimuths.append((rx, ry))
-            best = min(
-                best,
-                _min_pen_on_circle(
-                    (rx, ry, 0.0),
-                    (0.0, 0.0, 1.0),
-                    bc_c,
-                    box_axes_c,
-                    hb,
-                    radius,
-                    half_len,
-                ),
+            cand = _min_pen_on_circle(
+                (rx, ry, 0.0),
+                (0.0, 0.0, 1.0),
+                bc_c,
+                box_axes_c,
+                hb,
+                radius,
+                half_len,
             )
-            if math.isnan(best):
-                return None
+            if not math.isfinite(cand):
+                return _CYL_OVERFLOW
+            best = min(best, cand)
             if best < -tol:
                 return None
-        if not math.isfinite(best):
-            return None
         return max(0.0, best)
     tol_pts = _slab_projection_points(corners, half_len + tol)
     if not tol_pts:
@@ -649,7 +659,7 @@ def _cylinder_box_contact_depth_scaled(
     closest_2d = _closest_point_on_convex_2d_to_origin(tol_pts)
     dist_2d = math.hypot(closest_2d[0], closest_2d[1])
     if not math.isfinite(dist_2d):
-        return None
+        return _CYL_OVERFLOW
     rad_gap = max(dist_2d - radius, 0.0)
     z_gap = max(z_min - half_len, -half_len - z_max, 0.0)
     return 0.0 if math.hypot(rad_gap, z_gap) <= tol else None
@@ -705,48 +715,47 @@ def _cylinder_box_contact_depth(
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 1.0, 0.0))),
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 0.0, 1.0))),
     )
-    need_scaled = not all(math.isfinite(v) for v in (*rel_world, *bc_c, *hb))
-    if not need_scaled:
-        # Check for corner/penetration overflow before falling back to scaled frame.
-        max_mag = max(abs(v) for v in (*bc_c, *hb, r_f, hl_f))
-        need_scaled = max_mag > 1e150
-    if need_scaled:
-        from livingproof_sim_gazebo.realization import _quat_rotate_rational
+    if all(math.isfinite(v) for v in (*rel_world, *bc_c, *hb)):
+        direct = _cylinder_box_contact_depth_scaled(
+            r_f, hl_f, bc_c, hb, box_axes_c, tol_f
+        )
+        if direct is not _CYL_OVERFLOW:
+            return direct  # type: ignore[return-value]
+    from livingproof_sim_gazebo.realization import _quat_rotate_rational
 
-        inv_c_q = tuple(Fraction(v) for v in inv_c)
-        rel_q = tuple(Fraction(bcf[i]) - Fraction(cf[i]) for i in range(3))
-        bc_c_q = _quat_rotate_rational(inv_c_q, rel_q)  # type: ignore[arg-type]
-        hb_q = tuple(Fraction(v) / 2 for v in bsf)
-        r_q = Fraction(r_f)
-        hl_q = Fraction(hl_f)
-        scale_q = max(
-            max(abs(v) for v in bc_c_q),
-            max(hb_q),
-            r_q,
-            hl_q,
-        )
-        if scale_q == 0:
-            return 0.0
-        bc_c_s = tuple(float(v / scale_q) for v in bc_c_q)
-        hb_s = tuple(float(v / scale_q) for v in hb_q)
-        r_s = float(r_q / scale_q)
-        hl_s = float(hl_q / scale_q)
-        tol_s = float(Fraction(tol_f) / scale_q)
-        res = _cylinder_box_contact_depth_scaled(
-            r_s,
-            hl_s,
-            bc_c_s,  # type: ignore[arg-type]
-            hb_s,  # type: ignore[arg-type]
-            box_axes_c,
-            tol_s,
-        )
-        if res is None:
-            return None
-        try:
-            return float(Fraction(res) * scale_q)
-        except OverflowError:
-            return math.inf
-    return _cylinder_box_contact_depth_scaled(r_f, hl_f, bc_c, hb, box_axes_c, tol_f)
+    inv_c_q = tuple(Fraction(v) for v in inv_c)
+    rel_q = tuple(Fraction(bcf[i]) - Fraction(cf[i]) for i in range(3))
+    bc_c_q = _quat_rotate_rational(inv_c_q, rel_q)  # type: ignore[arg-type]
+    hb_q = tuple(Fraction(v) / 2 for v in bsf)
+    r_q = Fraction(r_f)
+    hl_q = Fraction(hl_f)
+    scale_q = max(
+        max(abs(v) for v in bc_c_q),
+        max(hb_q),
+        r_q,
+        hl_q,
+    )
+    if scale_q == 0:
+        return 0.0
+    bc_c_s = tuple(float(v / scale_q) for v in bc_c_q)
+    hb_s = tuple(float(v / scale_q) for v in hb_q)
+    r_s = float(r_q / scale_q)
+    hl_s = float(hl_q / scale_q)
+    tol_s = float(Fraction(tol_f) / scale_q)
+    res = _cylinder_box_contact_depth_scaled(
+        r_s,
+        hl_s,
+        bc_c_s,  # type: ignore[arg-type]
+        hb_s,  # type: ignore[arg-type]
+        box_axes_c,
+        tol_s,
+    )
+    if res is None or res is _CYL_OVERFLOW:
+        return None
+    try:
+        return float(Fraction(res) * scale_q)  # type: ignore[arg-type]
+    except OverflowError:
+        return math.inf
 
 
 def _dot_exact(
