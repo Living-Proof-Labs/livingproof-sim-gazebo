@@ -1368,16 +1368,37 @@ def supported(world: dict, extension: dict) -> None:
         if not isinstance(geometries, list) or not geometries:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
         seen_names: set[str] = set()
+        compiled_names: set[str] = set()
         for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
             problem = _geometry_name_problem(geometry, seen_names)
             if problem:
                 raise Unsupported(fid, ver, problem)
-            seen_names.add(geometry["name"])
+            geom_name = geometry["name"]
+            if geom_name in compiled_names:
+                raise Unsupported(
+                    fid,
+                    ver,
+                    f"geometry name {geom_name!r} collides with a stepped-ramp expanded name",
+                )
+            seen_names.add(geom_name)
             problem = _world_04_geometry_problem(geometry, float(wall_height))
             if problem:
                 raise Unsupported(fid, ver, problem)
+            if is_stepped_ramp(geometry):
+                for step in stepped_ramp_steps(geometry):
+                    step_name = step["name"]
+                    if step_name in seen_names or step_name in compiled_names:
+                        raise Unsupported(
+                            fid,
+                            ver,
+                            f"geometry {geom_name!r} expanded step name {step_name!r} "
+                            "collides with another geometry name",
+                        )
+                    compiled_names.add(step_name)
+            else:
+                compiled_names.add(geom_name)
         problem = _world_04_places_problem(world.get("places"), float(wall_height))
         if problem:
             raise Unsupported(fid, ver, problem)

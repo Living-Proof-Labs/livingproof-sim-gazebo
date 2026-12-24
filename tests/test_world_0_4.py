@@ -6470,3 +6470,155 @@ def test_capsule_scale_cutoffs_and_pitched_ramp_normal_priority():
         (0.0, 0.0, 0.0), [r_left, r_far], 0.1
     )
     assert single_vs_far == pytest.approx((s10, 0.0, c10), abs=1e-12)
+
+
+def test_stepped_ramp_expanded_name_collisions_refused():
+    """Stepped-ramp expanded names (<name>-step-<k>) cannot collide with other geometry."""
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    base_doc, _ = _load_fixture("stepped-ramp.json")
+    floor = next(g for g in base_doc["geometry"] if g["role"] == "floor")
+
+    def _ramp(name: str, *, steps: int = 2, x: float = 1.0) -> dict:
+        return {
+            "name": name,
+            "role": "ramp",
+            "type": "steps",
+            "centre": [x, 0.0, 0.1],
+            "size": [1.0, 1.0, 0.2],
+            "axis": "x",
+            "steps": steps,
+            "uphill": "+",
+        }
+
+    def _box(name: str, *, x: float = 3.0) -> dict:
+        return {
+            "name": name,
+            "role": "obstacle",
+            "type": "box",
+            "centre": [x, 0.0, 0.1],
+            "size": [0.2, 0.2, 0.2],
+        }
+
+    def _pitched_ramp(name: str, *, x: float = 3.0) -> dict:
+        return {
+            "name": name,
+            "role": "ramp",
+            "type": "box",
+            "centre": [x, 0.0, 0.25],
+            "size": [1.0, 1.0, 0.05],
+            "axis": "x",
+            "pitch_deg": 10.0,
+        }
+
+    def _doc(geoms: list[dict]) -> tuple[dict, dict, str]:
+        doc = copy.deepcopy(base_doc)
+        doc["geometry"] = geoms
+        ext = realization.default_realization(doc["id"], doc["content_version"])
+        digest = hashlib.sha256(json.dumps(doc).encode("utf-8")).hexdigest()
+        return doc, ext, digest
+
+    # Colliding orders: ramp-before-box, box-before-ramp, pitched-ramp-vs-ramp,
+    # ramp-before-ramp, nested stepped ramp reversed, and multi-digit step index.
+    collision_cases = [
+        (
+            "ramp_then_box",
+            [floor, _ramp("ramp"), _box("ramp-step-1")],
+            r"'ramp-step-1' collides",
+        ),
+        (
+            "box_then_ramp",
+            [floor, _box("ramp-step-1"), _ramp("ramp")],
+            r"'ramp-step-1' collides",
+        ),
+        (
+            "ramp_then_pitched_ramp",
+            [floor, _ramp("ramp"), _pitched_ramp("ramp-step-1")],
+            r"'ramp-step-1' collides",
+        ),
+        (
+            "pitched_ramp_then_ramp",
+            [floor, _pitched_ramp("ramp-step-1"), _ramp("ramp")],
+            r"'ramp-step-1' collides",
+        ),
+        (
+            "ramp_then_stepped_ramp",
+            [floor, _ramp("r"), _ramp("r-step-1", x=3.0)],
+            r"'r-step-1' collides",
+        ),
+        (
+            "stepped_ramp_then_ramp",
+            [floor, _ramp("r-step-1", x=3.0), _ramp("r")],
+            r"'r-step-1' collides",
+        ),
+        (
+            "multi_digit_step",
+            [floor, _ramp("ramp", steps=10), _box("ramp-step-10")],
+            r"'ramp-step-10' collides",
+        ),
+        (
+            "colliding_name_before_type_check",
+            [
+                floor,
+                _ramp("ramp"),
+                {**_box("ramp-step-1"), "type": "mesh"},
+            ],
+            r"'ramp-step-1' collides",
+        ),
+    ]
+    for label, geoms, match in collision_cases:
+        doc, ext, digest = _doc(geoms)
+        with pytest.raises(realization.Unsupported, match=match):
+            realization.supported(doc, ext)
+        with pytest.raises(realization.Unsupported, match=match):
+            realization.to_sdf(doc, ext, sha256=digest)
+        sim = GazeboSimulator()
+        with pytest.raises(realization.Unsupported, match=match):
+            sim.setup(
+                {
+                    "trial": f"collision-{label}",
+                    "world": {"spec": doc, "sha256": digest},
+                    "robot": None,
+                }
+            )
+
+    # Raw name errors (duplicate, reserved) still win before collision checks.
+    dup_doc, dup_ext, _ = _doc([floor, _ramp("ramp"), _box("ramp")])
+    with pytest.raises(realization.Unsupported, match="duplicated"):
+        realization.supported(dup_doc, dup_ext)
+    res_doc, res_ext, _ = _doc([floor, _ramp("ramp"), _box("probe")])
+    with pytest.raises(realization.Unsupported, match="reserved"):
+        realization.supported(res_doc, res_ext)
+
+    # Adjacent non-colliding names remain accepted (matching livingproof-sim-mujoco).
+    ok_doc, ok_ext, ok_digest = _doc(
+        [
+            floor,
+            _ramp("ramp", steps=2),
+            _box("ramp-step-3", x=3.0),
+            _box("ramp-step-01", x=4.0),
+        ]
+    )
+    realization.supported(ok_doc, ok_ext)
+    sdf = realization.to_sdf(ok_doc, ok_ext, sha256=ok_digest)
+    assert 'name="ramp"' in sdf
+    assert 'name="ramp-step-3"' in sdf
+    assert 'name="ramp-step-01"' in sdf
+    ok_sim = GazeboSimulator()
+    ok_sim.setup(
+        {
+            "trial": "non-colliding-adjacent",
+            "world": {"spec": ok_doc, "sha256": ok_digest},
+            "robot": None,
+        }
+    )
+    ok_sim.stop()
+
+    # Invalid stepped ramp still fails geometry validation without crashing
+    # (both alone and after a box named like one of its expanded steps).
+    bad_ramp = _ramp("ramp", steps=2)
+    bad_ramp["size"] = [1.0, -1.0, 0.2]
+    for bad_geoms in ([floor, bad_ramp], [floor, _box("ramp-step-1"), bad_ramp]):
+        bad_doc, bad_ext, _ = _doc(bad_geoms)
+        with pytest.raises(realization.Unsupported, match="positive"):
+            realization.supported(bad_doc, bad_ext)
