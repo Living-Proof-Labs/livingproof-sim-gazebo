@@ -735,12 +735,12 @@ def point_box_signed_distance(
     qf = _normalize_quat_float(qf_raw)
     rel = (pf[0] - cf[0], pf[1] - cf[1], pf[2] - cf[2])
     if not all(math.isfinite(v) for v in rel):
-        return _point_box_signed_distance_exact(pf, cf, sf, qf)
+        return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
     if qf != _IDENTITY_QUAT:
         rel = _quat_rotate(_quat_conj(qf), rel)
     half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
     if not all(math.isfinite(v) for v in (*rel, *half)):
-        return _point_box_signed_distance_exact(pf, cf, sf, qf)
+        return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
     margins = tuple(half[i] - abs(rel[i]) for i in range(3))
     if all(m >= 0.0 for m in margins):
         depth = min(margins)
