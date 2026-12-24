@@ -971,7 +971,9 @@ def _cylinder_box_contact_depth_scaled(
                 return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
             if cand < best:
                 best, best_err = cand, axis_err
-        elif quats is None or not _is_relative_upright_exact(quats[0], quats[1]):
+        elif cross_norm > 0.0 or (
+            quats is not None and not _is_relative_upright_exact(quats[0], quats[1])
+        ):
             return _CYL_OVERFLOW
     if dist_2d > 0.0:
         rx_axis, ry_axis = _unit_xy(closest_2d[0], closest_2d[1])
