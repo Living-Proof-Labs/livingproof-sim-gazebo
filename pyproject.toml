@@ -11,9 +11,10 @@ requires-python = ">=3.12,<3.13"
 license = "Apache-2.0"
 dependencies = [
     "livingproof-common>=1.0.79",
-    # validate_setup/validate_trial/validate_values and the setup config with trial, world and
-    # robot first shipped in livingproof-sim 2.0.0. A floor, not an exact pin.
-    "livingproof-sim>=2.0.0",
+    # EndTrial first shipped in livingproof-sim 5.0.0 and setup.config["start"]
+    # (used for elevated livingproof-world/0.4 start places) in 5.1.0.
+    # Keep this a floor matching livingproof-sim-mujoco, not an exact pin.
+    "livingproof-sim>=5.1.0",
 ]
 
 [project.optional-dependencies]

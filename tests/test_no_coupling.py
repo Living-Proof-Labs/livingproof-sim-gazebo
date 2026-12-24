@@ -106,6 +106,36 @@ def test_pyproject_omits_forbidden_packages():
     assert forbidden == []
 
 
+def test_livingproof_sim_dependency_floor():
+    """EndTrial needs livingproof-sim>=5.0.0 and setup start needs >=5.1.0."""
+    import re
+
+    def _floor(spec: str) -> tuple[int, int, int]:
+        match = re.search(r">=(\d+)\.(\d+)\.(\d+)", spec)
+        assert match is not None, f"expected >=X.Y.Z floor in {spec!r}"
+        return tuple(int(part) for part in match.groups())
+
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    sim_reqs = [
+        req
+        for req in project["project"]["dependencies"]
+        if _distribution_name(req) == "livingproof_sim"
+    ]
+    assert len(sim_reqs) == 1, sim_reqs
+    assert _floor(sim_reqs[0]) >= (5, 1, 0), sim_reqs[0]
+
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    root_pkg = next(
+        pkg for pkg in lock["package"] if pkg["name"] == "livingproof-sim-gazebo"
+    )
+    lock_reqs = [
+        req["specifier"]
+        for req in root_pkg["metadata"]["requires-dist"]
+        if req["name"] == "livingproof-sim"
+    ]
+    assert lock_reqs == [sim_reqs[0].removeprefix("livingproof-sim").strip()]
+
+
 def test_sources_do_not_name_retired_pipelines():
     hits = []
     for path in _scanned_files():
