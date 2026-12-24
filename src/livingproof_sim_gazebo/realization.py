@@ -618,13 +618,29 @@ def _point_aabb_distance(
     )
 
 
+def _normalize_quat_float(
+    quat: tuple[float, float, float, float] | list[float],
+) -> tuple[float, float, float, float]:
+    qf = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+    if not all(math.isfinite(v) for v in qf):
+        return (math.nan, math.nan, math.nan, math.nan)
+    if qf == _IDENTITY_QUAT:
+        return _IDENTITY_QUAT
+    qscale = max(abs(v) for v in qf)
+    if qscale == 0.0:
+        return _IDENTITY_QUAT
+    qs = (qf[0] / qscale, qf[1] / qscale, qf[2] / qscale, qf[3] / qscale)
+    qnorm = math.sqrt(sum(v * v for v in qs))
+    return (qs[0] / qnorm, qs[1] / qnorm, qs[2] / qnorm, qs[3] / qnorm)
+
+
 def point_box_distance(
     point: tuple[float, float, float] | list[float], box: dict
 ) -> float:
     """Euclidean distance from a world-frame point to a solid oriented box (0 inside)."""
     centre = box["centre"]
     size = box["size"]
-    quat = box.get("quat", _IDENTITY_QUAT)
+    quat = _normalize_quat_float(box.get("quat", _IDENTITY_QUAT))
     rel = (
         float(point[0]) - float(centre[0]),
         float(point[1]) - float(centre[1]),
@@ -707,14 +723,7 @@ def point_box_signed_distance(
         return math.nan
     if any(float(s) < 0.0 for s in size):
         return math.nan
-    qf = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
-    qscale = max(abs(v) for v in qf)
-    if qscale == 0.0:
-        qf = _IDENTITY_QUAT
-    else:
-        qs = (qf[0] / qscale, qf[1] / qscale, qf[2] / qscale, qf[3] / qscale)
-        qnorm = math.sqrt(sum(v * v for v in qs))
-        qf = (qs[0] / qnorm, qs[1] / qnorm, qs[2] / qnorm, qs[3] / qnorm)
+    qf = _normalize_quat_float(quat)
     rel = (
         float(point[0]) - float(centre[0]),
         float(point[1]) - float(centre[1]),
@@ -732,22 +741,6 @@ def point_box_signed_distance(
         depth = min(margins)
         return 0.0 if depth == 0.0 else -depth
     return _point_aabb_distance(rel, half)
-
-
-def _quat_rotate_exact(
-    q: tuple[Fraction, Fraction, Fraction, Fraction],
-    v: tuple[Fraction, Fraction, Fraction],
-) -> tuple[Fraction, Fraction, Fraction]:
-    w, x, y, z = q
-    vx, vy, vz = v
-    tx = 2 * (y * vz - z * vy)
-    ty = 2 * (z * vx - x * vz)
-    tz = 2 * (x * vy - y * vx)
-    return (
-        vx + w * tx + (y * tz - z * ty),
-        vy + w * ty + (z * tx - x * tz),
-        vz + w * tz + (x * ty - y * tx),
-    )
 
 
 def _segment_aabb_distance_exact(
@@ -837,8 +830,9 @@ def _segment_box_distance_exact(
     )
     if quat != _IDENTITY_QUAT:
         inv_f = tuple(Fraction(float(v)) for v in _quat_conj(quat))
-        a = _quat_rotate_exact(inv_f, a)
-        b = _quat_rotate_exact(inv_f, b)
+        if inv_f != (Fraction(0), Fraction(0), Fraction(0), Fraction(0)):
+            a = _quat_rotate_rational(inv_f, a)
+            b = _quat_rotate_rational(inv_f, b)
     half = (
         Fraction(float(size[0])) / 2,
         Fraction(float(size[1])) / 2,
@@ -858,6 +852,7 @@ def segment_box_distance(
     quat = box.get("quat", _IDENTITY_QUAT)
     if not all(math.isfinite(float(v)) for v in (*p0, *p1, *centre, *size, *quat)):
         return math.nan
+    qf = _normalize_quat_float(quat)
     a = (
         float(p0[0]) - float(centre[0]),
         float(p0[1]) - float(centre[1]),
@@ -870,8 +865,8 @@ def segment_box_distance(
     )
     if not all(math.isfinite(v) for v in (*a, *b)):
         return _segment_box_distance_exact(p0, p1, centre, size, quat)
-    if quat != _IDENTITY_QUAT:
-        inv = _quat_conj(quat)
+    if qf != _IDENTITY_QUAT:
+        inv = _quat_conj(qf)
         a = _quat_rotate(inv, a)
         b = _quat_rotate(inv, b)
     d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
@@ -945,14 +940,15 @@ def ray_box_distance(
         math.isfinite(float(v)) for v in (*origin, *direction, *centre, *size, *quat)
     ):
         return None
+    qf = _normalize_quat_float(quat)
     rel_o = (
         float(origin[0]) - float(centre[0]),
         float(origin[1]) - float(centre[1]),
         float(origin[2]) - float(centre[2]),
     )
     rel_d = (float(direction[0]), float(direction[1]), float(direction[2]))
-    if quat != _IDENTITY_QUAT:
-        inv = _quat_conj(quat)
+    if qf != _IDENTITY_QUAT:
+        inv = _quat_conj(qf)
         rel_o = _quat_rotate(inv, rel_o)
         rel_d = _quat_rotate(inv, rel_d)
     if not all(math.isfinite(v) for v in (*rel_o, *rel_d)):

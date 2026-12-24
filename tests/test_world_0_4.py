@@ -5057,3 +5057,173 @@ def test_point_box_signed_distance_and_capsule_box_contact_depth():
     assert _capsule_box_contact_depth(
         (offset - 0.1, 0.0, 0.0), (offset + 0.1, 0.0, 0.0), 0.05, far_rot_box
     ) == pytest.approx(1.05, abs=1e-9)
+
+
+def test_distance_helpers_normalize_quats_and_harden_obb_and_capsule_exact():
+    from livingproof_sim_gazebo._robot_worker import (
+        _capsule_box_contact_depth_exact,
+        _obb_box_contact_depth,
+    )
+
+    # Non-unit quaternion (norm sqrt(2)) representing +90 deg rotation around X.
+    ununit_box = {
+        "centre": (0.0, 0.0, 0.0),
+        "size": (1.0, 4.0, 0.2),
+        "quat": (1.0, 1.0, 0.0, 0.0),
+    }
+    assert realization.point_box_distance((0.0, 0.0, 1.5), ununit_box) == pytest.approx(
+        0.0, abs=1e-12
+    )
+    assert realization.segment_box_distance(
+        (0.0, 0.0, 1.5), (0.0, 0.0, 2.5), ununit_box
+    ) == pytest.approx(0.0, abs=1e-12)
+    far_ununit_box = {**ununit_box, "centre": (1e7, 0.0, 0.0)}
+    assert realization.segment_box_distance(
+        (1e7, 0.0, 1.5), (1e7, 0.0, 2.5), far_ununit_box
+    ) == pytest.approx(0.0, abs=1e-12)
+    assert realization.ray_box_distance(
+        (0.0, 1.0, 0.0), (0.0, -1.0, 0.0), ununit_box
+    ) == pytest.approx(0.9, abs=1e-12)
+
+    # _obb_box_contact_depth rejects NaN/inf/negative sizes and normalizes quats.
+    unit_box = {"centre": (0.0, 0.0, 0.0), "size": (1.0, 1.0, 1.0)}
+    assert (
+        _obb_box_contact_depth(
+            (math.nan, 0.0, 0.0), (0.1, 0.1, 0.1), (1.0, 0.0, 0.0, 0.0), unit_box
+        )
+        is None
+    )
+    assert (
+        _obb_box_contact_depth(
+            (math.inf, 0.0, 0.0), (0.1, 0.1, 0.1), (1.0, 0.0, 0.0, 0.0), unit_box
+        )
+        is None
+    )
+    assert (
+        _obb_box_contact_depth(
+            (0.0, 0.0, 0.0), (-0.1, 0.1, 0.1), (1.0, 0.0, 0.0, 0.0), unit_box
+        )
+        is None
+    )
+    assert (
+        _obb_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            (0.1, 0.1, 0.1),
+            (1.0, 0.0, 0.0, 0.0),
+            {"centre": (0.0, 0.0, 0.0), "size": (1.0, -1.0, 1.0)},
+        )
+        is None
+    )
+    assert _obb_box_contact_depth(
+        (0.0, 0.0, 1.5), (0.1, 0.1, 0.1), (2.0, 0.0, 0.0, 0.0), ununit_box
+    ) == pytest.approx(0.2, abs=1e-12)
+
+    # NaN in any quaternion component must propagate NaN, never become identity.
+    nan_box = {**ununit_box, "quat": (0.0, math.nan, 0.0, 0.0)}
+    assert math.isnan(realization.point_box_distance((2.0, 0.0, 0.0), nan_box))
+    # Exact fallback preserves rational non-unit quaternion (3, 4, 0, 0) without float rounding.
+    rat_far_box = {
+        "centre": (1e7, 0.0, 0.0),
+        "size": (1.0, 2.0, 2.0),
+        "quat": (3.0, 4.0, 0.0, 0.0),
+    }
+    assert realization.segment_box_distance(
+        (1e7, 0.0, 1.0), (1e7, 0.0, 2.0), rat_far_box
+    ) == pytest.approx(0.0, abs=1e-12)
+
+    # _capsule_box_contact_depth_exact retains overflowing overlap axes instead of skipping.
+    ident = (1.0, 0.0, 0.0, 0.0)
+    assert _capsule_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        1.5e308,
+        (0.0, 0.0, 0.0),
+        (1e308, 1.0, 1.0),
+        ident,
+        1e-6,
+    ) == pytest.approx(1.5e308, rel=1e-12)
+    huge_overlap = _capsule_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        1.5e308,
+        (0.0, 0.0, 0.0),
+        (1e308, 1e308, 1e308),
+        ident,
+        1e-6,
+    )
+    assert huge_overlap == math.inf
+    assert (
+        _capsule_box_contact_depth_exact(
+            (1.5e308, 0.0, 0.0),
+            (1.5e308, 0.0, 0.0),
+            0.5e308,
+            (-1.5e308, 0.0, 0.0),
+            (1e308, 1.0, 1.0),
+            ident,
+            1e-6,
+        )
+        is None
+    )
+    # Rotated rational quaternion (3, 0, 0, 1): x'=(0.8, 0.6, 0), denom_s=1.25 causes
+    # num/max_c to overflow even when exact penetration is finite. Scale by s = 2**1020 so
+    # all IEEE 754 float64 coordinates and projections are bit-exact.
+    rot_345 = (3.0, 0.0, 0.0, 1.0)
+    s = 2.0**1020
+    eps = 2.0**1000
+    # box_proj = 7*s, cap_proj = 7*s -> num = 14*s, num/max_c overflows; z' yields 7*s.
+    assert _capsule_box_contact_depth_exact(
+        (-5.6 * s, -4.2 * s, 0.0),
+        (5.6 * s, 4.2 * s, 0.0),
+        0.0,
+        (0.0, 0.0, 0.0),
+        (14 * s, 14 * s, 14 * s),
+        rot_345,
+        1e-6,
+    ) == pytest.approx(7 * s, rel=1e-12)
+    # box_proj = 7*s, delta = 20*s -> num = -13*s (num/max_c = -16.25*s overflows).
+    assert _capsule_box_contact_depth_exact(
+        (8 * s, 6 * s, 0.0),
+        (8 * s, 6 * s, 0.0),
+        14 * s,
+        (-8 * s, -6 * s, 0.0),
+        (14 * s, 14 * s, 14 * s),
+        rot_345,
+        1e-6,
+    ) == pytest.approx(s, rel=1e-12)
+    # Exact separation (num = -13*s, r = 13*s) respects tol on overflowing axis.
+    assert (
+        _capsule_box_contact_depth_exact(
+            (8 * s, 6 * s, 0.0),
+            (8 * s, 6 * s, 0.0),
+            13 * s - eps,
+            (-8 * s, -6 * s, 0.0),
+            (14 * s, 14 * s, 14 * s),
+            rot_345,
+            eps,
+        )
+        == 0.0
+    )
+    assert (
+        _capsule_box_contact_depth_exact(
+            (8 * s, 6 * s, 0.0),
+            (8 * s, 6 * s, 0.0),
+            13 * s - eps,
+            (-8 * s, -6 * s, 0.0),
+            (14 * s, 14 * s, 14 * s),
+            rot_345,
+            eps / 2,
+        )
+        is None
+    )
+    assert (
+        _capsule_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            10 * s,
+            (0.0, 0.0, 0.0),
+            (14 * s, 14 * s, 14 * s),
+            rot_345,
+            1e-6,
+        )
+        == math.inf
+    )

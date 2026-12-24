@@ -559,6 +559,54 @@ def translate_robot(
         (compiler.get("angle", "degree") == "degree") if compiler is not None else True
     )
 
+    def _parse_bool_attr(
+        raw: str | None, *, label: str, allow_auto: bool = False
+    ) -> bool | None:
+        if raw is None:
+            return None
+        val = raw.strip().lower()
+        if allow_auto and val == "auto":
+            return None
+        if val == "true":
+            return True
+        if val == "false":
+            return False
+        expected = "'true', 'false', or 'auto'" if allow_auto else "'true' or 'false'"
+        raise ValueError(f"{label} must be {expected}, got {raw!r}.")
+
+    def _parse_range(raw: str, label: str) -> tuple[float, float]:
+        lo, hi = _floats(raw, 2)
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+            raise ValueError(f"{label} requires finite lo <= hi, got {raw!r}.")
+        return lo, hi
+
+    def _parse_inheritrange(raw: str, label: str) -> float:
+        (scale,) = _floats(raw, 1)
+        if not math.isfinite(scale) or scale < 0.0:
+            raise ValueError(
+                f"MJCF actuator {label!r} has invalid inheritrange {raw!r}."
+            )
+        return scale
+
+    def _parse_gear(attrs: dict[str, str], label: str) -> float:
+        gear_vals = _floats(attrs.get("gear", "1.0"))
+        if (
+            not gear_vals
+            or len(gear_vals) > 6
+            or not all(math.isfinite(v) for v in gear_vals)
+        ):
+            raise ValueError(
+                f"MJCF actuator {label!r} has invalid gear {attrs.get('gear')!r}."
+            )
+        return gear_vals[0]
+
+    autolimits_attr = compiler.get("autolimits") if compiler is not None else None
+    autolimits = (
+        True
+        if autolimits_attr is None
+        else bool(_parse_bool_attr(autolimits_attr, label="MJCF compiler autolimits"))
+    )
+
     defaults = _collect_defaults(root)
     base_name = robot_model["base_body"]
     base_el, base_inherited_class = _find_body_with_class(root, base_name)
@@ -589,28 +637,76 @@ def translate_robot(
     for act_block in root.findall("actuator"):
         actuator_elements.extend(list(act_block))
 
-    def _parse_gear(attrs: dict[str, str], label: str) -> float:
-        gear_vals = _floats(attrs.get("gear", "1.0"))
-        if (
-            not gear_vals
-            or len(gear_vals) > 6
-            or not all(math.isfinite(v) for v in gear_vals)
-        ):
-            raise ValueError(
-                f"MJCF actuator {label!r} has invalid gear {attrs.get('gear')!r}."
+    requested_act_set: set[str] = set()
+    for aname in robot_model["actuators"]:
+        if aname in requested_act_set:
+            raise ContractValidationError(
+                f"duplicate actuator {aname!r} in robot_model.",
+                key="robot_model",
             )
-        return gear_vals[0]
-
+        requested_act_set.add(aname)
+    supported_actuator_kinds = ("motor", "position", "velocity")
+    seen_mjcf_actuator_names: set[str] = set()
     joint_effort_by_joint: dict[str, float] = {}
+    unlimited_effort_joints: set[str] = set()
     for act_el in actuator_elements:
         attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
+        aname = attrs.get("name")
+        if aname:
+            if aname in seen_mjcf_actuator_names:
+                raise ContractValidationError(
+                    f"duplicate MJCF actuator name {aname!r} in {model_path}.",
+                    key="robot_model",
+                )
+            seen_mjcf_actuator_names.add(aname)
+        if not aname or aname not in requested_act_set:
+            continue
+        if act_el.tag not in supported_actuator_kinds:
+            raise ContractValidationError(
+                f"Unsupported MJCF actuator type {act_el.tag!r} on actuator {aname!r}; "
+                "supported types are 'motor', 'position', 'velocity'.",
+                key="robot_model",
+            )
         jname = attrs.get("joint")
-        if jname and "forcerange" in attrs:
-            lo, hi = _floats(attrs["forcerange"], 2)
+        if not jname:
+            continue
+        force_limited_attr = _parse_bool_attr(
+            attrs.get("forcelimited"),
+            label=f"MJCF actuator {aname!r} forcelimited",
+            allow_auto=True,
+        )
+        cand_force = (
+            _parse_range(
+                attrs["forcerange"],
+                label=f"MJCF actuator {aname!r} forcerange",
+            )
+            if "forcerange" in attrs
+            else None
+        )
+        if force_limited_attr is True and cand_force is None:
+            raise ValueError(
+                f"MJCF actuator {aname!r} sets forcelimited='true' without forcerange."
+            )
+        force_limited = (
+            force_limited_attr if force_limited_attr is not None else autolimits
+        ) and cand_force is not None
+        if force_limited and cand_force is not None:
+            lo, hi = cand_force
             effort = max(abs(lo), abs(hi))
             if act_el.tag == "velocity":
-                effort *= abs(_parse_gear(attrs, attrs.get("name") or jname))
-            joint_effort_by_joint[jname] = effort
+                effort *= abs(_parse_gear(attrs, aname))
+            if not math.isfinite(effort):
+                raise ValueError(
+                    f"MJCF actuator {aname!r} has non-finite effort limit."
+                )
+            total = joint_effort_by_joint.get(jname, 0.0) + effort
+            if not math.isfinite(total):
+                raise ValueError(
+                    f"MJCF joint {jname!r} has non-finite summed effort limit."
+                )
+            joint_effort_by_joint[jname] = total
+        else:
+            unlimited_effort_joints.add(jname)
 
     def walk_body(
         body_el: ET.Element,
@@ -784,13 +880,17 @@ def translate_robot(
             )
             damping = float(j_attrs.get("damping", "0.0"))
             friction = float(j_attrs.get("frictionloss", "0.0"))
-            if "range" in j_attrs:
+            has_range = "range" in j_attrs
+            if has_range:
                 lo, hi = _floats(j_attrs["range"], 2)
                 if angle_deg and jtype == "hinge":
                     lo, hi = math.radians(lo), math.radians(hi)
             else:
                 lo, hi = -1e6, 1e6
-            effort = joint_effort_by_joint.get(jname, 1e6)
+            if jname in unlimited_effort_joints:
+                effort = max(1e6, joint_effort_by_joint.get(jname, 0.0))
+            else:
+                effort = joint_effort_by_joint.get(jname, 1e6)
             sdf_jtype = "revolute" if jtype == "hinge" else "prismatic"
             sdf_jname = jname
             while sdf_jname in all_link_names or sdf_jname in used_sdf_joint_names:
@@ -819,6 +919,7 @@ def translate_robot(
                     "sdf_name": sdf_jname,
                     "type": jtype,
                     "range": [lo, hi],
+                    "has_range": has_range,
                     "damping": damping,
                     "friction": friction,
                 }
@@ -840,6 +941,8 @@ def translate_robot(
         if not aname or not jname or jname not in joints_by_name:
             continue
         kind = act_el.tag
+        if kind not in supported_actuator_kinds:
+            continue
         kp = float(attrs.get("kp", "1.0" if kind == "position" else "0.0"))
         kv = float(attrs.get("kv", "1.0" if kind == "velocity" else "0.0"))
         if not math.isfinite(kp):
@@ -847,14 +950,74 @@ def translate_robot(
         if not math.isfinite(kv):
             raise ValueError(f"MJCF actuator {aname!r} has non-finite kv: {kv!r}.")
         gear = _parse_gear(attrs, aname)
+        ctrl_limited_attr = _parse_bool_attr(
+            attrs.get("ctrllimited"),
+            label=f"MJCF actuator {aname!r} ctrllimited",
+            allow_auto=True,
+        )
+        cand_ctrl: tuple[float, float] | None = None
         if "ctrlrange" in attrs:
-            c_lo, c_hi = _floats(attrs["ctrlrange"], 2)
-        elif attrs.get("inheritrange") in ("1", "true") or kind == "position":
-            c_lo, c_hi = joints_by_name[jname]["range"]
+            cand_ctrl = _parse_range(
+                attrs["ctrlrange"],
+                label=f"MJCF actuator {aname!r} ctrlrange",
+            )
+        elif "inheritrange" in attrs:
+            scale = _parse_inheritrange(attrs["inheritrange"], aname)
+            jmeta = joints_by_name[jname]
+            if scale > 0.0 and jmeta["has_range"]:
+                j_lo, j_hi = jmeta["range"]
+                if not (math.isfinite(j_lo) and math.isfinite(j_hi)) or j_lo > j_hi:
+                    raise ValueError(
+                        f"MJCF joint {jname!r} requires finite range lo <= hi for "
+                        f"inheritrange, got {jmeta['range']!r}."
+                    )
+                if scale == 1.0:
+                    cand_ctrl = (j_lo, j_hi)
+                else:
+                    mid = 0.5 * j_lo + 0.5 * j_hi
+                    half = (0.5 * j_hi - 0.5 * j_lo) * scale
+                    c_lo, c_hi = mid - half, mid + half
+                    if not (math.isfinite(c_lo) and math.isfinite(c_hi)):
+                        raise ValueError(
+                            f"MJCF actuator {aname!r} inheritrange {attrs['inheritrange']!r} "
+                            f"overflows joint {jname!r} range."
+                        )
+                    cand_ctrl = (c_lo, c_hi)
+        if ctrl_limited_attr is True and cand_ctrl is None:
+            raise ValueError(
+                f"MJCF actuator {aname!r} sets ctrllimited='true' without an effective "
+                "ctrlrange or inheritrange."
+            )
+        ctrl_limited = (
+            ctrl_limited_attr if ctrl_limited_attr is not None else autolimits
+        ) and cand_ctrl is not None
+        if ctrl_limited and cand_ctrl is not None:
+            c_lo, c_hi = cand_ctrl
         else:
             c_lo, c_hi = -1e6, 1e6
-        if "forcerange" in attrs:
-            f_lo, f_hi = _floats(attrs["forcerange"], 2)
+
+        force_limited_attr = _parse_bool_attr(
+            attrs.get("forcelimited"),
+            label=f"MJCF actuator {aname!r} forcelimited",
+            allow_auto=True,
+        )
+        cand_force = (
+            _parse_range(
+                attrs["forcerange"],
+                label=f"MJCF actuator {aname!r} forcerange",
+            )
+            if "forcerange" in attrs
+            else None
+        )
+        if force_limited_attr is True and cand_force is None:
+            raise ValueError(
+                f"MJCF actuator {aname!r} sets forcelimited='true' without forcerange."
+            )
+        force_limited = (
+            force_limited_attr if force_limited_attr is not None else autolimits
+        ) and cand_force is not None
+        if force_limited and cand_force is not None:
+            f_lo, f_hi = cand_force
         else:
             f_lo, f_hi = -1e6, 1e6
         actuators_by_name[aname] = {
@@ -864,7 +1027,9 @@ def translate_robot(
             "kp": kp,
             "kv": kv,
             "gear": gear,
+            "ctrllimited": ctrl_limited,
             "ctrlrange": [c_lo, c_hi],
+            "forcelimited": force_limited,
             "forcerange": [f_lo, f_hi],
         }
 

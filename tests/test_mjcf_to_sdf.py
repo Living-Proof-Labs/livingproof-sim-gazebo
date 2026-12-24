@@ -1760,3 +1760,298 @@ def test_step_control_period_target_retention_and_partial_overwrite():
     }
     # Subsequent empty targets retain the previous targets mapping.
     assert step_control_period(server, state, 1, {}) == {"targets": {"act_a": 0.8}}
+
+
+def test_unsupported_actuator_tags_and_kinds_fail(tmp_path):
+    for tag in ("general", "damper", "intvelocity", "muscle"):
+        xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+            '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+            f'</body></worldbody><actuator><{tag} name="a" joint="j" ctrlrange="-1 1"/>'
+            "</actuator></mujoco>"
+        )
+        p = tmp_path / f"{tag}.xml"
+        p.write_text(xml, encoding="utf-8")
+        model = {
+            "format": "mjcf",
+            "path": str(p),
+            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": ["a"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+        with pytest.raises(ContractValidationError, match="Unsupported MJCF actuator"):
+            translate_robot(model)
+
+    # An unrequested unsupported actuator does not block requested supported ones.
+    mixed = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody><actuator>"
+        '<general name="unused" joint="j"/>'
+        '<motor name="m" joint="j" ctrlrange="-5 5"/>'
+        "</actuator></mujoco>"
+    )
+    mp = tmp_path / "mixed.xml"
+    mp.write_text(mixed, encoding="utf-8")
+    tr = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(mp),
+            "sha256": hashlib.sha256(mp.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": ["m"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+    assert [a["name"] for a in tr.actuators] == ["m"]
+
+    with pytest.raises(ValueError, match="Unsupported actuator kind"):
+        compute_actuator_force({"kind": "general"}, 0.5, 0.0, 0.0)
+
+    # Unsupported requested actuator without joint or with malformed forcerange still
+    # reports Unsupported MJCF actuator type.
+    for extra_attrs in ("", 'joint="j" forcerange="nan 1"'):
+        ux = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+            '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+            f'</body></worldbody><actuator><general name="g" {extra_attrs}/>'
+            "</actuator></mujoco>"
+        )
+        up = tmp_path / "unsup_edge.xml"
+        up.write_text(ux, encoding="utf-8")
+        with pytest.raises(ContractValidationError, match="Unsupported MJCF actuator"):
+            translate_robot(
+                {
+                    "format": "mjcf",
+                    "path": str(up),
+                    "sha256": hashlib.sha256(up.read_bytes()).hexdigest(),
+                    "base_body": "base",
+                    "keyframe": None,
+                    "actuators": ["g"],
+                    "sensors": [],
+                    "control_dt_s": 0.02,
+                }
+            )
+
+
+def test_actuator_limits_inheritrange_and_autolimits_parity(tmp_path):
+    def _tr(xml: str, actuators: list[str]):
+        p = tmp_path / "limits.xml"
+        p.write_text(xml, encoding="utf-8")
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(p),
+                "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "keyframe": None,
+                "actuators": actuators,
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    # <position> without ctrlrange or inheritrange does NOT clamp to joint range.
+    pos_xml = (
+        '<mujoco><compiler angle="radian"/><worldbody>'
+        '<body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0" range="0 2"/></body>'
+        '<body name="u"><joint name="ju" type="hinge" axis="0 1 0"/></body>'
+        '<body name="h"><joint name="jh" type="hinge" axis="0 1 0" range="-1e308 1e308"/></body>'
+        "</body></worldbody><actuator>"
+        '<position name="p_none" joint="j" kp="10"/>'
+        '<position name="p_half" joint="j" kp="10" inheritrange="0.5"/>'
+        '<position name="p_one" joint="j" kp="10" inheritrange="1.0"/>'
+        '<position name="p_zero" joint="j" kp="10" inheritrange="0"/>'
+        '<position name="p_unranged" joint="ju" kp="10" inheritrange="0.5"/>'
+        '<position name="p_huge" joint="jh" kp="10" inheritrange="0.5"/>'
+        '<motor name="m_half" joint="j" inheritrange="0.5"/>'
+        "</actuator></mujoco>"
+    )
+    tr = _tr(
+        pos_xml,
+        ["p_none", "p_half", "p_one", "p_zero", "p_unranged", "p_huge", "m_half"],
+    )
+    by_name = {a["name"]: a for a in tr.actuators}
+    assert by_name["p_none"]["ctrllimited"] is False
+    assert compute_actuator_force(by_name["p_none"], 5.0, 0.0, 0.0) == pytest.approx(
+        50.0
+    )
+    # Midpoint of [0, 2] is 1.0, half-span scaled by 0.5 is 0.5 -> [0.5, 1.5].
+    assert by_name["p_half"]["ctrllimited"] is True
+    assert by_name["p_half"]["ctrlrange"] == pytest.approx([0.5, 1.5])
+    assert by_name["p_one"]["ctrllimited"] is True
+    assert by_name["p_one"]["ctrlrange"] == pytest.approx([0.0, 2.0])
+    assert by_name["p_zero"]["ctrllimited"] is False
+    assert by_name["p_unranged"]["ctrllimited"] is False
+    assert by_name["p_huge"]["ctrlrange"] == pytest.approx([-0.5e308, 0.5e308])
+    assert by_name["m_half"]["ctrllimited"] is True
+    assert by_name["m_half"]["ctrlrange"] == pytest.approx([0.5, 1.5])
+
+    # Degree-mode hinge range converts to radians before inheritrange scaling.
+    deg_xml = (
+        '<mujoco><compiler angle="degree"/><worldbody>'
+        '<body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0" range="-90 90"/></body>'
+        "</body></worldbody><actuator>"
+        '<position name="p_deg" joint="j" kp="10" inheritrange="0.5"/>'
+        "</actuator></mujoco>"
+    )
+    tr_deg = _tr(deg_xml, ["p_deg"])
+    assert tr_deg.actuators[0]["ctrlrange"] == pytest.approx(
+        [-math.pi / 4.0, math.pi / 4.0]
+    )
+
+    # Explicit ctrllimited="false" / forcelimited="false", "auto", and autolimits="false".
+    off_xml = (
+        '<mujoco><compiler angle="radian" autolimits="false"/><worldbody>'
+        '<body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody><actuator>"
+        '<velocity name="v_auto_off" joint="j" kv="10" ctrlrange="-1 1" forcerange="-5 5"/>'
+        '<velocity name="v_auto_attr" joint="j" kv="10" ctrllimited="auto" ctrlrange="-1 1" forcelimited="auto" forcerange="-5 5"/>'
+        '<velocity name="v_explicit_on" joint="j" kv="10" ctrllimited="true" ctrlrange="-1 1" forcelimited="true" forcerange="-5 5"/>'
+        '<velocity name="v_explicit_off" joint="j" kv="10" ctrllimited="false" ctrlrange="-1 1" forcelimited="false" forcerange="-5 5"/>'
+        "</actuator></mujoco>"
+    )
+    tr_off = _tr(
+        off_xml, ["v_auto_off", "v_auto_attr", "v_explicit_on", "v_explicit_off"]
+    )
+    off_map = {a["name"]: a for a in tr_off.actuators}
+    assert off_map["v_auto_off"]["ctrllimited"] is False
+    assert off_map["v_auto_off"]["forcelimited"] is False
+    assert off_map["v_auto_attr"]["ctrllimited"] is False
+    assert off_map["v_auto_attr"]["forcelimited"] is False
+    assert compute_actuator_force(
+        off_map["v_auto_off"], 2.0, 0.0, 0.0
+    ) == pytest.approx(20.0)
+    assert off_map["v_explicit_on"]["ctrllimited"] is True
+    assert off_map["v_explicit_on"]["forcelimited"] is True
+    assert compute_actuator_force(
+        off_map["v_explicit_on"], 2.0, 0.0, 0.0
+    ) == pytest.approx(5.0)
+    assert off_map["v_explicit_off"]["ctrllimited"] is False
+    assert off_map["v_explicit_off"]["forcelimited"] is False
+    assert compute_actuator_force(
+        off_map["v_explicit_off"], 2e6, 0.0, 0.0
+    ) == pytest.approx(2e7)
+
+    # Validation errors on malformed ranges, inheritrange, explicit limited without range, and boolean flags.
+    for attr, pat in (
+        ('ctrlrange="nan 1"', "ctrlrange requires finite"),
+        ('ctrlrange="2 -2"', "ctrlrange requires finite"),
+        ('forcerange="inf 1"', "forcerange requires finite"),
+        ('forcerange="5 1"', "forcerange requires finite"),
+        ('inheritrange="-0.5"', "invalid inheritrange"),
+        ('inheritrange="nan"', "invalid inheritrange"),
+        ('ctrllimited="true"', "ctrllimited='true' without an effective"),
+        ('forcelimited="true"', "forcelimited='true' without forcerange"),
+        ('ctrllimited="yes"', "ctrllimited must be 'true', 'false', or 'auto'"),
+        ('forcelimited="0"', "forcelimited must be 'true', 'false', or 'auto'"),
+    ):
+        bad_xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+            '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+            f'</body></worldbody><actuator><velocity name="a" joint="j" {attr}/>'
+            "</actuator></mujoco>"
+        )
+        with pytest.raises(ValueError, match=pat):
+            _tr(bad_xml, ["a"])
+
+    bad_joint_range = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0" range="2 -2"/></body>'
+        '</body></worldbody><actuator><position name="a" joint="j" inheritrange="1.0"/>'
+        "</actuator></mujoco>"
+    )
+    with pytest.raises(ValueError, match="requires finite range lo <= hi"):
+        _tr(bad_joint_range, ["a"])
+
+    bad_comp = (
+        '<mujoco><compiler autolimits="auto"/><worldbody>'
+        '<body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        '</body></worldbody><actuator><motor name="a" joint="j"/></actuator></mujoco>'
+    )
+    with pytest.raises(ValueError, match="autolimits must be 'true' or 'false'"):
+        _tr(bad_comp, ["a"])
+
+
+def test_multi_actuator_same_joint_sums_sdf_effort_and_rejects_duplicates(tmp_path):
+    xml = (
+        '<mujoco><compiler angle="radian"/><worldbody>'
+        '<body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        '<body name="w2"><joint name="j2" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody><actuator>"
+        '<motor name="m1" joint="j" forcerange="-10 10"/>'
+        '<velocity name="v1" joint="j" kv="5" gear="2" forcerange="-3 3"/>'
+        '<motor name="m2_lim" joint="j2" forcerange="-10 10"/>'
+        '<motor name="m2_unlim" joint="j2" forcelimited="false" forcerange="-1 1"/>'
+        "</actuator></mujoco>"
+    )
+    p = tmp_path / "multi_act.xml"
+    p.write_text(xml, encoding="utf-8")
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    tr = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(p),
+            "sha256": digest,
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": ["m1", "v1", "m2_lim", "m2_unlim"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+    )
+    sdf_root = ET.fromstring(tr.sdf)
+    efforts = {
+        j.get("name"): float(j.find("axis/limit/effort").text)
+        for j in sdf_root.findall("joint")
+    }
+    # 10.0 (m1) + 2.0 * 3.0 (v1) = 16.0; j2 has an unlimited actuator -> 1e6.
+    assert efforts["j"] == pytest.approx(16.0)
+    assert efforts["j2"] == pytest.approx(1e6)
+
+    with pytest.raises(ContractValidationError, match="duplicate actuator"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(p),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": None,
+                "actuators": ["m1", "m1"],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    dup_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody><actuator>"
+        '<motor name="m1" joint="j"/><motor name="m1" joint="j"/>'
+        "</actuator></mujoco>"
+    )
+    dp = tmp_path / "dup.xml"
+    dp.write_text(dup_xml, encoding="utf-8")
+    with pytest.raises(ContractValidationError, match="duplicate MJCF actuator"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(dp),
+                "sha256": hashlib.sha256(dp.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "keyframe": None,
+                "actuators": ["m1"],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )

@@ -129,6 +129,8 @@ with the same shape of example. Gazebo is not started in that case either.
   `step`) becomes a static model with the same name. The model pose is the box
   centre. The collision and visual box size is the declared size, copied
   verbatim. Box bounds (`centre +/- size / 2`) and spans must remain finite.
+- Geometry names (for boxes and ramps) may not collide with Gazebo's reserved
+  model names (`places`, `probe`, `robot`, and `livingproof_screencast_camera`).
 - Pitched ramps become rotated static box models matching the `0.4` corner
   convention (all corner coordinates must remain finite); stepped ramps become
   static models with one box collision and visual per step inside link `link`
