@@ -21,7 +21,6 @@ from typing import Any
 from livingproof_sim_gazebo.mjcf_to_sdf import (
     quat_conj,
     quat_mul,
-    quat_normalize,
     quat_rotate,
 )
 from livingproof_sim_gazebo.realization import (
@@ -96,13 +95,14 @@ def compute_sensor_values(
     ]:
         st = link_states[spec["link"]]
         lpos = tuple(st["pos"])
-        lquat = quat_normalize(tuple(st["quat"]))
+        lquat = _normalize_quat_float(tuple(st["quat"]))
         lvel = tuple(st["linvel"])
         lang = tuple(st["angvel"])
         lacc = tuple(st["linacc"])
         off = quat_rotate(lquat, tuple(spec["local_pos"]))
         pos = (lpos[0] + off[0], lpos[1] + off[1], lpos[2] + off[2])
-        quat = quat_normalize(quat_mul(lquat, tuple(spec["local_quat"])))
+        spec_lquat = _normalize_quat_float(tuple(spec["local_quat"]))
+        quat = _normalize_quat_float(quat_mul(lquat, spec_lquat))
         vel_off = _cross(lang, off)
         linvel = (lvel[0] + vel_off[0], lvel[1] + vel_off[1], lvel[2] + vel_off[2])
         return pos, quat, linvel, lang, lacc
@@ -427,12 +427,13 @@ def _slab_projection_points(
     corners: list[tuple[float, float, float]], half_z: float
 ) -> list[tuple[float, float]]:
     pts = [(c[0], c[1]) for c in corners if -half_z <= c[2] <= half_z]
+    planes = (0.0,) if half_z == 0.0 else (-half_z, half_z)
     for i, j in _BOX_EDGES:
         ca, cb = corners[i], corners[j]
         dz = cb[2] - ca[2]
         if dz == 0.0:
             continue
-        for plane in (-half_z, half_z):
+        for plane in planes:
             t = (plane - ca[2]) / dz
             if math.isfinite(t) and 0.0 < t < 1.0:
                 pts.append((ca[0] + t * (cb[0] - ca[0]), ca[1] + t * (cb[1] - ca[1])))
