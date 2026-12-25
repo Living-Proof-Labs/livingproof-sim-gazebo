@@ -146,11 +146,18 @@ def _step_count(
     return count
 
 
+def _finite_float(value, label: str) -> float:
+    if not _finite_number(value):
+        raise ValueError(f"{label} {_safe_repr(value)} must be a finite number.")
+    return float(value)
+
+
 def reset_main(path, scenario):
     """Read the world back, then drive the probe (the reset is a reload; see realization.py)."""
     names = scenario["models"]
     drive, markers = scenario["reset"], scenario["markers"]
     drive_steps = _step_count(drive["seconds"], scenario["dt"], "reset drive")
+    drive_speed = _finite_float(drive["speed"], "reset drive speed")
     fixture = TestFixture(str(path))
     state = {"phase": "before", "enabled": False}
 
@@ -163,7 +170,7 @@ def reset_main(path, scenario):
                 ).enable_bounding_box_checks(ecm, True)
             state["enabled"] = True
         probe = Model(world.model_by_name(ecm, "probe"))
-        v = drive["speed"] if state["phase"] == "drive" else 0.0
+        v = drive_speed if state["phase"] == "drive" else 0.0
         if state["phase"] == "hold":
             return  # keep the driven pose until the reset
         Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [v])
@@ -180,7 +187,11 @@ def reset_main(path, scenario):
             pose = Link(
                 Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
             ).world_pose(ecm)
-            state["driven_x"] = pose.pos().x()
+            if pose is not None:
+                x = pose.pos().x()
+                if not math.isfinite(x):
+                    raise RuntimeError("non-finite probe state")
+                state["driven_x"] = x
             state["drive_left"] -= 1
             if state["drive_left"] <= 0:
                 state["phase"] = "hold"
@@ -190,14 +201,23 @@ def reset_main(path, scenario):
     fixture.finalize()
     server = fixture.server()
     server.run(True, 5, False)
-    state["phase"], state["drive_left"] = "drive", 10**9
+    if "before" not in state:
+        raise RuntimeError("loaded world returned no bounding boxes")
+    if "probe" not in state["before"]:
+        raise RuntimeError("loaded world returned no probe pose")
+    before_x = state["before"]["probe"][0]
+    if not math.isfinite(before_x):
+        raise RuntimeError("non-finite probe state")
+    state["phase"], state["drive_left"] = "drive", drive_steps
     if (
         drive_steps
     ):  # run(..., 0, ...) would run forever; a readback-only reload skips it
         server.run(True, drive_steps, False)
-    moved = (
-        state.get("driven_x", state["before"]["probe"][0]) - state["before"]["probe"][0]
-    )
+        if "driven_x" not in state:
+            raise RuntimeError("probe pose unavailable during reset drive")
+    moved = state.get("driven_x", before_x) - before_x
+    if not math.isfinite(moved):
+        raise RuntimeError("non-finite probe state")
     print(json.dumps({"before": state["before"], "moved_x": moved}))
 
 
@@ -222,6 +242,21 @@ def main():
             extra_seconds=run.get("seconds", 0.0),
         )
     )
+    stride = scenario.get("stride", 1)
+    if type(stride) is not int or stride < 1:
+        raise ValueError(
+            f"probe run stride {_safe_repr(stride)} must be a positive integer."
+        )
+    coord = None
+    run_speed = 0.0
+    run_target = None
+    if run and run.get("axis"):
+        coord = run["axis"]
+        if type(coord) is not str or coord not in ("x", "y"):
+            raise ValueError(f"unsupported probe run axis {coord!r}")
+        run_speed = _finite_float(run.get("speed"), "probe run speed")
+        if run.get("target") is not None:
+            run_target = _finite_float(run["target"], "probe run target")
     fixture = TestFixture(str(path))
     state = {"enabled": False, "samples": [], "read": None, "step": 0}
     contacts, lock = set(), threading.Lock()
@@ -255,12 +290,9 @@ def main():
         probe = Model(world.model_by_name(ecm, "probe"))
         t = info.iterations * scenario["dt"]
         vx = vy = 0.0
-        if t > run["settle"] and run["axis"]:
-            coord = run["axis"]
-            if coord not in ("x", "y"):
-                raise ValueError(f"unsupported probe run axis {coord!r}")
-            if run.get("target") is None:
-                v = run["speed"]
+        if t > run["settle"] and coord is not None:
+            if run_target is None:
+                v = run_speed
             else:
                 if state["samples"]:
                     pos = state["samples"][-1][coord]
@@ -276,8 +308,8 @@ def main():
                     0.0
                     if pos is None
                     else max(
-                        -abs(run["speed"]),
-                        min(abs(run["speed"]), 10.0 * (run["target"] - pos)),
+                        -abs(run_speed),
+                        min(abs(run_speed), 10.0 * (run_target - pos)),
                     )
                 )
             vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
@@ -302,7 +334,7 @@ def main():
         p, v = vec(pose.pos()), vec(vel)
         if not all(math.isfinite(a) for a in p + v):
             raise RuntimeError("non-finite probe state")
-        if info.iterations % scenario.get("stride", 1):
+        if info.iterations % stride:
             return  # sample at the shared rate: every stride-th physics step
         state["samples"].append(
             {
