@@ -1171,3 +1171,66 @@ def test_contacts_pitched_ramp_tiny_depth_precision_and_start_pose_non_dict():
     with pytest.raises(ContractValidationError) as exc_info:
         sim_mod._start_pose({"id": "w", "places": ["bad"]}, "missing")
     assert exc_info.value.key == "start"
+
+
+def test_start_pose_and_contacts_reject_subclasses_and_bad_places():
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    class _MyFloat(float):
+        pass
+
+    class _MyInt(int):
+        pass
+
+    for bad_places in (None, "abc", 123, {}):
+        with pytest.raises(
+            ContractValidationError, match="places must be a list"
+        ) as exc_info:
+            sim_mod._start_pose({"id": "w", "places": bad_places}, "s")
+        assert exc_info.value.key == "start"
+
+    spec = {
+        "id": "w",
+        "places": [
+            {
+                "name": "pos_sub",
+                "type": "pose",
+                "position": [_MyFloat(1.0), 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "pos_int_sub",
+                "type": "pose",
+                "position": [_MyInt(1), 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "yaw_sub",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": _MyFloat(45.0),
+            },
+        ],
+    }
+    for name in ("pos_sub", "pos_int_sub", "yaw_sub"):
+        with pytest.raises(ContractValidationError) as exc_info:
+            sim_mod._start_pose(spec, name)
+        assert exc_info.value.key == "start"
+
+    box = {"name": "b", "centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
+    assert (
+        sim_mod._point_box_within_probe_tol([0.5, 0.0, 0.0], box, _MyFloat(0.1), 0.0)[0]
+        is False
+    )
+    assert (
+        sim_mod._point_box_within_probe_tol([0.5, 0.0, 0.0], box, _MyInt(1), 0.0)[0]
+        is False
+    )
+    assert (
+        sim_mod._point_box_within_probe_tol([0.5, 0.0, 0.0], box, 0.1, _MyFloat(0.0))[0]
+        is False
+    )
+    assert sim_mod._contacts([0.5, 0.0, 0.0], _MyFloat(0.1), [box]) == []
+    assert sim_mod._contacts([0.5, 0.0, 0.0], _MyInt(1), [box]) == []

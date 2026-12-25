@@ -12871,3 +12871,329 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
                 pkg._world_worker = prev_attr
             elif hasattr(pkg, "_world_worker"):
                 delattr(pkg, "_world_worker")
+
+
+def test_read_back_guards_and_realization_validation_hardening(
+    tmp_path: Path, monkeypatch
+):
+    import importlib
+    import json
+    import math
+    import sys
+    import types
+
+    import livingproof_sim_gazebo as pkg
+
+    class _MyFloat(float):
+        pass
+
+    class _MyInt(int):
+        pass
+
+    class _FakeTitleKey(str):
+        def __eq__(self, other):
+            return other == "title" or super().__eq__(other)
+
+        def __hash__(self):
+            return hash("title")
+
+    class _FakeNameKey(str):
+        def __eq__(self, other):
+            return other == "name" or super().__eq__(other)
+
+        def __hash__(self):
+            return hash("name")
+
+    # 1. load_realizations() rejects non-object JSON files with SpecError.
+    bad_dir = tmp_path / "bad_realizations"
+    bad_dir.mkdir()
+    (bad_dir / "bad.gazebo.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(realization.SpecError, match="must contain a JSON object"):
+        realization.load_realizations(bad_dir)
+
+    # 2. _first_unknown_key(), boundaries edges, and traversals reject str-subclass keys.
+    document, _ = _load_fixture("obstacles.json")
+    ext = copy.deepcopy(_write_realization(tmp_path, document))
+    bad_world = copy.deepcopy(document)
+    bad_world.pop("title", None)
+    bad_world[_FakeTitleKey("evil")] = 123
+    with pytest.raises(realization.Unsupported, match="top-level field"):
+        realization.supported(bad_world, ext)
+
+    bad_boundary_world = copy.deepcopy(document)
+    bad_boundary_world["boundaries"] = {
+        "vertices": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        "edges": [
+            {_FakeNameKey("evil"): "e0", "kind": "wall"},
+            {"name": "e1", "kind": "wall"},
+            {"name": "e2", "kind": "wall"},
+        ],
+    }
+    with pytest.raises(realization.Unsupported, match="boundaries edges\\[0\\]"):
+        realization.supported(bad_boundary_world, ext)
+
+    corner_path = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "worlds"
+        / "hallway-corner"
+        / "0.3.0"
+        / "world.json"
+    )
+    corner_doc = json.loads(corner_path.read_text(encoding="utf-8"))
+    corner_ext = next(
+        r
+        for r in realization.load_realizations()
+        if r["world_id"] == "hallway-corner" and r["world_version"] == "0.3.0"
+    )
+    bad_corner = copy.deepcopy(corner_doc)
+    trav = dict(bad_corner["traversals"][0])
+    trav_name = trav.pop("name")
+    trav[_FakeNameKey("evil")] = trav_name
+    bad_corner["traversals"][0] = trav
+    with pytest.raises(realization.Unsupported, match="traversals\\[0\\]"):
+        realization.supported(bad_corner, corner_ext)
+
+    # 3. supported() rejects non-string note/_path and non-string or empty probe.drive.
+    for bad_note in (123, None, []):
+        bad_ext = copy.deepcopy(ext)
+        bad_ext["note"] = bad_note
+        with pytest.raises(realization.Unsupported, match="extension note"):
+            realization.supported(document, bad_ext)
+    for bad_path in (123, None):
+        bad_ext = copy.deepcopy(ext)
+        bad_ext["_path"] = bad_path
+        with pytest.raises(realization.Unsupported, match="extension _path"):
+            realization.supported(document, bad_ext)
+    for bad_drive in ("", 123, None):
+        bad_ext = copy.deepcopy(ext)
+        bad_ext["probe"]["drive"] = bad_drive
+        with pytest.raises(realization.Unsupported, match="extension probe\\.drive"):
+            realization.supported(document, bad_ext)
+
+    # 4. _probe_mass_inertia() avoids intermediate radius**3 overflow/underflow and subnormal loss.
+    res_big_r = realization._probe_mass_inertia(1e103, 1e-300)
+    assert res_big_r is not None
+    expected_mass = (4.0 / 3.0 * math.pi) * 1e9
+    expected_inertia = 0.4 * expected_mass * 1e206
+    assert res_big_r[0] == pytest.approx(expected_mass, rel=1e-14)
+    assert res_big_r[1] == pytest.approx(expected_inertia, rel=1e-14)
+
+    res_small_r = realization._probe_mass_inertia(1e-120, 1e300)
+    assert res_small_r is not None
+    expected_small_mass = (4.0 / 3.0 * math.pi) * 1e-60
+    expected_small_inertia = 0.4 * expected_small_mass * 1e-240
+    assert res_small_r[0] == pytest.approx(expected_small_mass, rel=1e-14)
+    assert res_small_r[1] == pytest.approx(expected_small_inertia, rel=1e-14)
+
+    res_sub_r3 = realization._probe_mass_inertia(1.3521e-108, 1e300)
+    assert res_sub_r3 is not None
+    assert res_sub_r3[0] == pytest.approx(1.0354164194714962e-23, rel=1e-14)
+    assert res_sub_r3[1] == pytest.approx(7.57168720708646e-240, rel=1e-14)
+
+    res_sub_d = realization._probe_mass_inertia(1e5, 5e-324)
+    assert res_sub_d is not None
+    assert res_sub_d[0] == pytest.approx(2.0695373378212756e-308, rel=1e-14)
+    assert res_sub_d[1] == pytest.approx(8.278149351285102e-299, rel=1e-14)
+
+    assert realization._probe_mass_inertia(1e103, 1.0) is None
+    assert realization._probe_mass_inertia(1e-120, 1.0) is None
+
+    # 5. to_sdf(..., probe=...) and boxes_reached() reject int/float subclasses;
+    # boxes_reached() does not exhaust single-pass skip iterators and preserves sets.
+    for bad_probe in ([_MyFloat(0.0), 0.0, 0.1], [_MyInt(0), 0.0, 0.1]):
+        with pytest.raises(ValueError, match="probe must be a sequence"):
+            realization.to_sdf(document, ext, probe=bad_probe)
+
+    boxes = {
+        "b": {"min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]},
+        "a": {"min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]},
+    }
+    samples = [{"x": 0.5, "y": 0.5, "z": 0.5}]
+    assert realization.boxes_reached(
+        samples, boxes, 0.0, 0.0, skip=(name for name in ("a",))
+    ) == ["b"]
+    assert realization.boxes_reached(samples, boxes, 0.0, 0.0, skip={"a"}) == ["b"]
+    assert realization.boxes_reached(samples, boxes, _MyFloat(0.1), 0.0, skip=()) == []
+    assert realization.boxes_reached(samples, boxes, 0.0, _MyFloat(0.1), skip=()) == []
+    assert realization.boxes_reached(samples, boxes, _MyInt(1), 0.0, skip=()) == []
+
+    # 6. _world_worker.read_back() guards place pose, gravity, and probe pose.
+    worker_name = "livingproof_sim_gazebo._world_worker"
+    stubbed = False
+    prev_worker = sys.modules.get(worker_name)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        try:
+            ww = importlib.import_module(worker_name)
+        except ModuleNotFoundError:
+            stubbed = True
+            gz_mod = types.ModuleType("gz")
+            gz_math = types.ModuleType("gz.math7")
+            gz_msgs = types.ModuleType("gz.msgs10")
+            gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+            gz_contacts.Contacts = object  # type: ignore[attr-defined]
+            gz_sim = types.ModuleType("gz.sim8")
+            for attr in (
+                "Joint",
+                "Link",
+                "Model",
+                "TestFixture",
+                "World",
+                "world_entity",
+            ):
+                setattr(gz_sim, attr, object)
+            gz_transport = types.ModuleType("gz.transport13")
+            gz_transport.Node = object  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "gz", gz_mod)
+            monkeypatch.setitem(sys.modules, "gz.math7", gz_math)
+            monkeypatch.setitem(sys.modules, "gz.msgs10", gz_msgs)
+            monkeypatch.setitem(sys.modules, "gz.msgs10.contacts_pb2", gz_contacts)
+            monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim)
+            monkeypatch.setitem(sys.modules, "gz.transport13", gz_transport)
+            sys.modules.pop(worker_name, None)
+            ww = importlib.import_module(worker_name)
+
+        class _Vec:
+            def __init__(self, x, y, z):
+                self._v = (x, y, z)
+
+            def x(self):
+                return self._v[0]
+
+            def y(self):
+                return self._v[1]
+
+            def z(self):
+                return self._v[2]
+
+        class _Quat:
+            def __init__(self, w, x, y, z):
+                self._v = (w, x, y, z)
+
+            def w(self):
+                return self._v[0]
+
+            def x(self):
+                return self._v[1]
+
+            def y(self):
+                return self._v[2]
+
+            def z(self):
+                return self._v[3]
+
+        class _Pose:
+            def __init__(self, pos, rot=(1.0, 0.0, 0.0, 0.0)):
+                self._p = _Vec(*pos)
+                self._r = _Quat(*rot)
+
+            def pos(self):
+                return self._p
+
+            def rot(self):
+                return self._r
+
+        class _FakeLink:
+            def __init__(self, pose):
+                self._pose = pose
+
+            def world_pose(self, ecm):
+                return self._pose
+
+        class _FakeModel:
+            def __init__(self, links):
+                self._links = links
+
+            def link_by_name(self, ecm, name):
+                return self._links[name]
+
+        class _FakeWorld:
+            def __init__(self, place_pose, gravity, probe_pose):
+                self._place_pose = place_pose
+                self._gravity = gravity
+                self._probe_pose = probe_pose
+
+            def model_by_name(self, ecm, name):
+                if name == "places":
+                    return {"spawn": self._place_pose}
+                if name == "probe":
+                    return {"ball": self._probe_pose}
+                raise KeyError(name)
+
+            def gravity(self, ecm):
+                return self._gravity
+
+        monkeypatch.setattr(ww, "Model", _FakeModel)
+        monkeypatch.setattr(ww, "Link", _FakeLink)
+
+        valid = ww.read_back(
+            _FakeWorld(
+                _Pose((1.0, 2.0, 0.0)), _Vec(0.0, 0.0, -9.81), _Pose((0.0, 0.0, 0.1))
+            ),
+            None,
+            [],
+            ["spawn"],
+        )
+        assert valid is not None
+        assert json.loads(json.dumps(valid, allow_nan=False))["gravity"] == [
+            0.0,
+            0.0,
+            -9.81,
+        ]
+
+        with pytest.raises(ValueError, match="non-finite place pose"):
+            ww.read_back(
+                _FakeWorld(
+                    _Pose((math.nan, 0.0, 0.0)),
+                    _Vec(0.0, 0.0, -9.81),
+                    _Pose((0.0, 0.0, 0.1)),
+                ),
+                None,
+                [],
+                ["spawn"],
+            )
+        with pytest.raises(ValueError, match="invalid place pose quaternion"):
+            ww.read_back(
+                _FakeWorld(
+                    _Pose((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)),
+                    _Vec(0.0, 0.0, -9.81),
+                    _Pose((0.0, 0.0, 0.1)),
+                ),
+                None,
+                [],
+                ["spawn"],
+            )
+        with pytest.raises(ValueError, match="non-finite world gravity"):
+            ww.read_back(
+                _FakeWorld(
+                    _Pose((0.0, 0.0, 0.0)),
+                    _Vec(0.0, 0.0, math.inf),
+                    _Pose((0.0, 0.0, 0.1)),
+                ),
+                None,
+                [],
+                ["spawn"],
+            )
+        with pytest.raises(ValueError, match="non-finite probe pose"):
+            ww.read_back(
+                _FakeWorld(
+                    _Pose((0.0, 0.0, 0.0)),
+                    _Vec(0.0, 0.0, -9.81),
+                    _Pose((0.0, math.inf, 0.1)),
+                ),
+                None,
+                [],
+                ["spawn"],
+            )
+    finally:
+        if stubbed:
+            if prev_worker is None:
+                sys.modules.pop(worker_name, None)
+            else:
+                sys.modules[worker_name] = prev_worker
+            if had_attr:
+                pkg._world_worker = prev_attr
+            elif hasattr(pkg, "_world_worker"):
+                delattr(pkg, "_world_worker")

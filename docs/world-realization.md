@@ -173,7 +173,8 @@ Each `realizations/*.gazebo.json` file allows only these keys:
 | `probe` | `radius`, `density`, `mu`, `drive`, `effort_limit`, `max_speed` |
 
 Any other key, including `geometry`, `places`, a contact margin, a surface
-layer, or an offset, is unsupported. `surface.min_depth` and `surface.soft_cfm`
+layer, or an offset, is unsupported. `note` (when present) must be a string and
+`probe.drive` must be a non-empty string. `surface.min_depth` and `surface.soft_cfm`
 let bodies sink into each other, so they must be `0`. Any other value is
 unsupported.
 
