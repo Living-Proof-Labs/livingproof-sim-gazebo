@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import UserString
 from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -676,7 +677,7 @@ def _safe_vec(value: object, length: int) -> tuple[float, ...] | None:
     """Return ``length`` finite floats, rejecting strings, bytes, and ranges."""
     if (
         not isinstance(value, Sequence)
-        or isinstance(value, (str, bytes, bytearray, memoryview, range))
+        or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
         or len(value) != length
     ):
         return None

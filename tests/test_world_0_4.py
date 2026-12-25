@@ -11277,6 +11277,7 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
 
 def test_contact_validation_sphere_precision_and_subnormal_capsule(monkeypatch) -> None:
     """Reject bad vectors, tighten sphere precision, and escalate (0.0, tiny)."""
+    from collections import UserString
     from fractions import Fraction
 
     from livingproof_sim_gazebo import _robot_worker as worker_mod
@@ -11291,7 +11292,14 @@ def test_contact_validation_sphere_precision_and_subnormal_capsule(monkeypatch) 
     assert realization._safe_float(1) == 1.0
     assert realization._safe_float("1.0") == 1.0
 
-    for bad_vec3 in ("123", b"123", bytearray(b"123"), memoryview(b"123"), range(3)):
+    for bad_vec3 in (
+        "123",
+        UserString("123"),
+        b"123",
+        bytearray(b"123"),
+        memoryview(b"123"),
+        range(3),
+    ):
         assert realization._safe_vec(bad_vec3, 3) is None
         assert math.isnan(realization.point_box_signed_distance(bad_vec3, unit_box))
         assert math.isnan(realization.point_box_distance(bad_vec3, unit_box))
@@ -11416,19 +11424,32 @@ def test_contact_validation_sphere_precision_and_subnormal_capsule(monkeypatch) 
     res_tiny = worker_mod._capsule_box_contact_depth(
         (0.5, 0.0, 0.0), (0.6, 0.0, 0.0), 0.1, unit_box
     )
-    assert exact_calls == 1 and res_tiny == pytest.approx(0.1)
+    assert exact_calls == 1 and res_tiny == 0.1
+    res_out = worker_mod._capsule_box_contact_depth(
+        (0.5 + 1e-10, 0.0, 0.0), (0.6, 0.0, 0.0), 0.0, unit_box, tol=0.0
+    )
+    assert exact_calls == 2 and res_out is None
 
-    # 5. Additive error bounds in _segment_box_distance_with_err enclose exact distance.
+    # 5. Additive error bounds in _segment_box_distance_with_err enclose exact distance
+    #    on a non-intersecting rotated fast-path segment.
+    seg_exact_calls = 0
+    orig_seg_exact = realization._segment_box_distance_exact
+
+    def _spy_seg_exact(*args, **kwargs):
+        nonlocal seg_exact_calls
+        seg_exact_calls += 1
+        return orig_seg_exact(*args, **kwargs)
+
+    monkeypatch.setattr(realization, "_segment_box_distance_exact", _spy_seg_exact)
     q_seg = (math.cos(0.35), 0.1, -0.2, math.sin(0.35))
     box_seg = {
-        "centre": [1234.5, -567.25, 89.125],
-        "size": [2.0, 3.0, 1.5],
+        "centre": [1000.0, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
         "quat": q_seg,
     }
-    p0_seg = (1237.0, -565.0, 91.0)
-    p1_seg = (1235.0, -568.5, 88.0)
+    p0_seg = (1005.0, 2.0, 1.0)
+    p1_seg = (1005.0, -2.0, -1.0)
     d_seg, err_seg = realization._segment_box_distance_with_err(p0_seg, p1_seg, box_seg)
-    d_seg_ex = realization._segment_box_distance_exact(
-        p0_seg, p1_seg, box_seg["centre"], box_seg["size"], q_seg
-    )
+    assert seg_exact_calls == 0 and d_seg > 0.0 and err_seg > 0.0
+    d_seg_ex = orig_seg_exact(p0_seg, p1_seg, box_seg["centre"], box_seg["size"], q_seg)
     assert abs(d_seg - d_seg_ex) <= err_seg
