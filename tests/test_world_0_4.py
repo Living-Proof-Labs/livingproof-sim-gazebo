@@ -11273,3 +11273,183 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
         else:
             sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+
+
+def test_contact_validation_sphere_precision_and_subnormal_capsule(monkeypatch) -> None:
+    """Reject bad vectors, tighten sphere precision, and escalate (0.0, tiny)."""
+    from collections import UserString
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    unit_box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0], "quat": ident}
+
+    # 1. _safe_vec rejects strings, bytes, ranges, bool elements, and wrong lengths
+    #    while preserving _safe_float's numeric-string scalar contract (line 4605).
+    assert realization._safe_float(True) is None
+    assert realization._safe_float(1) == 1.0
+    assert realization._safe_float("1.0") == 1.0
+
+    for bad_vec3 in (
+        "123",
+        UserString("123"),
+        b"123",
+        bytearray(b"123"),
+        memoryview(b"123"),
+        range(3),
+    ):
+        assert realization._safe_vec(bad_vec3, 3) is None
+        assert math.isnan(realization.point_box_signed_distance(bad_vec3, unit_box))
+        assert math.isnan(realization.point_box_distance(bad_vec3, unit_box))
+        assert math.isnan(
+            realization.segment_box_distance(bad_vec3, (0, 0, 0), unit_box)
+        )
+        assert realization.ray_box_distance(bad_vec3, (1, 0, 0), unit_box) is None
+        assert (
+            worker_mod._obb_box_contact_depth(
+                bad_vec3, (0.5, 0.5, 0.5), ident, unit_box
+            )
+            is None
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth(bad_vec3, 0.5, 0.5, ident, unit_box)
+            is None
+        )
+        assert (
+            worker_mod._capsule_box_contact_depth(bad_vec3, (0, 0, 0), 0.5, unit_box)
+            is None
+        )
+        hit, d_probe = sim_mod._point_box_within_probe_tol(
+            bad_vec3, unit_box, 0.1, 1e-6
+        )
+        assert hit is False and math.isnan(d_probe)
+
+    for bad_vec3 in ([1, 2], [1, 2, 3, 4], [True, 0, 0], ["bad", 0, 0]):
+        assert realization._safe_vec(bad_vec3, 3) is None
+        assert math.isnan(realization.point_box_signed_distance(bad_vec3, unit_box))
+
+    for bad_quat in ("1000", [1, 0, 0], [True, 0, 0, 0], ["bad", 0, 0, 0]):
+        assert realization._safe_vec(bad_quat, 4) is None
+        q_box = {**unit_box, "quat": bad_quat}
+        assert math.isnan(realization.point_box_signed_distance((0, 0, 0), q_box))
+        assert math.isnan(realization.segment_box_distance((0, 0, 0), (0, 0, 0), q_box))
+        assert realization.ray_box_distance((0, 0, 0), (1, 0, 0), q_box) is None
+        assert worker_mod._box_fractions(q_box) is None
+        assert (
+            worker_mod._ray_box_distance_exact_from_fractions(
+                (Fraction(0), Fraction(0), Fraction(0)),
+                (Fraction(1), Fraction(0), Fraction(0)),
+                q_box,
+            )
+            is None
+        )
+
+    # 2. Sphere relative precision just above depth_guard matches exact Fraction depth.
+    q = (math.cos(0.3), 0.0, 0.0, math.sin(0.3))
+    off = realization._quat_rotate(q, (500.0, 0.0, 0.0))
+    col_s = {
+        "name": "s",
+        "link": "body",
+        "shape": "sphere",
+        "params": {"radius": 1.0},
+        "local_pos": [500.0, 0.0, 0.0],
+        "local_quat": [1.0, 0.0, 0.0, 0.0],
+    }
+    ls_s = {"body": {"pos": [0.0, 0.0, 0.0], "quat": list(q)}}
+    geom_s = [
+        {
+            "name": "wall",
+            "type": "box",
+            "role": "wall",
+            "centre": [off[0] + 1.5 - 4e-11, off[1], off[2]],
+            "size": [1.0, 10.0, 10.0],
+        }
+    ]
+    got_s = worker_mod.compute_collider_contacts([col_s], ls_s, geom_s)
+    off_f = worker_mod._frame_off_exact(q, (500.0, 0.0, 0.0))
+    cen_f = worker_mod._frame_pos_exact((0.0, 0.0, 0.0), off_f)
+    exp_s = worker_mod._sphere_box_contact_depth_from_fractions(
+        cen_f, Fraction(1.0), geom_s[0], 1e-6
+    )
+    assert len(got_s) == 1 and got_s[0]["depth"] == exp_s
+
+    # 3. Rotationally invariant sphere ignores non-finite col_lquat_raw without crashing
+    #    or suppressing exact fallback.
+    col_nanq = {**col_s, "local_quat": [math.nan, 0.0, 0.0, 0.0]}
+    got_nanq = worker_mod.compute_collider_contacts([col_nanq], ls_s, geom_s)
+    assert got_nanq == got_s
+
+    # Force needs_exact=True via large local_pos with NaN col_lquat_raw.
+    col_nanq_exact = {
+        **col_s,
+        "local_pos": [1e6, 0.0, 0.0],
+        "local_quat": [math.nan, 0.0, 0.0, 0.0],
+    }
+    off_big = realization._quat_rotate(q, (1e6, 0.0, 0.0))
+    geom_big = [
+        {
+            "name": "wall",
+            "type": "box",
+            "role": "wall",
+            "centre": [off_big[0] + 0.5, off_big[1], off_big[2]],
+            "size": [2.0, 2.0, 2.0],
+        }
+    ]
+    got_big_nanq = worker_mod.compute_collider_contacts(
+        [col_nanq_exact], ls_s, geom_big
+    )
+    got_big_ok = worker_mod.compute_collider_contacts(
+        [{**col_nanq_exact, "local_quat": [1.0, 0.0, 0.0, 0.0]}], ls_s, geom_big
+    )
+    assert got_big_nanq == got_big_ok and len(got_big_ok) == 1
+
+    # 4. _capsule_box_contact_depth escalates (0.0, tiny) to exact instead of core SAT.
+    tiny = math.nextafter(0.0, 1.0)
+    monkeypatch.setattr(
+        worker_mod, "_segment_box_distance_with_err", lambda *_a, **_k: (0.0, tiny)
+    )
+    exact_calls = 0
+    orig_cap_exact = worker_mod._capsule_box_contact_depth_from_fractions
+
+    def _spy_cap_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_cap_exact(*args, **kwargs)
+
+    monkeypatch.setattr(
+        worker_mod, "_capsule_box_contact_depth_from_fractions", _spy_cap_exact
+    )
+    res_tiny = worker_mod._capsule_box_contact_depth(
+        (0.5, 0.0, 0.0), (0.6, 0.0, 0.0), 0.1, unit_box
+    )
+    assert exact_calls == 1 and res_tiny == 0.1
+    res_out = worker_mod._capsule_box_contact_depth(
+        (0.5 + 1e-10, 0.0, 0.0), (0.6, 0.0, 0.0), 0.0, unit_box, tol=0.0
+    )
+    assert exact_calls == 2 and res_out is None
+
+    # 5. Additive error bounds in _segment_box_distance_with_err enclose exact distance
+    #    on a non-intersecting rotated fast-path segment.
+    seg_exact_calls = 0
+    orig_seg_exact = realization._segment_box_distance_exact
+
+    def _spy_seg_exact(*args, **kwargs):
+        nonlocal seg_exact_calls
+        seg_exact_calls += 1
+        return orig_seg_exact(*args, **kwargs)
+
+    monkeypatch.setattr(realization, "_segment_box_distance_exact", _spy_seg_exact)
+    q_seg = (math.cos(0.35), 0.1, -0.2, math.sin(0.35))
+    box_seg = {
+        "centre": [1000.0, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
+        "quat": q_seg,
+    }
+    p0_seg = (1005.0, 2.0, 1.0)
+    p1_seg = (1005.0, -2.0, -1.0)
+    d_seg, err_seg = realization._segment_box_distance_with_err(p0_seg, p1_seg, box_seg)
+    assert seg_exact_calls == 0 and d_seg > 0.0 and err_seg > 0.0
+    d_seg_ex = orig_seg_exact(p0_seg, p1_seg, box_seg["centre"], box_seg["size"], q_seg)
+    assert abs(d_seg - d_seg_ex) <= err_seg

@@ -17,6 +17,8 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import UserString
+from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
@@ -671,6 +673,20 @@ def _safe_float(value: object) -> float | None:
     return out if math.isfinite(out) else None
 
 
+def _safe_vec(value: object, length: int) -> tuple[float, ...] | None:
+    """Return ``length`` finite floats, rejecting strings, bytes, and ranges."""
+    if (
+        not isinstance(value, Sequence)
+        or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
+        or len(value) != length
+    ):
+        return None
+    vals = tuple(_safe_float(v) for v in value)
+    if any(v is None for v in vals):
+        return None
+    return vals  # type: ignore[return-value]
+
+
 def point_box_distance(
     point: tuple[float, float, float] | list[float], box: dict
 ) -> float:
@@ -769,11 +785,11 @@ def _point_box_signed_distance_with_err(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    p_vals = tuple(_safe_float(v) for v in point)
-    c_vals = tuple(_safe_float(v) for v in centre)
-    s_vals = tuple(_safe_float(v) for v in size)
-    q_vals = tuple(_safe_float(v) for v in quat)
-    if any(v is None for v in (*p_vals, *c_vals, *s_vals, *q_vals)):
+    p_vals = _safe_vec(point, 3)
+    c_vals = _safe_vec(centre, 3)
+    s_vals = _safe_vec(size, 3)
+    q_vals = _safe_vec(quat, 4)
+    if p_vals is None or c_vals is None or s_vals is None or q_vals is None:
         return (math.nan, 0.0)
     pf: tuple[float, float, float] = p_vals  # type: ignore[assignment]
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
@@ -999,12 +1015,18 @@ def _segment_box_distance_with_err(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    p0_vals = tuple(_safe_float(v) for v in p0)
-    p1_vals = tuple(_safe_float(v) for v in p1)
-    c_vals = tuple(_safe_float(v) for v in centre)
-    s_vals = tuple(_safe_float(v) for v in size)
-    q_vals = tuple(_safe_float(v) for v in quat)
-    if any(v is None for v in (*p0_vals, *p1_vals, *c_vals, *s_vals, *q_vals)):
+    p0_vals = _safe_vec(p0, 3)
+    p1_vals = _safe_vec(p1, 3)
+    c_vals = _safe_vec(centre, 3)
+    s_vals = _safe_vec(size, 3)
+    q_vals = _safe_vec(quat, 4)
+    if (
+        p0_vals is None
+        or p1_vals is None
+        or c_vals is None
+        or s_vals is None
+        or q_vals is None
+    ):
         return (math.nan, 0.0)
     p0f: tuple[float, float, float] = p0_vals  # type: ignore[assignment]
     p1f: tuple[float, float, float] = p1_vals  # type: ignore[assignment]
@@ -1136,10 +1158,10 @@ def _segment_box_distance_with_err(
             max_err = max(max_err, val_err)
             if val < -half[i]:
                 u = a[i] + half[i]
-                max_err = max(max_err, abs(_two_sum_err(a[i], half[i])))
+                max_err = max(max_err, pos_errs[i] + abs(_two_sum_err(a[i], half[i])))
             elif val > half[i]:
                 u = a[i] - half[i]
-                max_err = max(max_err, abs(_two_sum_err(a[i], -half[i])))
+                max_err = max(max_err, pos_errs[i] + abs(_two_sum_err(a[i], -half[i])))
             else:
                 continue
             if not math.isfinite(u) or _has_subnormal((u,)):
@@ -1167,7 +1189,8 @@ def _segment_box_distance_with_err(
                 t_star = mid
             max_err = max(
                 max_err,
-                16.0 * _FLOAT64_EPS * scale * (1.0 if qf != _IDENTITY_QUAT else 0.0),
+                max(pos_errs)
+                + 16.0 * _FLOAT64_EPS * scale * (1.0 if qf != _IDENTITY_QUAT else 0.0),
             )
         else:
             t_star = mid
@@ -1183,7 +1206,8 @@ def _segment_box_distance_with_err(
             if td != 0.0:
                 max_err = max(
                     max_err,
-                    abs(_two_sum_err(a[i], td))
+                    pos_errs[i]
+                    + abs(_two_sum_err(a[i], td))
                     + 8.0 * _FLOAT64_EPS * (abs(a[i]) + abs(td)),
                 )
         best = min(best, _point_aabb_distance(pt, half))
@@ -1284,12 +1308,18 @@ def ray_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    o_vals = tuple(_safe_float(v) for v in origin)
-    d_vals = tuple(_safe_float(v) for v in direction)
-    c_vals = tuple(_safe_float(v) for v in centre)
-    s_vals = tuple(_safe_float(v) for v in size)
-    q_vals = tuple(_safe_float(v) for v in quat)
-    if any(v is None for v in (*o_vals, *d_vals, *c_vals, *s_vals, *q_vals)):
+    o_vals = _safe_vec(origin, 3)
+    d_vals = _safe_vec(direction, 3)
+    c_vals = _safe_vec(centre, 3)
+    s_vals = _safe_vec(size, 3)
+    q_vals = _safe_vec(quat, 4)
+    if (
+        o_vals is None
+        or d_vals is None
+        or c_vals is None
+        or s_vals is None
+        or q_vals is None
+    ):
         return None
     of: tuple[float, float, float] = o_vals  # type: ignore[assignment]
     df: tuple[float, float, float] = d_vals  # type: ignore[assignment]
