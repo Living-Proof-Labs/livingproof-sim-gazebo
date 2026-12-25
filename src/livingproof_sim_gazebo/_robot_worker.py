@@ -1720,6 +1720,336 @@ def _cylinder_box_contact_depth_exact(
     )
 
 
+def _poly_trim(p: tuple[int, ...]) -> tuple[int, ...]:
+    i = len(p)
+    while i > 0 and p[i - 1] == 0:
+        i -= 1
+    return p[:i]
+
+
+def _poly_primitive(p: tuple[int, ...]) -> tuple[int, ...]:
+    p = _poly_trim(p)
+    if not p:
+        return ()
+    g = math.gcd(*p)
+    return p if g == 1 else tuple(c // g for c in p)
+
+
+def _poly_neg(p: tuple[int, ...]) -> tuple[int, ...]:
+    return tuple(-c for c in p)
+
+
+def _poly_sub(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    n = max(len(a), len(b))
+    out = [(a[i] if i < len(a) else 0) - (b[i] if i < len(b) else 0) for i in range(n)]
+    return _poly_trim(tuple(out))
+
+
+def _poly_mul(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    if not a or not b:
+        return ()
+    out = [0] * (len(a) + len(b) - 1)
+    for i, ca in enumerate(a):
+        if ca == 0:
+            continue
+        for j, cb in enumerate(b):
+            out[i + j] += ca * cb
+    return _poly_trim(tuple(out))
+
+
+def _poly_deriv(p: tuple[int, ...]) -> tuple[int, ...]:
+    return _poly_trim(tuple(i * p[i] for i in range(1, len(p))))
+
+
+def _poly_pseudo_rem_pos(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    """Remainder ``K * a - Q * b`` with ``K > 0`` so real-line signs match ``a mod b``."""
+    a = _poly_trim(a)
+    b = _poly_trim(b)
+    db = len(b) - 1
+    if db < 0:
+        raise ZeroDivisionError("polynomial division by zero")
+    if db == 0:
+        return ()
+    lb = b[-1]
+    abs_lb = abs(lb)
+    res = list(a)
+    while len(res) > db:
+        lead = res[-1]
+        if lead != 0:
+            g = math.gcd(abs(lead), abs_lb)
+            scale_a = abs_lb // g
+            scale_b = lead // g if lb > 0 else -(lead // g)
+            for i in range(len(res)):
+                res[i] *= scale_a
+            offset = len(res) - db - 1
+            for i in range(db + 1):
+                res[offset + i] -= scale_b * b[i]
+        res.pop()
+    return _poly_primitive(tuple(res))
+
+
+def _poly_gcd(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    a = _poly_primitive(a)
+    b = _poly_primitive(b)
+    while b:
+        a, b = b, _poly_pseudo_rem_pos(a, b)
+    return _poly_neg(a) if a and a[-1] < 0 else a
+
+
+def _poly_exact_div(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    """Exact division in ``Z[s]`` for primitive divisor ``b`` of ``a``."""
+    a = _poly_trim(a)
+    b = _poly_trim(b)
+    if not a:
+        return ()
+    da, db = len(a) - 1, len(b) - 1
+    rem = list(a)
+    q = [0] * (da - db + 1)
+    lb = b[-1]
+    for i in range(da - db, -1, -1):
+        lead = rem[i + db]
+        if lead == 0:
+            continue
+        qi, r = divmod(lead, lb)
+        if r != 0:
+            raise ValueError("non-exact polynomial division")
+        q[i] = qi
+        for j in range(db + 1):
+            rem[i + j] -= qi * b[j]
+    if any(rem):
+        raise ValueError("non-zero remainder in exact polynomial division")
+    return _poly_trim(tuple(q))
+
+
+def _poly_sqf(p: tuple[int, ...]) -> tuple[int, ...]:
+    p = _poly_primitive(p)
+    if len(p) <= 2:
+        return p
+    g = _poly_gcd(p, _poly_deriv(p))
+    return p if len(g) <= 1 else _poly_primitive(_poly_exact_div(p, g))
+
+
+def _poly_sign_at(p: tuple[int, ...], num: int, den: int) -> int:
+    if not p:
+        return 0
+    val = p[-1]
+    den_pow = 1
+    for i in range(len(p) - 2, -1, -1):
+        den_pow *= den
+        val = val * num + p[i] * den_pow
+    return (val > 0) - (val < 0)
+
+
+def _poly_sign_side(p: tuple[int, ...], num: int, den: int, *, left: bool) -> int:
+    cur = p
+    order = 0
+    while cur:
+        sgn = _poly_sign_at(cur, num, den)
+        if sgn != 0:
+            return -sgn if left and (order & 1) else sgn
+        cur = _poly_deriv(cur)
+        order += 1
+    return 0
+
+
+def _sturm_seq(p: tuple[int, ...]) -> list[tuple[int, ...]]:
+    seq = [p]
+    if len(p) <= 1:
+        return seq
+    seq.append(_poly_primitive(_poly_deriv(p)))
+    while len(seq[-1]) > 1:
+        rem = _poly_pseudo_rem_pos(seq[-2], seq[-1])
+        if not rem:
+            break
+        seq.append(_poly_neg(rem))
+    return seq
+
+
+def _sturm_variations(seq: list[tuple[int, ...]], pt: tuple[int, int]) -> int:
+    num, den = pt
+    changes = 0
+    prev = 0
+    for term in seq:
+        sgn = _poly_sign_at(term, num, den)
+        if sgn == 0:
+            continue
+        if prev != 0 and sgn != prev:
+            changes += 1
+        prev = sgn
+    return changes
+
+
+def _sturm_count_open(
+    seq: list[tuple[int, ...]], lo: tuple[int, int], hi: tuple[int, int]
+) -> int:
+    return (
+        _sturm_variations(seq, lo)
+        - _sturm_variations(seq, hi)
+        - (1 if _poly_sign_at(seq[0], hi[0], hi[1]) == 0 else 0)
+    )
+
+
+def _rat_mid(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int]:
+    num = a[0] * b[1] + b[0] * a[1]
+    den = 2 * a[1] * b[1]
+    g = math.gcd(abs(num), den)
+    return (num // g, den // g)
+
+
+def _exists_polys_pos_open(
+    polys: list[tuple[int, ...]], lo: tuple[int, int], hi: tuple[int, int]
+) -> bool:
+    """Return True iff some ``s`` in ``(lo, hi)`` makes every polynomial positive."""
+    nonconst: list[tuple[int, ...]] = []
+    for raw in polys:
+        p = _poly_primitive(raw)
+        if not p:
+            return False
+        if len(p) == 1:
+            if p[0] <= 0:
+                return False
+            continue
+        nonconst.append(p)
+    if not nonconst:
+        return True
+    combined: tuple[int, ...] = (1,)
+    for p in nonconst:
+        sp = _poly_sqf(p)
+        g = _poly_gcd(combined, sp)
+        combined = _poly_primitive(_poly_mul(combined, _poly_exact_div(sp, g)))
+    seq = _sturm_seq(combined)
+    stack = [(lo, hi)]
+    while stack:
+        a, b = stack.pop()
+        mid = _rat_mid(a, b)
+        if all(_poly_sign_at(p, mid[0], mid[1]) > 0 for p in nonconst):
+            return True
+        roots = _sturm_count_open(seq, a, b)
+        if roots == 0:
+            continue
+        if roots == 1:
+            if all(
+                _poly_sign_side(p, a[0], a[1], left=False) > 0 for p in nonconst
+            ) or all(_poly_sign_side(p, b[0], b[1], left=True) > 0 for p in nonconst):
+                return True
+            continue
+        stack.append((a, mid))
+        stack.append((mid, b))
+    return False
+
+
+def _linear_root_reduced(lin: tuple[int, ...]) -> tuple[int, int] | None:
+    if len(lin) != 2:
+        return None
+    rn, rd = -lin[0], lin[1]
+    if rd < 0:
+        rn, rd = -rn, -rd
+    g = math.gcd(abs(rn), rd)
+    return (rn // g, rd // g)
+
+
+def _clip_linear_lt_zero(
+    lin: tuple[int, ...], lo: tuple[int, int], hi: tuple[int, int]
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    if not lin:
+        return None
+    if len(lin) == 1:
+        return (lo, hi) if lin[0] < 0 else None
+    root = _linear_root_reduced(lin)
+    assert root is not None
+    rn, rd = root
+    if lin[1] > 0:
+        if rn * hi[1] < hi[0] * rd:
+            hi = root
+    elif rn * lo[1] > lo[0] * rd:
+        lo = root
+    return (lo, hi) if lo[0] * hi[1] < hi[0] * lo[1] else None
+
+
+def _cone_has_sep_exact(
+    lin_q: tuple[Fraction, Fraction],
+    a_q: tuple[Fraction, Fraction, Fraction],
+    b_q: tuple[Fraction, Fraction, Fraction],
+    c_q: tuple[Fraction, Fraction, Fraction],
+    *,
+    r_is_zero: bool,
+    tol_q: Fraction,
+) -> bool:
+    """Exact decision for ``L(s) + sqrt(B(s)) < -sgn(tol_q)*sqrt(C(s))`` on ``(0, 1)``."""
+    unit_lo, unit_hi = (0, 1), (1, 1)
+    d_lin = math.lcm(lin_q[0].denominator, lin_q[1].denominator)
+    lin_i = _poly_trim((int(lin_q[0] * d_lin), int(lin_q[1] * d_lin)))
+    scale = math.lcm(*(coeff.denominator for poly in (a_q, b_q, c_q) for coeff in poly))
+    poly_a = _poly_trim(tuple(int(coeff * scale) for coeff in a_q))
+    poly_b = _poly_trim(tuple(int(coeff * scale) for coeff in b_q))
+    poly_c = _poly_trim(tuple(int(coeff * scale) for coeff in c_q))
+
+    if not lin_i:
+        if tol_q >= 0:
+            return False
+        if r_is_zero:
+            return True
+        return _exists_polys_pos_open([_poly_sub(poly_c, poly_b)], unit_lo, unit_hi)
+
+    if r_is_zero:
+        if tol_q == 0:
+            return _clip_linear_lt_zero(lin_i, unit_lo, unit_hi) is not None
+        if tol_q > 0:
+            iv = _clip_linear_lt_zero(lin_i, unit_lo, unit_hi)
+            return iv is not None and _exists_polys_pos_open(
+                [_poly_sub(poly_a, poly_c)], *iv
+            )
+        if _clip_linear_lt_zero(lin_i, unit_lo, unit_hi) is not None:
+            return True
+        root = _linear_root_reduced(lin_i)
+        if (
+            root is not None
+            and unit_lo[0] * root[1] < root[0] * unit_lo[1]
+            and root[0] * unit_hi[1] < unit_hi[0] * root[1]
+        ):
+            return True
+        iv_pos = _clip_linear_lt_zero(_poly_neg(lin_i), unit_lo, unit_hi)
+        return iv_pos is not None and _exists_polys_pos_open(
+            [_poly_sub(poly_c, poly_a)], *iv_pos
+        )
+
+    if tol_q == 0:
+        iv = _clip_linear_lt_zero(lin_i, unit_lo, unit_hi)
+        return iv is not None and _exists_polys_pos_open(
+            [_poly_sub(poly_a, poly_b)], *iv
+        )
+
+    poly_r = _poly_sub(_poly_sub(poly_a, poly_b), poly_c)
+    poly_p4 = _poly_sub(
+        _poly_mul(poly_r, poly_r), _poly_mul((4,), _poly_mul(poly_b, poly_c))
+    )
+    if tol_q > 0:
+        iv = _clip_linear_lt_zero(lin_i, unit_lo, unit_hi)
+        return iv is not None and _exists_polys_pos_open([poly_r, poly_p4], *iv)
+
+    neg_iv = _clip_linear_lt_zero(lin_i, unit_lo, unit_hi)
+    if neg_iv is not None:
+        poly_s = _poly_sub(_poly_sub(poly_b, poly_a), poly_c)
+        if _exists_polys_pos_open([_poly_neg(poly_s)], *neg_iv) or (
+            _exists_polys_pos_open([_poly_neg(poly_p4)], *neg_iv)
+        ):
+            return True
+    root = _linear_root_reduced(lin_i)
+    if (
+        root is not None
+        and unit_lo[0] * root[1] < root[0] * unit_lo[1]
+        and root[0] * unit_hi[1] < unit_hi[0] * root[1]
+        and _poly_sign_at(_poly_sub(poly_c, poly_b), root[0], root[1]) > 0
+    ):
+        return True
+    pos_iv = _clip_linear_lt_zero(_poly_neg(lin_i), unit_lo, unit_hi)
+    if pos_iv is not None:
+        poly_t = _poly_sub(_poly_sub(poly_c, poly_a), poly_b)
+        if _exists_polys_pos_open([poly_t, poly_p4], *pos_iv):
+            return True
+    return False
+
+
 def _cylinder_box_sat_exact(
     c_f: tuple[Fraction, Fraction, Fraction],
     r_q: Fraction,
@@ -1999,6 +2329,75 @@ def _cylinder_box_sat_exact(
                         vertex_k2,
                     )
                     > 0
+                ):
+                    return sep_sentinel
+        else:
+            # On general (tilted rim-vs-edge) great circles, each open cone
+            # n(s) = (1 - s) * a + s * b for s in (0, 1) has linear L(s) and
+            # quadratic Q(s), G(s), so exact separation reduces to Sturm
+            # root isolation on polynomials of degree <= 4.
+            ray_set: set[tuple[Fraction, Fraction]] = {(f1, f0), (f0, f1)}
+            for pu, pv in (*a_proj, (z1, z2), (bc_u, bc_v)):
+                if pu == 0 and pv == 0:
+                    continue
+                rx, ry = pv, -pu
+                if ry < 0 or (ry == 0 and rx < 0):
+                    rx, ry = -rx, -ry
+                rm = max(abs(rx), abs(ry))
+                ray_set.add((rx / rm, ry / rm))
+            rays = sorted(
+                ray_set,
+                key=lambda ray: (0, f0) if ray[1] == 0 else (1, -ray[0] / ray[1]),
+            )
+            r2 = r_q * r_q
+            t2 = tol_q * tol_q
+            for idx in range(len(rays)):
+                a_ray = rays[idx]
+                b_ray = (
+                    rays[idx + 1] if idx + 1 < len(rays) else (-rays[0][0], -rays[0][1])
+                )
+                mid_u = a_ray[0] + b_ray[0]
+                mid_v = a_ray[1] + b_ray[1]
+                c_u = f0
+                c_v = f0
+                for hb_k, pu, pv in active_axes:
+                    s_k = 1 if mid_u * pu + mid_v * pv > 0 else -1
+                    c_u += hb_k * s_k * pu
+                    c_v += hb_k * s_k * pv
+                bc_mid = mid_u * bc_u + mid_v * bc_v
+                s_bc = (bc_mid > 0) - (bc_mid < 0)
+                c_u -= s_bc * bc_u
+                c_v -= s_bc * bc_v
+                z_mid = mid_u * z1 + mid_v * z2
+                s_z = (z_mid > 0) - (z_mid < 0)
+                c_u += s_z * hl_q * z1
+                c_v += s_z * hl_q * z2
+                l0 = c_u * a_ray[0] + c_v * a_ray[1]
+                l1 = (c_u * b_ray[0] + c_v * b_ray[1]) - l0
+                na = (
+                    a_ray[0] * v1_q[0] + a_ray[1] * v2_q[0],
+                    a_ray[0] * v1_q[1] + a_ray[1] * v2_q[1],
+                    a_ray[0] * z1 + a_ray[1] * z2,
+                )
+                nb = (
+                    b_ray[0] * v1_q[0] + b_ray[1] * v2_q[0],
+                    b_ray[0] * v1_q[1] + b_ray[1] * v2_q[1],
+                    b_ray[0] * z1 + b_ray[1] * z2,
+                )
+                dn = (nb[0] - na[0], nb[1] - na[1], nb[2] - na[2])
+                q0 = na[0] * na[0] + na[1] * na[1]
+                q1 = 2 * (na[0] * dn[0] + na[1] * dn[1])
+                q2 = dn[0] * dn[0] + dn[1] * dn[1]
+                g0 = q0 + na[2] * na[2]
+                g1 = q1 + 2 * na[2] * dn[2]
+                g2 = q2 + dn[2] * dn[2]
+                if _cone_has_sep_exact(
+                    (l0, l1),
+                    (l0 * l0, 2 * l0 * l1, l1 * l1),
+                    (r2 * q0, r2 * q1, r2 * q2),
+                    (t2 * g0, t2 * g1, t2 * g2),
+                    r_is_zero=(r_q == 0),
+                    tol_q=tol_q,
                 ):
                     return sep_sentinel
 
