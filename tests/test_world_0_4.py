@@ -13524,3 +13524,181 @@ def test_cylinder_exact_sep_and_scaled_error_bounds():
         )
         > 0.0
     )
+
+
+def test_world_worker_step_count_overflow_and_dimensions_keys(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Reject rounded count * dt overflow in _world_worker and bad dimensions keys in 0.4."""
+    import sys
+    import types
+
+    # 1. _world_worker._step_count rejects rounded-up count * dt overflowing float64
+    #    both directly and pre-launch in main() / reset_main().
+    launched: list[bool] = []
+
+    class _FailFixture:
+        def __init__(self, _sdf):
+            launched.append(True)
+            raise AssertionError("TestFixture must not launch on overflow")
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = object
+    gz_sim.Link = object
+    gz_sim.Model = object
+    gz_sim.TestFixture = _FailFixture
+    gz_sim.World = object
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = object
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    import livingproof_sim_gazebo as pkg
+
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        import livingproof_sim_gazebo._world_worker as worker
+
+        with pytest.raises(ValueError, match="overflows finite float seconds"):
+            worker._step_count(1.5e308, 1.0e308, "probe run", extra_seconds=0.0)
+        assert worker._step_count(1.0e308, 1.0e308, "probe run") == 1
+
+        sdf_path = tmp_path / "world.sdf"
+        sdf_path.write_text("<sdf/>", encoding="utf-8")
+        for scenario in (
+            {
+                "models": ["floor"],
+                "markers": [],
+                "dt": 1.0e308,
+                "run": {
+                    "settle": 1.5e308,
+                    "seconds": 0.0,
+                    "axis": "x",
+                    "speed": 0.25,
+                },
+            },
+            {
+                "models": ["floor"],
+                "markers": [],
+                "dt": 1.0e308,
+                "reset": {"seconds": 1.5e308, "speed": 0.25},
+            },
+        ):
+            monkeypatch.setattr(
+                sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
+            )
+            with pytest.raises(ValueError, match="overflows finite float seconds"):
+                worker.main()
+        assert launched == []
+    finally:
+        if prev_worker is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")
+
+    # 2. realization.supported() rejects str-subclass keys and unknown keys inside
+    #    livingproof-world/0.4 dimensions, while accepting minimal {"wall_height": 2.0}.
+    class _WallHeightSub(str):
+        def __eq__(self, other: object) -> bool:
+            return other == "wall_height" or super().__eq__(other)
+
+        def __hash__(self) -> int:
+            return hash("wall_height")
+
+    base_world = {
+        "format": realization.FORMAT_04,
+        "id": "dims-check",
+        "content_version": "0.1.0",
+        "units": "m",
+        "dimensions": {"wall_height": 2.0},
+        "geometry": [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [2.0, 2.0, 0.1],
+            }
+        ],
+        "places": [
+            {
+                "name": "spawn-centre",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            }
+        ],
+        "traversals": [],
+    }
+    # Use a valid traversal so only dimensions differs across cases.
+    base_world["places"].extend(
+        [
+            {
+                "name": "start-line",
+                "type": "segment",
+                "points": [[-0.5, -0.5, 0.0], [-0.5, 0.5, 0.0]],
+                "reference": [-0.5, 0.0, 0.0],
+            },
+            {
+                "name": "path",
+                "type": "polyline",
+                "points": [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            },
+            {
+                "name": "finish-line",
+                "type": "segment",
+                "points": [[0.5, -0.5, 0.0], [0.5, 0.5, 0.0]],
+                "reference": [0.5, 0.0, 0.0],
+            },
+        ]
+    )
+    base_world["traversals"] = [
+        {
+            "name": "cross",
+            "from": "start-line",
+            "start": "spawn-centre",
+            "route": "path",
+            "finish": "finish-line",
+        }
+    ]
+    ext = realization.default_realization("dims-check", "0.1.0")
+    realization.supported(base_world, ext)
+
+    bad_subclass = copy.deepcopy(base_world)
+    bad_subclass["dimensions"] = {_WallHeightSub("evil"): 2.0}
+    with pytest.raises(realization.Unsupported, match="dimensions field"):
+        realization.supported(bad_subclass, ext)
+
+    bad_extra = copy.deepcopy(base_world)
+    bad_extra["dimensions"] = {"wall_height": 2.0, "extra": 1.0}
+    with pytest.raises(realization.Unsupported, match="dimensions field 'extra'"):
+        realization.supported(bad_extra, ext)
+
+    bad_missing = copy.deepcopy(base_world)
+    bad_missing["dimensions"] = {"clear_width": 1.5}
+    with pytest.raises(realization.Unsupported, match="dimensions.wall_height"):
+        realization.supported(bad_missing, ext)
+
+    bad_non_dict = copy.deepcopy(base_world)
+    bad_non_dict["dimensions"] = None
+    with pytest.raises(realization.Unsupported, match="dimensions.wall_height"):
+        realization.supported(bad_non_dict, ext)

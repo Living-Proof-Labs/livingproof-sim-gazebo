@@ -1234,3 +1234,67 @@ def test_start_pose_and_contacts_reject_subclasses_and_bad_places():
     )
     assert sim_mod._contacts([0.5, 0.0, 0.0], _MyFloat(0.1), [box]) == []
     assert sim_mod._contacts([0.5, 0.0, 0.0], _MyInt(1), [box]) == []
+
+
+def test_validate_time_span_rejects_overflow_and_uint64_in_all_modes(monkeypatch):
+    from livingproof_sim_gazebo import realization
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    sim_mod._validate_time_span(0, 1, 1e300)
+    sim_mod._validate_time_span(1, 1, 1e300)
+    with pytest.raises(ValueError, match="overflows finite float seconds"):
+        sim_mod._validate_time_span(10**9, 1, 1e300)
+    with pytest.raises(ValueError, match="uint64"):
+        sim_mod._validate_time_span(realization.MAX_UINT64, 2, 0.001)
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        sim_mod, "_worker", lambda *_args, **_kwargs: launched.append("probe") or []
+    )
+    monkeypatch.setattr(
+        sim_mod,
+        "_open_robot_session",
+        lambda *_args, **_kwargs: launched.append("robot"),
+    )
+
+    sim = sim_mod.GazeboSimulator()
+    sim._ready = True
+    sim._period_steps = 1
+    sim._timestep = 1e300
+    sim._sdf = "<sdf/>"
+    sim._start_probe = [0.0, 0.0, 0.1]
+    sim._radius = 0.1
+    sim._geometry = []
+
+    assert len(sim.run({"steps": 0})) == 1
+    with pytest.raises(ValueError, match="overflows finite float seconds"):
+        sim.run({"steps": 10**9})
+
+    sim._translated = object()  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="overflows finite float seconds"):
+        sim.run({"steps": 10**9})
+    sim._period_steps = 2
+    sim._timestep = 0.001
+    with pytest.raises(ValueError, match="uint64"):
+        sim.run({"steps": realization.MAX_UINT64})
+
+    class _DummyRobot:
+        def model(self):
+            raise AssertionError("not called")
+
+        def control(self, _sensors, _command):
+            return {}
+
+    sim._setup_has_robot_model = True
+    sim._period_steps = 1
+    sim._timestep = 1e300
+    with pytest.raises(ValueError, match="overflows finite float seconds"):
+        sim.run_with_robot({"steps": 10**9}, _DummyRobot())  # type: ignore[arg-type]
+    sim._period_steps = 2
+    sim._timestep = 0.001
+    with pytest.raises(ValueError, match="uint64"):
+        sim.run_with_robot(
+            {"steps": realization.MAX_UINT64},
+            _DummyRobot(),  # type: ignore[arg-type]
+        )
+    assert launched == []

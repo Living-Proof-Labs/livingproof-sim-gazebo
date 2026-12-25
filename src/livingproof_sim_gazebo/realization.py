@@ -87,6 +87,14 @@ WORLD_KEYS = {
     # simulator checks shape and place references and builds nothing extra.
     "traversals",
 }
+DIMENSIONS_KEYS = {
+    "clear_width",
+    "length",
+    "wall_height",
+    "wall_thickness",
+    "exterior_width",
+    "floor_thickness",
+}
 BOUNDARY_KINDS = ("wall", "floor-edge")
 ROLE_COLOURS = {
     "floor": "0.80 0.82 0.85 1",
@@ -1890,9 +1898,13 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(fid, ver, f"units {_safe_repr(world.get('units'))}")
     if world_format == FORMAT_04:
         dimensions = world.get("dimensions")
-        wall_height = (
-            dimensions.get("wall_height") if isinstance(dimensions, dict) else None
-        )
+        if isinstance(dimensions, dict):
+            unknown = _first_unknown_key(dimensions, DIMENSIONS_KEYS)
+            if unknown is not None:
+                raise Unsupported(fid, ver, f"dimensions field {_safe_repr(unknown)}")
+            wall_height = dimensions.get("wall_height")
+        else:
+            wall_height = None
         if not _finite_number(wall_height) or float(wall_height) <= 0.0:
             raise Unsupported(
                 fid, ver, f"dimensions.wall_height {_safe_repr(wall_height)}"

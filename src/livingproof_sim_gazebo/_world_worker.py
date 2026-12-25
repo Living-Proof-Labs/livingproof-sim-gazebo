@@ -170,6 +170,18 @@ def _step_count(
             f"{label} duration {_safe_repr(total)} s exceeds the uint64 step limit "
             f"({MAX_UINT64}) for dt {_safe_repr(dt)} s."
         )
+    try:
+        reconstructed = count * dt
+    except OverflowError as exc:
+        raise ValueError(
+            f"{label} duration {_safe_repr(total)} s overflows finite float seconds "
+            f"when rounded to {count} steps of dt {_safe_repr(dt)} s."
+        ) from exc
+    if not math.isfinite(reconstructed):
+        raise ValueError(
+            f"{label} duration {_safe_repr(total)} s overflows finite float seconds "
+            f"when rounded to {count} steps of dt {_safe_repr(dt)} s."
+        )
     return count
 
 
