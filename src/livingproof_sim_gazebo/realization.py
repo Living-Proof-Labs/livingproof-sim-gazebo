@@ -409,6 +409,19 @@ def _safe_repr(value) -> str:
         return f"<{type(value).__name__}>"
 
 
+def _first_unknown_key(mapping, allowed):
+    """Return the first key in ``mapping`` outside ``allowed`` without mixed-type or huge-int errors."""
+    extra = set(mapping) - allowed
+    if not extra:
+        return None
+    return min(
+        extra,
+        key=lambda key: (
+            (0, key) if type(key) is str else (1, type(key).__name__, _safe_repr(key))
+        ),
+    )
+
+
 def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
     """Return finite positive ``(mass, inertia)`` for a probe sphere, else ``None``."""
     try:
@@ -1489,8 +1502,9 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
     if role in BASE_ROLES or role in RAISED_ROLES:
         if type(gtype) is not str or gtype != "box":
             return f"geometry {name!r} type {_safe_repr(gtype)}"
-        for key in sorted(set(geometry) - GEOMETRY_KEYS):
-            return f"geometry {name!r} field {key!r}"
+        unknown = _first_unknown_key(geometry, GEOMETRY_KEYS)
+        if unknown is not None:
+            return f"geometry {name!r} field {_safe_repr(unknown)}"
         problem = (
             _vec3_problem(geometry.get("centre"), f"geometry {name!r} centre")
             or _vec3_problem(
@@ -1518,8 +1532,9 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         return None
     # role == "ramp"
     if type(gtype) is str and gtype == "box":
-        for key in sorted(set(geometry) - PITCHED_RAMP_KEYS):
-            return f"geometry {name!r} field {key!r}"
+        unknown = _first_unknown_key(geometry, PITCHED_RAMP_KEYS)
+        if unknown is not None:
+            return f"geometry {name!r} field {_safe_repr(unknown)}"
         problem = _vec3_problem(
             geometry.get("centre"), f"geometry {name!r} centre"
         ) or _vec3_problem(
@@ -1550,8 +1565,9 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             )
         return None
     if type(gtype) is str and gtype == "steps":
-        for key in sorted(set(geometry) - STEPPED_RAMP_KEYS):
-            return f"geometry {name!r} field {key!r}"
+        unknown = _first_unknown_key(geometry, STEPPED_RAMP_KEYS)
+        if unknown is not None:
+            return f"geometry {name!r} field {_safe_repr(unknown)}"
         problem = (
             _vec3_problem(geometry.get("centre"), f"geometry {name!r} centre")
             or _vec3_problem(
@@ -1702,8 +1718,9 @@ def _places_problem(
         if type(kind) is not str or kind not in key_map:
             return f"place {name!r} type {_safe_repr(kind)}"
         allowed = key_map[kind]
-        for key in sorted(set(place) - allowed):
-            return f"place {name!r} field {key!r}"
+        unknown = _first_unknown_key(place, allowed)
+        if unknown is not None:
+            return f"place {name!r} field {_safe_repr(unknown)}"
         if kind == "region":
             problem = _interval_problem(
                 place.get("x"), f"place {name!r} x"
@@ -1811,14 +1828,17 @@ def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
 
 def supported(world: dict, extension: dict) -> None:
     """Raise Unsupported for the first declared feature that cannot be mapped."""
+    if not isinstance(world, dict):
+        raise Unsupported("?", "?", "world must be an object")
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
     if type(fid) is str and _INVALID_XML_10_RE.search(fid):
         raise Unsupported(fid, ver, f"world id {fid!r} contains invalid XML characters")
     world_format = world.get("format")
     if type(world_format) is not str or world_format not in SUPPORTED_FORMATS:
         raise Unsupported(fid, ver, f"world format {_safe_repr(world_format)}")
-    for key in sorted(set(world) - WORLD_KEYS):
-        raise Unsupported(fid, ver, f"top-level field {key!r}")
+    unknown = _first_unknown_key(world, WORLD_KEYS)
+    if unknown is not None:
+        raise Unsupported(fid, ver, f"top-level field {_safe_repr(unknown)}")
     if "boundaries" in world:
         problem = _boundaries_problem(world["boundaries"])
         if problem:
@@ -1904,8 +1924,11 @@ def supported(world: dict, extension: dict) -> None:
                     ver,
                     f"geometry {geom_name!r} role {_safe_repr(geom_role)}",
                 )
-            for key in sorted(set(geometry) - GEOMETRY_KEYS):
-                raise Unsupported(fid, ver, f"geometry {geom_name!r} field {key!r}")
+            unknown = _first_unknown_key(geometry, GEOMETRY_KEYS)
+            if unknown is not None:
+                raise Unsupported(
+                    fid, ver, f"geometry {geom_name!r} field {_safe_repr(unknown)}"
+                )
             problem = (
                 _vec3_problem(geometry.get("centre"), f"geometry {geom_name!r} centre")
                 or _vec3_problem(
@@ -1924,8 +1947,11 @@ def supported(world: dict, extension: dict) -> None:
             problem = _traversals_problem(world)
             if problem:
                 raise Unsupported(fid, ver, problem)
-    for key in sorted(set(extension) - EXTENSION_KEYS[""] - {"_path"}):
-        raise Unsupported(fid, ver, f"extension field {key!r}")
+    if not isinstance(extension, dict):
+        raise Unsupported(fid, ver, "extension must be an object")
+    unknown = _first_unknown_key(extension, EXTENSION_KEYS[""] | {"_path"})
+    if unknown is not None:
+        raise Unsupported(fid, ver, f"extension field {_safe_repr(unknown)}")
     if not _same_identity(
         (
             extension.get("world_id"),
@@ -1952,8 +1978,11 @@ def supported(world: dict, extension: dict) -> None:
         values = extension.get(section)
         if not isinstance(values, dict):
             raise Unsupported(fid, ver, f"extension section {section!r} missing")
-        for key in sorted(set(values) - EXTENSION_KEYS[section]):
-            raise Unsupported(fid, ver, f"extension field {section}.{key!r}")
+        unknown = _first_unknown_key(values, EXTENSION_KEYS[section])
+        if unknown is not None:
+            raise Unsupported(
+                fid, ver, f"extension field {section}.{_safe_repr(unknown)}"
+            )
         for key in REQUIRED[section]:
             if key not in values:
                 raise Unsupported(fid, ver, f"extension field {section}.{key} missing")
@@ -2010,8 +2039,9 @@ def _boundaries_problem(value) -> str | None:
     """Why ``boundaries`` is malformed, or None: 3+ floor-plane vertices, one named edge each."""
     if not isinstance(value, dict):
         return "boundaries must be an object"
-    for key in sorted(set(value) - {"vertices", "edges"}):
-        return f"boundaries has an unknown field {key!r}"
+    unknown = _first_unknown_key(value, {"vertices", "edges"})
+    if unknown is not None:
+        return f"boundaries has an unknown field {_safe_repr(unknown)}"
     vertices, edges = value.get("vertices"), value.get("edges")
     if not isinstance(vertices, list) or not isinstance(edges, list):
         return "boundaries vertices and edges must be lists"
@@ -2267,6 +2297,20 @@ def to_sdf(
         )
     out.append("    </model>")
     if probe is not None:
+        if (
+            not isinstance(probe, Sequence)
+            or isinstance(probe, (str, UserString, bytes, bytearray, memoryview, range))
+            or len(probe) != 3
+            or not all(isinstance(item, (int, float)) for item in probe)
+        ):
+            raise ValueError(
+                f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
+            )
+        probe_vals = _safe_vec(probe, 3)
+        if probe_vals is None:
+            raise ValueError(
+                f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
+            )
         probe_values = extension["probe"]
         radius = probe_values["radius"]
         probe_inertia = _probe_mass_inertia(radius, probe_values["density"])
@@ -2282,7 +2326,7 @@ def to_sdf(
             f"<velocity>{probe_values['max_speed']}</velocity></limit>"
         )
         out += [
-            f'    <model name="probe"><pose>{_v(probe)} 0 0 0</pose>',
+            f'    <model name="probe"><pose>{_v(probe_vals)} 0 0 0</pose>',
             f'      <link name="slide-x">{small}</link><link name="slide-y">{small}</link>',
             (
                 f'      <link name="ball"><inertial><mass>{mass!r}</mass><inertia>'
@@ -2367,7 +2411,11 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
         raise RuntimeError(
             f"Gazebo worker failed ({done.returncode}): {done.stderr[-2000:]}"
         )
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    lines = done.stdout.strip().splitlines()
+    if not lines:
+        detail = (done.stderr or done.stdout).strip()[-2000:]
+        raise RuntimeError(f"Gazebo worker returned no output: {detail}")
+    return json.loads(lines[-1])
 
 
 def _aabb_within_tol_exact(
@@ -2403,8 +2451,10 @@ def boxes_reached(
     oriented boxes). Validates numeric inputs and falls back to exact rational
     arithmetic near the tolerance boundary, on subnormals, or on overflow.
     """
-    radius_f = _safe_float(radius)
-    tol_f = _safe_float(tol)
+    if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
+        raise TypeError("skip must be a collection of box names, not a string or bytes")
+    radius_f = _safe_float(radius) if isinstance(radius, (int, float)) else None
+    tol_f = _safe_float(tol) if isinstance(tol, (int, float)) else None
     if radius_f is None or tol_f is None:
         return []
     hit = set()
@@ -2593,16 +2643,30 @@ def probe_start(world: dict, extension: dict, start: str | None = None) -> list[
     """
     poses = [place for place in world["places"] if place["type"] == "pose"]
     if start is not None:
-        centre = next(
-            (place["position"] for place in poses if place["name"] == start), None
+        centre = (
+            next(
+                (
+                    place["position"]
+                    for place in poses
+                    if type(place["name"]) is str and place["name"] == start
+                ),
+                None,
+            )
+            if type(start) is str
+            else None
         )
         if centre is None:
             raise ValueError(
-                f"world {world.get('id')!r} has no pose place named {start!r}."
+                f"world {_safe_repr(world.get('id'))} has no pose place named "
+                f"{_safe_repr(start)}."
             )
     else:
         centre = next(
-            (place["position"] for place in poses if place["name"] == "spawn-centre"),
+            (
+                place["position"]
+                for place in poses
+                if type(place["name"]) is str and place["name"] == "spawn-centre"
+            ),
             poses[0]["position"] if poses else [0.0, 0.0, 0.0],
         )
     radius = float(extension["probe"]["radius"])

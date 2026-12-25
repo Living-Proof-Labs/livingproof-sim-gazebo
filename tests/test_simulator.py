@@ -926,14 +926,40 @@ def test_robot_loop_checks_nonzero_worker_exit_without_screencast(monkeypatch):
 
 def test_point_box_within_probe_tol_validates_tol():
     import math
+    from collections import UserString
+    from decimal import Decimal
+    from fractions import Fraction
 
-    from livingproof_sim_gazebo.simulator import _point_box_within_probe_tol
+    from livingproof_sim_gazebo.simulator import (
+        _contacts,
+        _point_box_within_probe_tol,
+    )
 
     box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
-    for bad_tol in (math.nan, math.inf, -math.inf, True, False, "0.1", None):
+    for bad_tol in (
+        math.nan,
+        math.inf,
+        -math.inf,
+        True,
+        False,
+        "0.1",
+        UserString("0.1"),
+        Decimal("0.1"),
+        Fraction(1, 10),
+        None,
+    ):
         hit, depth = _point_box_within_probe_tol((0.5, 0.0, 0.0), box, 0.0, bad_tol)  # type: ignore[arg-type]
         assert hit is False
         assert math.isnan(depth)
+        hit_r, depth_r = _point_box_within_probe_tol(
+            (0.55, 0.0, 0.0),
+            box,
+            bad_tol,
+            0.05,  # type: ignore[arg-type]
+        )
+        assert hit_r is False
+        assert math.isnan(depth_r)
+        assert _contacts([0.55, 0.0, 0.0], bad_tol, [{"name": "b", **box}]) == []  # type: ignore[arg-type]
     assert _point_box_within_probe_tol((0.5, 0.0, 0.0), box, 0.0, 0.0) == (True, 0.0)
     assert _point_box_within_probe_tol((0.5 + 1e-9, 0.0, 0.0), box, 0.0, 1e-9) == (
         True,
@@ -944,3 +970,148 @@ def test_point_box_within_probe_tol_validates_tol():
     )
     assert hit_miss is False
     assert math.isnan(depth_miss)
+
+
+def test_start_pose_and_empty_worker_stdout_guards(monkeypatch):
+    import math
+    import subprocess
+    from collections import UserString
+    from decimal import Decimal
+    from fractions import Fraction
+
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    huge = 10**5000
+    spec = {
+        "id": "w",
+        "places": [
+            {
+                "name": "p1",
+                "type": "pose",
+                "position": [1.0, 2.0, 0.5],
+                "yaw_deg": 45.0,
+            },
+            {
+                "name": "p0",
+                "type": "pose",
+                "position": [1.0, 2.0, 0.0],
+                "yaw_deg": 30.0,
+            },
+            {
+                "name": "pneg0",
+                "type": "pose",
+                "position": [1.0, 2.0, -0.0],
+                "yaw_deg": 30.0,
+            },
+            {
+                "name": "seg",
+                "type": "segment",
+                "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                "reference": [0.0, 0.0, 0.0],
+            },
+            {
+                "name": UserString("us"),
+                "type": "pose",
+                "position": [1.0, 2.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "nanp",
+                "type": "pose",
+                "position": [math.nan, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "boolp",
+                "type": "pose",
+                "position": [True, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "decp",
+                "type": "pose",
+                "position": [Decimal("1.0"), 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "fracp",
+                "type": "pose",
+                "position": [Fraction(1, 2), 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "hugep",
+                "type": "pose",
+                "position": [10**400, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "nany",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": math.inf,
+            },
+            {
+                "name": "booly",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": True,
+            },
+            {
+                "name": "decy",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": Decimal("1.0"),
+            },
+            {
+                "name": "hugey",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 10**400,
+            },
+        ],
+    }
+    assert sim_mod._start_pose(spec, "p1") == (1.0, 2.0, 0.5, 45.0)
+    assert sim_mod._start_pose(spec, "p0") == (1.0, 2.0, 30.0)
+    assert sim_mod._start_pose(spec, "pneg0") == (1.0, 2.0, 30.0)
+    for bad_start in (huge, UserString("p1"), True, "us", "seg"):
+        with pytest.raises(ContractValidationError) as exc_info:
+            sim_mod._start_pose(spec, bad_start)  # type: ignore[arg-type]
+        assert exc_info.value.key == "start"
+    with pytest.raises(ContractValidationError, match="<int with "):
+        sim_mod._start_pose({"id": huge, "places": []}, "missing")
+    for bad_place in (
+        "nanp",
+        "boolp",
+        "decp",
+        "fracp",
+        "hugep",
+        "nany",
+        "booly",
+        "decy",
+        "hugey",
+    ):
+        with pytest.raises(ContractValidationError) as exc_info:
+            sim_mod._start_pose(spec, bad_place)
+        assert exc_info.value.key == "start"
+
+    for empty_stdout in ("", "\n", "   \n"):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, out=empty_stdout, **kwargs: subprocess.CompletedProcess(
+                args[0], 0, stdout=out, stderr="no output"
+            ),
+        )
+        with pytest.raises(RuntimeError, match="no output"):
+            sim_mod._worker("<sdf/>", 1, 1)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0, stdout='{"samples": []}\n\n', stderr=""
+        ),
+    )
+    assert sim_mod._worker("<sdf/>", 0, 1) == []

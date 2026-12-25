@@ -507,20 +507,45 @@ def _start_pose(
 ) -> tuple[float, float, float] | tuple[float, float, float, float] | None:
     if start is None:
         return None
+    if type(start) is not str:
+        raise ContractValidationError(
+            f"world {realization._safe_repr(spec.get('id'))} has no pose place named "
+            f"{realization._safe_repr(start)}.",
+            key="start",
+        )
     for place in spec.get("places", []):
-        if place.get("name") == start:
+        if type(place.get("name")) is str and place.get("name") == start:
             if place.get("type") != "pose":
                 raise ContractValidationError(
-                    f"world place {start!r} is not a pose place.", key="start"
+                    f"world place {realization._safe_repr(start)} is not a pose place.",
+                    key="start",
                 )
-            pos = place["position"]
-            z = float(pos[2])
-            yaw = float(place.get("yaw_deg", 0.0))
-            if z != 0.0:
-                return (float(pos[0]), float(pos[1]), z, yaw)
-            return (float(pos[0]), float(pos[1]), yaw)
+            pos_vals = realization._safe_vec(place.get("position"), 3)
+            raw_yaw = place.get("yaw_deg", 0.0)
+            yaw = (
+                realization._safe_float(raw_yaw)
+                if isinstance(raw_yaw, (int, float))
+                else None
+            )
+            if pos_vals is None or not all(
+                isinstance(coord, (int, float)) and not isinstance(coord, bool)
+                for coord in place["position"]
+            ):
+                raise ContractValidationError(
+                    f"world place {realization._safe_repr(start)} has invalid position.",
+                    key="start",
+                )
+            if yaw is None:
+                raise ContractValidationError(
+                    f"world place {realization._safe_repr(start)} has invalid yaw_deg.",
+                    key="start",
+                )
+            if pos_vals[2] != 0.0:
+                return (pos_vals[0], pos_vals[1], pos_vals[2], yaw)
+            return (pos_vals[0], pos_vals[1], yaw)
     raise ContractValidationError(
-        f"world {spec.get('id')!r} has no pose place named {start!r}.",
+        f"world {realization._safe_repr(spec.get('id'))} has no pose place named "
+        f"{realization._safe_repr(start)}.",
         key="start",
     )
 
@@ -627,7 +652,9 @@ def _point_box_within_probe_tol(
     s_vals = realization._safe_vec(prim["size"], 3)
     quat = prim.get("quat", realization._IDENTITY_QUAT)
     q_vals = realization._safe_vec(quat, 4)
-    radius_f = realization._safe_float(radius)
+    radius_f = (
+        realization._safe_float(radius) if isinstance(radius, (int, float)) else None
+    )
     tol_f_val = realization._safe_float(tol) if isinstance(tol, (int, float)) else None
     if (
         radius_f is None
@@ -687,7 +714,9 @@ def _contacts(
     sorted. Stepped ramps report the deepest contact under the ramp's declared name.
     """
     found = []
-    radius_f = realization._safe_float(radius)
+    radius_f = (
+        realization._safe_float(radius) if isinstance(radius, (int, float)) else None
+    )
     if radius_f is None:
         return found
     for item in geometry:
@@ -753,7 +782,11 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip()[-500:]
         raise RuntimeError(f"Gazebo trial worker failed: {detail}")
-    data = json.loads(done.stdout.splitlines()[-1])
+    lines = done.stdout.strip().splitlines()
+    if not lines:
+        detail = (done.stderr or done.stdout).strip()[-500:]
+        raise RuntimeError(f"Gazebo trial worker returned no output: {detail}")
+    data = json.loads(lines[-1])
     samples = data["samples"]
     if len(samples) != periods:
         raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
