@@ -9920,3 +9920,396 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
     )
     assert ramp_hit is not None and ramp_hit > 0.0
     assert exact_calls == 0
+
+
+def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
+    monkeypatch, capsys, tmp_path: Path
+):
+    import sys
+    import types
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import simulator
+
+    # 1. Stepped-ramp midpoints stay finite across axes, directions, steps > 2, and opposite signs.
+    for axis, c_val, s_val, uphill, steps_n, expected in (
+        ("x", 1e308, 1e308, "+", 2, [7.5e307, 1.25e308]),
+        ("x", 1e308, 1e308, "-", 2, [1.25e308, 7.5e307]),
+        ("x", -1e308, 1e308, "+", 2, [-1.25e308, -7.5e307]),
+        ("x", -1e308, 1e308, "-", 2, [-7.5e307, -1.25e308]),
+        (
+            "y",
+            1e308,
+            1e308,
+            "+",
+            3,
+            [2.0 * (1e308 / 3.0), 1e308, 4.0 * (1e308 / 3.0)],
+        ),
+        ("x", 1.0, 1.5, "+", 3, [0.5, 1.0, 1.5]),
+    ):
+        centre = [c_val, 0.0, 0.5] if axis == "x" else [0.0, c_val, 0.5]
+        size = [s_val, 1.0, 1.0] if axis == "x" else [1.0, s_val, 1.0]
+        axis_idx = 0 if axis == "x" else 1
+        ramp = {
+            "name": "big-ramp",
+            "type": "steps",
+            "role": "ramp",
+            "centre": centre,
+            "size": size,
+            "axis": axis,
+            "steps": steps_n,
+            "uphill": uphill,
+        }
+        assert (
+            realization._box_bounds_problem(ramp["centre"], ramp["size"], "big-ramp")
+            is None
+        )
+        steps = realization.stepped_ramp_steps(ramp)
+        assert [s["centre"][axis_idx] for s in steps] == pytest.approx(
+            expected, rel=1e-15, abs=0.0
+        )
+        assert all(math.isfinite(s["centre"][axis_idx]) for s in steps)
+        assert realization._world_04_geometry_problem(ramp, 2.5) is None
+    # Unvalidated opposite-sign extreme direct call stays finite (0.5 * (lo + hi)).
+    opp_ramp = {
+        "name": "opp-ramp",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.5e308, 1.0, 1.0],
+        "axis": "x",
+        "steps": 2,
+        "uphill": "+",
+    }
+    assert all(
+        math.isfinite(s["centre"][0]) for s in realization.stepped_ramp_steps(opp_ramp)
+    )
+
+    # 2. simulator._contacts() matches exact Fraction -1e-6 tolerance boundary,
+    # rejects non-finite depths and bool/non-finite/huge-int radii, and avoids cancellation.
+    exact_calls = 0
+    orig_exact = simulator._point_box_within_probe_tol
+
+    def _spy_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    monkeypatch.setattr(simulator, "_point_box_within_probe_tol", _spy_exact)
+
+    small_floor = {
+        "name": "floor",
+        "type": "box",
+        "role": "floor",
+        "centre": [0.0, 0.0, -1e-6],
+        "size": [10.0, 2.0, 2e-6],
+    }
+    for rad in (1e-9, 1e-12):
+        z_miss = rad + 1e-6
+        assert realization._probe_mass_inertia(rad, 1000.0) is not None
+        margins = realization._point_box_margins_fraction(
+            (Fraction(0.0), Fraction(0.0), Fraction(z_miss)),
+            small_floor["centre"],
+            small_floor["size"],
+            realization._IDENTITY_QUAT,
+        )
+        assert Fraction(rad) + margins[2] < -Fraction(1e-6)
+        assert _contacts([0.0, 0.0, z_miss], rad, [small_floor]) == []
+        z_hit = math.nextafter(z_miss, 0.0)
+        assert _contacts([0.0, 0.0, z_hit], rad, [small_floor]) == [
+            {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
+        ]
+    assert exact_calls > 0
+
+    floor_exact = {
+        "name": "floor",
+        "type": "box",
+        "role": "floor",
+        "centre": [0.0, 0.0, -0.125],
+        "size": [10.0, 2.0, 0.25],
+    }
+    assert _contacts([0.0, 0.0, 1e-9 + 1e-6], 1e-9, [floor_exact]) == []
+    # Overflowing inside-box depth_f is excluded (strict JSON compliance), and never
+    # shadows a finite contact from another step on the same geometry.
+    huge_floor = {
+        "name": "floor",
+        "type": "box",
+        "role": "floor",
+        "centre": [0.0, 0.0, -0.5e308],
+        "size": [1e308, 1e308, 1e308],
+    }
+    assert _contacts([0.0, 0.0, -0.5e308], 1.5e308, [huge_floor]) == []
+    finite_then_huge = _contacts(
+        [0.0, 0.0, -0.5e308], 1.5e308, [floor_exact, huge_floor]
+    )
+    assert finite_then_huge == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": 1.0e308}
+    ]
+    json.dumps(finite_then_huge, allow_nan=False)
+    orig_gp = realization.geometry_primitives
+    pen_prim = {
+        "name": "r",
+        "collision_name": "step-1",
+        "role": "ramp",
+        "centre": [0.0, 0.0, -0.5e308],
+        "size": [10.0, 10.0, 1e308],
+        "quat": realization._IDENTITY_QUAT,
+    }
+    huge_prim = {
+        "name": "r",
+        "collision_name": "step-2",
+        "role": "ramp",
+        "centre": [0.0, 0.0, -0.5e308],
+        "size": [1e308, 1e308, 1e308],
+        "quat": realization._IDENTITY_QUAT,
+    }
+    monkeypatch.setattr(
+        realization, "geometry_primitives", lambda _items: [pen_prim, huge_prim]
+    )
+    mixed_ramp = _contacts([0.0, 0.0, -0.5e308], 1.5e308, [{"name": "r"}])
+    monkeypatch.setattr(realization, "geometry_primitives", orig_gp)
+    assert mixed_ramp == [{"geom_a": "probe", "geom_b": "r", "depth": 1.5e308}]
+    json.dumps(mixed_ramp, allow_nan=False)
+    # Outside-box large-radius exact penetration avoids catastrophic cancellation (0.25, not 0.0).
+    assert _contacts([0.0, 0.0, -1e308], 1e308, [floor_exact]) == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": pytest.approx(0.25, rel=1e-12)}
+    ]
+    # 2-axis diagonal large-radius cancellation using an exact binary 3-4-5 triple at 2^1020.
+    unit = math.ldexp(1.0, 1020)
+    diag_exact_box = {
+        "name": "diag",
+        "type": "box",
+        "role": "obstacle",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [0.5, 0.5, 0.5],
+    }
+    diag_res = _contacts([3.0 * unit, 4.0 * unit, 0.0], 5.0 * unit, [diag_exact_box])
+    assert diag_res == [
+        {"geom_a": "diag", "geom_b": "probe", "depth": pytest.approx(0.35, rel=1e-12)}
+    ]
+    json.dumps(diag_res, allow_nan=False)
+
+    # bool, non-finite, huge-int, zero, and negative radii handled cleanly.
+    for bad_rad in (math.nan, math.inf, -math.inf, True, False, 10**400):
+        assert _contacts([0.0, 0.0, 0.1], bad_rad, [floor_exact]) == []  # type: ignore[arg-type]
+    assert _contacts([0.0, 0.0, 0.0], 0.0, [floor_exact]) == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
+    ]
+    assert _contacts([0.0, 0.0, 0.0], -5e-7, [floor_exact]) == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
+    ]
+    assert _contacts([0.0, 0.0, 0.0], -2e-6, [floor_exact]) == []
+
+    # Ordinary probe radius touching/penetrating floor stays on the float64 fast path.
+    exact_calls = 0
+    assert _contacts([0.0, 0.0, 0.1], 0.1, [floor_exact]) == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
+    ]
+    assert _contacts([0.0, 0.0, 0.05], 0.1, [floor_exact]) == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": pytest.approx(0.05)}
+    ]
+    assert exact_calls == 0
+
+    # 3. _world_worker reads live probe pose before the first sampled stride.
+    velocities: dict[str, list[float]] = {}
+    callbacks: dict[str, object] = {}
+    probe_pose: list[tuple[float, float, float] | None] = [(2.5, 2.5, 0.1)]
+    run_post_first = [False]
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Pose:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def pos(self):
+            return _Vec(*self._xyz)
+
+    class _Link:
+        def __init__(self, _name):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def world_pose(self, _ecm):
+            return None if probe_pose[0] is None else _Pose(probe_pose[0])
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _Joint:
+        def __init__(self, name):
+            self._name = name
+
+        def set_velocity(self, _ecm, value):
+            velocities[self._name] = list(value)
+
+    class _Model:
+        def __init__(self, name):
+            self._name = name
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Server:
+        def run(self, _blocking, _steps, _paused):
+            class _Info:
+                def __init__(self, iterations):
+                    self.iterations = iterations
+
+            if run_post_first[0]:
+                callbacks["post"](_Info(10), None)
+                # Mutate pose after sampling to prove pre reads state["samples"][-1].
+                probe_pose[0] = (9.0, 9.0, 0.1)
+                callbacks["pre"](_Info(11), None)
+            else:
+                # Iteration 1 precedes stride=10 so state["samples"] is still empty.
+                callbacks["pre"](_Info(1), None)
+
+    class _Fixture:
+        def __init__(self, _sdf):
+            pass
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, _cb):
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = _Joint
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    try:
+        import livingproof_sim_gazebo._world_worker as worker
+
+        def _run_case(
+            axis: str,
+            target: float | None,
+            pose: tuple[float, float, float] | None,
+            *,
+            post_first: bool = False,
+        ):
+            velocities.clear()
+            callbacks.clear()
+            probe_pose[0] = pose
+            run_post_first[0] = post_first
+            scenario = {
+                "world": "test",
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "stride": 10,
+                "run": {
+                    "axis": axis,
+                    "target": target,
+                    "speed": 0.25,
+                    "settle": 0.0,
+                    "seconds": 0.1,
+                },
+            }
+            monkeypatch.setattr(
+                sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
+            )
+            worker.main()
+            capsys.readouterr()
+
+        _run_case("y", 1.0, (2.5, 2.5, 0.1))
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [-0.25]
+
+        _run_case("x", 1.0, (2.5, 2.5, 0.1))
+        assert velocities["probe-x"] == [-0.25]
+        assert velocities["probe-y"] == [0.0]
+
+        _run_case("y", 3.0, (2.5, 2.5, 0.1))
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.25]
+
+        _run_case("y", None, (2.5, 2.5, 0.1))
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.25]
+
+        _run_case("y", None, None)
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.25]
+
+        _run_case("y", 1.0, None)
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.0]
+
+        # Once samples exist, pre uses state["samples"][-1][coord] (2.5, not mutated 9.0).
+        _run_case("y", 2.51, (2.5, 2.5, 0.1), post_first=True)
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [pytest.approx(0.1, abs=1e-9)]
+
+        for bad_pose in (
+            (0.0, math.nan, 0.1),
+            (0.0, math.inf, 0.1),
+            (0.0, -math.inf, 0.1),
+        ):
+            with pytest.raises(RuntimeError, match="non-finite probe state"):
+                _run_case("y", 1.0, bad_pose)
+    finally:
+        if prev_worker is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
