@@ -87,12 +87,10 @@ WORLD_KEYS = {
     # simulator checks shape and place references and builds nothing extra.
     "traversals",
 }
-DIMENSIONS_KEYS = {
+WORLD_04_DIMENSIONS_KEYS = {
     "clear_width",
-    "length",
     "wall_height",
     "wall_thickness",
-    "exterior_width",
     "floor_thickness",
 }
 BOUNDARY_KINDS = ("wall", "floor-edge")
@@ -1899,7 +1897,7 @@ def supported(world: dict, extension: dict) -> None:
     if world_format == FORMAT_04:
         dimensions = world.get("dimensions")
         if isinstance(dimensions, dict):
-            unknown = _first_unknown_key(dimensions, DIMENSIONS_KEYS)
+            unknown = _first_unknown_key(dimensions, WORLD_04_DIMENSIONS_KEYS)
             if unknown is not None:
                 raise Unsupported(fid, ver, f"dimensions field {_safe_repr(unknown)}")
             wall_height = dimensions.get("wall_height")

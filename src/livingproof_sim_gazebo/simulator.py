@@ -597,13 +597,14 @@ def _validate_time_span(steps: int, period_steps: int, timestep: float) -> None:
     try:
         total_time = total_steps * timestep
         rounded_time = round(total_time, 9)
+        is_finite = math.isfinite(total_time) and math.isfinite(rounded_time)
     except OverflowError as exc:
         raise ValueError(
-            f"trial duration for {steps} steps overflows finite float seconds."
+            f"trial duration for {steps} steps is not finite float seconds."
         ) from exc
-    if not (math.isfinite(total_time) and math.isfinite(rounded_time)):
+    if not is_finite:
         raise ValueError(
-            f"trial duration for {steps} steps overflows finite float seconds."
+            f"trial duration for {steps} steps is not finite float seconds."
         )
 
 

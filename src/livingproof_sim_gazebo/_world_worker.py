@@ -172,12 +172,13 @@ def _step_count(
         )
     try:
         reconstructed = count * dt
+        is_finite = math.isfinite(reconstructed)
     except OverflowError as exc:
         raise ValueError(
             f"{label} duration {_safe_repr(total)} s overflows finite float seconds "
             f"when rounded to {count} steps of dt {_safe_repr(dt)} s."
         ) from exc
-    if not math.isfinite(reconstructed):
+    if not is_finite:
         raise ValueError(
             f"{label} duration {_safe_repr(total)} s overflows finite float seconds "
             f"when rounded to {count} steps of dt {_safe_repr(dt)} s."

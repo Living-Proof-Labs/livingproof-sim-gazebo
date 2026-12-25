@@ -13576,34 +13576,37 @@ def test_world_worker_step_count_overflow_and_dimensions_keys(
 
         with pytest.raises(ValueError, match="overflows finite float seconds"):
             worker._step_count(1.5e308, 1.0e308, "probe run", extra_seconds=0.0)
+        with pytest.raises(ValueError, match="overflows finite float seconds"):
+            worker._step_count(1.5e308, 10**308, "probe run", extra_seconds=0.0)
         assert worker._step_count(1.0e308, 1.0e308, "probe run") == 1
 
         sdf_path = tmp_path / "world.sdf"
         sdf_path.write_text("<sdf/>", encoding="utf-8")
-        for scenario in (
-            {
-                "models": ["floor"],
-                "markers": [],
-                "dt": 1.0e308,
-                "run": {
-                    "settle": 1.5e308,
-                    "seconds": 0.0,
-                    "axis": "x",
-                    "speed": 0.25,
+        for dt_val in (1.0e308, 10**308):
+            for scenario in (
+                {
+                    "models": ["floor"],
+                    "markers": [],
+                    "dt": dt_val,
+                    "run": {
+                        "settle": 1.5e308,
+                        "seconds": 0.0,
+                        "axis": "x",
+                        "speed": 0.25,
+                    },
                 },
-            },
-            {
-                "models": ["floor"],
-                "markers": [],
-                "dt": 1.0e308,
-                "reset": {"seconds": 1.5e308, "speed": 0.25},
-            },
-        ):
-            monkeypatch.setattr(
-                sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
-            )
-            with pytest.raises(ValueError, match="overflows finite float seconds"):
-                worker.main()
+                {
+                    "models": ["floor"],
+                    "markers": [],
+                    "dt": dt_val,
+                    "reset": {"seconds": 1.5e308, "speed": 0.25},
+                },
+            ):
+                monkeypatch.setattr(
+                    sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
+                )
+                with pytest.raises(ValueError, match="overflows finite float seconds"):
+                    worker.main()
         assert launched == []
     finally:
         if prev_worker is None:
@@ -13615,14 +13618,21 @@ def test_world_worker_step_count_overflow_and_dimensions_keys(
         elif hasattr(pkg, "_world_worker"):
             delattr(pkg, "_world_worker")
 
-    # 2. realization.supported() rejects str-subclass keys and unknown keys inside
-    #    livingproof-world/0.4 dimensions, while accepting minimal {"wall_height": 2.0}.
+    # 2. realization.supported() rejects str-subclass keys and unknown or legacy 0.1
+    #    keys inside livingproof-world/0.4 dimensions, while accepting {"wall_height": 2.0}.
     class _WallHeightSub(str):
         def __eq__(self, other: object) -> bool:
             return other == "wall_height" or super().__eq__(other)
 
         def __hash__(self) -> int:
             return hash("wall_height")
+
+    class _ClearWidthSub(str):
+        def __eq__(self, other: object) -> bool:
+            return other == "clear_width" or super().__eq__(other)
+
+        def __hash__(self) -> int:
+            return hash("clear_width")
 
     base_world = {
         "format": realization.FORMAT_04,
@@ -13688,10 +13698,21 @@ def test_world_worker_step_count_overflow_and_dimensions_keys(
     with pytest.raises(realization.Unsupported, match="dimensions field"):
         realization.supported(bad_subclass, ext)
 
-    bad_extra = copy.deepcopy(base_world)
-    bad_extra["dimensions"] = {"wall_height": 2.0, "extra": 1.0}
-    with pytest.raises(realization.Unsupported, match="dimensions field 'extra'"):
-        realization.supported(bad_extra, ext)
+    bad_cw_subclass = copy.deepcopy(base_world)
+    bad_cw_subclass["dimensions"] = {
+        "wall_height": 2.0,
+        _ClearWidthSub("clear_width"): 1.5,
+    }
+    with pytest.raises(realization.Unsupported, match="dimensions field"):
+        realization.supported(bad_cw_subclass, ext)
+
+    for forbidden in ("extra", "length", "exterior_width"):
+        bad_extra = copy.deepcopy(base_world)
+        bad_extra["dimensions"] = {"wall_height": 2.0, forbidden: 1.0}
+        with pytest.raises(
+            realization.Unsupported, match=f"dimensions field '{forbidden}'"
+        ):
+            realization.supported(bad_extra, ext)
 
     bad_missing = copy.deepcopy(base_world)
     bad_missing["dimensions"] = {"clear_width": 1.5}
