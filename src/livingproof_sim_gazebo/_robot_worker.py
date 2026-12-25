@@ -27,6 +27,7 @@ from livingproof_sim_gazebo.realization import (
     MAX_UINT64,
     _has_subnormal,
     _normalize_quat_float,
+    _quat_rotate_rational,
     _safe_float,
     _safe_repr,
     _two_sum_err,
@@ -116,6 +117,33 @@ def compute_joint_torques(
     return tau_by_joint
 
 
+def _all_finite(*vectors: Sequence[float]) -> bool:
+    return all(math.isfinite(v) for vec in vectors for v in vec)
+
+
+def _fraction_to_float(val: Fraction) -> float:
+    try:
+        return float(val)
+    except OverflowError:
+        return -math.inf if val < 0 else math.inf
+
+
+def _rotate_by_inv_quat_exact(
+    rquat: tuple[float, float, float, float],
+    vec_f: tuple[Fraction, Fraction, Fraction],
+) -> list[float]:
+    inv_rq = (
+        Fraction(rquat[0]),
+        Fraction(-rquat[1]),
+        Fraction(-rquat[2]),
+        Fraction(-rquat[3]),
+    )
+    rot_f = (
+        _quat_rotate_rational(inv_rq, vec_f) if any(v != 0 for v in inv_rq) else vec_f
+    )
+    return [_fraction_to_float(v) for v in rot_f]
+
+
 def compute_sensor_values(
     sensors: list[dict[str, Any]],
     link_states: dict[str, dict[str, Any]],
@@ -133,6 +161,14 @@ def compute_sensor_values(
         tuple[float, float, float],
         tuple[float, float, float],
     ]:
+        if spec.get("link") is None:
+            return (
+                (0.0, 0.0, 0.0),
+                (1.0, 0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+            )
         st = link_states[spec["link"]]
         lpos = tuple(st["pos"])
         lquat = _normalize_quat_float(tuple(st["quat"]))
@@ -177,7 +213,18 @@ def compute_sensor_values(
             if ref is not None:
                 rpos, rquat, _, _, _ = _frame_state(ref)
                 diff = (pos[0] - rpos[0], pos[1] - rpos[1], pos[2] - rpos[2])
-                out[spec["name"]] = list(quat_rotate(quat_conj(rquat), diff))
+                rot = quat_rotate(quat_conj(rquat), diff)
+                if not (_all_finite(diff) and _all_finite(rot)) and _all_finite(
+                    pos, rpos, rquat
+                ):
+                    diff_f = (
+                        Fraction(pos[0]) - Fraction(rpos[0]),
+                        Fraction(pos[1]) - Fraction(rpos[1]),
+                        Fraction(pos[2]) - Fraction(rpos[2]),
+                    )
+                    out[spec["name"]] = _rotate_by_inv_quat_exact(rquat, diff_f)
+                else:
+                    out[spec["name"]] = list(rot)
             else:
                 out[spec["name"]] = [pos[0], pos[1], pos[2]]
         elif stype in ("framexaxis", "frameyaxis", "framezaxis"):
@@ -200,12 +247,43 @@ def compute_sensor_values(
                 rpos, rquat, rlinvel, rangvel, _ = _frame_state(ref)
                 rvec = (pos[0] - rpos[0], pos[1] - rpos[1], pos[2] - rpos[2])
                 cor = _cross(rvec, rangvel)
-                rel_linvel = (
-                    linvel[0] - rlinvel[0] + cor[0],
-                    linvel[1] - rlinvel[1] + cor[1],
-                    linvel[2] - rlinvel[2] + cor[2],
+                lv_diff = (
+                    linvel[0] - rlinvel[0],
+                    linvel[1] - rlinvel[1],
+                    linvel[2] - rlinvel[2],
                 )
-                out[spec["name"]] = list(quat_rotate(quat_conj(rquat), rel_linvel))
+                rel_linvel = (
+                    lv_diff[0] + cor[0],
+                    lv_diff[1] + cor[1],
+                    lv_diff[2] + cor[2],
+                )
+                rot = quat_rotate(quat_conj(rquat), rel_linvel)
+                if not (
+                    _all_finite(rvec)
+                    and _all_finite(cor)
+                    and _all_finite(lv_diff)
+                    and _all_finite(rel_linvel)
+                    and _all_finite(rot)
+                ) and _all_finite(pos, rpos, linvel, rlinvel, rangvel, rquat):
+                    rvec_f = (
+                        Fraction(pos[0]) - Fraction(rpos[0]),
+                        Fraction(pos[1]) - Fraction(rpos[1]),
+                        Fraction(pos[2]) - Fraction(rpos[2]),
+                    )
+                    rangvel_f = (
+                        Fraction(rangvel[0]),
+                        Fraction(rangvel[1]),
+                        Fraction(rangvel[2]),
+                    )
+                    cor_f = _cross_exact(rvec_f, rangvel_f)
+                    rel_f = (
+                        Fraction(linvel[0]) - Fraction(rlinvel[0]) + cor_f[0],
+                        Fraction(linvel[1]) - Fraction(rlinvel[1]) + cor_f[1],
+                        Fraction(linvel[2]) - Fraction(rlinvel[2]) + cor_f[2],
+                    )
+                    out[spec["name"]] = _rotate_by_inv_quat_exact(rquat, rel_f)
+                else:
+                    out[spec["name"]] = list(rot)
             else:
                 out[spec["name"]] = [linvel[0], linvel[1], linvel[2]]
         elif stype == "frameangvel":
@@ -217,7 +295,18 @@ def compute_sensor_values(
                     angvel[1] - rangvel[1],
                     angvel[2] - rangvel[2],
                 )
-                out[spec["name"]] = list(quat_rotate(quat_conj(rquat), rel_angvel))
+                rot = quat_rotate(quat_conj(rquat), rel_angvel)
+                if not (_all_finite(rel_angvel) and _all_finite(rot)) and _all_finite(
+                    angvel, rangvel, rquat
+                ):
+                    rel_f = (
+                        Fraction(angvel[0]) - Fraction(rangvel[0]),
+                        Fraction(angvel[1]) - Fraction(rangvel[1]),
+                        Fraction(angvel[2]) - Fraction(rangvel[2]),
+                    )
+                    out[spec["name"]] = _rotate_by_inv_quat_exact(rquat, rel_f)
+                else:
+                    out[spec["name"]] = list(rot)
             else:
                 out[spec["name"]] = [angvel[0], angvel[1], angvel[2]]
         elif stype == "rangefinder":
@@ -239,10 +328,10 @@ def compute_sensor_values(
                     )
             else:
                 cutoff_f = None
-            if best is None or (
-                cutoff_f is not None and cutoff_f > 0.0 and best > cutoff_f
-            ):
+            if best is None:
                 out[spec["name"]] = [-1.0]
+            elif cutoff_f is not None and cutoff_f > 0.0 and best > cutoff_f:
+                out[spec["name"]] = [cutoff_f]
             else:
                 out[spec["name"]] = [float(best)]
     return out
@@ -2394,9 +2483,11 @@ def main() -> None:
 
     needed_links = {base_body}
     for s in sensors_meta:
-        needed_links.add(s["link"])
-        if "ref" in s:
-            needed_links.add(s["ref"]["link"])
+        if s.get("link") is not None:
+            needed_links.add(s["link"])
+        ref = s.get("ref")
+        if ref is not None and ref.get("link") is not None:
+            needed_links.add(ref["link"])
     for c in colliders_meta:
         needed_links.add(c["link"])
 

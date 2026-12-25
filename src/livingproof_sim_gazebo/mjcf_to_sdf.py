@@ -1269,12 +1269,32 @@ def translate_robot(
             )
         requested_actuators.append(actuators_by_name[aname])
 
+    def _copy_frame_spec(target: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "link": target["link"],
+            "local_pos": list(target["local_pos"]),
+            "local_quat": list(target["local_quat"]),
+        }
+
+    world_frame_spec: dict[str, Any] = {
+        "link": None,
+        "local_pos": [0.0, 0.0, 0.0],
+        "local_quat": [1.0, 0.0, 0.0, 0.0],
+    }
+
+    seen_sensor_names: set[str] = set()
     sensors_by_name: dict[str, dict[str, Any]] = {}
     for sensor_block in root.findall("sensor"):
         for s_el in sensor_block:
             sname = s_el.get("name")
             if not sname:
                 continue
+            if sname in seen_sensor_names:
+                raise ContractValidationError(
+                    f"duplicate MJCF sensor name {sname!r} in {model_path}.",
+                    key="robot_model",
+                )
+            seen_sensor_names.add(sname)
             stype = s_el.tag
             if stype in ("velocimeter", "gyro", "accelerometer"):
                 site_name = s_el.get("site")
@@ -1282,7 +1302,7 @@ def translate_robot(
                     sensors_by_name[sname] = {
                         "name": sname,
                         "type": stype,
-                        **sites_by_name[site_name],
+                        **_copy_frame_spec(sites_by_name[site_name]),
                     }
             elif stype in (
                 "framequat",
@@ -1294,15 +1314,24 @@ def translate_robot(
                 "frameangvel",
             ):
                 objtype = s_el.get("objtype", "site")
-                objname = s_el.get("objname") or s_el.get("site") or s_el.get("body")
                 if objtype == "site":
+                    objname = s_el.get("objname") or s_el.get("site")
                     target = sites_by_name.get(objname or "")
                 elif objtype in ("body", "xbody"):
-                    target = bodies_by_name.get(objname or "")
+                    objname = s_el.get("objname") or s_el.get("body")
+                    target = (
+                        world_frame_spec
+                        if objname == "world"
+                        else bodies_by_name.get(objname or "")
+                    )
                 else:
                     target = None
                 if target is not None:
-                    entry: dict[str, Any] = {"name": sname, "type": stype, **target}
+                    entry: dict[str, Any] = {
+                        "name": sname,
+                        "type": stype,
+                        **_copy_frame_spec(target),
+                    }
                     reftype = s_el.get("reftype")
                     refname = s_el.get("refname")
                     if reftype is not None or refname is not None:
@@ -1311,12 +1340,16 @@ def translate_robot(
                         if reftype == "site":
                             ref_target = sites_by_name.get(refname)
                         elif reftype in ("body", "xbody"):
+                            if refname == "world":
+                                # MuJoCo treats body/xbody "world" like omitting ref.
+                                sensors_by_name[sname] = entry
+                                continue
                             ref_target = bodies_by_name.get(refname)
                         else:
                             ref_target = None
                         if ref_target is None:
                             continue
-                        entry["ref"] = ref_target
+                        entry["ref"] = _copy_frame_spec(ref_target)
                     sensors_by_name[sname] = entry
             elif stype == "rangefinder":
                 site_name = s_el.get("site")
@@ -1324,7 +1357,7 @@ def translate_robot(
                     rf_entry: dict[str, Any] = {
                         "name": sname,
                         "type": "rangefinder",
-                        **sites_by_name[site_name],
+                        **_copy_frame_spec(sites_by_name[site_name]),
                     }
                     cutoff_raw = s_el.get("cutoff")
                     if cutoff_raw is not None:
