@@ -8613,3 +8613,124 @@ def test_cylinder_sat_slab_bool_and_quat_guards(monkeypatch) -> None:
         > 0.0
     )
     assert cyl_calls == 0
+
+
+def test_obb_tiny_cross_axis_and_cylinder_circle_refinement(monkeypatch):
+    from fractions import Fraction
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_rotate
+    from livingproof_sim_gazebo.realization import _quat_rotate_rational
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+
+    # 1. Near-parallel cross axes (0 < norm <= 1e-9) must match exact SAT.
+    ang = 5e-10
+    s = math.sin(ang * 0.5)
+    qb_tiny_tilt = (
+        math.cos(ang * 0.5),
+        s / math.sqrt(2.0),
+        s / math.sqrt(2.0),
+        0.0,
+    )
+    for ha_v, d, tol in (
+        (1.0, 9.5e-7, 1e-6),
+        (1.0, 9.9e-7, 1e-6),
+        (10.0, 9.9e-7, 1e-6),
+        (1.0, -1e-6, -1e-6),
+        (1.0, -0.5e-6, -1e-6),
+    ):
+        ha = (ha_v, ha_v, ha_v)
+        sb = (2.0 * ha_v, 2.0 * ha_v, 2.0 * ha_v)
+        bc = (2.0 * ha_v + d, 2.0 * ha_v + d, 2.0 * ha_v + d)
+        box = {"centre": bc, "size": sb, "quat": qb_tiny_tilt}
+        assert worker_mod._obb_box_contact_depth(
+            (0.0, 0.0, 0.0), ha, ident, box, tol=tol
+        ) == worker_mod._obb_box_contact_depth_exact(
+            (0.0, 0.0, 0.0), ha, ident, bc, sb, qb_tiny_tilt, tol
+        )
+
+    # Oblique separating cross axis with norm ~4.1e-10 and gap ~1.3e-6 > tol=1e-6.
+    qb_oblique = (
+        1.0,
+        -1.814049344287879e-10,
+        -1.420023198937494e-10,
+        -9.70957821415556e-11,
+    )
+    bc_oblique = (20000.0 + 1e-7, 20000.0 + 1e-7, 20000.0 + 1e-7)
+    box_oblique = {
+        "centre": bc_oblique,
+        "size": (20000.0, 20000.0, 20000.0),
+        "quat": qb_oblique,
+    }
+    assert (
+        worker_mod._obb_box_contact_depth(
+            (0.0, 0.0, 0.0), (10000.0, 10000.0, 10000.0), ident, box_oblique, tol=1e-6
+        )
+        is None
+    )
+
+    # Sub-1e-154 cross products are scaled before computing their norm.
+    qb_sub = (1.0, 1e-200, 1e-200, 0.0)
+    bc_sub = (2.0 + 9.5e-7, 2.0 + 9.5e-7, 2.0 + 9.5e-7)
+    box_sub = {"centre": bc_sub, "size": (2.0, 2.0, 2.0), "quat": qb_sub}
+    assert (
+        worker_mod._obb_box_contact_depth(
+            (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), ident, box_sub, tol=1e-6
+        )
+        is None
+    )
+
+    # 2. Ordinary 0/45/90/180/270-deg yaw floor boxes stay on the float64 fast path.
+    orig_obb_exact = worker_mod._obb_box_contact_depth_exact
+    exact_calls = 0
+
+    def _spy_obb_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_obb_exact(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_obb_box_contact_depth_exact", _spy_obb_exact)
+    floor = {"centre": (0.0, 0.0, -0.05), "size": (10.0, 10.0, 0.1), "quat": ident}
+    for yaw in (0.0, math.pi * 0.25, math.pi * 0.5, math.pi, 1.5 * math.pi):
+        qy = (math.cos(yaw * 0.5), 0.0, 0.0, math.sin(yaw * 0.5))
+        assert worker_mod._obb_box_contact_depth(
+            (1.0, 0.2, 0.04), (0.1, 0.05, 0.05), qy, floor, tol=1e-6
+        ) == pytest.approx(0.01)
+        assert (
+            worker_mod._obb_box_contact_depth(
+                (1.0, 0.2, 0.055), (0.1, 0.05, 0.05), qy, floor, tol=1e-6
+            )
+            is None
+        )
+    assert exact_calls == 0
+
+    # 3. Exact cylinder-box refinement handles large-radius tilted rims accurately.
+    r = 1e8
+    hl = 10.0
+    tilt = 1e-4
+    ax = (1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0), 0.0)
+    qa = (
+        math.cos(tilt * 0.5),
+        ax[0] * math.sin(tilt * 0.5),
+        ax[1] * math.sin(tilt * 0.5),
+        0.0,
+    )
+    u = quat_rotate(qa, (0.0, 0.0, 1.0))
+    proj = (u[2] * u[0], u[2] * u[1], -1.0 + u[2] * u[2])
+    pn = math.sqrt(sum(v * v for v in proj))
+    pd = tuple(v / pn for v in proj)
+    c_rim = tuple(
+        hl * u[i] - r * pd[i] + (0.0 if i < 2 else 1.0 - 0.01) for i in range(3)
+    )
+    u_f = _quat_rotate_rational(
+        tuple(Fraction(v) for v in qa), (Fraction(0), Fraction(0), Fraction(1))
+    )
+    hz_exact = hl * abs(float(u_f[2])) + r * math.sqrt(
+        float(u_f[0] * u_f[0] + u_f[1] * u_f[1])
+    )
+    z_pen_exact = (1.0 + hz_exact) - c_rim[2]
+    unit_box = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": ident}
+    got = worker_mod._cylinder_box_contact_depth(c_rim, r, hl, qa, unit_box, tol=1e-6)
+    assert got is not None
+    assert abs(got - z_pen_exact) < 1e-12

@@ -651,12 +651,19 @@ def _obb_box_contact_depth(
         quat_rotate(qbf, (0.0, 0.0, 1.0)),
     )
     candidates: list[tuple[float, float, float]] = [*axes_a, *axes_b]
+    tiny_cross_norm = 0.0
     for ua in axes_a:
         for ub in axes_b:
             cross = _cross(ua, ub)
-            norm = math.sqrt(_dot(cross, cross))
-            if norm > 1e-9:
-                candidates.append((cross[0] / norm, cross[1] / norm, cross[2] / norm))
+            max_c = max(abs(cross[0]), abs(cross[1]), abs(cross[2]))
+            if max_c > 0.0:
+                cs = (cross[0] / max_c, cross[1] / max_c, cross[2] / max_c)
+                norm_s = math.sqrt(_dot(cs, cs))
+                norm = max_c * norm_s
+                if norm > 1e-9:
+                    candidates.append((cs[0] / norm_s, cs[1] / norm_s, cs[2] / norm_s))
+                elif norm > tiny_cross_norm:
+                    tiny_cross_norm = norm
     best_gap: float | None = None
     geom_scale = max(abs(v) for v in (*delta, *haf, *half_b))
     max_sat_term = geom_scale
@@ -686,6 +693,16 @@ def _obb_box_contact_depth(
         return _obb_box_contact_depth_exact(
             cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
         )
+    if tiny_cross_norm > 0.0:
+        cross_err = 12.0 * geom_scale * tiny_cross_norm
+        if (
+            tol_f < 0.0
+            or best_gap > tol_f / math.sqrt(3.0) - err_bound - cross_err
+            or (best_gap < 0.0 and cross_err > 1e-10 * -best_gap)
+        ):
+            return _obb_box_contact_depth_exact(
+                cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
+            )
     return max(0.0, -best_gap)
 
 
@@ -1632,7 +1649,9 @@ def _cylinder_box_contact_depth_exact(
                 c = b - phi * (b - a)
                 d = a + phi * (b - a)
                 fc, fd = eval_angle(c), eval_angle(d)
-                for _ in range(36):
+                for _ in range(64):
+                    if c <= a or d >= b:
+                        break
                     if fc == -math.inf or fd == -math.inf:
                         return -math.inf
                     if math.isnan(fc) or math.isnan(fd):
