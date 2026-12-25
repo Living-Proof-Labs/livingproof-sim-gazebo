@@ -192,7 +192,7 @@ def _require_sha256(digest: str) -> None:
     if type(digest) is not str or SHA256.fullmatch(digest) is None:
         raise SpecError(
             "sha256 must be the 64-character lowercase hexadecimal digest of the "
-            f"world spec bytes. Received {digest!r}. "
+            f"world spec bytes. Received {_safe_repr(digest)}. "
             "Example: translate(document, sha256=hashlib.sha256(raw).hexdigest(), "
             "world_id='hallway-open', content_version='0.1.0')."
         )
@@ -1484,11 +1484,11 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         return "geometry name must be a non-empty string"
     role = geometry.get("role")
     if type(role) is not str or role not in WORLD_04_ROLES:
-        return f"geometry {name!r} role {role!r}"
+        return f"geometry {name!r} role {_safe_repr(role)}"
     gtype = geometry.get("type")
     if role in BASE_ROLES or role in RAISED_ROLES:
         if type(gtype) is not str or gtype != "box":
-            return f"geometry {name!r} type {gtype!r}"
+            return f"geometry {name!r} type {_safe_repr(gtype)}"
         for key in sorted(set(geometry) - GEOMETRY_KEYS):
             return f"geometry {name!r} field {key!r}"
         problem = (
@@ -1529,7 +1529,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             return problem
         axis = geometry.get("axis")
         if type(axis) is not str or axis not in ("x", "y"):
-            return f"geometry {name!r} axis {axis!r}"
+            return f"geometry {name!r} axis {_safe_repr(axis)}"
         pitch_deg = geometry.get("pitch_deg")
         if (
             not _finite_number(pitch_deg)
@@ -1565,7 +1565,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             return problem
         axis = geometry.get("axis")
         if type(axis) is not str or axis not in ("x", "y"):
-            return f"geometry {name!r} axis {axis!r}"
+            return f"geometry {name!r} axis {_safe_repr(axis)}"
         steps = geometry.get("steps")
         if (
             type(steps) is not int
@@ -1576,7 +1576,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             return f"geometry {name!r} steps {_safe_repr(steps)}"
         uphill = geometry.get("uphill")
         if type(uphill) is not str or uphill not in ("+", "-"):
-            return f"geometry {name!r} uphill {uphill!r}"
+            return f"geometry {name!r} uphill {_safe_repr(uphill)}"
         origin = geometry["centre"]
         axis_idx = _axis_index(geometry)
         run = float(geometry["size"][axis_idx]) / int(geometry["steps"])
@@ -1650,7 +1650,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 f"wall_height {wall_height!r}"
             )
         return None
-    return f"geometry {name!r} type {gtype!r}"
+    return f"geometry {name!r} type {_safe_repr(gtype)}"
 
 
 def _interval_problem(value, label: str) -> str | None:
@@ -1700,7 +1700,7 @@ def _places_problem(
         seen_names.add(name)
         kind = place.get("type")
         if type(kind) is not str or kind not in key_map:
-            return f"place {name!r} type {kind!r}"
+            return f"place {name!r} type {_safe_repr(kind)}"
         allowed = key_map[kind]
         for key in sorted(set(place) - allowed):
             return f"place {name!r} field {key!r}"
@@ -1895,14 +1895,14 @@ def supported(world: dict, extension: dict) -> None:
                 raise Unsupported(
                     fid,
                     ver,
-                    f"geometry {geom_name!r} type {geom_type!r}",
+                    f"geometry {geom_name!r} type {_safe_repr(geom_type)}",
                 )
             geom_role = geometry.get("role")
             if type(geom_role) is not str or geom_role not in BASE_ROLES:
                 raise Unsupported(
                     fid,
                     ver,
-                    f"geometry {geom_name!r} role {geom_role!r}",
+                    f"geometry {geom_name!r} role {_safe_repr(geom_role)}",
                 )
             for key in sorted(set(geometry) - GEOMETRY_KEYS):
                 raise Unsupported(fid, ver, f"geometry {geom_name!r} field {key!r}")
@@ -1981,7 +1981,7 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(fid, ver, f"extension physics.gravity {_safe_repr(gravity)}")
     engine = extension["physics"].get("engine")
     if type(engine) is not str or engine not in ENGINES:
-        raise Unsupported(fid, ver, f"physics engine {engine!r}")
+        raise Unsupported(fid, ver, f"physics engine {_safe_repr(engine)}")
     for key in ("mu", "mu2", "kp", "kd", "max_vel"):
         value = extension["surface"].get(key)
         if not _finite_number(value) or value < 0:
