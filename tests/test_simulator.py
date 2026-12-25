@@ -1151,6 +1151,23 @@ def test_contacts_pitched_ramp_tiny_depth_precision_and_start_pose_non_dict():
     assert len(hits) == 1
     assert hits[0]["depth"] == pytest.approx(exact_depth, rel=1e-12)
 
+    big_box = {
+        "name": "big",
+        "type": "box",
+        "role": "wall",
+        "centre": [-1e5, 0.0, 0.0],
+        "size": [2e5, 1.0, 1.0],
+    }
+    for rad, cx in ((0.1, 0.099999999999), (1.0, 0.9999999999928)):
+        hit_b, exact_b = sim_mod._point_box_within_probe_tol(
+            [cx, 0.0, 0.0], big_box, rad, sim_mod._PROBE_CONTACT_TOL
+        )
+        assert hit_b is True
+        assert exact_b > 0.0
+        hits_b = sim_mod._contacts([cx, 0.0, 0.0], rad, [big_box])
+        assert len(hits_b) == 1
+        assert hits_b[0]["depth"] == pytest.approx(exact_b, rel=1e-12)
+
     with pytest.raises(ContractValidationError) as exc_info:
         sim_mod._start_pose({"id": "w", "places": ["bad"]}, "missing")
     assert exc_info.value.key == "start"

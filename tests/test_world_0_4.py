@@ -12555,7 +12555,8 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
         == []
     )
 
-    # 3. Composed link+collider rotations on upright cylinder match exact helper.
+    # 3. Composed link+collider rotations on upright cylinder escalate in both
+    #    disjoint and penetrating Z-overlapping cases and match the exact helper.
     ang = math.radians(45.0)
     q_pos = [math.cos(ang / 2), 0.0, 0.0, math.sin(ang / 2)]
     q_neg = [math.cos(ang / 2), 0.0, 0.0, -math.sin(ang / 2)]
@@ -12569,31 +12570,67 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
             "params": {"radius": 0.1, "length": 0.2},
         }
     ]
-    side_box = [
+    side_box_disjoint = [
         {
             "name": "wall-x",
             "role": "wall",
             "type": "box",
-            "centre": [0.600002, 0.0, 0.2],
+            "centre": [0.600002, 0.0, 0.0],
+            "size": [1.0, 1.0, 0.1],
+        }
+    ]
+    side_box_pen = [
+        {
+            "name": "wall-x",
+            "role": "wall",
+            "type": "box",
+            "centre": [0.59, 0.0, 0.0],
             "size": [1.0, 1.0, 0.1],
         }
     ]
     q_exact = _robot_worker._frame_quat_exact(tuple(q_pos), tuple(q_neg))
-    exact_cyl_comp = _robot_worker._cylinder_box_contact_depth_from_fractions(
-        (Fraction(0), Fraction(0), Fraction(0)),
-        Fraction(0.1),
-        Fraction(0.2) / 2,
-        q_exact,
-        side_box[0],
-        _robot_worker._CONTACT_TOL,
-    )
-    assert exact_cyl_comp is None
-    assert (
-        _robot_worker.compute_collider_contacts(
-            cyl_comp, {"base": {"pos": [0.0, 0.0, 0.0], "quat": q_pos}}, side_box
+    orig_cyl_comp = _robot_worker._cylinder_box_contact_depth_from_fractions
+    comp_calls = 0
+
+    def _spy_cyl_comp(*args, **kwargs):
+        nonlocal comp_calls
+        comp_calls += 1
+        return orig_cyl_comp(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            _robot_worker, "_cylinder_box_contact_depth_from_fractions", _spy_cyl_comp
         )
-        == []
-    )
+        assert (
+            orig_cyl_comp(
+                (Fraction(0), Fraction(0), Fraction(0)),
+                Fraction(0.1),
+                Fraction(0.2) / 2,
+                q_exact,
+                side_box_disjoint[0],
+                _robot_worker._CONTACT_TOL,
+            )
+            is None
+        )
+        comp_calls = 0
+        assert (
+            _robot_worker.compute_collider_contacts(
+                cyl_comp,
+                {"base": {"pos": [0.0, 0.0, 0.0], "quat": q_pos}},
+                side_box_disjoint,
+            )
+            == []
+        )
+        assert comp_calls == 1
+        comp_calls = 0
+        pen_hits = _robot_worker.compute_collider_contacts(
+            cyl_comp,
+            {"base": {"pos": [0.0, 0.0, 0.0], "quat": q_pos}},
+            side_box_pen,
+        )
+        assert comp_calls == 1
+        assert len(pen_hits) == 1
+        assert pen_hits[0]["depth"] == pytest.approx(0.01, rel=1e-12)
 
     # 4. Direct helper _defer_exact=True returns _POSE_NEEDS_EXACT on invalid/ambiguous _pose_err.
     prim_box = {
@@ -12820,7 +12857,9 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
             _Pose(_Quat(math.sqrt(2.0), 0.0, 0.0, math.sqrt(2.0)))
         ) == pytest.approx(90.0)
         assert ww.yaw_deg(_Pose(_Quat(1e200, 0.0, 0.0, 1e200))) == pytest.approx(90.0)
+        assert ww.yaw_deg(_Pose(_Quat(5e-324, 0.0, 0.0, 5e-324))) == pytest.approx(90.0)
         assert math.isnan(ww.yaw_deg(_Pose(_Quat(0.0, 0.0, 0.0, 0.0))))
+        assert math.isnan(ww.yaw_deg(_Pose(_Quat(math.inf, 0.0, 0.0, 1.0))))
         assert math.isnan(ww.yaw_deg(_Pose(_Quat(math.nan, 0.0, 0.0, 1.0))))
     finally:
         if stubbed:
@@ -12830,5 +12869,5 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
                 sys.modules[worker_name] = prev_worker
             if had_attr:
                 pkg._world_worker = prev_attr
-            else:
+            elif hasattr(pkg, "_world_worker"):
                 delattr(pkg, "_world_worker")

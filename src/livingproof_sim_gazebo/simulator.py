@@ -736,6 +736,7 @@ def _contacts(
                 if math.isfinite(dist_err) and math.isfinite(err_depth)
                 else math.inf
             )
+            depth_guard = 4.0 * depth_err + 4.0 * sys.float_info.min
             guard = (
                 1e-9 * max(_PROBE_CONTACT_TOL, abs(radius_f), abs(distance))
                 + 4.0 * sys.float_info.min
@@ -744,9 +745,15 @@ def _contacts(
             if (
                 not math.isfinite(depth)
                 or not math.isfinite(sum_tol)
-                or not math.isfinite(depth_err)
+                or not math.isfinite(depth_guard)
                 or abs(sum_tol) <= guard
-                or (depth_err > 0.0 and depth > 0.0 and 4.0 * depth_err > 1e-10 * depth)
+                or (
+                    depth_err > 0.0
+                    and (
+                        abs(depth) <= depth_guard
+                        or (depth > 0.0 and 4.0 * depth_err > 1e-10 * depth)
+                    )
+                )
                 or 0.0 < abs(radius_f) < sys.float_info.min
                 or 0.0 < abs(distance) < sys.float_info.min
             ):
