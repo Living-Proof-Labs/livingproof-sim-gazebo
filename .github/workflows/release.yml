@@ -128,7 +128,7 @@ jobs:
       - run: task setup
         timeout-minutes: 25
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@620c1faac6c38ee08ad65fff4b3832ff018614df # v2.9.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io@4c5279cd00bd7f953b853715c785e4b9fa5ba313 # v2.9.2
         with:
           destination: artifacts/docs-brand.css
       - run: task docs -- --release artifacts/manual-release.json
@@ -239,7 +239,7 @@ jobs:
           tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
           test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@620c1faac6c38ee08ad65fff4b3832ff018614df # v2.9.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@4c5279cd00bd7f953b853715c785e4b9fa5ba313 # v2.9.2
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -291,6 +291,6 @@ jobs:
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@620c1faac6c38ee08ad65fff4b3832ff018614df # v2.9.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@4c5279cd00bd7f953b853715c785e4b9fa5ba313 # v2.9.2
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
