@@ -28,10 +28,12 @@ from livingproof_sim_gazebo.realization import (
     MAX_UINT64,
     _has_subnormal,
     _normalize_quat_float,
+    _point_box_margins_fraction,
     _quat_rotate_rational,
     _ray_box_distance_fraction,
     _safe_float,
     _safe_repr,
+    _segment_box_excess_fraction,
     _two_sum_err,
     geometry_primitives,
     point_box_signed_distance,
@@ -189,18 +191,81 @@ def _frame_pos_exact(
     )
 
 
-def _normalize_exact_quat_to_float(
-    q_f: tuple[Fraction, Fraction, Fraction, Fraction],
-) -> tuple[float, float, float, float]:
-    max_q = max(abs(v) for v in q_f)
-    if max_q == 0:
-        return (1.0, 0.0, 0.0, 0.0)
-    return (
-        _fraction_to_float(q_f[0] / max_q),
-        _fraction_to_float(q_f[1] / max_q),
-        _fraction_to_float(q_f[2] / max_q),
-        _fraction_to_float(q_f[3] / max_q),
+def _box_fractions(
+    box: dict[str, Any],
+) -> (
+    tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float, float],
+    ]
+    | None
+):
+    centre = box["centre"]
+    size = box["size"]
+    quat = box.get("quat", _IDENTITY_QUAT)
+    c_vals = tuple(_safe_float(v) for v in centre)
+    s_vals = tuple(_safe_float(v) for v in size)
+    q_vals = tuple(_safe_float(v) for v in quat)
+    if any(v is None for v in (*c_vals, *s_vals, *q_vals)):
+        return None
+    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
+    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
+    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
+    if any(s < 0.0 for s in sf):
+        return None
+    qf_exact = qf_raw if any(qf_raw) else _IDENTITY_QUAT
+    return cf, sf, qf_exact
+
+
+def _radius_minus_excess_depth(
+    r_q: Fraction,
+    excess: tuple[Fraction, Fraction, Fraction],
+    tol_q: Fraction,
+) -> float | None:
+    dist_sq = excess[0] * excess[0] + excess[1] * excess[1] + excess[2] * excess[2]
+    r_tol = r_q + tol_q
+    if r_tol < 0 or dist_sq > r_tol * r_tol:
+        return None
+    if dist_sq >= r_q * r_q:
+        return 0.0
+    s = max(r_q, excess[0], excess[1], excess[2])
+    rs = float(r_q / s)
+    es = (float(excess[0] / s), float(excess[1] / s), float(excess[2] / s))
+    diff_sq_s = (r_q * r_q - dist_sq) / (s * s)
+    denom_s = rs + math.hypot(*es)
+    try:
+        return max(0.0, float((s * diff_sq_s) / Fraction(denom_s)))
+    except OverflowError:
+        return math.inf
+
+
+def _sphere_box_contact_depth_from_fractions(
+    centre_f: tuple[Fraction, Fraction, Fraction],
+    r_q: Fraction,
+    box: dict[str, Any],
+    tol: float,
+) -> float | None:
+    parsed = _box_fractions(box)
+    if parsed is None:
+        return None
+    cf, sf, qf_exact = parsed
+    margins = _point_box_margins_fraction(centre_f, cf, sf, qf_exact)
+    tol_q = Fraction(tol)
+    if all(m >= 0 for m in margins):
+        depth_q = r_q + min(margins)
+        if depth_q < -tol_q:
+            return None
+        try:
+            return max(0.0, float(depth_q))
+        except OverflowError:
+            return math.inf
+    excess = (
+        max(Fraction(0), -margins[0]),
+        max(Fraction(0), -margins[1]),
+        max(Fraction(0), -margins[2]),
     )
+    return _radius_minus_excess_depth(r_q, excess, tol_q)
 
 
 def _rotate_by_inv_quat_exact(
@@ -628,27 +693,40 @@ def _is_relative_upright_exact(
     )
 
 
-def _obb_box_contact_depth_exact(
-    centre: tuple[float, float, float],
-    half_a: tuple[float, float, float],
-    quat_a: tuple[float, float, float, float],
-    box_centre: tuple[float, float, float],
-    box_size: tuple[float, float, float],
-    quat_b: tuple[float, float, float, float],
+def _obb_box_contact_depth_from_fractions(
+    c_f: tuple[Fraction, Fraction, Fraction],
+    ha_f: tuple[Fraction, Fraction, Fraction],
+    qa_f: tuple[Fraction, Fraction, Fraction, Fraction],
+    box: dict[str, Any],
     tol: float,
 ) -> float | None:
-    """Exact rational 15-axis SAT fallback when float intermediates overflow.
+    """Exact rational 15-axis SAT using precomputed Fraction pose and half-extents."""
+    parsed = _box_fractions(box)
+    if parsed is None:
+        return None
+    cf, sf, qf_exact = parsed
+    bc_f = (Fraction(cf[0]), Fraction(cf[1]), Fraction(cf[2]))
+    hb_f = (Fraction(sf[0]) / 2, Fraction(sf[1]) / 2, Fraction(sf[2]) / 2)
+    qb_f = (
+        Fraction(qf_exact[0]),
+        Fraction(qf_exact[1]),
+        Fraction(qf_exact[2]),
+        Fraction(qf_exact[3]),
+    )
+    return _obb_box_sat_exact(c_f, ha_f, qa_f, bc_f, hb_f, qb_f, tol)
 
-    Callers must pass non-zero quaternions (guaranteed by _obb_box_contact_depth).
-    """
+
+def _obb_box_sat_exact(
+    c_f: tuple[Fraction, Fraction, Fraction],
+    ha_f: tuple[Fraction, Fraction, Fraction],
+    qa_f: tuple[Fraction, Fraction, Fraction, Fraction],
+    bc_f: tuple[Fraction, Fraction, Fraction],
+    hb_f: tuple[Fraction, Fraction, Fraction],
+    qb_f: tuple[Fraction, Fraction, Fraction, Fraction],
+    tol: float,
+) -> float | None:
     from livingproof_sim_gazebo.realization import _quat_rotate_rational
 
-    c_f = tuple(Fraction(v) for v in centre)
-    ha_f = tuple(Fraction(v) for v in half_a)
-    bc_f = tuple(Fraction(v) for v in box_centre)
-    hb_f = tuple(Fraction(v) / 2 for v in box_size)
-    qa_f = tuple(Fraction(v) for v in quat_a)
-    qb_f = tuple(Fraction(v) for v in quat_b)
     basis = (
         (Fraction(1), Fraction(0), Fraction(0)),
         (Fraction(0), Fraction(1), Fraction(0)),
@@ -661,7 +739,7 @@ def _obb_box_contact_depth_exact(
     axes_b = (
         basis if qb_f == ident else tuple(_quat_rotate_rational(qb_f, e) for e in basis)
     )
-    delta_f = tuple(bc_f[i] - c_f[i] for i in range(3))
+    delta_f = (bc_f[0] - c_f[0], bc_f[1] - c_f[1], bc_f[2] - c_f[2])
     candidates: list[tuple[Fraction, Fraction, Fraction]] = [*axes_a, *axes_b]
     for ua in axes_a:
         for ub in axes_b:
@@ -685,12 +763,48 @@ def _obb_box_contact_depth_exact(
         except OverflowError:
             pen = math.inf if num <= 0 else -math.inf
         if not math.isfinite(pen):
-            # Line 265 already returned None whenever num > tol * ||axis||.
-            pen = math.inf if num <= 0 else -tol_f
+            # Earlier return already rejected num > tol * ||axis||.
+            pen = math.inf if num <= 0 else -tol
         if pen < -tol:
             return None
         best_pen = min(best_pen, pen)
     return max(0.0, best_pen)
+
+
+def _obb_box_contact_depth_exact(
+    centre: tuple[float, float, float],
+    half_a: tuple[float, float, float],
+    quat_a: tuple[float, float, float, float],
+    box_centre: tuple[float, float, float],
+    box_size: tuple[float, float, float],
+    quat_b: tuple[float, float, float, float],
+    tol: float,
+) -> float | None:
+    """Exact rational 15-axis SAT fallback when float intermediates overflow.
+
+    Callers must pass non-zero quaternions (guaranteed by _obb_box_contact_depth).
+    """
+    c_f = (Fraction(centre[0]), Fraction(centre[1]), Fraction(centre[2]))
+    ha_f = (Fraction(half_a[0]), Fraction(half_a[1]), Fraction(half_a[2]))
+    bc_f = (Fraction(box_centre[0]), Fraction(box_centre[1]), Fraction(box_centre[2]))
+    hb_f = (
+        Fraction(box_size[0]) / 2,
+        Fraction(box_size[1]) / 2,
+        Fraction(box_size[2]) / 2,
+    )
+    qa_f = (
+        Fraction(quat_a[0]),
+        Fraction(quat_a[1]),
+        Fraction(quat_a[2]),
+        Fraction(quat_a[3]),
+    )
+    qb_f = (
+        Fraction(quat_b[0]),
+        Fraction(quat_b[1]),
+        Fraction(quat_b[2]),
+        Fraction(quat_b[3]),
+    )
+    return _obb_box_sat_exact(c_f, ha_f, qa_f, bc_f, hb_f, qb_f, tol)
 
 
 def _obb_box_contact_depth(
@@ -1515,6 +1629,22 @@ def _closest_point_on_convex_2d_exact(
     return best_pt
 
 
+def _cylinder_box_contact_depth_from_fractions(
+    c_f: tuple[Fraction, Fraction, Fraction],
+    r_q: Fraction,
+    hl_q: Fraction,
+    qa_f: tuple[Fraction, Fraction, Fraction, Fraction],
+    box: dict[str, Any],
+    tol: float,
+) -> float | None:
+    """Exact Fraction cylinder-vs-OBB contact depth from precomputed Fraction pose."""
+    parsed = _box_fractions(box)
+    if parsed is None:
+        return None
+    bcf, bsf, qbf_exact = parsed
+    return _cylinder_box_sat_exact(c_f, r_q, hl_q, qa_f, bcf, bsf, qbf_exact, tol)
+
+
 def _cylinder_box_contact_depth_exact(
     cf: tuple[float, float, float],
     r_f: float,
@@ -1526,19 +1656,50 @@ def _cylinder_box_contact_depth_exact(
     tol_f: float,
 ) -> float | None:
     """Exact Fraction cylinder-vs-OBB contact depth avoiding float cancellation."""
+    return _cylinder_box_sat_exact(
+        (Fraction(cf[0]), Fraction(cf[1]), Fraction(cf[2])),
+        Fraction(r_f),
+        Fraction(hl_f),
+        (
+            Fraction(qaf_exact[0]),
+            Fraction(qaf_exact[1]),
+            Fraction(qaf_exact[2]),
+            Fraction(qaf_exact[3]),
+        ),
+        bcf,
+        bsf,
+        qbf_exact,
+        tol_f,
+    )
+
+
+def _cylinder_box_sat_exact(
+    c_f: tuple[Fraction, Fraction, Fraction],
+    r_q: Fraction,
+    hl_q: Fraction,
+    qa_f: tuple[Fraction, Fraction, Fraction, Fraction],
+    bcf: tuple[float, float, float],
+    bsf: tuple[float, float, float],
+    qbf_exact: tuple[float, float, float, float],
+    tol_f: float,
+) -> float | None:
     from livingproof_sim_gazebo.realization import _quat_rotate_rational
 
     f0, f1 = Fraction(0), Fraction(1)
     ident = (f1, f0, f0, f0)
     basis = ((f1, f0, f0), (f0, f1, f0), (f0, f0, f1))
-    inv_c_q = (
-        Fraction(qaf_exact[0]),
-        -Fraction(qaf_exact[1]),
-        -Fraction(qaf_exact[2]),
-        -Fraction(qaf_exact[3]),
+    inv_c_q = (qa_f[0], -qa_f[1], -qa_f[2], -qa_f[3])
+    qb_q = (
+        Fraction(qbf_exact[0]),
+        Fraction(qbf_exact[1]),
+        Fraction(qbf_exact[2]),
+        Fraction(qbf_exact[3]),
     )
-    qb_q = tuple(Fraction(v) for v in qbf_exact)
-    rel_q = tuple(Fraction(bcf[i]) - Fraction(cf[i]) for i in range(3))
+    rel_q = (
+        Fraction(bcf[0]) - c_f[0],
+        Fraction(bcf[1]) - c_f[1],
+        Fraction(bcf[2]) - c_f[2],
+    )
     bc_c_q = rel_q if inv_c_q == ident else _quat_rotate_rational(inv_c_q, rel_q)  # type: ignore[arg-type]
     box_axes_w = (
         basis if qb_q == ident else tuple(_quat_rotate_rational(qb_q, e) for e in basis)  # type: ignore[arg-type]
@@ -1549,8 +1710,6 @@ def _cylinder_box_contact_depth_exact(
         else tuple(_quat_rotate_rational(inv_c_q, e) for e in box_axes_w)  # type: ignore[arg-type]
     )
     hb_q = (Fraction(bsf[0]) / 2, Fraction(bsf[1]) / 2, Fraction(bsf[2]) / 2)
-    r_q = Fraction(r_f)
-    hl_q = Fraction(hl_f)
     tol_q = Fraction(tol_f)
 
     corners_q: list[tuple[Fraction, Fraction, Fraction]] = []
@@ -1945,6 +2104,32 @@ def _cross_exact(
     )
 
 
+def _capsule_box_contact_depth_from_fractions(
+    p0_f: tuple[Fraction, Fraction, Fraction],
+    p1_f: tuple[Fraction, Fraction, Fraction],
+    r_f: Fraction,
+    box: dict[str, Any],
+    tol: float,
+) -> float | None:
+    """Exact Fraction capsule-vs-OBB depth for both disjoint and intersecting axes."""
+    parsed = _box_fractions(box)
+    if parsed is None:
+        return None
+    bcf, bsf, qbf_exact = parsed
+    excess = _segment_box_excess_fraction(p0_f, p1_f, bcf, bsf, qbf_exact)
+    if excess != (Fraction(0), Fraction(0), Fraction(0)):
+        return _radius_minus_excess_depth(r_f, excess, Fraction(tol))
+    bc_f = (Fraction(bcf[0]), Fraction(bcf[1]), Fraction(bcf[2]))
+    hb_f = (Fraction(bsf[0]) / 2, Fraction(bsf[1]) / 2, Fraction(bsf[2]) / 2)
+    q_f = (
+        Fraction(qbf_exact[0]),
+        Fraction(qbf_exact[1]),
+        Fraction(qbf_exact[2]),
+        Fraction(qbf_exact[3]),
+    )
+    return _capsule_box_core_sat_exact(p0_f, p1_f, r_f, bc_f, hb_f, q_f, tol)
+
+
 def _capsule_box_contact_depth_exact(
     p0: tuple[float, float, float],
     p1: tuple[float, float, float],
@@ -1955,17 +2140,46 @@ def _capsule_box_contact_depth_exact(
     tol: float,
 ) -> float | None:
     """Exact rational zonotope MTV for huge or large-coordinate capsules vs OBBs."""
+    p0_f = (Fraction(float(p0[0])), Fraction(float(p0[1])), Fraction(float(p0[2])))
+    p1_f = (Fraction(float(p1[0])), Fraction(float(p1[1])), Fraction(float(p1[2])))
+    bc_f = (Fraction(float(bc[0])), Fraction(float(bc[1])), Fraction(float(bc[2])))
+    hb_f = (
+        Fraction(float(bsize[0])) / 2,
+        Fraction(float(bsize[1])) / 2,
+        Fraction(float(bsize[2])) / 2,
+    )
+    r_f = Fraction(float(radius))
+    q_f = (
+        Fraction(float(bquat[0])),
+        Fraction(float(bquat[1])),
+        Fraction(float(bquat[2])),
+        Fraction(float(bquat[3])),
+    )
+    return _capsule_box_core_sat_exact(p0_f, p1_f, r_f, bc_f, hb_f, q_f, tol)
+
+
+def _capsule_box_core_sat_exact(
+    p0_f: tuple[Fraction, Fraction, Fraction],
+    p1_f: tuple[Fraction, Fraction, Fraction],
+    r_f: Fraction,
+    bc_f: tuple[Fraction, Fraction, Fraction],
+    hb_f: tuple[Fraction, Fraction, Fraction],
+    q_f: tuple[Fraction, Fraction, Fraction, Fraction],
+    tol: float,
+) -> float | None:
     from livingproof_sim_gazebo.realization import _quat_rotate_rational
 
-    p0_f = tuple(Fraction(float(v)) for v in p0)
-    p1_f = tuple(Fraction(float(v)) for v in p1)
-    bc_f = tuple(Fraction(float(v)) for v in bc)
-    hb_f = tuple(Fraction(float(v)) / 2 for v in bsize)
-    r_f = Fraction(float(radius))
-    mid_f = tuple((p0_f[i] + p1_f[i]) / 2 for i in range(3))
-    ha_f = tuple((p1_f[i] - p0_f[i]) / 2 for i in range(3))
-    delta_f = tuple(bc_f[i] - mid_f[i] for i in range(3))
-    q_f = tuple(Fraction(float(v)) for v in bquat)
+    mid_f = (
+        (p0_f[0] + p1_f[0]) / 2,
+        (p0_f[1] + p1_f[1]) / 2,
+        (p0_f[2] + p1_f[2]) / 2,
+    )
+    ha_f = (
+        (p1_f[0] - p0_f[0]) / 2,
+        (p1_f[1] - p0_f[1]) / 2,
+        (p1_f[2] - p0_f[2]) / 2,
+    )
+    delta_f = (bc_f[0] - mid_f[0], bc_f[1] - mid_f[1], bc_f[2] - mid_f[2])
     basis = (
         (Fraction(1), Fraction(0), Fraction(0)),
         (Fraction(0), Fraction(1), Fraction(0)),
@@ -2190,6 +2404,9 @@ def _capsule_box_contact_depth(
     return max(0.0, best)
 
 
+_POSE_ERR_TOL = 1e-11
+
+
 def compute_collider_contacts(
     colliders: list[dict[str, Any]],
     link_states: dict[str, dict[str, Any]],
@@ -2206,6 +2423,57 @@ def compute_collider_contacts(
         if shape not in ("sphere", "capsule", "cylinder", "box"):
             continue
         params = col["params"]
+
+        sphere_r: float | None = None
+        cap_r: float | None = None
+        cap_len: float | None = None
+        cyl_r: float | None = None
+        cyl_len: float | None = None
+        box_half: tuple[float, float, float] | None = None
+        box_size: tuple[float, float, float] | None = None
+        shape_extent = 0.0
+        subnormal_half = False
+        if shape == "sphere":
+            sphere_r = _safe_float(params["radius"])
+            if sphere_r is None or sphere_r < 0.0:
+                continue
+        elif shape == "capsule":
+            cap_r = _safe_float(params["radius"])
+            cap_len = _safe_float(params["length"])
+            if cap_r is None or cap_len is None or cap_r < 0.0 or cap_len < 0.0:
+                continue
+            half_len = 0.5 * cap_len
+            shape_extent = half_len
+            subnormal_half = 2.0 * half_len != cap_len
+        elif shape == "cylinder":
+            cyl_r = _safe_float(params["radius"])
+            cyl_len = _safe_float(params["length"])
+            if cyl_r is None or cyl_len is None or cyl_r < 0.0 or cyl_len < 0.0:
+                continue
+            cyl_hl = 0.5 * cyl_len
+            shape_extent = math.hypot(cyl_r, cyl_hl)
+            subnormal_half = 2.0 * cyl_hl != cyl_len
+        else:
+            raw_size = params["size"]
+            if len(raw_size) != 3:
+                continue
+            sx = _safe_float(raw_size[0])
+            sy = _safe_float(raw_size[1])
+            sz = _safe_float(raw_size[2])
+            if (
+                sx is None
+                or sy is None
+                or sz is None
+                or sx < 0.0
+                or sy < 0.0
+                or sz < 0.0
+            ):
+                continue
+            box_size = (sx, sy, sz)
+            box_half = (0.5 * sx, 0.5 * sy, 0.5 * sz)
+            shape_extent = math.hypot(*box_half)
+            subnormal_half = any(2.0 * box_half[i] != box_size[i] for i in range(3))
+
         lpos = tuple(st["pos"])
         lquat_raw = tuple(st["quat"])
         col_lquat_raw = tuple(col["local_quat"])
@@ -2217,34 +2485,33 @@ def compute_collider_contacts(
         gquat_raw = quat_mul(lquat, col_lquat)
         gquat = _normalize_quat_float(gquat_raw)
         off_scale = max((abs(v) for v in (*local_pos, *off)), default=0.0)
-        off_err = 64.0 * _FLOAT64_EPS * off_scale
+        has_link_rot = any(v != 0.0 for v in lquat_raw[1:])
+        has_any_rot = has_link_rot or any(v != 0.0 for v in col_lquat_raw[1:])
+        off_err = 64.0 * _FLOAT64_EPS * off_scale if has_link_rot else 0.0
         sum_err = max(abs(_two_sum_err(lpos[i], off[i])) for i in range(3))
-        needs_exact = _all_finite(lpos, lquat_raw, col_lquat_raw, local_pos) and (
+        rot_err = 128.0 * _FLOAT64_EPS * shape_extent if has_any_rot else 0.0
+        inputs_finite = _all_finite(lpos, lquat_raw, col_lquat_raw, local_pos)
+        needs_exact = inputs_finite and (
             not _all_finite(off, centre, gquat_raw, gquat)
             or _quat_needs_exact(lquat_raw, lquat)
             or _quat_needs_exact(col_lquat_raw, col_lquat)
             or _quat_needs_exact(gquat_raw, gquat)
-            or not (math.isfinite(off_err) and math.isfinite(sum_err))
-            or any(
-                max(off_err, sum_err) > 1e-12 * max(1.0, abs(centre[i]))
-                for i in range(3)
+            or subnormal_half
+            or not (
+                math.isfinite(off_err)
+                and math.isfinite(sum_err)
+                and math.isfinite(rot_err)
             )
+            or off_err > _POSE_ERR_TOL
+            or sum_err > _POSE_ERR_TOL
+            or rot_err > _POSE_ERR_TOL
         )
 
-        sphere_r: float | None = None
-        cap_r: float | None = None
         cap_p0: tuple[float, float, float] | None = None
         cap_p1: tuple[float, float, float] | None = None
-        if shape == "sphere":
-            sphere_r = _safe_float(params["radius"])
-            if sphere_r is None or sphere_r < 0.0:
-                continue
-        elif shape == "capsule":
-            cap_r = _safe_float(params["radius"])
-            len_f = _safe_float(params["length"])
-            if cap_r is None or len_f is None or cap_r < 0.0 or len_f < 0.0:
-                continue
-            half_len = 0.5 * len_f
+        if shape == "capsule" and not needs_exact:
+            assert cap_len is not None
+            half_len = 0.5 * cap_len
             unit_axis = quat_rotate(gquat, (0.0, 0.0, 1.0))
             axis = (
                 unit_axis[0] * half_len,
@@ -2253,7 +2520,6 @@ def compute_collider_contacts(
             )
             cap_p0 = (centre[0] - axis[0], centre[1] - axis[1], centre[2] - axis[2])
             cap_p1 = (centre[0] + axis[0], centre[1] + axis[1], centre[2] + axis[2])
-            cap_err = 64.0 * _FLOAT64_EPS * half_len
             cap_sum_err = max(
                 max(
                     abs(_two_sum_err(centre[i], -axis[i])),
@@ -2261,51 +2527,78 @@ def compute_collider_contacts(
                 )
                 for i in range(3)
             )
-            if not needs_exact and _all_finite(
-                lpos, lquat_raw, col_lquat_raw, local_pos
+            if inputs_finite and (
+                not _all_finite(cap_p0, cap_p1)
+                or not math.isfinite(cap_sum_err)
+                or cap_sum_err > _POSE_ERR_TOL
             ):
-                needs_exact = (
-                    not _all_finite(cap_p0, cap_p1)
-                    or not (math.isfinite(cap_err) and math.isfinite(cap_sum_err))
-                    or any(
-                        max(cap_err, cap_sum_err)
-                        > 1e-12 * max(1.0, abs(cap_p0[i]), abs(cap_p1[i]))
-                        for i in range(3)
-                    )
-                )
+                needs_exact = True
 
+        centre_f: tuple[Fraction, Fraction, Fraction] | None = None
+        q_f: tuple[Fraction, Fraction, Fraction, Fraction] | None = None
+        cap_p0_f: tuple[Fraction, Fraction, Fraction] | None = None
+        cap_p1_f: tuple[Fraction, Fraction, Fraction] | None = None
         if needs_exact:
             off_f = _frame_off_exact(lquat_raw, local_pos)
             centre_f = _frame_pos_exact(lpos, off_f)
             q_f = _frame_quat_exact(lquat_raw, col_lquat_raw)
-            centre = (
-                _fraction_to_float(centre_f[0]),
-                _fraction_to_float(centre_f[1]),
-                _fraction_to_float(centre_f[2]),
-            )
-            gquat = _normalize_exact_quat_to_float(q_f)
             if shape == "capsule":
-                len_f = _safe_float(params["length"])
-                assert len_f is not None
-                half_len_f = Fraction(len_f) / 2
+                assert cap_len is not None
+                half_len_f = Fraction(cap_len) / 2
                 unit_axis_f = _quat_rotate_rational(
                     q_f, (Fraction(0), Fraction(0), Fraction(1))
                 )
-                cap_p0 = (
-                    _fraction_to_float(centre_f[0] - half_len_f * unit_axis_f[0]),
-                    _fraction_to_float(centre_f[1] - half_len_f * unit_axis_f[1]),
-                    _fraction_to_float(centre_f[2] - half_len_f * unit_axis_f[2]),
+                cap_p0_f = (
+                    centre_f[0] - half_len_f * unit_axis_f[0],
+                    centre_f[1] - half_len_f * unit_axis_f[1],
+                    centre_f[2] - half_len_f * unit_axis_f[2],
                 )
-                cap_p1 = (
-                    _fraction_to_float(centre_f[0] + half_len_f * unit_axis_f[0]),
-                    _fraction_to_float(centre_f[1] + half_len_f * unit_axis_f[1]),
-                    _fraction_to_float(centre_f[2] + half_len_f * unit_axis_f[2]),
+                cap_p1_f = (
+                    centre_f[0] + half_len_f * unit_axis_f[0],
+                    centre_f[1] + half_len_f * unit_axis_f[1],
+                    centre_f[2] + half_len_f * unit_axis_f[2],
                 )
 
         for geom_name, prims in by_geometry:
             best_depth: float | None = None
             for prim in prims:
-                if shape == "sphere":
+                if needs_exact:
+                    assert centre_f is not None and q_f is not None
+                    if shape == "sphere":
+                        assert sphere_r is not None
+                        hit_depth = _sphere_box_contact_depth_from_fractions(
+                            centre_f, Fraction(sphere_r), prim, _CONTACT_TOL
+                        )
+                    elif shape == "capsule":
+                        assert (
+                            cap_r is not None
+                            and cap_p0_f is not None
+                            and cap_p1_f is not None
+                        )
+                        hit_depth = _capsule_box_contact_depth_from_fractions(
+                            cap_p0_f, cap_p1_f, Fraction(cap_r), prim, _CONTACT_TOL
+                        )
+                    elif shape == "cylinder":
+                        assert cyl_r is not None and cyl_len is not None
+                        hit_depth = _cylinder_box_contact_depth_from_fractions(
+                            centre_f,
+                            Fraction(cyl_r),
+                            Fraction(cyl_len) / 2,
+                            q_f,
+                            prim,
+                            _CONTACT_TOL,
+                        )
+                    else:
+                        assert box_size is not None
+                        ha_f = (
+                            Fraction(box_size[0]) / 2,
+                            Fraction(box_size[1]) / 2,
+                            Fraction(box_size[2]) / 2,
+                        )
+                        hit_depth = _obb_box_contact_depth_from_fractions(
+                            centre_f, ha_f, q_f, prim, _CONTACT_TOL
+                        )
+                elif shape == "sphere":
                     assert sphere_r is not None
                     depth = sphere_r - point_box_signed_distance(centre, prim)
                     hit_depth = (
@@ -2315,27 +2608,21 @@ def compute_collider_contacts(
                     )
                 elif shape == "capsule":
                     assert (
-                        cap_r is not None
-                        and cap_p0 is not None
-                        and cap_p1 is not None
+                        cap_r is not None and cap_p0 is not None and cap_p1 is not None
                     )
                     hit_depth = _capsule_box_contact_depth(cap_p0, cap_p1, cap_r, prim)
                 elif shape == "cylinder":
+                    assert cyl_r is not None and cyl_len is not None
                     hit_depth = _cylinder_box_contact_depth(
                         centre,
-                        float(params["radius"]),
-                        0.5 * float(params["length"]),
+                        cyl_r,
+                        0.5 * cyl_len,
                         gquat,
                         prim,
                     )
                 else:
-                    sx, sy, sz = params["size"]
-                    hit_depth = _obb_box_contact_depth(
-                        centre,
-                        (0.5 * float(sx), 0.5 * float(sy), 0.5 * float(sz)),
-                        gquat,
-                        prim,
-                    )
+                    assert box_half is not None
+                    hit_depth = _obb_box_contact_depth(centre, box_half, gquat, prim)
                 if (
                     hit_depth is not None
                     and math.isfinite(hit_depth)
