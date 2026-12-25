@@ -33,12 +33,12 @@ from livingproof_sim_gazebo.realization import (
     _ray_box_distance_fraction,
     _safe_float,
     _safe_repr,
+    _segment_box_distance_with_err,
     _segment_box_excess_fraction,
     _two_sum_err,
     geometry_primitives,
     point_box_signed_distance,
     ray_box_distance,
-    segment_box_distance,
 )
 
 
@@ -2232,10 +2232,11 @@ def _capsule_box_core_sat_exact(
             num_s = num / max_c
             diff_sq = r_f * r_f * axis_s_norm_sq - num_s * num_s
             denom_term = (r_f * denom_f - num_s) * denom_f
+            r_float = _fraction_to_float(r_f)
             try:
-                pen = max(0.0, min(float(r_f), float(diff_sq / denom_term)))
+                pen = max(0.0, min(r_float, float(diff_sq / denom_term)))
             except OverflowError:
-                pen = float(r_f)
+                pen = r_float
         else:
             try:
                 pen = float((num / max_c) / denom_f + r_f)
@@ -2298,27 +2299,25 @@ def _capsule_box_contact_depth(
             tol_f,
         )
 
-    dist = segment_box_distance(p0f, p1f, norm_box)
+    dist, seg_err = _segment_box_distance_with_err(p0f, p1f, norm_box)
     if not math.isfinite(dist):
         return _exact_from_frac()
     if dist > 0.0:
         r_tol = r_f + tol_f
         err_rt = abs(_two_sum_err(r_f, tol_f))
-        dist_err = max(err_rt, math.ulp(dist))
         if (
             not math.isfinite(r_tol)
             or not math.isfinite(err_rt)
+            or not math.isfinite(seg_err)
             or max(abs(r_f), abs(tol_f)) > 1e6
-            or abs(dist - r_tol) <= 4.0 * dist_err
+            or abs(dist - r_tol) <= 4.0 * (err_rt + seg_err)
             or _has_subnormal((r_f, tol_f, dist))
         ):
             return _exact_from_frac()
         if dist > r_tol:
             return None
         depth = r_f - dist
-        if not math.isfinite(depth) or (
-            depth > 0.0 and 4.0 * math.ulp(dist) > 1e-10 * depth
-        ):
+        if not math.isfinite(depth) or (depth > 0.0 and 4.0 * seg_err > 1e-10 * depth):
             return _exact_from_frac()
         return max(0.0, depth)
 
@@ -2504,7 +2503,7 @@ def compute_collider_contacts(
             raw_size = params["size"]
             if (
                 not isinstance(raw_size, Sequence)
-                or isinstance(raw_size, (str, bytes, bytearray))
+                or isinstance(raw_size, (str, bytes, bytearray, memoryview, range))
                 or len(raw_size) != 3
             ):
                 continue

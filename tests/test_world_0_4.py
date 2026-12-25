@@ -7833,6 +7833,8 @@ def test_capsule_and_obb_mixed_magnitude_cancellation_and_tol_fallback(monkeypat
         )
         is None
     )
+    # Exact depth for point at origin vs box spanning [1e308 - 1, 1e308 + 1]
+    # with radius 1e308 is 1e308 - (1e308 - 1.0) == 1.0 (not lossy float64 0.0).
     assert (
         worker_mod._capsule_box_contact_depth(
             (0.0, 0.0, 0.0),
@@ -7841,7 +7843,7 @@ def test_capsule_and_obb_mixed_magnitude_cancellation_and_tol_fallback(monkeypat
             {"centre": (1e308, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": ident},
             tol=1e308,
         )
-        == 0.0
+        == 1.0
     )
     assert exact_calls == 0
 
@@ -9589,7 +9591,7 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
         == 0.0
     )
 
-    # 3. Disjoint-to-touching ULP boundary from rounded sqrt(2) distance.
+    # 3. Disjoint-to-touching ULP and rotated-box segment_box_distance error boundaries.
     origin_box = {
         "centre": [0.0, 0.0, 0.0],
         "size": [0.0, 0.0, 0.0],
@@ -9605,8 +9607,66 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
         )
         == 0.0
     )
+    # Realistic pitched ramp where segment_box_distance error exceeds 4 * ulp(dist).
+    flip_ramp = {
+        "centre": [2.0, 0.0, 0.3],
+        "size": [3.0, 1.5, 0.2],
+        "quat": (math.cos(0.1), 0.0, -math.sin(0.1), 0.0),
+    }
+    flip_pt = (1.2653812138747305, -0.37020306607642306, 0.03789627542363738)
+    flip_r = 0.01093287775601156
+    flip_got = _robot_worker._capsule_box_contact_depth(
+        flip_pt, flip_pt, flip_r, flip_ramp, tol=0.0
+    )
+    flip_exp = _robot_worker._capsule_box_contact_depth_from_fractions(
+        fr3(flip_pt), fr3(flip_pt), Fraction(flip_r), flip_ramp, 0.0
+    )
+    assert flip_got is not None and flip_exp is not None
+    assert flip_got == pytest.approx(flip_exp, rel=1e-12, abs=0.0)
 
-    # 4. Exact -tol acceptance, negative-tol rejection, and cancellation-free depth.
+    # Large rotated box where float dist error exceeds 4*ulp(dist) and hurts r - dist rel_err.
+    large_rot_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [1e5, 1e5, 1e5],
+        "quat": (1.0, 0.2, -0.3, 0.4),
+    }
+    rng_dist = random.Random(99)
+    n_rot = realization._quat_rotate_rational(
+        fr4(large_rot_box["quat"]), (Fraction(1), Fraction(0), Fraction(0))
+    )
+    for _ in range(50):
+        dist_target = 100.0 + rng_dist.uniform(-1e-6, 1e-6)
+        u_off = rng_dist.uniform(-1000.0, 1000.0)
+        v_off = rng_dist.uniform(-1000.0, 1000.0)
+        bx_rot = realization._quat_rotate_rational(
+            fr4(large_rot_box["quat"]), (Fraction(0), Fraction(1), Fraction(0))
+        )
+        by_rot = realization._quat_rotate_rational(
+            fr4(large_rot_box["quat"]), (Fraction(0), Fraction(0), Fraction(1))
+        )
+        pt_d = tuple(
+            float(
+                (Fraction(50000) + Fraction(dist_target)) * n_rot[k]
+                + Fraction(u_off) * bx_rot[k]
+                + Fraction(v_off) * by_rot[k]
+            )
+            for k in range(3)
+        )
+        r_d = dist_target + rng_dist.choice([-1e-12, 0.0, 1e-12, 5e-4])
+        got_d = _robot_worker._capsule_box_contact_depth(
+            pt_d, pt_d, r_d, large_rot_box, tol=0.0
+        )
+        exp_d = _robot_worker._capsule_box_contact_depth_from_fractions(
+            fr3(pt_d), fr3(pt_d), Fraction(r_d), large_rot_box, 0.0
+        )
+        if exp_d is None:
+            assert got_d is None
+        elif exp_d == 0.0:
+            assert got_d == 0.0
+        else:
+            assert got_d == pytest.approx(exp_d, rel=1e-10, abs=0.0)
+
+    # 4. Exact -tol acceptance, negative-tol rejection, cancellation-free & extreme-scale depth.
     assert (
         _robot_worker._capsule_box_core_sat_exact(
             (Fraction(0), Fraction(0), Fraction(0)),
@@ -9651,6 +9711,55 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
         )
         is None
     )
+    sub = math.ldexp(1.0, -1074)
+    assert (
+        _robot_worker._capsule_box_core_sat_exact(
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(0), Fraction(0), Fraction(0)),
+            Fraction(sub),
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(1), Fraction(1), Fraction(1)),
+            (Fraction(1), Fraction(1), Fraction(0), Fraction(0)),
+            tol=0.0,
+        )
+        > 0.0
+    )
+    assert (
+        _robot_worker._capsule_box_core_sat_exact(
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(0), Fraction(0), Fraction(0)),
+            Fraction(1e308),
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(1e308), Fraction(1e308), Fraction(1e308)),
+            (Fraction(1), Fraction(1), Fraction(0), Fraction(0)),
+            tol=0.0,
+        )
+        == math.inf
+    )
+    assert (
+        _robot_worker._capsule_box_core_sat_exact(
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(0), Fraction(0), Fraction(0)),
+            Fraction(10**400),
+            (Fraction(10**400) + Fraction(1, 2), Fraction(0), Fraction(0)),
+            (Fraction(1), Fraction(1), Fraction(1)),
+            (Fraction(1), Fraction(0), Fraction(0), Fraction(0)),
+            tol=0.0,
+        )
+        == 0.5
+    )
+    assert (
+        _robot_worker._capsule_box_core_sat_exact(
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(0), Fraction(0), Fraction(0)),
+            Fraction(10**400),
+            (Fraction(2), Fraction(0), Fraction(0)),
+            (Fraction(1), Fraction(1), Fraction(1)),
+            (Fraction(1), Fraction(0), Fraction(0), Fraction(0)),
+            tol=0.0,
+        )
+        == math.inf
+    )
 
     qa = (Fraction(1), Fraction(1), Fraction(1), Fraction(0))
     ax = realization._quat_rotate_rational(qa, (Fraction(1), Fraction(0), Fraction(0)))
@@ -9680,7 +9789,7 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
         is None
     )
 
-    # 5. Non-sequence / str / bytes / bytearray / dict box size values are ignored.
+    # 5. Non-sequence / str / bytes / bytearray / memoryview / range / dict box size values are ignored.
     link_states = {"base": {"pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}}
     floor_geom = [
         {
@@ -9695,6 +9804,9 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
         "123",
         b"123",
         bytearray(b"123"),
+        memoryview(b"123"),
+        memoryview(bytearray(24)).cast("d"),
+        range(1, 4),
         {0: 1.0, 1: 1.0, 2: 1.0},
         {1.0, 2.0, 3.0},
         123,
@@ -9763,10 +9875,10 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
         )
         if exp is None:
             assert got is None
-        elif not math.isfinite(exp):
+        elif not math.isfinite(exp) or exp == 0.0:
             assert got == exp
         else:
-            assert got == pytest.approx(exp, rel=1e-10, abs=1e-13)
+            assert got == pytest.approx(exp, rel=1e-10, abs=0.0)
 
     # 7. Ordinary floor and pitched-ramp capsules stay on the float64 fast path.
     orig_exact = _robot_worker._capsule_box_contact_depth_exact
