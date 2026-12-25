@@ -8799,3 +8799,575 @@ def test_obb_tiny_cross_axis_and_cylinder_circle_refinement(monkeypatch):
     got = worker_mod._cylinder_box_contact_depth(c_rim, r, hl, qa, unit_box, tol=1e-6)
     assert got is not None
     assert abs(got - z_pen_exact) < 1e-12
+
+
+def test_compute_collider_contacts_exact_pose_and_param_guards():
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import _robot_worker
+    from livingproof_sim_gazebo.realization import _quat_rotate_rational
+
+    floor = [
+        {
+            "name": "floor",
+            "role": "floor",
+            "type": "box",
+            "centre": [0.0, 0.0, -0.5],
+            "size": [10.0, 10.0, 1.0],
+        }
+    ]
+    ident = [1.0, 0.0, 0.0, 0.0]
+
+    # 1. Exact cancellation with non-unit quaternion (3, 4, 0, 0) at 2**60 and 2**1000.
+    for exp in (60, 1000):
+        scale = math.ldexp(1.0, exp)
+        st = {
+            "pos": [0.0, 7.0 * scale, -24.0 * scale],
+            "quat": [3.0, 4.0, 0.0, 0.0],
+        }
+        col = {
+            "name": "foot",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 25.0 * scale, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 0.1},
+        }
+        hits = compute_collider_contacts([col], {"b": st}, floor)
+        assert hits == [{"geom_a": "floor", "geom_b": "foot", "depth": 0.1}]
+
+    # 2. Exact cancellation with (1, 1, 0, 0) at 2**1020 across all 4 collider shapes.
+    lp = math.ldexp(1.0, 1020)
+    st_rot90 = {"pos": [0.0, 0.0, -lp], "quat": [1.0, 1.0, 0.0, 0.0]}
+    shapes_expected = [
+        ("sphere", {"radius": 0.1}, 0.1),
+        ("capsule", {"radius": 0.1, "length": 0.2}, 0.1),
+        ("cylinder", {"radius": 0.1, "length": 0.2}, 0.1),
+        ("box", {"size": [0.2, 0.2, 0.2]}, 0.1),
+    ]
+    for shape, params, expected in shapes_expected:
+        col = {
+            "name": f"c_{shape}",
+            "link": "b",
+            "shape": shape,
+            "local_pos": [0.0, lp, 0.0],
+            "local_quat": ident,
+            "params": params,
+        }
+        hits = compute_collider_contacts([col], {"b": st_rot90}, floor)
+        assert len(hits) == 1, f"{shape}: {hits}"
+        assert hits[0]["geom_a"] == f"c_{shape}"
+        assert hits[0]["geom_b"] == "floor"
+        assert hits[0]["depth"] == pytest.approx(expected, abs=1e-12)
+
+    # 3. Capsule endpoint cancellation with non-unit quaternion (3, 4, 0, 0).
+    # q=(3, 4, 0, 0) maps +z to (0, -24/25, -7/25), so p1 lands at (0, 0, 0).
+    cap_scale = math.ldexp(1.0, 60)
+    st_cap = {
+        "pos": [0.0, 24.0 * cap_scale, 7.0 * cap_scale],
+        "quat": [3.0, 4.0, 0.0, 0.0],
+    }
+    col_cap = {
+        "name": "cap_cancel",
+        "link": "b",
+        "shape": "capsule",
+        "local_pos": [0.0, 0.0, 0.0],
+        "local_quat": ident,
+        "params": {"radius": 0.1, "length": 50.0 * cap_scale},
+    }
+    cap_hits = compute_collider_contacts([col_cap], {"b": st_cap}, floor)
+    assert len(cap_hits) == 1
+    assert cap_hits[0]["geom_a"] == "cap_cancel"
+    assert cap_hits[0]["geom_b"] == "floor"
+    assert cap_hits[0]["depth"] == pytest.approx(0.1, abs=1e-12)
+
+    # 4. Inverse non-unit quaternions cancel to exact identity in box orientation.
+    col_box_inv = {
+        "name": "box_inv",
+        "link": "b",
+        "shape": "box",
+        "local_pos": [0.0, 25.0 * cap_scale, 0.0],
+        "local_quat": [3.0, -4.0, 0.0, 0.0],
+        "params": {"size": [0.2, 0.2, 0.4]},
+    }
+    st_inv = {
+        "pos": [0.0, 7.0 * cap_scale, -24.0 * cap_scale],
+        "quat": [3.0, 4.0, 0.0, 0.0],
+    }
+    box_hits = compute_collider_contacts([col_box_inv], {"b": st_inv}, floor)
+    assert len(box_hits) == 1
+    assert box_hits[0]["geom_a"] == "box_inv"
+    assert box_hits[0]["geom_b"] == "floor"
+    assert box_hits[0]["depth"] == pytest.approx(0.2, abs=1e-12)
+
+    # 5. Subnormal link quat paired with huge local_quat works across box and cylinder.
+    q_sub90 = (math.ldexp(1.0, -1040), math.ldexp(1.0, -1040), 0.0, 0.0)
+    st_sub = {"pos": [0.0, 0.0, 0.0], "quat": list(q_sub90)}
+    for shape, params, expected in (
+        ("cylinder", {"radius": 0.2, "length": 0.4}, 0.2),
+        ("box", {"size": [0.2, 0.2, 0.4]}, 0.2),
+    ):
+        col = {
+            "name": f"sub_{shape}",
+            "link": "b",
+            "shape": shape,
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1e308, -1e308, 0.0, 0.0],
+            "params": params,
+        }
+        hits = compute_collider_contacts([col], {"b": st_sub}, floor)
+        assert len(hits) == 1
+        assert hits[0]["geom_a"] == "floor"
+        assert hits[0]["geom_b"] == f"sub_{shape}"
+        assert hits[0]["depth"] == pytest.approx(expected, abs=1e-12)
+
+    # 6. Invalid sphere radius and capsule radius/length return no contacts.
+    st_zero = {"pos": [0.0, 0.0, 0.0], "quat": ident}
+    invalid_colliders = [
+        {
+            "name": "s_bool",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": True},
+        },
+        {
+            "name": "s_neg",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": -0.1},
+        },
+        {
+            "name": "s_inf",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": math.inf},
+        },
+        {
+            "name": "s_nan",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": math.nan},
+        },
+        {
+            "name": "c_bool_len",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 0.1, "length": True},
+        },
+        {
+            "name": "c_neg_len",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 0.1, "length": -0.2},
+        },
+        {
+            "name": "c_inf_r",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": math.inf, "length": 0.2},
+        },
+        {
+            "name": "c_nan_len",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 0.1, "length": math.nan},
+        },
+        {
+            "name": "s_false",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": False},
+        },
+        {
+            "name": "s_none",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": None},
+        },
+        {
+            "name": "s_huge_int",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 10**400},
+        },
+        {
+            "name": "s_str",
+            "link": "b",
+            "shape": "sphere",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": "bad"},
+        },
+        {
+            "name": "c_bool_r",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": True, "length": 0.2},
+        },
+        {
+            "name": "c_neg_r",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": -0.1, "length": 0.2},
+        },
+        {
+            "name": "c_nan_r",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": math.nan, "length": 0.2},
+        },
+        {
+            "name": "c_inf_len",
+            "link": "b",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 0.1, "length": math.inf},
+        },
+        {
+            "name": "y_bool_r",
+            "link": "b",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": True, "length": 0.2},
+        },
+        {
+            "name": "y_bool_len",
+            "link": "b",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 0.1, "length": True},
+        },
+        {
+            "name": "y_none_r",
+            "link": "b",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": None, "length": 0.2},
+        },
+        {
+            "name": "y_huge_r",
+            "link": "b",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 10**400, "length": 0.2},
+        },
+        {
+            "name": "y_neg_len",
+            "link": "b",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"radius": 0.1, "length": -0.2},
+        },
+        {
+            "name": "k_bool_size",
+            "link": "b",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"size": [True, 0.2, 0.2]},
+        },
+        {
+            "name": "k_none_size",
+            "link": "b",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"size": [None, 0.2, 0.2]},
+        },
+        {
+            "name": "k_huge_size",
+            "link": "b",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"size": [10**400, 0.2, 0.2]},
+        },
+        {
+            "name": "k_neg_size",
+            "link": "b",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"size": [0.2, -0.2, 0.2]},
+        },
+        {
+            "name": "k_str_size",
+            "link": "b",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": {"size": ["bad", 0.2, 0.2]},
+        },
+    ]
+    assert compute_collider_contacts(invalid_colliders, {"b": st_zero}, floor) == []
+
+    # 7. Subnormal/underflowing exact quat ratio stays exact for box and cylinder.
+    huge_floor = [
+        {
+            "name": "floor",
+            "role": "floor",
+            "type": "box",
+            "centre": [0.0, 0.0, -0.5],
+            "size": [1.7e308, 1.7e308, 1.0],
+        }
+    ]
+    st_under = {
+        "pos": [0.0, 0.0, 1e-6 + 2e-16],
+        "quat": [math.ldexp(1.0, 100), math.ldexp(1.0, -975), 0.0, 0.0],
+    }
+    for shape, params in (
+        ("box", {"size": [1.0, 1.5e308, 0.0]}),
+        ("cylinder", {"radius": 1.5e308, "length": 0.0}),
+    ):
+        col = {
+            "name": f"u_{shape}",
+            "link": "b",
+            "shape": shape,
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": ident,
+            "params": params,
+        }
+        hits = compute_collider_contacts([col], {"b": st_under}, huge_floor)
+        assert hits == [{"geom_a": "floor", "geom_b": f"u_{shape}", "depth": 0.0}]
+
+    # 8. Inexact ratio rounding on subnormal quat (3*2**-1040, 2**-1040, 0, 0).
+    st_ratio = {
+        "pos": [0.0, 0.0, 0.0],
+        "quat": [3.0 * math.ldexp(1.0, -1040), math.ldexp(1.0, -1040), 0.0, 0.0],
+    }
+    for radius, extra in ((1e8, 1.0), (1e12, 1.0), (1e14, 0.0)):
+        z_top = -0.6 * radius + extra
+        r_floor = [
+            {
+                "name": "floor",
+                "role": "floor",
+                "type": "box",
+                "centre": [0.0, 0.0, z_top - 5.0 * radius],
+                "size": [10.0 * radius, 10.0 * radius, 10.0 * radius],
+            }
+        ]
+        for shape, params in (
+            ("box", {"size": [1.0, 2.0 * radius, 0.0]}),
+            ("cylinder", {"radius": radius, "length": 0.0}),
+        ):
+            col = {
+                "name": f"r_{shape}",
+                "link": "b",
+                "shape": shape,
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": ident,
+                "params": params,
+            }
+            hits = compute_collider_contacts([col], {"b": st_ratio}, r_floor)
+            assert len(hits) == 1
+            assert hits[0]["depth"] == pytest.approx(extra, abs=1e-12)
+
+    # 9. quat_mul relative cancellation does not drop box/cylinder contacts.
+    q_a = [1.0, 1.0, 0.0, 0.0]
+    q_b = [1.0, -1.0 + math.ldexp(1.0, -49), 0.0, 0.0]
+    q_exact = _robot_worker._frame_quat_exact(tuple(q_a), tuple(q_b))
+    r_cancel = 1e12
+    pt_q = _quat_rotate_rational(
+        q_exact, (Fraction(0), Fraction(r_cancel), Fraction(0))
+    )
+    z_top_c = float(-abs(pt_q[2])) + 1e-5
+    cancel_floor = [
+        {
+            "name": "floor",
+            "role": "floor",
+            "type": "box",
+            "centre": [0.0, 0.0, z_top_c - 10.0],
+            "size": [1e13, 1e13, 20.0],
+        }
+    ]
+    for shape, params in (
+        ("box", {"size": [1.0, 2.0 * r_cancel, 0.0]}),
+        ("cylinder", {"radius": r_cancel, "length": 0.0}),
+    ):
+        col = {
+            "name": f"qm_{shape}",
+            "link": "b",
+            "shape": shape,
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": q_b,
+            "params": params,
+        }
+        hits = compute_collider_contacts(
+            [col], {"b": {"pos": [0.0, 0.0, 0.0], "quat": q_a}}, cancel_floor
+        )
+        assert len(hits) == 1
+        assert hits[0]["depth"] == pytest.approx(1e-5, abs=1e-12)
+
+    # 10. Non-cancelling 3D large-coordinate rotation rounding and 1e16+0.4 sum loss.
+    q_3d = [1.0, 2.0, 3.0, 4.0]
+    wall_3d = [
+        {
+            "name": "wall",
+            "role": "wall",
+            "type": "box",
+            "centre": [2e11 - 10.0, 1e12, 1.4e12],
+            "size": [20.0, 1e13, 1e13],
+        }
+    ]
+    hits_3d = compute_collider_contacts(
+        [
+            {
+                "name": "s3d",
+                "link": "b",
+                "shape": "sphere",
+                "local_pos": [1e12, 1e12, 1e12],
+                "local_quat": ident,
+                "params": {"radius": 5e-5},
+            }
+        ],
+        {"b": {"pos": [0.0, 0.0, 0.0], "quat": q_3d}},
+        wall_3d,
+    )
+    assert len(hits_3d) == 1
+    assert hits_3d[0]["depth"] == pytest.approx(5e-5, abs=1e-12)
+
+    # lpos=(1e16, 1e16, 1e16) + local_pos=(0.4, 0.4, 0.4) preserves the 0.4 offset.
+    sum_wall = [
+        {
+            "name": "wall",
+            "role": "wall",
+            "type": "box",
+            "centre": [1e16 - 10.0, 1e16, 1e16],
+            "size": [20.0, 100.0, 100.0],
+        }
+    ]
+    hits_sum = compute_collider_contacts(
+        [
+            {
+                "name": "s16",
+                "link": "b",
+                "shape": "sphere",
+                "local_pos": [0.4, 0.4, 0.4],
+                "local_quat": ident,
+                "params": {"radius": 0.1},
+            }
+        ],
+        {"b": {"pos": [1e16, 1e16, 1e16], "quat": ident}},
+        sum_wall,
+    )
+    assert hits_sum == []
+
+    # 11. Capsule 3D endpoint rounding and 1e308 endpoint overflow stay exact.
+    p0_3d = _quat_rotate_rational(
+        tuple(Fraction(v) for v in q_3d), (Fraction(0), Fraction(0), Fraction(-1e12))
+    )
+    p0_3d_ex = Fraction(1e12) + p0_3d[2]
+    p0_3d_z = float(p0_3d_ex)
+    expected_cap3d = float(Fraction(5e-5) - (p0_3d_ex - Fraction(p0_3d_z)))
+    floor_cap3d = [
+        {
+            "name": "floor",
+            "role": "floor",
+            "type": "box",
+            "centre": [1e12, 1e12, p0_3d_z - 10.0],
+            "size": [1e13, 1e13, 20.0],
+        }
+    ]
+    hits_cap3d = compute_collider_contacts(
+        [
+            {
+                "name": "c3d",
+                "link": "b",
+                "shape": "capsule",
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": ident,
+                "params": {"radius": 5e-5, "length": 2e12},
+            }
+        ],
+        {"b": {"pos": [1e12, 1e12, 1e12], "quat": q_3d}},
+        floor_cap3d,
+    )
+    assert len(hits_cap3d) == 1
+    assert hits_cap3d[0]["depth"] == pytest.approx(expected_cap3d, abs=1e-12)
+
+    ovf_s = math.ldexp(1.0, 1019)
+    floor_ovf = [
+        {
+            "name": "floor",
+            "role": "floor",
+            "type": "box",
+            "centre": [0.0, 0.0, 3.0 * ovf_s],
+            "size": [10.0, 10.0, 2.0 * ovf_s],
+        }
+    ]
+    hits_cap_ovf = compute_collider_contacts(
+        [
+            {
+                "name": "covf",
+                "link": "b",
+                "shape": "capsule",
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": ident,
+                "params": {"radius": 0.1, "length": 28.0 * ovf_s},
+            }
+        ],
+        {"b": {"pos": [0.0, 0.0, 18.0 * ovf_s], "quat": ident}},
+        floor_ovf,
+    )
+    assert len(hits_cap_ovf) == 1
+    assert hits_cap_ovf[0]["depth"] == pytest.approx(0.1, abs=1e-12)
+
+    # 12. Ordinary robot poses stay on the fast path without Fraction escalation.
+    orig_frame_off = _robot_worker._frame_off_exact
+    exact_calls = 0
+
+    def _spy_frame_off(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_frame_off(*args, **kwargs)
+
+    _robot_worker._frame_off_exact = _spy_frame_off
+    try:
+        for px in (0.0, 10.0, 100.0, 1000.0, 20000.0):
+            st_ok = {"pos": [px, 0.0, 0.3], "quat": [0.5, 0.5, 0.5, 0.5]}
+            col_ok = {
+                "name": "ok",
+                "link": "b",
+                "shape": "box",
+                "local_pos": [0.1, 0.0, -0.2],
+                "local_quat": ident,
+                "params": {"size": [0.2, 0.2, 0.2]},
+            }
+            compute_collider_contacts([col_ok], {"b": st_ok}, floor)
+    finally:
+        _robot_worker._frame_off_exact = orig_frame_off
+    assert exact_calls == 0

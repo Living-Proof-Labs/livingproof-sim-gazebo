@@ -702,16 +702,16 @@ def _quat_rotate_rational(
     )
 
 
-def _point_box_signed_distance_exact(
-    point: tuple[float, float, float] | list[float],
+def _point_box_margins_fraction(
+    point: tuple[Fraction, Fraction, Fraction],
     centre: tuple[float, float, float] | list[float],
     size: tuple[float, float, float] | list[float],
     quat: tuple[float, float, float, float],
-) -> float:
+) -> tuple[Fraction, Fraction, Fraction]:
     rel = (
-        Fraction(float(point[0])) - Fraction(float(centre[0])),
-        Fraction(float(point[1])) - Fraction(float(centre[1])),
-        Fraction(float(point[2])) - Fraction(float(centre[2])),
+        point[0] - Fraction(float(centre[0])),
+        point[1] - Fraction(float(centre[1])),
+        point[2] - Fraction(float(centre[2])),
     )
     if quat != _IDENTITY_QUAT:
         inv_f = tuple(Fraction(float(v)) for v in _quat_conj(quat))
@@ -722,7 +722,29 @@ def _point_box_signed_distance_exact(
         Fraction(float(size[1])) / 2,
         Fraction(float(size[2])) / 2,
     )
-    margins = tuple(half[i] - abs(rel[i]) for i in range(3))
+    return (
+        half[0] - abs(rel[0]),
+        half[1] - abs(rel[1]),
+        half[2] - abs(rel[2]),
+    )
+
+
+def _point_box_signed_distance_exact(
+    point: tuple[float, float, float] | list[float],
+    centre: tuple[float, float, float] | list[float],
+    size: tuple[float, float, float] | list[float],
+    quat: tuple[float, float, float, float],
+) -> float:
+    margins = _point_box_margins_fraction(
+        (
+            Fraction(float(point[0])),
+            Fraction(float(point[1])),
+            Fraction(float(point[2])),
+        ),
+        centre,
+        size,
+        quat,
+    )
     if all(m >= 0 for m in margins):
         best = min(margins)
         if best == 0:
@@ -812,11 +834,11 @@ def point_box_signed_distance(
     return dist
 
 
-def _segment_aabb_distance_exact(
+def _segment_aabb_excess_exact(
     a: tuple[Fraction, Fraction, Fraction],
     b: tuple[Fraction, Fraction, Fraction],
     half: tuple[Fraction, Fraction, Fraction],
-) -> float:
+) -> tuple[Fraction, Fraction, Fraction]:
     d = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
 
     def excess(t: Fraction) -> tuple[Fraction, Fraction, Fraction]:
@@ -874,28 +896,37 @@ def _segment_aabb_distance_exact(
         sq = dist_sq(e)
         if sq < best_sq:
             best_e, best_sq = e, sq
+    return best_e
+
+
+def _segment_aabb_distance_exact(
+    a: tuple[Fraction, Fraction, Fraction],
+    b: tuple[Fraction, Fraction, Fraction],
+    half: tuple[Fraction, Fraction, Fraction],
+) -> float:
+    best_e = _segment_aabb_excess_exact(a, b, half)
     try:
         return math.hypot(float(best_e[0]), float(best_e[1]), float(best_e[2]))
     except OverflowError:
         return math.inf
 
 
-def _segment_box_distance_exact(
-    p0: tuple[float, float, float] | list[float],
-    p1: tuple[float, float, float] | list[float],
+def _segment_box_excess_fraction(
+    p0: tuple[Fraction, Fraction, Fraction],
+    p1: tuple[Fraction, Fraction, Fraction],
     centre: tuple[float, float, float] | list[float],
     size: tuple[float, float, float] | list[float],
     quat: tuple[float, float, float, float],
-) -> float:
+) -> tuple[Fraction, Fraction, Fraction]:
     a = (
-        Fraction(float(p0[0])) - Fraction(float(centre[0])),
-        Fraction(float(p0[1])) - Fraction(float(centre[1])),
-        Fraction(float(p0[2])) - Fraction(float(centre[2])),
+        p0[0] - Fraction(float(centre[0])),
+        p0[1] - Fraction(float(centre[1])),
+        p0[2] - Fraction(float(centre[2])),
     )
     b = (
-        Fraction(float(p1[0])) - Fraction(float(centre[0])),
-        Fraction(float(p1[1])) - Fraction(float(centre[1])),
-        Fraction(float(p1[2])) - Fraction(float(centre[2])),
+        p1[0] - Fraction(float(centre[0])),
+        p1[1] - Fraction(float(centre[1])),
+        p1[2] - Fraction(float(centre[2])),
     )
     if quat != _IDENTITY_QUAT:
         inv_f = tuple(Fraction(float(v)) for v in _quat_conj(quat))
@@ -907,7 +938,27 @@ def _segment_box_distance_exact(
         Fraction(float(size[1])) / 2,
         Fraction(float(size[2])) / 2,
     )
-    return _segment_aabb_distance_exact(a, b, half)
+    return _segment_aabb_excess_exact(a, b, half)
+
+
+def _segment_box_distance_exact(
+    p0: tuple[float, float, float] | list[float],
+    p1: tuple[float, float, float] | list[float],
+    centre: tuple[float, float, float] | list[float],
+    size: tuple[float, float, float] | list[float],
+    quat: tuple[float, float, float, float],
+) -> float:
+    best_e = _segment_box_excess_fraction(
+        (Fraction(float(p0[0])), Fraction(float(p0[1])), Fraction(float(p0[2]))),
+        (Fraction(float(p1[0])), Fraction(float(p1[1])), Fraction(float(p1[2]))),
+        centre,
+        size,
+        quat,
+    )
+    try:
+        return math.hypot(float(best_e[0]), float(best_e[1]), float(best_e[2]))
+    except OverflowError:
+        return math.inf
 
 
 def segment_box_distance(
