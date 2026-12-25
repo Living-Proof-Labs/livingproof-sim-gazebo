@@ -10313,3 +10313,417 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
         else:
             sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+
+
+def test_sphere_capsule_subnormal_and_segment_error_bounds(monkeypatch) -> None:
+    """Cover sphere -_CONTACT_TOL fallback, capsule depth<=0 exact, subnormals, and seg errs."""
+    import random
+    from decimal import Decimal, getcontext
+    from fractions import Fraction
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    getcontext().prec = 100
+
+    # 1. Sphere-vs-box near -_CONTACT_TOL on pitched ramps and rotated local_pos.
+    geom_fn = [
+        {
+            "name": "ramp",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.3, -0.7, 0.5],
+            "size": [4.0, 2.0, 0.2],
+            "axis": "x",
+            "pitch_deg": 40.270473063673876,
+        }
+    ]
+    col_fn = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": 0.5},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    ls_fn = {
+        "b": {
+            "pos": [-0.08783864145051917, -0.7, 0.9578016909086461],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+    assert worker_mod.compute_collider_contacts(col_fn, ls_fn, geom_fn) == [
+        {"geom_a": "ramp", "geom_b": "s", "depth": 0.0}
+    ]
+
+    geom_fp = [
+        {
+            "name": "ramp",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.3, -0.7, 0.5],
+            "size": [4.0, 2.0, 0.2],
+            "axis": "x",
+            "pitch_deg": -18.935164230149137,
+        }
+    ]
+    col_fp = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": 1.0},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    ls_fp = {
+        "b": {
+            "pos": [0.6569481240949526, -0.7, 1.5404759664240661],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+    assert worker_mod.compute_collider_contacts(col_fp, ls_fp, geom_fp) == []
+
+    q_15 = (math.cos(math.radians(7.5)), 0.0, math.sin(math.radians(7.5)), 0.0)
+    off = worker_mod.quat_rotate(q_15, (100.0, 0.0, 0.0))
+    geom_rot = [
+        {
+            "name": "w",
+            "type": "box",
+            "role": "wall",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [2.0, 2.0, 2.0],
+        }
+    ]
+    col_rot = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": 0.5},
+            "local_pos": [100.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    ls_rot = {"b": {"pos": [-95.09258162890683, -off[1], -off[2]], "quat": list(q_15)}}
+    assert worker_mod.compute_collider_contacts(col_rot, ls_rot, geom_rot) == []
+
+    # Non-finite link pose produces no contact.
+    assert (
+        worker_mod.compute_collider_contacts(
+            col_fn,
+            {"b": {"pos": [math.nan, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}},
+            geom_fn,
+        )
+        == []
+    )
+
+    # Subnormal local_pos escalates via needs_exact (verified by spy below).
+    sub_col = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": 0.5},
+            "local_pos": [2e-320, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    sub_geom = [
+        {
+            "name": "w",
+            "type": "box",
+            "role": "wall",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [2.0, 2.0, 2.0],
+        }
+    ]
+    sub_ls = {"b": {"pos": [1.5, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}}
+    sub_calls = 0
+    orig_sphere_sub = worker_mod._sphere_box_contact_depth_from_fractions
+
+    def _spy_sub(*args, **kwargs):
+        nonlocal sub_calls
+        sub_calls += 1
+        return orig_sphere_sub(*args, **kwargs)
+
+    monkeypatch.setattr(
+        worker_mod, "_sphere_box_contact_depth_from_fractions", _spy_sub
+    )
+    assert worker_mod.compute_collider_contacts(sub_col, sub_ls, sub_geom) == [
+        {"geom_a": "s", "geom_b": "w", "depth": 0.0}
+    ]
+    assert sub_calls == 1
+    monkeypatch.setattr(
+        worker_mod, "_sphere_box_contact_depth_from_fractions", orig_sphere_sub
+    )
+    # Exact Fraction check for subnormal local_pos near 1.5 + _CONTACT_TOL.
+    sub_ls_tol = {
+        "b": {"pos": [1.5 + worker_mod._CONTACT_TOL, 0.0, 0.0], "quat": list(ident)}
+    }
+    sub_cf = worker_mod._frame_pos_exact(
+        tuple(sub_ls_tol["b"]["pos"]),
+        worker_mod._frame_off_exact(ident, tuple(sub_col[0]["local_pos"])),
+    )
+    sub_exp = worker_mod._sphere_box_contact_depth_from_fractions(
+        sub_cf, Fraction(0.5), sub_geom[0], worker_mod._CONTACT_TOL
+    )
+    assert bool(
+        worker_mod.compute_collider_contacts(sub_col, sub_ls_tol, sub_geom)
+    ) == (sub_exp is not None)
+    sub_ls_out = {
+        "b": {
+            "pos": [math.nextafter(1.5 + worker_mod._CONTACT_TOL, math.inf), 0.0, 0.0],
+            "quat": list(ident),
+        }
+    }
+    assert worker_mod.compute_collider_contacts(sub_col, sub_ls_out, sub_geom) == []
+
+    # Seeded sphere-vs-ramp sweep matches exact Fraction classification and depth.
+    rng = random.Random(20261225)
+    for i in range(200):
+        pitch = rng.uniform(-45.0, 45.0)
+        axis = "x" if i % 2 == 0 else "y"
+        g = [
+            {
+                "name": "ramp",
+                "type": "box",
+                "role": "ramp",
+                "centre": [0.3, -0.7, 0.5],
+                "size": [4.0, 2.0, 0.2],
+                "axis": axis,
+                "pitch_deg": pitch,
+            }
+        ]
+        pr = realization.geometry_primitives(g)[0]
+        r = rng.choice([0.05, 0.2, 0.5, 1.0, 5.0, 50.0])
+        local = [
+            rng.uniform(-2.2, 2.2),
+            rng.uniform(-1.2, 1.2),
+            0.1 + r + 1e-6 + rng.uniform(-2e-13, 2e-13),
+        ]
+        off_w = worker_mod.quat_rotate(tuple(pr["quat"]), tuple(local))
+        pos = [pr["centre"][k] + off_w[k] for k in range(3)]
+        lp = [rng.uniform(-50.0, 50.0) for _ in range(3)]
+        lq = ident if i % 2 == 0 else tuple(rng.uniform(-1.0, 1.0) for _ in range(4))
+        lqn = realization._normalize_quat_float(lq)
+        bpos_off = worker_mod.quat_rotate(lqn, tuple(lp))
+        bpos = [pos[k] - bpos_off[k] for k in range(3)]
+        c = [
+            {
+                "name": "s",
+                "link": "b",
+                "shape": "sphere",
+                "params": {"radius": r},
+                "local_pos": lp,
+                "local_quat": [1.0, 0.0, 0.0, 0.0],
+            }
+        ]
+        lst = {"b": {"pos": bpos, "quat": list(lq)}}
+        got = worker_mod.compute_collider_contacts(c, lst, g)
+        cf = worker_mod._frame_pos_exact(
+            tuple(bpos), worker_mod._frame_off_exact(lq, tuple(lp))
+        )
+        exp = worker_mod._sphere_box_contact_depth_from_fractions(
+            cf, Fraction(r), pr, worker_mod._CONTACT_TOL
+        )
+        assert bool(got) == (exp is not None)
+        if exp is not None:
+            assert got[0]["depth"] == exp
+
+    # Ordinary floor and pitched-ramp sphere contacts stay on the fast path.
+    sphere_exact_calls = 0
+    orig_sphere_exact = worker_mod._sphere_box_contact_depth_from_fractions
+
+    def _spy_sphere_exact(*args, **kwargs):
+        nonlocal sphere_exact_calls
+        sphere_exact_calls += 1
+        return orig_sphere_exact(*args, **kwargs)
+
+    monkeypatch.setattr(
+        worker_mod, "_sphere_box_contact_depth_from_fractions", _spy_sphere_exact
+    )
+    floor_g = [
+        {
+            "name": "floor",
+            "type": "box",
+            "role": "floor",
+            "centre": [0.0, 0.0, -0.05],
+            "size": [10.0, 10.0, 0.1],
+        }
+    ]
+    assert (
+        worker_mod.compute_collider_contacts(
+            col_fn,
+            {"b": {"pos": [0.0, 0.0, 1.0], "quat": [1.0, 0.0, 0.0, 0.0]}},
+            floor_g,
+        )
+        == []
+    )
+    assert worker_mod.compute_collider_contacts(
+        col_fn,
+        {"b": {"pos": [0.0, 0.0, 0.45], "quat": [1.0, 0.0, 0.0, 0.0]}},
+        floor_g,
+    )[0]["depth"] == pytest.approx(0.05)
+    assert sphere_exact_calls == 0
+
+    # 2. Capsule depth <= 0.0 within tol_f still escalates to exact instead of clamping to 0.0.
+    box_c = {
+        "centre": (0.49 * math.ulp(5e5), 0.0, 0.0),
+        "size": (2.0, 2.0, 2.0),
+        "quat": ident,
+    }
+    p0 = (5e5, 0.0, 0.0)
+    r_cap = 5e5 - 1.0
+    got_cap = worker_mod._capsule_box_contact_depth(p0, p0, r_cap, box_c, tol=1e-5)
+    exp_cap = worker_mod._capsule_box_contact_depth_from_fractions(
+        tuple(Fraction(v) for v in p0),
+        tuple(Fraction(v) for v in p0),
+        Fraction(r_cap),
+        box_c,
+        1e-5,
+    )
+    assert got_cap == exp_cap and got_cap > 0.0
+
+    q_r = realization._normalize_quat_float((1.0, 0.2, 0.3, 0.4))
+    d_vec = worker_mod.quat_rotate(q_r, (1.0, 0.0, 0.0))
+    p0r = tuple(1001.0 * x for x in d_vec)
+    p1r = tuple(p0r[k] + 0.1 * d_vec[k] for k in range(3))
+    box_r = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0), "quat": q_r}
+    rr = realization._segment_box_distance_with_err(p0r, p1r, box_r)[0]
+    assert worker_mod._capsule_box_contact_depth(
+        p0r, p1r, rr, box_r, tol=1e-4
+    ) == worker_mod._capsule_box_contact_depth_from_fractions(
+        tuple(Fraction(v) for v in p0r),
+        tuple(Fraction(v) for v in p1r),
+        Fraction(rr),
+        box_r,
+        1e-4,
+    )
+
+    # 3. Even subnormal OBB, cylinder, and axis-aligned point-box escalate to exact.
+    sub = 2e-320
+    q_rot = (math.cos(math.pi / 8.0), 0.0, 0.0, math.sin(math.pi / 8.0))
+    b_sub = {
+        "centre": (2.414 * sub, 0.0, 0.0),
+        "size": (2.0 * sub, 2.0 * sub, 2.0 * sub),
+        "quat": q_rot,
+    }
+    assert worker_mod._obb_box_contact_depth(
+        (0.0, 0.0, 0.0), (sub, sub, sub), ident, b_sub, tol=0.0
+    ) == worker_mod._obb_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        (sub, sub, sub),
+        ident,
+        b_sub["centre"],
+        b_sub["size"],
+        q_rot,
+        0.0,
+    )
+    b_sub2 = {
+        "centre": (2.4 * sub, 0.0, 0.0),
+        "size": (2.0 * sub, 2.0 * sub, 2.0 * sub),
+        "quat": q_rot,
+    }
+    assert worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), sub, sub, ident, b_sub2, tol=0.0
+    ) == worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0), sub, sub, ident, b_sub2["centre"], b_sub2["size"], q_rot, 0.0
+    )
+
+    pt_exact_calls = 0
+    orig_pt_exact = realization._point_box_signed_distance_exact
+
+    def _spy_pt_exact(*args, **kwargs):
+        nonlocal pt_exact_calls
+        pt_exact_calls += 1
+        return orig_pt_exact(*args, **kwargs)
+
+    monkeypatch.setattr(realization, "_point_box_signed_distance_exact", _spy_pt_exact)
+    realization.point_box_signed_distance(
+        (0.0, 0.0, 0.0),
+        {
+            "centre": (0.0, 0.0, 0.0),
+            "size": (2.0 * sub, 2.0 * sub, 2.0 * sub),
+            "quat": ident,
+        },
+    )
+    assert pt_exact_calls == 1
+
+    # 4. _segment_box_distance_with_err exact/fast error bounds and sub-subnormal underflow.
+    p0_e = (157.46450165307266, 1.0000042794403066, 51591.838688475844)
+    p1_e = (1.000004375255686, 1.0457038576308186, -11.48807068301575)
+    box_e = {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 2.0)}
+    d_e, err_e = realization._segment_box_distance_with_err(p0_e, p1_e, box_e)
+    ex_e = realization._segment_box_excess_fraction(
+        tuple(Fraction(v) for v in p0_e),
+        tuple(Fraction(v) for v in p1_e),
+        box_e["centre"],
+        box_e["size"],
+        ident,
+    )
+    dsq_e = sum(x * x for x in ex_e)
+    true_e = (Decimal(dsq_e.numerator) / Decimal(dsq_e.denominator)).sqrt()
+    assert abs(Decimal(d_e) - true_e) <= Decimal(err_e)
+
+    off_f = 900000.0
+    cv_f = -1.49 * math.ulp(off_f)
+    sz_f = 2.0 * (off_f - 10.0)
+    p_f = (off_f, off_f, off_f)
+    box_f = {"centre": (cv_f, cv_f, cv_f), "size": (sz_f, sz_f, sz_f), "quat": ident}
+    d_f, err_f = realization._segment_box_distance_with_err(p_f, p_f, box_f)
+    ex_f = realization._segment_box_excess_fraction(
+        tuple(Fraction(v) for v in p_f),
+        tuple(Fraction(v) for v in p_f),
+        box_f["centre"],
+        box_f["size"],
+        ident,
+    )
+    dsq_f = sum(x * x for x in ex_f)
+    true_f = (Decimal(dsq_f.numerator) / Decimal(dsq_f.denominator)).sqrt()
+    assert abs(Decimal(d_f) - true_f) <= Decimal(err_f)
+
+    tiny = math.nextafter(0.0, 1.0)
+    b_u = {
+        "centre": (0.0, 0.0, 0.0),
+        "size": (2e-25, 2.0, 0.0),
+        "quat": (1.0, 0.0, 1e-300, 0.0),
+    }
+    assert realization._segment_box_distance_with_err(
+        (1e-25, 0.0, 0.0), (1e-25, 0.0, 0.0), b_u
+    ) == (0.0, tiny)
+    assert realization.point_box_signed_distance((1e-25, 0.0, 0.0), b_u) == 0.0
+    b_i = {
+        "centre": (0.0, 0.0, 0.0),
+        "size": (2e-25, 2.0, 2.0),
+        "quat": (1.0, 0.0, 1e-200, 0.0),
+    }
+    assert realization.point_box_signed_distance((1e-25, 0.0, 0.0), b_i) == 0.0
+
+    for i in range(200):
+        scale = 10.0 ** rng.uniform(-3.0, 5.0)
+        c = tuple(rng.uniform(-scale, scale) for _ in range(3))
+        s = tuple(rng.uniform(0.0, 2.0 * scale) for _ in range(3))
+        q = ident if i % 3 == 0 else tuple(rng.uniform(-1.0, 1.0) for _ in range(4))
+        sp0 = tuple(rng.uniform(-2.0 * scale, 2.0 * scale) for _ in range(3))
+        sp1 = (
+            sp0
+            if i % 4 == 0
+            else tuple(rng.uniform(-2.0 * scale, 2.0 * scale) for _ in range(3))
+        )
+        d, err = realization._segment_box_distance_with_err(
+            sp0, sp1, {"centre": c, "size": s, "quat": q}
+        )
+        ex = realization._segment_box_excess_fraction(
+            tuple(Fraction(v) for v in sp0),
+            tuple(Fraction(v) for v in sp1),
+            c,
+            s,
+            q,
+        )
+        dsq = sum(x * x for x in ex)
+        true_d = (Decimal(dsq.numerator) / Decimal(dsq.denominator)).sqrt()
+        assert abs(Decimal(d) - true_d) <= Decimal(err)

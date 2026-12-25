@@ -852,6 +852,21 @@ def _obb_box_contact_depth(
     if (
         _quat_needs_exact(qaf_raw, qaf)
         or _quat_needs_exact(qbf_raw, qbf)
+        or _has_subnormal(
+            (
+                *cf,
+                *haf,
+                *bcf,
+                *bsf,
+                *qaf_raw,
+                *qbf_raw,
+                *qaf,
+                *qbf,
+                *delta,
+                *half_b,
+                tol_f,
+            )
+        )
         or not all(math.isfinite(v) for v in (*delta, *half_b))
         or max(abs(v) for v in (*cf, *haf, *bcf, *bsf, tol_f)) > 1e6
         or any(2.0 * half_b[i] != bsf[i] for i in range(3))
@@ -2068,6 +2083,23 @@ def _cylinder_box_contact_depth(
     if (
         not _quat_needs_exact(qaf_raw, qf)
         and not _quat_needs_exact(qbf_raw, bqf)
+        and not _has_subnormal(
+            (
+                *cf,
+                r_f,
+                hl_f,
+                *qaf_raw,
+                *qf,
+                *bcf,
+                *bsf,
+                *qbf_raw,
+                *bqf,
+                tol_f,
+                *rel_world,
+                *bc_c,
+                *hb,
+            )
+        )
         and all(math.isfinite(v) for v in (*rel_world, *bc_c, *hb))
         and math.isfinite(rel_err)
         and max(abs(v) for v in (*cf, r_f, hl_f, *bcf, *bsf, tol_f)) <= 1e6
@@ -2317,7 +2349,9 @@ def _capsule_box_contact_depth(
         if dist > r_tol:
             return None
         depth = r_f - dist
-        if not math.isfinite(depth) or (depth > 0.0 and 4.0 * seg_err > 1e-10 * depth):
+        if not math.isfinite(depth) or (
+            seg_err > 0.0 and (depth <= 4.0 * seg_err or 4.0 * seg_err > 1e-10 * depth)
+        ):
             return _exact_from_frac()
         return max(0.0, depth)
 
@@ -2547,6 +2581,9 @@ def compute_collider_contacts(
             or _quat_needs_exact(col_lquat_raw, col_lquat)
             or _quat_needs_exact(gquat_raw, gquat)
             or subnormal_half
+            or _has_subnormal(
+                (*lpos, *local_pos, *lquat_raw, *col_lquat_raw, *off, *centre)
+            )
             or not (
                 math.isfinite(off_err)
                 and math.isfinite(sum_err)
@@ -2650,12 +2687,46 @@ def compute_collider_contacts(
                         )
                 elif shape == "sphere":
                     assert sphere_r is not None
-                    depth = sphere_r - point_box_signed_distance(centre, prim)
-                    hit_depth = (
-                        max(0.0, depth)
-                        if math.isfinite(depth) and depth >= -_CONTACT_TOL
-                        else None
-                    )
+                    distance = point_box_signed_distance(centre, prim)
+                    if math.isnan(distance) or (
+                        not inputs_finite and not math.isfinite(distance)
+                    ):
+                        hit_depth = None
+                    else:
+                        depth = sphere_r - distance
+                        sum_tol = depth + _CONTACT_TOL
+                        pose_err = (
+                            off_err + sum_err
+                            if math.isfinite(off_err) and math.isfinite(sum_err)
+                            else math.inf
+                        )
+                        guard = (
+                            1e-9 * max(_CONTACT_TOL, abs(sphere_r), abs(distance))
+                            + 4.0 * pose_err
+                            + 4.0 * sys.float_info.min
+                        )
+                        if inputs_finite and (
+                            not math.isfinite(distance)
+                            or not math.isfinite(depth)
+                            or not math.isfinite(sum_tol)
+                            or not math.isfinite(guard)
+                            or max(abs(sphere_r), abs(distance), _CONTACT_TOL) > 1e6
+                            or abs(sum_tol) <= guard
+                            or (pose_err > 0.0 and abs(depth) <= 4.0 * pose_err)
+                            or _has_subnormal((*centre, sphere_r, distance))
+                        ):
+                            if centre_f is None:
+                                off_f = _frame_off_exact(lquat_raw, local_pos)
+                                centre_f = _frame_pos_exact(lpos, off_f)
+                            hit_depth = _sphere_box_contact_depth_from_fractions(
+                                centre_f, Fraction(sphere_r), prim, _CONTACT_TOL
+                            )
+                        else:
+                            hit_depth = (
+                                max(0.0, depth)
+                                if math.isfinite(depth) and depth >= -_CONTACT_TOL
+                                else None
+                            )
                 elif shape == "capsule":
                     assert (
                         cap_r is not None and cap_p0 is not None and cap_p1 is not None
