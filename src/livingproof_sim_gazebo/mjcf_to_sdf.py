@@ -352,7 +352,7 @@ def _collect_defaults(
             defaults[cls] = current
         for child in node:
             if child.tag == "default":
-                walk(child, current)
+                walk(child, defaults[cls])
 
     for node in root.findall("default"):
         walk(node, defaults[""])
@@ -1430,11 +1430,19 @@ def translate_robot(
     keyframe_name = robot_model.get("keyframe")
     if keyframe_name is not None:
         key_el = None
+        seen_keyframe_names: set[str] = set()
         for kf_block in root.findall("keyframe"):
             for k in kf_block.findall("key"):
-                if k.get("name") == keyframe_name:
+                kname = k.get("name")
+                if kname is not None:
+                    if kname in seen_keyframe_names:
+                        raise ContractValidationError(
+                            f"duplicate MJCF keyframe name {kname!r} in {model_path}.",
+                            key="robot_model",
+                        )
+                    seen_keyframe_names.add(kname)
+                if kname == keyframe_name:
                     key_el = k
-                    break
         if key_el is None:
             raise ContractValidationError(
                 f"keyframe {keyframe_name!r} not found in MJCF {model_path}.",
