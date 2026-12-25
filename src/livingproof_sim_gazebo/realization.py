@@ -1073,23 +1073,19 @@ def segment_box_distance(
     return best
 
 
-def _ray_box_distance_exact(
-    origin: tuple[float, float, float],
-    direction: tuple[float, float, float],
+def _ray_box_distance_fraction(
+    origin: tuple[Fraction, Fraction, Fraction],
+    direction: tuple[Fraction, Fraction, Fraction],
     centre: tuple[float, float, float],
     size: tuple[float, float, float],
     quat: tuple[float, float, float, float],
-) -> float | None:
+) -> Fraction | None:
     rel_o = (
-        Fraction(origin[0]) - Fraction(centre[0]),
-        Fraction(origin[1]) - Fraction(centre[1]),
-        Fraction(origin[2]) - Fraction(centre[2]),
+        origin[0] - Fraction(centre[0]),
+        origin[1] - Fraction(centre[1]),
+        origin[2] - Fraction(centre[2]),
     )
-    rel_d = (
-        Fraction(direction[0]),
-        Fraction(direction[1]),
-        Fraction(direction[2]),
-    )
+    rel_d = direction
     if quat != _IDENTITY_QUAT:
         inv_f = tuple(Fraction(v) for v in _quat_conj(quat))
         if inv_f != (Fraction(0), Fraction(0), Fraction(0), Fraction(0)):
@@ -1118,7 +1114,25 @@ def _ray_box_distance_exact(
             return None
     if tmax is None or tmax < 0:
         return None
-    hit_f = tmin if tmin is not None and tmin > 0 else Fraction(0)
+    return tmin if tmin is not None and tmin > 0 else Fraction(0)
+
+
+def _ray_box_distance_exact(
+    origin: tuple[float, float, float],
+    direction: tuple[float, float, float],
+    centre: tuple[float, float, float],
+    size: tuple[float, float, float],
+    quat: tuple[float, float, float, float],
+) -> float | None:
+    hit_f = _ray_box_distance_fraction(
+        (Fraction(origin[0]), Fraction(origin[1]), Fraction(origin[2])),
+        (Fraction(direction[0]), Fraction(direction[1]), Fraction(direction[2])),
+        centre,
+        size,
+        quat,
+    )
+    if hit_f is None:
+        return None
     try:
         hit = float(hit_f)
     except OverflowError:
