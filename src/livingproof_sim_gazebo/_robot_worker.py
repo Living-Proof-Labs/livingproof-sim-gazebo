@@ -1800,6 +1800,8 @@ def _poly_exact_div(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
     """Exact division in ``Z[s]`` for primitive divisor ``b`` of ``a``."""
     a = _poly_trim(a)
     b = _poly_trim(b)
+    if not b:
+        raise ZeroDivisionError("polynomial division by zero")
     if not a:
         return ()
     da, db = len(a) - 1, len(b) - 1
@@ -1987,8 +1989,6 @@ def _cone_has_sep_exact(
     if not lin_i:
         if tol_q >= 0:
             return False
-        if r_is_zero:
-            return True
         return _exists_polys_pos_open([_poly_sub(poly_c, poly_b)], unit_lo, unit_hi)
 
     if r_is_zero:
@@ -2000,13 +2000,6 @@ def _cone_has_sep_exact(
                 [_poly_sub(poly_a, poly_c)], *iv
             )
         if _clip_linear_lt_zero(lin_i, unit_lo, unit_hi) is not None:
-            return True
-        root = _linear_root_reduced(lin_i)
-        if (
-            root is not None
-            and unit_lo[0] * root[1] < root[0] * unit_lo[1]
-            and root[0] * unit_hi[1] < unit_hi[0] * root[1]
-        ):
             return True
         iv_pos = _clip_linear_lt_zero(_poly_neg(lin_i), unit_lo, unit_hi)
         return iv_pos is not None and _exists_polys_pos_open(
@@ -2034,14 +2027,6 @@ def _cone_has_sep_exact(
             _exists_polys_pos_open([_poly_neg(poly_p4)], *neg_iv)
         ):
             return True
-    root = _linear_root_reduced(lin_i)
-    if (
-        root is not None
-        and unit_lo[0] * root[1] < root[0] * unit_lo[1]
-        and root[0] * unit_hi[1] < unit_hi[0] * root[1]
-        and _poly_sign_at(_poly_sub(poly_c, poly_b), root[0], root[1]) > 0
-    ):
-        return True
     pos_iv = _clip_linear_lt_zero(_poly_neg(lin_i), unit_lo, unit_hi)
     if pos_iv is not None:
         poly_t = _poly_sub(_poly_sub(poly_c, poly_a), poly_b)
