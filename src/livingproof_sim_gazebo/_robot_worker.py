@@ -169,6 +169,40 @@ def _frame_quat_exact(
     return _quat_mul_exact(_quat_exact(lquat_raw), _quat_exact(local_quat_raw))
 
 
+def _frame_off_exact(
+    lquat_raw: tuple[float, float, float, float],
+    local_pos: tuple[float, float, float],
+) -> tuple[Fraction, Fraction, Fraction]:
+    lq_f = _quat_exact(lquat_raw)
+    lp_f = _vec_to_fraction(local_pos)
+    return _quat_rotate_rational(lq_f, lp_f)
+
+
+def _frame_pos_exact(
+    lpos: tuple[float, float, float],
+    off_f: tuple[Fraction, Fraction, Fraction],
+) -> tuple[Fraction, Fraction, Fraction]:
+    return (
+        Fraction(lpos[0]) + off_f[0],
+        Fraction(lpos[1]) + off_f[1],
+        Fraction(lpos[2]) + off_f[2],
+    )
+
+
+def _normalize_exact_quat_to_float(
+    q_f: tuple[Fraction, Fraction, Fraction, Fraction],
+) -> tuple[float, float, float, float]:
+    max_q = max(abs(v) for v in q_f)
+    if max_q == 0:
+        return (1.0, 0.0, 0.0, 0.0)
+    return (
+        _fraction_to_float(q_f[0] / max_q),
+        _fraction_to_float(q_f[1] / max_q),
+        _fraction_to_float(q_f[2] / max_q),
+        _fraction_to_float(q_f[3] / max_q),
+    )
+
+
 def _rotate_by_inv_quat_exact(
     q_f: tuple[Fraction, Fraction, Fraction, Fraction],
     vec_f: tuple[Fraction, Fraction, Fraction],
@@ -271,24 +305,6 @@ def compute_sensor_values(
         vel_off = _cross(lang, off)
         linvel = (lvel[0] + vel_off[0], lvel[1] + vel_off[1], lvel[2] + vel_off[2])
         return raw, pos, quat, linvel, lang, lacc
-
-    def _frame_off_exact(
-        lquat_raw: tuple[float, float, float, float],
-        local_pos: tuple[float, float, float],
-    ) -> tuple[Fraction, Fraction, Fraction]:
-        lq_f = _quat_exact(lquat_raw)
-        lp_f = _vec_to_fraction(local_pos)
-        return _quat_rotate_rational(lq_f, lp_f)
-
-    def _frame_pos_exact(
-        lpos: tuple[float, float, float],
-        off_f: tuple[Fraction, Fraction, Fraction],
-    ) -> tuple[Fraction, Fraction, Fraction]:
-        return (
-            Fraction(lpos[0]) + off_f[0],
-            Fraction(lpos[1]) + off_f[1],
-            Fraction(lpos[2]) + off_f[2],
-        )
 
     def _frame_linvel_exact(
         lvel: tuple[float, float, float],
@@ -2186,42 +2202,124 @@ def compute_collider_contacts(
         st = link_states.get(col["link"])
         if st is None:
             continue
-        lpos = tuple(st["pos"])
-        lquat = _normalize_quat_float(tuple(st["quat"]))
-        col_lquat = _normalize_quat_float(tuple(col["local_quat"]))
-        off = quat_rotate(lquat, tuple(col["local_pos"]))
-        centre = (lpos[0] + off[0], lpos[1] + off[1], lpos[2] + off[2])
-        gquat = _normalize_quat_float(quat_mul(lquat, col_lquat))
         shape = col["shape"]
-        params = col["params"]
         if shape not in ("sphere", "capsule", "cylinder", "box"):
             continue
+        params = col["params"]
+        lpos = tuple(st["pos"])
+        lquat_raw = tuple(st["quat"])
+        col_lquat_raw = tuple(col["local_quat"])
+        local_pos = tuple(col["local_pos"])
+        lquat = _normalize_quat_float(lquat_raw)
+        col_lquat = _normalize_quat_float(col_lquat_raw)
+        off = quat_rotate(lquat, local_pos)
+        centre = (lpos[0] + off[0], lpos[1] + off[1], lpos[2] + off[2])
+        gquat_raw = quat_mul(lquat, col_lquat)
+        gquat = _normalize_quat_float(gquat_raw)
+        off_scale = max((abs(v) for v in (*local_pos, *off)), default=0.0)
+        off_err = 64.0 * _FLOAT64_EPS * off_scale
+        sum_err = max(abs(_two_sum_err(lpos[i], off[i])) for i in range(3))
+        needs_exact = _all_finite(lpos, lquat_raw, col_lquat_raw, local_pos) and (
+            not _all_finite(off, centre, gquat_raw, gquat)
+            or _quat_needs_exact(lquat_raw, lquat)
+            or _quat_needs_exact(col_lquat_raw, col_lquat)
+            or _quat_needs_exact(gquat_raw, gquat)
+            or not (math.isfinite(off_err) and math.isfinite(sum_err))
+            or any(
+                max(off_err, sum_err) > 1e-12 * max(1.0, abs(centre[i]))
+                for i in range(3)
+            )
+        )
+
+        sphere_r: float | None = None
+        cap_r: float | None = None
+        cap_p0: tuple[float, float, float] | None = None
+        cap_p1: tuple[float, float, float] | None = None
+        if shape == "sphere":
+            sphere_r = _safe_float(params["radius"])
+            if sphere_r is None or sphere_r < 0.0:
+                continue
+        elif shape == "capsule":
+            cap_r = _safe_float(params["radius"])
+            len_f = _safe_float(params["length"])
+            if cap_r is None or len_f is None or cap_r < 0.0 or len_f < 0.0:
+                continue
+            half_len = 0.5 * len_f
+            unit_axis = quat_rotate(gquat, (0.0, 0.0, 1.0))
+            axis = (
+                unit_axis[0] * half_len,
+                unit_axis[1] * half_len,
+                unit_axis[2] * half_len,
+            )
+            cap_p0 = (centre[0] - axis[0], centre[1] - axis[1], centre[2] - axis[2])
+            cap_p1 = (centre[0] + axis[0], centre[1] + axis[1], centre[2] + axis[2])
+            cap_err = 64.0 * _FLOAT64_EPS * half_len
+            cap_sum_err = max(
+                max(
+                    abs(_two_sum_err(centre[i], -axis[i])),
+                    abs(_two_sum_err(centre[i], axis[i])),
+                )
+                for i in range(3)
+            )
+            if not needs_exact and _all_finite(
+                lpos, lquat_raw, col_lquat_raw, local_pos
+            ):
+                needs_exact = (
+                    not _all_finite(cap_p0, cap_p1)
+                    or not (math.isfinite(cap_err) and math.isfinite(cap_sum_err))
+                    or any(
+                        max(cap_err, cap_sum_err)
+                        > 1e-12 * max(1.0, abs(cap_p0[i]), abs(cap_p1[i]))
+                        for i in range(3)
+                    )
+                )
+
+        if needs_exact:
+            off_f = _frame_off_exact(lquat_raw, local_pos)
+            centre_f = _frame_pos_exact(lpos, off_f)
+            q_f = _frame_quat_exact(lquat_raw, col_lquat_raw)
+            centre = (
+                _fraction_to_float(centre_f[0]),
+                _fraction_to_float(centre_f[1]),
+                _fraction_to_float(centre_f[2]),
+            )
+            gquat = _normalize_exact_quat_to_float(q_f)
+            if shape == "capsule":
+                len_f = _safe_float(params["length"])
+                assert len_f is not None
+                half_len_f = Fraction(len_f) / 2
+                unit_axis_f = _quat_rotate_rational(
+                    q_f, (Fraction(0), Fraction(0), Fraction(1))
+                )
+                cap_p0 = (
+                    _fraction_to_float(centre_f[0] - half_len_f * unit_axis_f[0]),
+                    _fraction_to_float(centre_f[1] - half_len_f * unit_axis_f[1]),
+                    _fraction_to_float(centre_f[2] - half_len_f * unit_axis_f[2]),
+                )
+                cap_p1 = (
+                    _fraction_to_float(centre_f[0] + half_len_f * unit_axis_f[0]),
+                    _fraction_to_float(centre_f[1] + half_len_f * unit_axis_f[1]),
+                    _fraction_to_float(centre_f[2] + half_len_f * unit_axis_f[2]),
+                )
 
         for geom_name, prims in by_geometry:
             best_depth: float | None = None
             for prim in prims:
                 if shape == "sphere":
-                    depth = float(params["radius"]) - point_box_signed_distance(
-                        centre, prim
-                    )
+                    assert sphere_r is not None
+                    depth = sphere_r - point_box_signed_distance(centre, prim)
                     hit_depth = (
                         max(0.0, depth)
                         if math.isfinite(depth) and depth >= -_CONTACT_TOL
                         else None
                     )
                 elif shape == "capsule":
-                    half_len = 0.5 * float(params["length"])
-                    unit_axis = quat_rotate(gquat, (0.0, 0.0, 1.0))
-                    axis = (
-                        unit_axis[0] * half_len,
-                        unit_axis[1] * half_len,
-                        unit_axis[2] * half_len,
+                    assert (
+                        cap_r is not None
+                        and cap_p0 is not None
+                        and cap_p1 is not None
                     )
-                    p0 = (centre[0] - axis[0], centre[1] - axis[1], centre[2] - axis[2])
-                    p1 = (centre[0] + axis[0], centre[1] + axis[1], centre[2] + axis[2])
-                    hit_depth = _capsule_box_contact_depth(
-                        p0, p1, float(params["radius"]), prim
-                    )
+                    hit_depth = _capsule_box_contact_depth(cap_p0, cap_p1, cap_r, prim)
                 elif shape == "cylinder":
                     hit_depth = _cylinder_box_contact_depth(
                         centre,
