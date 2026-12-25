@@ -4118,3 +4118,120 @@ def test_joint_limited_and_autolimits_parity(tmp_path):
     tr_free = _tr(free_ok_xml)
     assert [j["name"] for j in tr_free.joints] == ["j"]
     assert tr_free.joints[0]["limited"] is True
+
+
+def test_redeclared_default_nested_child_and_duplicate_keyframe_names(tmp_path):
+    def _tr(
+        xml: str, *, keyframe: str | None = None, actuators: list[str] | None = None
+    ):
+        xml_path = tmp_path / "defaults_kf.xml"
+        xml_path.write_text(xml, encoding="utf-8")
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(xml_path),
+                "sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "keyframe": keyframe,
+                "actuators": actuators or [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    # Re-declaring <default class="outer"> propagates its merged attributes (not just
+    # the second block's attributes or an enclosing parent's attributes) to newly
+    # nested child classes.
+    redecl_xml = (
+        '<mujoco><compiler angle="radian"/>'
+        "<default>"
+        '<default class="outer">'
+        '<joint damping="1.5"/>'
+        '<position inheritrange="0.5"/>'
+        "</default>"
+        "</default>"
+        "<default>"
+        '<default class="parent">'
+        '<position ctrlrange="-1 1" kp="99"/>'
+        '<default class="outer">'
+        '<joint frictionloss="0.5"/>'
+        '<position kv="2"/>'
+        '<default class="inner">'
+        '<joint range="-0.5 0.5"/>'
+        '<position kp="10"/>'
+        "</default>"
+        "</default>"
+        "</default>"
+        "</default>"
+        '<worldbody><body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="b1"><joint name="j_out" class="outer" type="hinge" axis="0 1 0" range="-1 1"/></body>'
+        '<body name="b2"><joint name="j_in" class="inner" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody>"
+        '<actuator><position name="p_in" class="inner" joint="j_in"/></actuator>'
+        "</mujoco>"
+    )
+    tr = _tr(redecl_xml, actuators=["p_in"])
+    joint_xml = ET.fromstring(tr.sdf)
+    dyn_by_joint = {}
+    for j_el in joint_xml.findall(".//joint"):
+        dyn = j_el.find("axis/dynamics")
+        if dyn is not None:
+            dyn_by_joint[j_el.attrib["name"]] = (
+                float(dyn.findtext("damping")),
+                float(dyn.findtext("friction")),
+            )
+    assert dyn_by_joint["j_out"] == pytest.approx((1.5, 0.5))
+    assert dyn_by_joint["j_in"] == pytest.approx((1.5, 0.5))
+    act = tr.actuators[0]
+    assert act["kp"] == pytest.approx(10.0)
+    assert act["kv"] == pytest.approx(2.0)
+    assert act["ctrlrange"] == pytest.approx([-0.25, 0.25])
+
+    # Duplicate keyframe names across separate or identical <keyframe> blocks fail
+    # validation instead of silently selecting the last match.
+    kf_base = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.2"><freejoint/>'
+        '<body name="a"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        '</body></worldbody><actuator><position name="p" joint="j" kp="10"/></actuator>'
+    )
+    for kf_xml, target in (
+        (
+            '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.1" ctrl="1.0"/></keyframe>'
+            + '<keyframe><key name="k" qpos="0 0 0.2 1 0 0 0 0.9" ctrl="9.0"/></keyframe>',
+            "k",
+        ),
+        (
+            "<keyframe>"
+            + '<key name="k" qpos="0 0 0.2 1 0 0 0 0.1" ctrl="1.0"/>'
+            + '<key name="k" qpos="0 0 0.2 1 0 0 0 0.9" ctrl="9.0"/>'
+            + "</keyframe>",
+            "k",
+        ),
+        (
+            '<keyframe><key name="home" qpos="0 0 0.2 1 0 0 0 0.1" ctrl="1.0"/></keyframe>'
+            + '<keyframe><key name="other" qpos="0 0 0.2 1 0 0 0 0.2" ctrl="2.0"/>'
+            + '<key name="other" qpos="0 0 0.2 1 0 0 0 0.3" ctrl="3.0"/></keyframe>',
+            "home",
+        ),
+        (
+            '<keyframe><key name="" qpos="0 0 0.2 1 0 0 0 0.1" ctrl="1.0"/></keyframe>'
+            + '<keyframe><key name="" qpos="0 0 0.2 1 0 0 0 0.9" ctrl="9.0"/></keyframe>',
+            "",
+        ),
+    ):
+        with pytest.raises(
+            ContractValidationError, match="duplicate MJCF keyframe name"
+        ):
+            _tr(kf_base + kf_xml + "</mujoco>", keyframe=target, actuators=["p"])
+
+    # Unnamed <key> elements do not collide when selecting a named keyframe.
+    unnamed_ok = _tr(
+        kf_base
+        + '<keyframe><key qpos="0 0 0.2 1 0 0 0 0.1"/>'
+        + '<key qpos="0 0 0.2 1 0 0 0 0.2"/>'
+        + '<key name="home" qpos="0 0 0.2 1 0 0 0 0.4" ctrl="2.5"/></keyframe></mujoco>',
+        keyframe="home",
+        actuators=["p"],
+    )
+    assert unnamed_ok.initial_joint_positions == {"j": pytest.approx(0.4)}
+    assert unnamed_ok.initial_actuator_targets == {"p": pytest.approx(2.5)}
