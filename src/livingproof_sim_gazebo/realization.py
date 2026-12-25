@@ -762,10 +762,10 @@ def _point_box_signed_distance_exact(
         return math.inf
 
 
-def point_box_signed_distance(
+def _point_box_signed_distance_with_err(
     point: tuple[float, float, float] | list[float], box: dict
-) -> float:
-    """Signed distance from a world-frame point to a solid oriented box (negative inside)."""
+) -> tuple[float, float]:
+    """Return ``(signed_distance, err_bound)`` for a point vs a solid oriented box."""
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
@@ -774,16 +774,33 @@ def point_box_signed_distance(
     s_vals = tuple(_safe_float(v) for v in size)
     q_vals = tuple(_safe_float(v) for v in quat)
     if any(v is None for v in (*p_vals, *c_vals, *s_vals, *q_vals)):
-        return math.nan
+        return (math.nan, 0.0)
     pf: tuple[float, float, float] = p_vals  # type: ignore[assignment]
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
     sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
     qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
     if any(s < 0.0 for s in sf):
-        return math.nan
+        return (math.nan, 0.0)
+
+    def _exact() -> tuple[float, float]:
+        d_exact = _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
+        if not math.isfinite(d_exact):
+            return (d_exact, 0.0)
+        if d_exact != 0.0:
+            return (d_exact, 2.0 * math.ulp(d_exact))
+        margins = _point_box_margins_fraction(
+            (Fraction(float(pf[0])), Fraction(float(pf[1])), Fraction(float(pf[2]))),
+            cf,
+            sf,
+            qf_raw,
+        )
+        if all(m >= 0 for m in margins):
+            return (0.0, math.nextafter(0.0, 1.0) if min(margins) > 0 else 0.0)
+        return (0.0, math.nextafter(0.0, 1.0))
+
     qf = _normalize_quat_float(qf_raw)
     if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
-        return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
+        return _exact()
     rel_in = (pf[0] - cf[0], pf[1] - cf[1], pf[2] - cf[2])
     half = (0.5 * sf[0], 0.5 * sf[1], 0.5 * sf[2])
     if (
@@ -791,7 +808,7 @@ def point_box_signed_distance(
         or max(abs(v) for v in (*rel_in, *half)) > 1e6
         or any(2.0 * half[i] != sf[i] for i in range(3))
     ):
-        return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
+        return _exact()
     rel = rel_in
     sub_errs = (
         abs(_two_sum_err(pf[0], -cf[0])),
@@ -805,13 +822,15 @@ def point_box_signed_distance(
             or max(abs(v) for v in (*rel, *half)) > 1e6
             or _has_subnormal((*pf, *cf, *sf, *rel_in, *rel, *half, *qf_raw, *qf))
         ):
-            return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
+            return _exact()
         rel_mag = max(abs(v) for v in (*rel_in, *rel))
         pos_err = 2.0 * max(sub_errs) + 64.0 * _FLOAT64_EPS * rel_mag
         pos_errs = (pos_err, pos_err, pos_err)
     else:
-        if not all(math.isfinite(v) for v in sub_errs):
-            return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
+        if not all(math.isfinite(v) for v in sub_errs) or _has_subnormal(
+            (*pf, *cf, *sf, *rel_in, *half)
+        ):
+            return _exact()
         pos_errs = sub_errs
     margins = tuple(half[i] - abs(rel[i]) for i in range(3))
     margin_errs = tuple(
@@ -821,18 +840,27 @@ def point_box_signed_distance(
         not math.isfinite(e) or (e > 0.0 and abs(m) <= e)
         for m, e in zip(margins, margin_errs)
     ):
-        return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
+        return _exact()
     if all(m >= 0.0 for m in margins):
         depth = min(margins)
         max_margin_err = max(margin_errs)
         if max_margin_err > 0.0 and max_margin_err > 1e-10 * depth:
-            return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
-        return 0.0 if depth == 0.0 else -depth
+            return _exact()
+        if depth == 0.0:
+            return (0.0, 0.0)
+        return (-depth, max_margin_err + math.ulp(depth))
     dist = _point_aabb_distance(rel, half)
     excess_err = math.hypot(*(e for m, e in zip(margins, margin_errs) if m < 0.0))
     if excess_err > 0.0 and excess_err > 1e-10 * dist:
-        return _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
-    return dist
+        return _exact()
+    return (dist, excess_err + (math.ulp(dist) if dist > 0.0 else 0.0))
+
+
+def point_box_signed_distance(
+    point: tuple[float, float, float] | list[float], box: dict
+) -> float:
+    """Signed distance from a world-frame point to a solid oriented box (negative inside)."""
+    return _point_box_signed_distance_with_err(point, box)[0]
 
 
 def _segment_aabb_excess_exact(
@@ -988,8 +1016,20 @@ def _segment_box_distance_with_err(
 
     def _exact() -> tuple[float, float]:
         d_exact = _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
-        err = math.ulp(d_exact) if math.isfinite(d_exact) and d_exact > 0.0 else 0.0
-        return (d_exact, err)
+        if not math.isfinite(d_exact):
+            return (d_exact, 0.0)
+        if d_exact > 0.0:
+            return (d_exact, 2.0 * math.ulp(d_exact))
+        best_e = _segment_box_excess_fraction(
+            (Fraction(float(p0f[0])), Fraction(float(p0f[1])), Fraction(float(p0f[2]))),
+            (Fraction(float(p1f[0])), Fraction(float(p1f[1])), Fraction(float(p1f[2]))),
+            cf,
+            sf,
+            qf_raw,
+        )
+        if any(e > 0 for e in best_e):
+            return (0.0, math.nextafter(0.0, 1.0))
+        return (0.0, 0.0)
 
     qf = _normalize_quat_float(qf_raw)
     if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
@@ -1148,14 +1188,15 @@ def _segment_box_distance_with_err(
                 )
         best = min(best, _point_aabb_distance(pt, half))
     max_err = max(max_err, *d_sub_errs)
+    euclid_err = math.sqrt(3.0) * max_err
     if (
-        not math.isfinite(max_err)
+        not math.isfinite(euclid_err)
         or not math.isfinite(best)
         or _has_subnormal((best,))
-        or (max_err > 0.0 and (best <= max_err or max_err > 1e-10 * best))
+        or (euclid_err > 0.0 and (best <= euclid_err or euclid_err > 1e-10 * best))
     ):
         return _exact()
-    return (best, max_err + (math.ulp(best) if best > 0.0 else 0.0))
+    return (best, euclid_err + (math.ulp(best) if best > 0.0 else 0.0))
 
 
 def segment_box_distance(
