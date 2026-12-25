@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 from collections import UserString
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
@@ -440,18 +440,27 @@ def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
         and density > 0.0
     ):
         return None
+    r3 = math.nan
     mass = math.nan
     inertia = math.nan
     try:
-        mass = density * 4.0 / 3.0 * math.pi * (radius**3)
+        r3 = radius**3
+        mass = density * 4.0 / 3.0 * math.pi * r3
         inertia = 0.4 * mass * radius * radius
     except OverflowError:
         pass
     if not (
-        math.isfinite(mass) and mass > 0.0 and math.isfinite(inertia) and inertia > 0.0
+        math.isfinite(r3)
+        and r3 >= sys.float_info.min
+        and density >= sys.float_info.min
+        and math.isfinite(mass)
+        and mass >= sys.float_info.min
+        and 0.4 * mass >= sys.float_info.min
+        and math.isfinite(inertia)
+        and inertia >= sys.float_info.min
     ):
-        # Avoid premature overflow/underflow of radius**3 when the true mass and
-        # inertia are representable finite positive floats.
+        # Avoid premature overflow/underflow or subnormal precision loss when the
+        # true mass and inertia are representable finite positive floats.
         m_coef, e_coef = math.frexp(4.0 / 3.0 * math.pi)
         m_d, e_d = math.frexp(density)
         m_r, e_r = math.frexp(radius)
@@ -2498,7 +2507,7 @@ def boxes_reached(
     """
     if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError("skip must be a collection of box names, not a string or bytes")
-    skip_items = tuple(skip)
+    skip_items = skip if isinstance(skip, Collection) else tuple(skip)
     radius_f = _safe_float(radius) if _number(radius) else None
     tol_f = _safe_float(tol) if _number(tol) else None
     if radius_f is None or tol_f is None:

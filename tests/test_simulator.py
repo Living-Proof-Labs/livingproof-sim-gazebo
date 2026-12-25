@@ -1185,8 +1185,11 @@ def test_start_pose_and_contacts_reject_subclasses_and_bad_places():
         pass
 
     for bad_places in (None, "abc", 123, {}):
-        with pytest.raises(ContractValidationError, match="places must be a list"):
+        with pytest.raises(
+            ContractValidationError, match="places must be a list"
+        ) as exc_info:
             sim_mod._start_pose({"id": "w", "places": bad_places}, "s")
+        assert exc_info.value.key == "start"
 
     spec = {
         "id": "w",
@@ -1219,6 +1222,10 @@ def test_start_pose_and_contacts_reject_subclasses_and_bad_places():
     box = {"name": "b", "centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
     assert (
         sim_mod._point_box_within_probe_tol([0.5, 0.0, 0.0], box, _MyFloat(0.1), 0.0)[0]
+        is False
+    )
+    assert (
+        sim_mod._point_box_within_probe_tol([0.5, 0.0, 0.0], box, _MyInt(1), 0.0)[0]
         is False
     )
     assert (

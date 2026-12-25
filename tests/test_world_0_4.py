@@ -12917,7 +12917,7 @@ def test_read_back_guards_and_realization_validation_hardening(
     bad_world = copy.deepcopy(document)
     bad_world.pop("title", None)
     bad_world[_FakeTitleKey("evil")] = 123
-    with pytest.raises(realization.Unsupported):
+    with pytest.raises(realization.Unsupported, match="top-level field"):
         realization.supported(bad_world, ext)
 
     bad_boundary_world = copy.deepcopy(document)
@@ -12971,7 +12971,7 @@ def test_read_back_guards_and_realization_validation_hardening(
         with pytest.raises(realization.Unsupported, match="extension probe\\.drive"):
             realization.supported(document, bad_ext)
 
-    # 4. _probe_mass_inertia() avoids intermediate radius**3 overflow/underflow.
+    # 4. _probe_mass_inertia() avoids intermediate radius**3 overflow/underflow and subnormal loss.
     res_big_r = realization._probe_mass_inertia(1e103, 1e-300)
     assert res_big_r is not None
     expected_mass = (4.0 / 3.0 * math.pi) * 1e9
@@ -12985,11 +12985,22 @@ def test_read_back_guards_and_realization_validation_hardening(
     expected_small_inertia = 0.4 * expected_small_mass * 1e-240
     assert res_small_r[0] == pytest.approx(expected_small_mass, rel=1e-14)
     assert res_small_r[1] == pytest.approx(expected_small_inertia, rel=1e-14)
+
+    res_sub_r3 = realization._probe_mass_inertia(1.3521e-108, 1e300)
+    assert res_sub_r3 is not None
+    assert res_sub_r3[0] == pytest.approx(1.0354164194714962e-23, rel=1e-14)
+    assert res_sub_r3[1] == pytest.approx(7.57168720708646e-240, rel=1e-14)
+
+    res_sub_d = realization._probe_mass_inertia(1e5, 5e-324)
+    assert res_sub_d is not None
+    assert res_sub_d[0] == pytest.approx(2.0695373378212756e-308, rel=1e-14)
+    assert res_sub_d[1] == pytest.approx(8.278149351285102e-299, rel=1e-14)
+
     assert realization._probe_mass_inertia(1e103, 1.0) is None
     assert realization._probe_mass_inertia(1e-120, 1.0) is None
 
     # 5. to_sdf(..., probe=...) and boxes_reached() reject int/float subclasses;
-    # boxes_reached() does not exhaust single-pass skip iterators.
+    # boxes_reached() does not exhaust single-pass skip iterators and preserves sets.
     for bad_probe in ([_MyFloat(0.0), 0.0, 0.1], [_MyInt(0), 0.0, 0.1]):
         with pytest.raises(ValueError, match="probe must be a sequence"):
             realization.to_sdf(document, ext, probe=bad_probe)
@@ -13002,6 +13013,7 @@ def test_read_back_guards_and_realization_validation_hardening(
     assert realization.boxes_reached(
         samples, boxes, 0.0, 0.0, skip=(name for name in ("a",))
     ) == ["b"]
+    assert realization.boxes_reached(samples, boxes, 0.0, 0.0, skip={"a"}) == ["b"]
     assert realization.boxes_reached(samples, boxes, _MyFloat(0.1), 0.0, skip=()) == []
     assert realization.boxes_reached(samples, boxes, 0.0, _MyFloat(0.1), skip=()) == []
     assert realization.boxes_reached(samples, boxes, _MyInt(1), 0.0, skip=()) == []
