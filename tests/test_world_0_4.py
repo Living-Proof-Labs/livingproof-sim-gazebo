@@ -13197,3 +13197,330 @@ def test_read_back_guards_and_realization_validation_hardening(
                 pkg._world_worker = prev_attr
             elif hasattr(pkg, "_world_worker"):
                 delattr(pkg, "_world_worker")
+
+
+def test_cylinder_exact_sep_and_scaled_error_bounds():
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    basis = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+
+    # 1. Exact 3-4-5 touch at default _CONTACT_TOL = 1e-6 via public path.
+    point_box = {
+        "role": "obstacle",
+        "shape": "box",
+        "centre": [6e-7, 0.0, 8e-7],
+        "size": [0.0, 0.0, 0.0],
+        "quat": ident,
+    }
+    assert (
+        worker_mod._cylinder_box_contact_depth(
+            (-1.0, 0.0, -1.0), 1.0, 1.0, ident, point_box, tol=1e-6
+        )
+        == 0.0
+    )
+    contacts = worker_mod.compute_collider_contacts(
+        [
+            {
+                "name": "cyl",
+                "link": "base",
+                "shape": "cylinder",
+                "params": {"radius": 1.0, "length": 2.0},
+                "local_pos": [0.0, 0.0, 0.0],
+                "local_quat": [1.0, 0.0, 0.0, 0.0],
+            }
+        ],
+        {"base": {"pos": [-1.0, 0.0, -1.0], "quat": [1.0, 0.0, 0.0, 0.0]}},
+        [{"name": "obs", **point_box}],
+    )
+    assert contacts == [{"geom_a": "cyl", "geom_b": "obs", "depth": 0.0}]
+
+    # Previously misclassified rim-vs-vertex cases near float sqrt boundary.
+    hit_cases = [
+        ((6.0, 0.0, 6.0), 5.0 * math.sqrt(2.0)),
+        ((10.0, 0.0, 10.0), 9.0 * math.sqrt(2.0)),
+        ((3.0, 4.0, 12.0), math.sqrt(137.0)),
+    ]
+    for bc, tol in hit_cases:
+        box = {"centre": bc, "size": (0.0, 0.0, 0.0), "quat": ident}
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, box, tol=tol
+            )
+            == 0.0
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, bc, (0.0, 0.0, 0.0), ident, tol
+            )
+            == 0.0
+        )
+
+    miss_cases = [
+        ((24.0, 0.0, 24.0), 23.0 * math.sqrt(2.0)),
+        ((3.0, 4.0, 19.0), math.sqrt(340.0)),
+    ]
+    for bc, tol in miss_cases:
+        box = {"centre": bc, "size": (0.0, 0.0, 0.0), "quat": ident}
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, box, tol=tol
+            )
+            is None
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, bc, (0.0, 0.0, 0.0), ident, tol
+            )
+            is None
+        )
+
+    # Sweep exact rim distance against sqrt(16 + k^2) (previously 60 misses / 20 false hits).
+    for k in range(1, 61):
+        tol = math.sqrt(16 + k * k)
+        d_sq = Fraction(4) ** 2 + Fraction(k) ** 2
+        expected = 0.0 if Fraction(tol) * Fraction(tol) >= d_sq else None
+        bc = (3.0, 4.0, float(k + 1))
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0), 1.0, 1.0, ident, bc, (0.0, 0.0, 0.0), ident, tol
+            )
+            == expected
+        )
+
+    # Cover r==0, tol==0, and negative tol branches of exact rational predicate.
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.0,
+            1.0,
+            ident,
+            (0.0, 0.0, 1.5),
+            (2.0, 2.0, 2.0),
+            ident,
+            0.0,
+        )
+        == 0.5
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.0,
+            1.0,
+            ident,
+            (0.0, 0.0, 1.5),
+            (2.0, 2.0, 2.0),
+            ident,
+            -0.6,
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            (0.5, 0.0, 0.5),
+            (1.0, 1.0, 1.0),
+            ident,
+            -0.2,
+        )
+        == 1.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            (0.5, 0.0, 0.5),
+            (1.0, 1.0, 1.0),
+            ident,
+            -2.0,
+        )
+        is None
+    )
+    # Negative tol with a >= 0 and b_sq > 0 (box axis pen = 1.2 vs -tol).
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            (0.0, 0.0, 0.0),
+            (0.4, 0.4, 10.0),
+            ident,
+            -1.1,
+        )
+        == 1.2
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            (0.0, 0.0, 0.0),
+            (0.4, 0.4, 10.0),
+            ident,
+            -1.3,
+        )
+        is None
+    )
+
+    # 2. _cylinder_box_contact_depth_scaled retains circle_err even when cand >= best.
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            1.0, 1.0, (0.0, 0.0, 1.9985), (1.0, 1.0, 1.0), basis, 1e-6
+        )
+        is worker_mod._CYL_OVERFLOW
+    )
+
+    # 3. _axis_err includes dir_err_fac for tiny cross_norm on binding caxis and tiny dist_2d on raxis.
+    ang = 2e-9
+    ct, st = math.cos(ang), math.sin(ang)
+    tilted_axes = (
+        (1.0, 0.0, 0.0),
+        (0.0, ct, st),
+        (0.0, -st, ct),
+    )
+    # For box_axes_c[2], cross_norm = 2e-9 -> caxis = (1, 0, 0) with dir_err_fac ~ 1.07e-5.
+    # At bc_c = (1.99, 0, 0), caxis achieves best ~ 0.01 (so c - e <= upper) and must escalate.
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            1.0,
+            1.0,
+            (1.99, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            tilted_axes,
+            1e-6,
+            exact_quats=False,
+        )
+        is worker_mod._CYL_OVERFLOW
+    )
+    # Tiny dist_2d on binding raxis (rel_err=1e-12, dist_2d=1e-9 -> proj_err/dist_2d ~ 1e-3).
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            1.0,
+            1.0,
+            (1.0 + 1e-9, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            basis,
+            1e-6,
+            rel_err=1e-12,
+        )
+        is worker_mod._CYL_OVERFLOW
+    )
+
+    # 4. Horizontal rim-vs-edge sweep (edge_q[2] == 0) uses exact Q(sqrt(k2)) check.
+    for k in range(1, 61):
+        tol = math.sqrt(16 + k * k)
+        d_sq = Fraction(4) ** 2 + Fraction(k) ** 2
+        expected = 0.0 if Fraction(tol) * Fraction(tol) >= d_sq else None
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0),
+                1.0,
+                1.0,
+                ident,
+                (5.0, 0.0, float(k + 1)),
+                (0.0, 2.0, 0.0),
+                ident,
+                tol,
+            )
+            == expected
+        )
+
+    # 5. Cover remaining _pen_lt_neg_tol branches and rotated-box vertex_k2 cone rejection.
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            (3.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            ident,
+            0.0,
+        )
+        is None
+    )
+    assert worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        1.0,
+        1.0,
+        ident,
+        (0.9, 0.0, 0.0),
+        (0.0, 0.0, 10.0),
+        ident,
+        -0.05,
+    ) == pytest.approx(0.1)
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            1.0,
+            1.0,
+            ident,
+            (0.9, 0.0, 0.0),
+            (0.0, 0.0, 10.0),
+            ident,
+            -0.15,
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.0,
+            1.0,
+            ident,
+            (0.0, 0.0, 1.5),
+            (2.0, 2.0, 0.5),
+            ident,
+            0.25,
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.0,
+            1.0,
+            ident,
+            (0.0, 0.0, 1.5),
+            (2.0, 2.0, 0.5),
+            ident,
+            0.24,
+        )
+        is None
+    )
+    q_rot = (math.cos(0.35), math.sin(0.35) * 0.6, math.sin(0.35) * 0.8, 0.0)
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.8,
+            1.0,
+            ident,
+            (3.0, 1.0, 5.0),
+            (1.2, 0.9, 0.7),
+            q_rot,
+            0.1,
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.8,
+            1.0,
+            ident,
+            (0.2, 0.1, 0.3),
+            (1.2, 0.9, 0.7),
+            q_rot,
+            -0.1,
+        )
+        > 0.0
+    )
