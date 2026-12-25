@@ -33,12 +33,12 @@ from livingproof_sim_gazebo.realization import (
     _ray_box_distance_fraction,
     _safe_float,
     _safe_repr,
+    _segment_box_distance_with_err,
     _segment_box_excess_fraction,
     _two_sum_err,
     geometry_primitives,
     point_box_signed_distance,
     ray_box_distance,
-    segment_box_distance,
 )
 
 
@@ -753,20 +753,22 @@ def _obb_box_sat_exact(
         ra = sum(ha_f[i] * abs(_dot_exact(axes_a[i], axis)) for i in range(3))
         rb = sum(hb_f[i] * abs(_dot_exact(axes_b[i], axis)) for i in range(3))
         num = abs(_dot_exact(delta_f, axis)) - (ra + rb)
-        if num > 0 and (tol_f < 0 or num * num > tol_f * tol_f * axis_norm_sq):
+        if num > 0:
+            if tol_f < 0 or num * num > tol_f * tol_f * axis_norm_sq:
+                return None
+            best_pen = 0.0
+            continue
+        if tol_f < 0 and num * num < tol_f * tol_f * axis_norm_sq:
             return None
+        if best_pen == 0.0:
+            continue
         max_c = max(abs(axis[0]), abs(axis[1]), abs(axis[2]))
         axis_s = (axis[0] / max_c, axis[1] / max_c, axis[2] / max_c)
         denom_s = math.sqrt(float(_dot_exact(axis_s, axis_s)))
         try:
             pen = float((-num / max_c) / Fraction(denom_s))
         except OverflowError:
-            pen = math.inf if num <= 0 else -math.inf
-        if not math.isfinite(pen):
-            # Earlier return already rejected num > tol * ||axis||.
-            pen = math.inf if num <= 0 else -tol
-        if pen < -tol:
-            return None
+            pen = math.inf
         best_pen = min(best_pen, pen)
     return max(0.0, best_pen)
 
@@ -2197,9 +2199,12 @@ def _capsule_box_core_sat_exact(
             ea = _cross_exact(ha_f, ba)
             if ea != (Fraction(0), Fraction(0), Fraction(0)):
                 candidates.append((ea, True))
+    tol_f = Fraction(tol)
+    r_tol = r_f + tol_f
     best = math.inf
     saw_axis = False
     for axis, is_edge_cross in candidates:
+        axis_norm_sq = _dot_exact(axis, axis)
         box_proj = (
             hb_f[0] * abs(_dot_exact(baxes_f[0], axis))
             + hb_f[1] * abs(_dot_exact(baxes_f[1], axis))
@@ -2207,47 +2212,38 @@ def _capsule_box_core_sat_exact(
         )
         cap_proj = Fraction(0) if is_edge_cross else abs(_dot_exact(ha_f, axis))
         num = box_proj + cap_proj - abs(_dot_exact(delta_f, axis))
+        saw_axis = True
         if num < 0:
-            axis_norm_sq = _dot_exact(axis, axis)
-            r_tol = r_f + Fraction(tol)
             if r_tol < 0 or num * num > r_tol * r_tol * axis_norm_sq:
                 return None
+            if num * num >= r_f * r_f * axis_norm_sq:
+                best = 0.0
+                continue
+        elif r_tol < 0 and num * num < r_tol * r_tol * axis_norm_sq:
+            return None
+        if best == 0.0:
+            continue
         max_c = max(abs(axis[0]), abs(axis[1]), abs(axis[2]))
         axis_s = (axis[0] / max_c, axis[1] / max_c, axis[2] / max_c)
-        denom_s = math.sqrt(float(_dot_exact(axis_s, axis_s)))
-        try:
-            pen = float(num / max_c) / denom_s + float(r_f)
-        except OverflowError:
-            pen = math.inf if num >= 0 else -math.inf
-        if not math.isfinite(pen):
-            denom_f = Fraction(denom_s)
-            if num >= 0:
-                try:
-                    pen = float((num / max_c) / denom_f + r_f)
-                except OverflowError:
-                    pen = math.inf
-                if not math.isfinite(pen):
-                    pen = math.inf
-            else:
-                axis_norm_sq = _dot_exact(axis, axis)
-                lhs = num * num
-                rhs_zero = r_f * r_f * axis_norm_sq
-                r_tol = r_f + Fraction(tol)
-                if r_tol < 0 or lhs > r_tol * r_tol * axis_norm_sq:
-                    return None
-                if lhs >= rhs_zero:
-                    pen = 0.0
-                else:
-                    try:
-                        pen_f = (num / max_c) / denom_f + r_f
-                        pen = max(0.0, min(float(r_f), float(pen_f)))
-                    except OverflowError:
-                        pen = float(r_f)
-        saw_axis = True
-        if pen < -tol:
-            return None
+        axis_s_norm_sq = _dot_exact(axis_s, axis_s)
+        denom_s = math.sqrt(float(axis_s_norm_sq))
+        denom_f = Fraction(denom_s)
+        if num < 0:
+            num_s = num / max_c
+            diff_sq = r_f * r_f * axis_s_norm_sq - num_s * num_s
+            denom_term = (r_f * denom_f - num_s) * denom_f
+            r_float = _fraction_to_float(r_f)
+            try:
+                pen = max(0.0, min(r_float, float(diff_sq / denom_term)))
+            except OverflowError:
+                pen = r_float
+        else:
+            try:
+                pen = float((num / max_c) / denom_f + r_f)
+            except OverflowError:
+                pen = math.inf
         best = min(best, pen)
-    if not saw_axis or best < -tol:
+    if not saw_axis:
         return None
     return max(0.0, best)
 
@@ -2293,30 +2289,44 @@ def _capsule_box_contact_depth(
     )
     bquat = _normalize_quat_float(bq_vals)  # type: ignore[arg-type]
     norm_box = {**box, "centre": bc, "size": bsize, "quat": bq_exact}
-    dist = segment_box_distance(p0f, p1f, norm_box)
+
+    def _exact_from_frac() -> float | None:
+        return _capsule_box_contact_depth_from_fractions(
+            (Fraction(p0f[0]), Fraction(p0f[1]), Fraction(p0f[2])),
+            (Fraction(p1f[0]), Fraction(p1f[1]), Fraction(p1f[2])),
+            Fraction(r_f),
+            norm_box,
+            tol_f,
+        )
+
+    dist, seg_err = _segment_box_distance_with_err(p0f, p1f, norm_box)
     if not math.isfinite(dist):
-        return None
+        return _exact_from_frac()
     if dist > 0.0:
         r_tol = r_f + tol_f
+        err_rt = abs(_two_sum_err(r_f, tol_f))
         if (
             not math.isfinite(r_tol)
+            or not math.isfinite(err_rt)
+            or not math.isfinite(seg_err)
             or max(abs(r_f), abs(tol_f)) > 1e6
-            or (
-                (err_rt := abs(_two_sum_err(r_f, tol_f))) > 0.0
-                and abs(dist - r_tol) <= 4.0 * err_rt
-            )
+            or abs(dist - r_tol) <= 4.0 * (err_rt + seg_err)
+            or _has_subnormal((r_f, tol_f, dist))
         ):
-            if Fraction(dist) > Fraction(r_f) + Fraction(tol_f):
-                return None
-        elif dist > r_tol:
+            return _exact_from_frac()
+        if dist > r_tol:
             return None
-        return max(0.0, r_f - dist)
+        depth = r_f - dist
+        if not math.isfinite(depth) or (depth > 0.0 and 4.0 * seg_err > 1e-10 * depth):
+            return _exact_from_frac()
+        return max(0.0, depth)
 
     hb = (0.5 * bsize[0], 0.5 * bsize[1], 0.5 * bsize[2])
     hp0 = (0.5 * p0f[0], 0.5 * p0f[1], 0.5 * p0f[2])
     hp1 = (0.5 * p1f[0], 0.5 * p1f[1], 0.5 * p1f[2])
     if (
         _quat_needs_exact(bq_vals, bquat)  # type: ignore[arg-type]
+        or _has_subnormal((*bc, *bsize, *p0f, *p1f, r_f, tol_f))
         or max(abs(v) for v in (*bc, *bsize, *p0f, *p1f, r_f, tol_f)) > 1e6
         or any(
             2.0 * hb[i] != bsize[i] or 2.0 * hp0[i] != p0f[i] or 2.0 * hp1[i] != p1f[i]
@@ -2330,7 +2340,9 @@ def _capsule_box_contact_depth(
     mid = (hp0[0] + hp1[0], hp0[1] + hp1[1], hp0[2] + hp1[2])
     half_axis = (hp1[0] - hp0[0], hp1[1] - hp0[1], hp1[2] - hp0[2])
     delta = (bc[0] - mid[0], bc[1] - mid[1], bc[2] - mid[2])
-    if not all(math.isfinite(v) for v in (*mid, *half_axis, *delta)):
+    if not all(math.isfinite(v) for v in (*mid, *half_axis, *delta)) or _has_subnormal(
+        (*mid, *half_axis, *delta)
+    ):
         return _capsule_box_contact_depth_exact(
             p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
         )
@@ -2343,17 +2355,26 @@ def _capsule_box_contact_depth(
         )
         for i in range(3)
     )
+    if not (math.isfinite(half_axis_err) and math.isfinite(coord_err)):
+        return _capsule_box_contact_depth_exact(
+            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
+        )
     box_axes = (
         quat_rotate(bquat, (1.0, 0.0, 0.0)),
         quat_rotate(bquat, (0.0, 1.0, 0.0)),
         quat_rotate(bquat, (0.0, 0.0, 1.0)),
     )
-    candidates: list[tuple[tuple[float, float, float], bool]] = [
-        (baxis, False) for baxis in box_axes
+    candidates: list[tuple[tuple[float, float, float], bool, float]] = [
+        (baxis, False, 0.0) for baxis in box_axes
     ]
+    tiny_cross_norm = 0.0
     half_len = math.hypot(*half_axis)
     if half_len > 0.0:
-        if half_axis_err > 1e-10 * half_len:
+        if (
+            not math.isfinite(half_len)
+            or _has_subnormal((half_len,))
+            or half_axis_err > 1e-10 * half_len
+        ):
             return _capsule_box_contact_depth_exact(
                 p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
             )
@@ -2362,24 +2383,32 @@ def _capsule_box_contact_depth(
             half_axis[1] / half_len,
             half_axis[2] / half_len,
         )
+        axis_dir_err = 16.0 * _FLOAT64_EPS + half_axis_err / half_len
         for baxis in box_axes:
             edge_axis = _cross(unit_axis, baxis)
-            edge_norm = math.hypot(*edge_axis)
-            if edge_norm > 1e-12:
-                candidates.append(
-                    (
-                        (
-                            edge_axis[0] / edge_norm,
-                            edge_axis[1] / edge_norm,
-                            edge_axis[2] / edge_norm,
-                        ),
-                        True,
-                    )
+            max_c = max(abs(edge_axis[0]), abs(edge_axis[1]), abs(edge_axis[2]))
+            if max_c > 0.0:
+                cs = (
+                    edge_axis[0] / max_c,
+                    edge_axis[1] / max_c,
+                    edge_axis[2] / max_c,
                 )
+                norm_s = math.sqrt(_dot(cs, cs))
+                norm = max_c * norm_s
+                if norm > 1e-9:
+                    candidates.append(
+                        (
+                            (cs[0] / norm_s, cs[1] / norm_s, cs[2] / norm_s),
+                            True,
+                            min(4.0, (96.0 * _FLOAT64_EPS + 2.0 * axis_dir_err) / norm),
+                        )
+                    )
+                elif norm > tiny_cross_norm:
+                    tiny_cross_norm = norm
     best = math.inf
     geom_scale = max(abs(v) for v in (*delta, *half_axis, *hb, r_f))
-    max_sat_term = geom_scale
-    for axis, is_edge_cross in candidates:
+    max_err_bound = 0.0
+    for axis, is_edge_cross, dir_err_fac in candidates:
         box_proj = (
             hb[0] * abs(_dot(box_axes[0], axis))
             + hb[1] * abs(_dot(box_axes[1], axis))
@@ -2392,13 +2421,30 @@ def _capsule_box_contact_depth(
             return _capsule_box_contact_depth_exact(
                 p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
             )
-        max_sat_term = max(max_sat_term, box_proj, cap_proj, dot_delta)
+        axis_scale = max(geom_scale, box_proj, cap_proj, dot_delta)
+        axis_err = 6.0 * coord_err + (64.0 * _FLOAT64_EPS + dir_err_fac) * axis_scale
+        if not math.isfinite(axis_err):
+            return _capsule_box_contact_depth_exact(
+                p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
+            )
+        max_err_bound = max(max_err_bound, axis_err)
         best = min(best, pen)
-    err_bound = 6.0 * coord_err + 64.0 * _FLOAT64_EPS * max_sat_term
-    if _sat_needs_exact(best, tol_f, err_bound):
+    if _sat_needs_exact(best, tol_f, max_err_bound):
         return _capsule_box_contact_depth_exact(
             p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
         )
+    if tiny_cross_norm > 0.0:
+        cross_err = 12.0 * geom_scale * tiny_cross_norm
+        if (
+            tol_f < 0.0
+            or geom_scale < 1e-300
+            or not math.isfinite(cross_err)
+            or (best >= -tol_f and best <= -tol_f + max_err_bound + cross_err)
+            or (best > 0.0 and cross_err > 1e-10 * best)
+        ):
+            return _capsule_box_contact_depth_exact(
+                p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
+            )
     if best < -tol_f:
         return None
     return max(0.0, best)
@@ -2455,7 +2501,11 @@ def compute_collider_contacts(
             subnormal_half = 2.0 * cyl_hl != cyl_len
         else:
             raw_size = params["size"]
-            if len(raw_size) != 3:
+            if (
+                not isinstance(raw_size, Sequence)
+                or isinstance(raw_size, (str, bytes, bytearray, memoryview, range))
+                or len(raw_size) != 3
+            ):
                 continue
             sx = _safe_float(raw_size[0])
             sy = _safe_float(raw_size[1])
