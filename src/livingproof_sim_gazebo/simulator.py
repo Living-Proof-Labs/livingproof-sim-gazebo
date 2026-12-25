@@ -514,6 +514,8 @@ def _start_pose(
             key="start",
         )
     for place in spec.get("places", []):
+        if not isinstance(place, dict):
+            continue
         if type(place.get("name")) is str and place.get("name") == start:
             if place.get("type") != "pose":
                 raise ContractValidationError(
@@ -722,10 +724,18 @@ def _contacts(
     for item in geometry:
         best_depth: float | None = None
         for prim in realization.geometry_primitives([item]):
-            distance = realization.point_box_signed_distance(centre, prim)
+            distance, dist_err = realization._point_box_signed_distance_with_err(
+                centre, prim
+            )
             if not math.isfinite(distance):
                 continue
             depth = radius_f - distance
+            err_depth = abs(realization._two_sum_err(radius_f, -distance))
+            depth_err = (
+                dist_err + err_depth
+                if math.isfinite(dist_err) and math.isfinite(err_depth)
+                else math.inf
+            )
             guard = (
                 1e-9 * max(_PROBE_CONTACT_TOL, abs(radius_f), abs(distance))
                 + 4.0 * sys.float_info.min
@@ -734,7 +744,9 @@ def _contacts(
             if (
                 not math.isfinite(depth)
                 or not math.isfinite(sum_tol)
+                or not math.isfinite(depth_err)
                 or abs(sum_tol) <= guard
+                or (depth_err > 0.0 and depth > 0.0 and 4.0 * depth_err > 1e-10 * depth)
                 or 0.0 < abs(radius_f) < sys.float_info.min
                 or 0.0 < abs(distance) < sys.float_info.min
             ):

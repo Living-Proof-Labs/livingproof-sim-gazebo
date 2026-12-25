@@ -12441,3 +12441,394 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
                 pkg._world_worker = prev_attr
             else:
                 delattr(pkg, "_world_worker")
+
+
+def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
+    """Propagate pose rounding errors for box/cylinder/capsule, catch even subnormals, and normalize yaw_deg."""
+    import importlib
+    import math
+    import sys
+    import types
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import _robot_worker
+
+    # 1. Offset sum_err false-positive flip and depth error at lpos=[1e5, 0, 0].
+    obstacle_gap = [
+        {
+            "name": "obstacle-1",
+            "role": "obstacle",
+            "type": "box",
+            "centre": [100000.700001, 0.0, 0.0],
+            "size": [1.0, 1.0, 1.0],
+        }
+    ]
+    wc = math.nextafter(100000.7, 0.0)
+    obstacle_depth = [
+        {
+            "name": "obstacle-1",
+            "role": "obstacle",
+            "type": "box",
+            "centre": [wc, 0.0, 0.0],
+            "size": [1.0, 1.0, 1.0],
+        }
+    ]
+    st_offset = {"pos": [1e5, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}
+    colliders = [
+        {
+            "name": "c_sph",
+            "link": "base",
+            "shape": "sphere",
+            "local_pos": [0.1, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1},
+        },
+        {
+            "name": "c_box",
+            "link": "base",
+            "shape": "box",
+            "local_pos": [0.1, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"size": [0.2, 0.2, 0.2]},
+        },
+        {
+            "name": "c_cyl",
+            "link": "base",
+            "shape": "cylinder",
+            "local_pos": [0.1, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1, "length": 0.2},
+        },
+        {
+            "name": "c_cap",
+            "link": "base",
+            "shape": "capsule",
+            "local_pos": [0.1, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1, "length": 0.2},
+        },
+    ]
+    assert (
+        _robot_worker.compute_collider_contacts(
+            colliders, {"base": st_offset}, obstacle_gap
+        )
+        == []
+    )
+    depth_hits = _robot_worker.compute_collider_contacts(
+        colliders, {"base": st_offset}, obstacle_depth
+    )
+    assert len(depth_hits) == 4
+    expected_depth = float(
+        Fraction(wc) - Fraction(0.5) - (Fraction(1e5) + Fraction(0.1) + Fraction(0.1))
+    )
+    assert expected_depth < 0.0
+    for hit in depth_hits:
+        assert hit["geom_b"] == "obstacle-1"
+        assert hit["depth"] == pytest.approx(-expected_depth, rel=1e-12)
+
+    # 2. cap_sum_err false-positive flip with local_pos=[0, 0, 0] and identity quat.
+    ceil_box = [
+        {
+            "name": "ceil",
+            "role": "obstacle",
+            "type": "box",
+            "centre": [0.0, 0.0, 100000.700001],
+            "size": [1.0, 1.0, 1.0],
+        }
+    ]
+    cap_zero_off = [
+        {
+            "name": "c_cap4",
+            "link": "base",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1, "length": 0.2},
+        }
+    ]
+    assert (
+        _robot_worker.compute_collider_contacts(
+            cap_zero_off,
+            {"base": {"pos": [0.0, 0.0, 1e5], "quat": [1.0, 0.0, 0.0, 0.0]}},
+            ceil_box,
+        )
+        == []
+    )
+
+    # 3. Composed link+collider rotations on upright cylinder match exact helper.
+    ang = math.radians(45.0)
+    q_pos = [math.cos(ang / 2), 0.0, 0.0, math.sin(ang / 2)]
+    q_neg = [math.cos(ang / 2), 0.0, 0.0, -math.sin(ang / 2)]
+    cyl_comp = [
+        {
+            "name": "c_cyl_comp",
+            "link": "base",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": q_neg,
+            "params": {"radius": 0.1, "length": 0.2},
+        }
+    ]
+    side_box = [
+        {
+            "name": "wall-x",
+            "role": "wall",
+            "type": "box",
+            "centre": [0.600002, 0.0, 0.2],
+            "size": [1.0, 1.0, 0.1],
+        }
+    ]
+    q_exact = _robot_worker._frame_quat_exact(tuple(q_pos), tuple(q_neg))
+    exact_cyl_comp = _robot_worker._cylinder_box_contact_depth_from_fractions(
+        (Fraction(0), Fraction(0), Fraction(0)),
+        Fraction(0.1),
+        Fraction(0.2) / 2,
+        q_exact,
+        side_box[0],
+        _robot_worker._CONTACT_TOL,
+    )
+    assert exact_cyl_comp is None
+    assert (
+        _robot_worker.compute_collider_contacts(
+            cyl_comp, {"base": {"pos": [0.0, 0.0, 0.0], "quat": q_pos}}, side_box
+        )
+        == []
+    )
+
+    # 4. Direct helper _defer_exact=True returns _POSE_NEEDS_EXACT on invalid/ambiguous _pose_err.
+    prim_box = {
+        "name": "b",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [1.0, 1.0, 1.0],
+    }
+    for bad_err in (-1.0, math.nan, math.inf):
+        assert (
+            _robot_worker._obb_box_contact_depth(
+                (0.0, 0.0, 0.0),
+                (0.1, 0.1, 0.1),
+                (1.0, 0.0, 0.0, 0.0),
+                prim_box,
+                _pose_err=bad_err,
+                _defer_exact=True,
+            )
+            is _robot_worker._POSE_NEEDS_EXACT
+        )
+        assert (
+            _robot_worker._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0),
+                0.1,
+                0.1,
+                (1.0, 0.0, 0.0, 0.0),
+                prim_box,
+                _pose_err=bad_err,
+                _defer_exact=True,
+            )
+            is _robot_worker._POSE_NEEDS_EXACT
+        )
+        assert (
+            _robot_worker._capsule_box_contact_depth(
+                (0.0, 0.0, -0.1),
+                (0.0, 0.0, 0.1),
+                0.1,
+                prim_box,
+                _pose_err=bad_err,
+                _defer_exact=True,
+            )
+            is _robot_worker._POSE_NEEDS_EXACT
+        )
+    assert (
+        _robot_worker._obb_box_contact_depth(
+            (0.600001, 0.0, 0.0),
+            (0.1, 0.1, 0.1),
+            (1.0, 0.0, 0.0, 0.0),
+            prim_box,
+            _pose_err=1e-10,
+            _defer_exact=True,
+        )
+        is _robot_worker._POSE_NEEDS_EXACT
+    )
+
+    # 5. Even-subnormal lengths/sizes escalate to exact Fraction geometry.
+    tiny = 1e-320
+    assert 2.0 * (0.5 * tiny) == tiny
+    exact_calls = {"cap": 0, "cyl": 0, "box": 0}
+    orig_cap = _robot_worker._capsule_box_contact_depth_from_fractions
+    orig_cyl = _robot_worker._cylinder_box_contact_depth_from_fractions
+    orig_box = _robot_worker._obb_box_contact_depth_from_fractions
+
+    def _spy_cap(*args, **kwargs):
+        exact_calls["cap"] += 1
+        return orig_cap(*args, **kwargs)
+
+    def _spy_cyl(*args, **kwargs):
+        exact_calls["cyl"] += 1
+        return orig_cyl(*args, **kwargs)
+
+    def _spy_box(*args, **kwargs):
+        exact_calls["box"] += 1
+        return orig_box(*args, **kwargs)
+
+    monkeypatch.setattr(
+        _robot_worker, "_capsule_box_contact_depth_from_fractions", _spy_cap
+    )
+    monkeypatch.setattr(
+        _robot_worker, "_cylinder_box_contact_depth_from_fractions", _spy_cyl
+    )
+    monkeypatch.setattr(
+        _robot_worker, "_obb_box_contact_depth_from_fractions", _spy_box
+    )
+    tiny_colliders = [
+        {
+            "name": "t_cap",
+            "link": "base",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1, "length": tiny},
+        },
+        {
+            "name": "t_cyl",
+            "link": "base",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1, "length": tiny},
+        },
+        {
+            "name": "t_box",
+            "link": "base",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"size": [tiny, 0.2, 0.2]},
+        },
+    ]
+    _robot_worker.compute_collider_contacts(
+        tiny_colliders,
+        {"base": {"pos": [0.0, 0.0, 1e-304], "quat": [1.0, 0.0, 0.0, 0.0]}},
+        [prim_box],
+    )
+    assert exact_calls == {"cap": 1, "cyl": 1, "box": 1}
+
+    # 6. Fast path remains intact for well-separated / deeply penetrating rotated colliders.
+    exact_calls = {"cap": 0, "cyl": 0, "box": 0}
+    rot_q = [math.cos(0.3 / 2), 0.0, math.sin(0.3 / 2), 0.0]
+    normal_colliders = [
+        {
+            "name": "n_cap",
+            "link": "base",
+            "shape": "capsule",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1, "length": 0.2},
+        },
+        {
+            "name": "n_cyl",
+            "link": "base",
+            "shape": "cylinder",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"radius": 0.1, "length": 0.2},
+        },
+        {
+            "name": "n_box",
+            "link": "base",
+            "shape": "box",
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+            "params": {"size": [0.2, 0.2, 0.2]},
+        },
+    ]
+    deep_hits = _robot_worker.compute_collider_contacts(
+        normal_colliders, {"base": {"pos": [0.0, 0.0, 0.52], "quat": rot_q}}, [prim_box]
+    )
+    assert len(deep_hits) == 3
+    assert (
+        _robot_worker.compute_collider_contacts(
+            normal_colliders,
+            {"base": {"pos": [0.0, 0.0, 2.0], "quat": rot_q}},
+            [prim_box],
+        )
+        == []
+    )
+    assert exact_calls == {"cap": 0, "cyl": 0, "box": 0}
+
+    # 7. _world_worker.yaw_deg normalizes and guards non-finite / zero quaternions.
+    import livingproof_sim_gazebo as pkg
+
+    worker_name = "livingproof_sim_gazebo._world_worker"
+    stubbed = False
+    prev_worker = sys.modules.get(worker_name)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        try:
+            ww = importlib.import_module(worker_name)
+        except ModuleNotFoundError:
+            stubbed = True
+            gz_mod = types.ModuleType("gz")
+            gz_math = types.ModuleType("gz.math7")
+            gz_msgs = types.ModuleType("gz.msgs10")
+            gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+            gz_contacts.Contacts = object  # type: ignore[attr-defined]
+            gz_sim = types.ModuleType("gz.sim8")
+            for attr in (
+                "Joint",
+                "Link",
+                "Model",
+                "TestFixture",
+                "World",
+                "world_entity",
+            ):
+                setattr(gz_sim, attr, object)
+            gz_transport = types.ModuleType("gz.transport13")
+            gz_transport.Node = object  # type: ignore[attr-defined]
+            monkeypatch.setitem(sys.modules, "gz", gz_mod)
+            monkeypatch.setitem(sys.modules, "gz.math7", gz_math)
+            monkeypatch.setitem(sys.modules, "gz.msgs10", gz_msgs)
+            monkeypatch.setitem(sys.modules, "gz.msgs10.contacts_pb2", gz_contacts)
+            monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim)
+            monkeypatch.setitem(sys.modules, "gz.transport13", gz_transport)
+            sys.modules.pop(worker_name, None)
+            ww = importlib.import_module(worker_name)
+
+        class _Quat:
+            def __init__(self, w, x, y, z):
+                self._v = (w, x, y, z)
+
+            def w(self):
+                return self._v[0]
+
+            def x(self):
+                return self._v[1]
+
+            def y(self):
+                return self._v[2]
+
+            def z(self):
+                return self._v[3]
+
+        class _Pose:
+            def __init__(self, q):
+                self._q = q
+
+            def rot(self):
+                return self._q
+
+        assert ww.yaw_deg(
+            _Pose(_Quat(math.sqrt(2.0), 0.0, 0.0, math.sqrt(2.0)))
+        ) == pytest.approx(90.0)
+        assert ww.yaw_deg(_Pose(_Quat(1e200, 0.0, 0.0, 1e200))) == pytest.approx(90.0)
+        assert math.isnan(ww.yaw_deg(_Pose(_Quat(0.0, 0.0, 0.0, 0.0))))
+        assert math.isnan(ww.yaw_deg(_Pose(_Quat(math.nan, 0.0, 0.0, 1.0))))
+    finally:
+        if stubbed:
+            if prev_worker is None:
+                sys.modules.pop(worker_name, None)
+            else:
+                sys.modules[worker_name] = prev_worker
+            if had_attr:
+                pkg._world_worker = prev_attr
+            else:
+                delattr(pkg, "_world_worker")
