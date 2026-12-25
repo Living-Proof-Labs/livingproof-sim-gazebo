@@ -13723,3 +13723,213 @@ def test_world_worker_step_count_overflow_and_dimensions_keys(
     bad_non_dict["dimensions"] = None
     with pytest.raises(realization.Unsupported, match="dimensions.wall_height"):
         realization.supported(bad_non_dict, ext)
+
+
+def test_cylinder_tilted_edge_exact_separation():
+    from decimal import Decimal, getcontext
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    getcontext().prec = 80
+    ident = (1.0, 0.0, 0.0, 0.0)
+    # q = (2, 0, 1, 0) rotates local x to (3/5, 0, -4/5), so edge_q[2] != 0.
+    tilted_q = (2.0, 0.0, 1.0, 0.0)
+    bs = (20.0, 0.0, 0.0)
+    r, hl = 1.0, 1.0
+
+    # Previously misclassified tilted rim-vs-edge separation boundaries (returned 0.0).
+    for k, tol in ((77, 76.023548041643139), (89, 88.020360922582441)):
+        bc = (2.0, float(k), 1.5)
+        box = {"centre": bc, "size": bs, "quat": tilted_q}
+        assert (
+            worker_mod._cylinder_box_contact_depth(
+                (0.0, 0.0, 0.0), r, hl, ident, box, tol=tol
+            )
+            is None
+        )
+        assert (
+            worker_mod._cylinder_box_contact_depth_exact(
+                (0.0, 0.0, 0.0), r, hl, ident, bc, bs, tilted_q, tol
+            )
+            is None
+        )
+
+    # Verify both sides of the exact irrational boundary across k = 1..60.
+    phi = (Decimal(5).sqrt() - 1) / 2
+    bcu = Decimal(5) / 2
+    for k in range(1, 61):
+        bc = (2.0, float(k), 1.5)
+        bcv = Decimal(k)
+
+        def pen_dec(t: Decimal, _bcv: Decimal = bcv) -> Decimal:
+            return (
+                -bcu + Decimal(3) / 5 - _bcv * t + (Decimal(16) / 25 + t * t).sqrt()
+            ) / (1 + t * t).sqrt()
+
+        lo, hi = Decimal(0), Decimal(max(20, k + 5))
+        c = hi - phi * (hi - lo)
+        d = lo + phi * (hi - lo)
+        fc, fd = pen_dec(c), pen_dec(d)
+        for _ in range(250):
+            if fc < fd:
+                hi, d, fd = d, c, fc
+                c = hi - phi * (hi - lo)
+                fc = pen_dec(c)
+            else:
+                lo, c, fc = c, d, fd
+                d = lo + phi * (hi - lo)
+                fd = pen_dec(d)
+        mp = min(fc, fd)
+        for tol_f in (
+            math.nextafter(float(-mp), 0.0),
+            float(-mp),
+            math.nextafter(float(-mp), math.inf),
+        ):
+            expected = None if mp < -Decimal.from_float(tol_f) else 0.0
+            assert (
+                worker_mod._cylinder_box_contact_depth_exact(
+                    (0.0, 0.0, 0.0), r, hl, ident, bc, bs, tilted_q, tol_f
+                )
+                == expected
+            )
+
+    # Exercise tilted-circle path with r == 0 and negative tol via _cylinder_box_contact_depth_exact.
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0), 0.0, 1.0, ident, (2.0, 5.0, 1.5), bs, tilted_q, 5.0
+        )
+        is None
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0), 1.0, 1.0, ident, (0.0, 0.5, 1.0), bs, tilted_q, -0.499
+        )
+        == 0.5
+    )
+
+    # Exercise every branch of _cone_has_sep_exact directly, including tangent double roots.
+    def cone_sep(
+        lin_q: tuple[Fraction, Fraction],
+        q_q: tuple[Fraction, Fraction, Fraction],
+        g_q: tuple[Fraction, Fraction, Fraction],
+        r_q: Fraction,
+        tol_q: Fraction,
+    ) -> bool:
+        l0, l1 = lin_q
+        r2, t2 = r_q * r_q, tol_q * tol_q
+        a_q = (l0 * l0, 2 * l0 * l1, l1 * l1)
+        b_q = (r2 * q_q[0], r2 * q_q[1], r2 * q_q[2])
+        c_q = (t2 * g_q[0], t2 * g_q[1], t2 * g_q[2])
+        return worker_mod._cone_has_sep_exact(
+            lin_q, a_q, b_q, c_q, r_is_zero=(r_q == 0), tol_q=tol_q
+        )
+
+    f0, f1 = Fraction(0), Fraction(1)
+    # Zero linear form.
+    assert cone_sep((f0, f0), (f1, f0, f0), (f1, f0, f0), f0, f0) is False
+    assert cone_sep((f0, f0), (f1, f0, f0), (f1, f0, f0), f0, Fraction(-1)) is True
+    assert cone_sep((f0, f0), (f1, f0, f0), (f0, f0, f0), f0, Fraction(-1)) is False
+    assert (
+        cone_sep((f0, f0), (f1, f0, f0), (Fraction(4), f0, f0), f1, Fraction(-1))
+        is True
+    )
+    assert (
+        cone_sep((f0, f0), (Fraction(4), f0, f0), (f1, f0, f0), f1, Fraction(-1))
+        is False
+    )
+    # r == 0 branches.
+    assert (
+        cone_sep((Fraction(-1), Fraction(2)), (f1, f0, f0), (f1, f0, f0), f0, f0)
+        is True
+    )
+    assert cone_sep((f1, f0), (f1, f0, f0), (f1, f0, f0), f0, f0) is False
+    assert cone_sep((Fraction(-2), f0), (f1, f0, f0), (f1, f0, f0), f0, f1) is True
+    assert cone_sep((Fraction(-1), f0), (f1, f0, f0), (f1, f0, f0), f0, f1) is False
+    assert (
+        cone_sep(
+            (Fraction(-1), Fraction(2)), (f1, f0, f0), (f1, f0, f0), f0, Fraction(-1)
+        )
+        is True
+    )
+    assert (
+        cone_sep((f1, Fraction(-1, 2)), (f1, f0, f0), (f1, f0, f0), f0, Fraction(-3, 5))
+        is True
+    )
+    assert (
+        cone_sep((f1, Fraction(-1, 2)), (f1, f0, f0), (f1, f0, f0), f0, Fraction(-1, 2))
+        is False
+    )
+    assert cone_sep((f1, f0), (f1, f0, f0), (f1, f0, f0), f0, Fraction(-1)) is False
+    # Tangent double root where Q(s) = (2s - 1)^2 vanishes at s = 1/2, plus tol == 0 False.
+    q_dbl = (f1, Fraction(-4), Fraction(4))
+    g_dbl = (Fraction(2), Fraction(-4), Fraction(4))
+    assert cone_sep((Fraction(-1), f0), q_dbl, g_dbl, f1, f1) is False
+    assert cone_sep((Fraction(-2), f0), q_dbl, g_dbl, f1, f1) is True
+    assert cone_sep((Fraction(-1), f0), q_dbl, (f1, f0, f0), f1, f0) is True
+    assert cone_sep((Fraction(-1), f0), (f1, f0, f0), (f1, f0, f0), f1, f0) is False
+    # Negative tol with r > 0 across S < 0, S > 0 & P4 < 0, L > 0 & T > 0 & P4 > 0, and misses.
+    assert (
+        cone_sep((Fraction(-1), Fraction(2)), q_dbl, (f1, f0, f0), f1, Fraction(-1))
+        is True
+    )
+    assert (
+        cone_sep(
+            (Fraction(-1), f0), (Fraction(3), f0, f0), (f1, f0, f0), f1, Fraction(-1)
+        )
+        is True
+    )
+    assert (
+        cone_sep(
+            (Fraction(-1), Fraction(2)),
+            (Fraction(4), f0, f0),
+            (f1, f0, f0),
+            f1,
+            Fraction(-2),
+        )
+        is True
+    )
+    assert (
+        cone_sep(
+            (Fraction(-1), Fraction(2)),
+            (Fraction(9), f0, f0),
+            (f1, f0, f0),
+            f1,
+            Fraction(-2),
+        )
+        is False
+    )
+    assert (
+        cone_sep((f1, f0), (f1, f0, f0), (Fraction(5), f0, f0), f1, Fraction(-1))
+        is True
+    )
+    assert (
+        cone_sep((f1, f0), (f1, f0, f0), (Fraction(4), f0, f0), f1, Fraction(-1))
+        is False
+    )
+    # Open Sturm interval root count with roots at both endpoints 0 and 1.
+    sqf_ep = worker_mod._poly_sqf((0, -1, 1))
+    assert (
+        worker_mod._sturm_count_open(worker_mod._sturm_seq(sqf_ep), (0, 1), (1, 1)) == 0
+    )
+    assert (
+        worker_mod._sturm_count_open(worker_mod._sturm_seq(sqf_ep), (-1, 1), (2, 1))
+        == 2
+    )
+    # Pseudo-remainder sign preservation (negative lb/lead and zero intermediate lead).
+    assert worker_mod._poly_pseudo_rem_pos((-1, 0, 2), (1, -3)) == (-1,)
+    assert worker_mod._poly_pseudo_rem_pos((1, 0, 0, -4), (2, -3)) == (-1,)
+    assert worker_mod._poly_pseudo_rem_pos((2, 0, 3), (1, -2)) == (1,)
+    with pytest.raises(ZeroDivisionError):
+        worker_mod._poly_exact_div((1, 2), ())
+    # Multi-root Sturm bisection with closely spaced roots (2e-30 apart near 1/3) and shared root.
+    # -(d*s - (d//3 - 1))*(d*s - (d//3 + 1)) > 0 on ((d//3 - 1)/d, (d//3 + 1)/d).
+    d_sep = 10**30
+    r1 = d_sep // 3 - 1
+    r2 = d_sep // 3 + 1
+    bump_poly = (-(r1 * r2), d_sep * (r1 + r2), -(d_sep * d_sep))
+    assert worker_mod._exists_polys_pos_open([bump_poly], (0, 1), (1, 1)) is True
+    # Shared root at s = 1/2 with opposite signs on both sides: never both positive.
+    assert (
+        worker_mod._exists_polys_pos_open([(-1, 2), (1, -2)], (0, 1), (1, 1)) is False
+    )
