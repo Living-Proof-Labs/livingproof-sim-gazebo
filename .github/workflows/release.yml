@@ -27,7 +27,7 @@ jobs:
       github.event.workflow_run.head_sha == github.sha
     permissions:
       contents: write
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@411a603e907f3fe7966e2e396da6e1013146ca13 # v1.5.26
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@cfe2cd32696c6f6386d700c5a246bce4c6a59d8c # v1.5.27
     with:
       draft-release: true
   assemble:
