@@ -10903,3 +10903,373 @@ def test_sphere_capsule_subnormal_and_segment_error_bounds(monkeypatch) -> None:
         dsq = sum(x * x for x in ex)
         true_d = (Decimal(dsq.numerator) / Decimal(dsq.denominator)).sqrt()
         assert abs(Decimal(d) - true_d) <= Decimal(err)
+
+
+def test_world_worker_validates_inputs_and_reset_drive_guards(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """_world_worker validates stride/axis/speed/target pre-launch and hardens reset_main."""
+    import importlib
+    import sys
+    import types
+
+    fixture_calls = 0
+    callbacks: dict[str, object] = {}
+    velocities: dict[str, list[float]] = {}
+    read_queue: list[dict | None] = []
+    drive_poses: list[tuple[float, float, float] | None] = []
+    drive_idx = 0
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Pose:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def pos(self):
+            return _Vec(*self._xyz)
+
+    class _Link:
+        def __init__(self, _name):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def world_pose(self, _ecm):
+            nonlocal drive_idx
+            if not drive_poses:
+                return _Pose((0.0, 0.0, 0.1))
+            val = drive_poses[min(drive_idx, len(drive_poses) - 1)]
+            drive_idx += 1
+            return None if val is None else _Pose(val)
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _Joint:
+        def __init__(self, name):
+            self._name = name
+
+        def set_velocity(self, _ecm, value):
+            velocities[self._name] = list(value)
+
+    class _Model:
+        def __init__(self, name):
+            self._name = name
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Server:
+        def run(self, _blocking, steps, _paused):
+            class _Info:
+                def __init__(self, iterations):
+                    self.iterations = iterations
+
+            for idx in range(1, steps + 1):
+                if "pre" in callbacks:
+                    callbacks["pre"](_Info(idx), None)
+                if "post" in callbacks:
+                    callbacks["post"](_Info(idx), None)
+
+    class _Fixture:
+        def __init__(self, _sdf):
+            nonlocal fixture_calls
+            fixture_calls += 1
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, _cb):
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = _Joint
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+
+        # 1. main() rejects invalid stride, axis, speed, and target before TestFixture.
+        base_scenario = {
+            "models": [],
+            "markers": [],
+            "dt": 0.01,
+            "run": {"settle": 0.0, "seconds": 0.1, "axis": "x", "speed": 0.25},
+        }
+        for bad_stride in (0, -1, True, False, 1.5, "2", None):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "_world_worker",
+                    str(sdf_path),
+                    json.dumps({**base_scenario, "stride": bad_stride}),
+                ],
+            )
+            with pytest.raises(ValueError, match="stride"):
+                worker.main()
+        for bad_axis in ("z", 1, ["x"], "", 0, False, [], {}):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "_world_worker",
+                    str(sdf_path),
+                    json.dumps(
+                        {
+                            **base_scenario,
+                            "run": {**base_scenario["run"], "axis": bad_axis},
+                        }
+                    ),
+                ],
+            )
+            with pytest.raises(ValueError, match="unsupported probe run axis"):
+                worker.main()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(sdf_path),
+                json.dumps({"models": [], "markers": [], "stride": 0}),
+            ],
+        )
+        with pytest.raises(ValueError, match="stride"):
+            worker.main()
+        for bad_speed in (
+            None,
+            True,
+            False,
+            math.nan,
+            math.inf,
+            -math.inf,
+            10**400,
+            "0.25",
+        ):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "_world_worker",
+                    str(sdf_path),
+                    json.dumps(
+                        {
+                            **base_scenario,
+                            "run": {**base_scenario["run"], "speed": bad_speed},
+                        }
+                    ),
+                ],
+            )
+            with pytest.raises(ValueError, match="probe run speed"):
+                worker.main()
+        for bad_target in (True, False, math.nan, math.inf, -math.inf, 10**400, "1.0"):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "_world_worker",
+                    str(sdf_path),
+                    json.dumps(
+                        {
+                            **base_scenario,
+                            "run": {**base_scenario["run"], "target": bad_target},
+                        }
+                    ),
+                ],
+            )
+            with pytest.raises(ValueError, match="probe run target"):
+                worker.main()
+        assert fixture_calls == 0
+
+        # Valid extreme finite targets clamp cleanly to +/-abs(speed); target=0.0 != None.
+        for pose_x, target_val, expected_vx in (
+            (-1e308, 1e308, 0.25),
+            (1e308, -1e308, -0.25),
+            (1.0, 0.0, -0.25),
+            (1.0, None, 0.25),
+        ):
+            velocities.clear()
+            callbacks.clear()
+            drive_poses[:] = [(pose_x, 0.0, 0.1)]
+            drive_idx = 0
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "_world_worker",
+                    str(sdf_path),
+                    json.dumps(
+                        {
+                            **base_scenario,
+                            "stride": 10,
+                            "run": {
+                                **base_scenario["run"],
+                                "speed": 0.25,
+                                "target": target_val,
+                            },
+                        }
+                    ),
+                ],
+            )
+            worker.main()
+            capsys.readouterr()
+            assert velocities["probe-x"] == [expected_vx]
+            assert velocities["probe-y"] == [0.0]
+
+        # 2. reset_main() rejects invalid drive speed before TestFixture.
+        before_calls = fixture_calls
+        for bad_speed in (
+            None,
+            True,
+            False,
+            math.nan,
+            math.inf,
+            -math.inf,
+            10**400,
+            "0.1",
+        ):
+            with pytest.raises(ValueError, match="reset drive speed"):
+                worker.reset_main(
+                    sdf_path,
+                    {
+                        "models": [],
+                        "markers": [],
+                        "dt": 0.01,
+                        "reset": {"seconds": 0.02, "speed": bad_speed},
+                    },
+                )
+        assert fixture_calls == before_calls
+
+        # 3. reset_main() guards missing before/probe, non-finite coords, and None poses.
+        def _fake_read_back(*_args, **_kwargs):
+            return read_queue.pop(0) if read_queue else None
+
+        monkeypatch.setattr(worker, "read_back", _fake_read_back)
+
+        def _run_reset(
+            read_items: list[dict | None],
+            poses: list[tuple[float, float, float] | None],
+            seconds: float = 0.02,
+        ) -> dict:
+            nonlocal drive_idx
+            callbacks.clear()
+            velocities.clear()
+            read_queue[:] = list(read_items)
+            drive_poses[:] = list(poses)
+            drive_idx = 0
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": seconds, "speed": 0.25},
+                },
+            )
+            return json.loads(capsys.readouterr().out)
+
+        with pytest.raises(RuntimeError, match="no bounding boxes"):
+            _run_reset([None], [])
+        with pytest.raises(RuntimeError, match="no probe pose"):
+            _run_reset([{"boxes": {}}], [])
+        for bad_probe in (
+            [math.nan, 0.0, 0.1],
+            [0.0, math.nan, 0.1],
+            [0.0, 0.0, math.inf],
+        ):
+            with pytest.raises(RuntimeError, match="non-finite probe state"):
+                _run_reset([{"boxes": {}, "probe": bad_probe}], [])
+        with pytest.raises(RuntimeError, match="probe pose unavailable"):
+            _run_reset([{"boxes": {}, "probe": [0.0, 0.0, 0.1]}], [None, None])
+        with pytest.raises(RuntimeError, match="non-finite probe state"):
+            _run_reset(
+                [{"boxes": {}, "probe": [0.0, 0.0, 0.1]}], [(math.inf, 0.0, 0.1)]
+            )
+        with pytest.raises(RuntimeError, match="non-finite probe state"):
+            _run_reset(
+                [{"boxes": {}, "probe": [-1e308, 0.0, 0.1]}], [(1e308, 0.0, 0.1)]
+            )
+
+        # Transient None on step 1 or step 2 preserves finite driven_x; readback-only returns 0.0.
+        out = _run_reset(
+            [{"boxes": {}, "probe": [1.0, 0.0, 0.1]}],
+            [None, (1.25, 0.0, 0.1)],
+            seconds=0.02,
+        )
+        assert out["moved_x"] == pytest.approx(0.25)
+        out_trail = _run_reset(
+            [{"boxes": {}, "probe": [1.0, 0.0, 0.1]}],
+            [(1.5, 0.0, 0.1), None],
+            seconds=0.02,
+        )
+        assert out_trail["moved_x"] == pytest.approx(0.5)
+        out_zero = _run_reset(
+            [{"boxes": {}, "probe": [1.0, 0.0, 0.1]}], [], seconds=0.0
+        )
+        assert out_zero["moved_x"] == 0.0
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.0]
+    finally:
+        if prev_worker is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
