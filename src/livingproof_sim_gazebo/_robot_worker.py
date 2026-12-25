@@ -29,6 +29,7 @@ from livingproof_sim_gazebo.realization import (
     _has_subnormal,
     _normalize_quat_float,
     _point_box_margins_fraction,
+    _point_box_signed_distance_with_err,
     _quat_rotate_rational,
     _ray_box_distance_fraction,
     _safe_float,
@@ -37,7 +38,6 @@ from livingproof_sim_gazebo.realization import (
     _segment_box_excess_fraction,
     _two_sum_err,
     geometry_primitives,
-    point_box_signed_distance,
     ray_box_distance,
 )
 
@@ -2350,7 +2350,11 @@ def _capsule_box_contact_depth(
             return None
         depth = r_f - dist
         if not math.isfinite(depth) or (
-            seg_err > 0.0 and (depth <= 4.0 * seg_err or 4.0 * seg_err > 1e-10 * depth)
+            seg_err > 0.0
+            and (
+                abs(depth) <= 4.0 * seg_err
+                or (depth > 0.0 and 4.0 * seg_err > 1e-10 * depth)
+            )
         ):
             return _exact_from_frac()
         return max(0.0, depth)
@@ -2687,32 +2691,42 @@ def compute_collider_contacts(
                         )
                 elif shape == "sphere":
                     assert sphere_r is not None
-                    distance = point_box_signed_distance(centre, prim)
+                    distance, dist_err = _point_box_signed_distance_with_err(
+                        centre, prim
+                    )
                     if math.isnan(distance) or (
                         not inputs_finite and not math.isfinite(distance)
                     ):
                         hit_depth = None
                     else:
                         depth = sphere_r - distance
+                        err_depth = abs(_two_sum_err(sphere_r, -distance))
                         sum_tol = depth + _CONTACT_TOL
-                        pose_err = (
-                            off_err + sum_err
-                            if math.isfinite(off_err) and math.isfinite(sum_err)
+                        err_sum_tol = abs(_two_sum_err(depth, _CONTACT_TOL))
+                        depth_err = (
+                            off_err + sum_err + dist_err + err_depth
+                            if all(
+                                math.isfinite(v)
+                                for v in (off_err, sum_err, dist_err, err_depth)
+                            )
                             else math.inf
                         )
-                        guard = (
-                            1e-9 * max(_CONTACT_TOL, abs(sphere_r), abs(distance))
-                            + 4.0 * pose_err
-                            + 4.0 * sys.float_info.min
+                        tol_err = (
+                            depth_err + err_sum_tol
+                            if math.isfinite(depth_err) and math.isfinite(err_sum_tol)
+                            else math.inf
                         )
+                        depth_guard = 4.0 * depth_err + 4.0 * sys.float_info.min
+                        guard = 4.0 * tol_err + 4.0 * sys.float_info.min
                         if inputs_finite and (
                             not math.isfinite(distance)
                             or not math.isfinite(depth)
                             or not math.isfinite(sum_tol)
                             or not math.isfinite(guard)
+                            or not math.isfinite(depth_guard)
                             or max(abs(sphere_r), abs(distance), _CONTACT_TOL) > 1e6
                             or abs(sum_tol) <= guard
-                            or (pose_err > 0.0 and abs(depth) <= 4.0 * pose_err)
+                            or (depth_err > 0.0 and abs(depth) <= depth_guard)
                             or _has_subnormal((*centre, sphere_r, distance))
                         ):
                             if centre_f is None:

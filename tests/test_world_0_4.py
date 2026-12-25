@@ -10568,9 +10568,144 @@ def test_sphere_capsule_subnormal_and_segment_error_bounds(monkeypatch) -> None:
         {"b": {"pos": [0.0, 0.0, 0.45], "quat": [1.0, 0.0, 0.0, 0.0]}},
         floor_g,
     )[0]["depth"] == pytest.approx(0.05)
+    g_ramp_fast = [
+        {
+            "name": "ramp",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [4.0, 2.0, 0.2],
+            "axis": "x",
+            "pitch_deg": 10.0,
+        }
+    ]
+    p_ramp_fast = realization.geometry_primitives(g_ramp_fast)[0]
+    pos_rf = list(worker_mod.quat_rotate(tuple(p_ramp_fast["quat"]), (0.0, 0.0, 0.55)))
+    assert worker_mod.compute_collider_contacts(
+        col_fn,
+        {"b": {"pos": pos_rf, "quat": [1.0, 0.0, 0.0, 0.0]}},
+        g_ramp_fast,
+    )[0]["depth"] == pytest.approx(0.05)
     assert sphere_exact_calls == 0
+    monkeypatch.setattr(
+        worker_mod, "_sphere_box_contact_depth_from_fractions", orig_sphere_exact
+    )
 
-    # 2. Capsule depth <= 0.0 within tol_f still escalates to exact instead of clamping to 0.0.
+    # Sphere depth≈0.0 must also guard against point_box_signed_distance error.
+    g_big1 = [
+        {
+            "name": "ramp",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [1.8e6, 1.8e6, 1.8e6],
+            "axis": "x",
+            "pitch_deg": 23.4567,
+        }
+    ]
+    p_big1 = realization.geometry_primitives(g_big1)[0]
+    pos_big1 = list(
+        worker_mod.quat_rotate(tuple(p_big1["quat"]), (0.0, 0.0, 9e5 + 200.0))
+    )
+    r_big1 = 199.9999999999948
+    c_big1 = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": r_big1},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    got_big1 = worker_mod.compute_collider_contacts(
+        c_big1, {"b": {"pos": pos_big1, "quat": [1.0, 0.0, 0.0, 0.0]}}, g_big1
+    )
+    exp_big1 = worker_mod._sphere_box_contact_depth_from_fractions(
+        tuple(Fraction(v) for v in pos_big1),
+        Fraction(r_big1),
+        p_big1,
+        worker_mod._CONTACT_TOL,
+    )
+    assert got_big1 and got_big1[0]["depth"] == exp_big1 and exp_big1 > 0.0
+
+    g_big2 = [
+        {
+            "name": "ramp",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [2e5, 2e5, 2e5],
+            "axis": "x",
+            "pitch_deg": 23.4567,
+        }
+    ]
+    p_big2 = realization.geometry_primitives(g_big2)[0]
+    pos_big2 = list(
+        worker_mod.quat_rotate(tuple(p_big2["quat"]), (0.0, 0.0, 1e5 + 100.0))
+    )
+    d_big2 = realization.point_box_signed_distance(pos_big2, p_big2)
+    m_big2 = realization._point_box_margins_fraction(
+        tuple(Fraction(v) for v in pos_big2),
+        p_big2["centre"],
+        p_big2["size"],
+        tuple(p_big2["quat"]),
+    )
+    ex_big2 = [max(Fraction(0), -m) for m in m_big2]
+    dsq_big2 = sum(e * e for e in ex_big2)
+    true_d_big2 = float(
+        (Decimal(dsq_big2.numerator) / Decimal(dsq_big2.denominator)).sqrt()
+    )
+    r_big2 = (d_big2 + true_d_big2) / 2.0
+    c_big2 = [{**c_big1[0], "params": {"radius": r_big2}}]
+    assert worker_mod.compute_collider_contacts(
+        c_big2, {"b": {"pos": pos_big2, "quat": [1.0, 0.0, 0.0, 0.0]}}, g_big2
+    ) == [{"geom_a": "ramp", "geom_b": "s", "depth": 0.0}]
+
+    # 0 < 4 * pose_err < dist_err must still escalate to exact.
+    g_big3 = [
+        {
+            "name": "ramp",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [1.8e6, 1.8e6, 1.8e6],
+            "axis": "x",
+            "pitch_deg": 23.0,
+        }
+    ]
+    p_big3 = realization.geometry_primitives(g_big3)[0]
+    lq_big3 = realization._normalize_quat_float((1.0, 0.1, 0.2, 0.3))
+    lp_big3 = (1.0, 0.0, 0.0)
+    target_big3 = worker_mod.quat_rotate(tuple(p_big3["quat"]), (0.0, 0.0, 9e5 + 200.0))
+    off_big3 = worker_mod.quat_rotate(lq_big3, lp_big3)
+    bpos_big3 = [target_big3[k] - off_big3[k] for k in range(3)]
+    r_big3 = 200.0000000000098
+    c_big3 = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": r_big3},
+            "local_pos": list(lp_big3),
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    cf_big3 = worker_mod._frame_pos_exact(
+        tuple(bpos_big3), worker_mod._frame_off_exact(lq_big3, lp_big3)
+    )
+    exp_big3 = worker_mod._sphere_box_contact_depth_from_fractions(
+        cf_big3, Fraction(r_big3), p_big3, worker_mod._CONTACT_TOL
+    )
+    got_big3 = worker_mod.compute_collider_contacts(
+        c_big3, {"b": {"pos": bpos_big3, "quat": list(lq_big3)}}, g_big3
+    )
+    assert bool(got_big3) == (exp_big3 is not None)
+    if exp_big3 is not None:
+        assert got_big3[0]["depth"] == exp_big3
+
+    # 2. Capsule depth <= 0.0 within tol_f still escalates to exact instead of clamping to 0.0,
+    #    while clearly negative depth < -4*seg_err stays on the fast path.
     box_c = {
         "centre": (0.49 * math.ulp(5e5), 0.0, 0.0),
         "size": (2.0, 2.0, 2.0),
@@ -10604,9 +10739,49 @@ def test_sphere_capsule_subnormal_and_segment_error_bounds(monkeypatch) -> None:
         1e-4,
     )
 
+    cap_exact_calls = 0
+    orig_cap_exact = worker_mod._capsule_box_contact_depth_from_fractions
+
+    def _spy_cap_exact(*args, **kwargs):
+        nonlocal cap_exact_calls
+        cap_exact_calls += 1
+        return orig_cap_exact(*args, **kwargs)
+
+    monkeypatch.setattr(
+        worker_mod, "_capsule_box_contact_depth_from_fractions", _spy_cap_exact
+    )
+    assert (
+        worker_mod._capsule_box_contact_depth(
+            (0.0, 0.0, 1.0 + 5e-7),
+            (0.0, 0.0, 1.0 + 5e-7),
+            1.0,
+            {"centre": (0.0, 0.0, 0.0), "size": (2.0, 2.0, 0.0), "quat": ident},
+            tol=1e-6,
+        )
+        == 0.0
+    )
+    assert cap_exact_calls == 0
+
     # 3. Even subnormal OBB, cylinder, and axis-aligned point-box escalate to exact.
     sub = 2e-320
     q_rot = (math.cos(math.pi / 8.0), 0.0, 0.0, math.sin(math.pi / 8.0))
+    obb_exact_calls = 0
+    cyl_exact_calls = 0
+    orig_obb_exact = worker_mod._obb_box_contact_depth_exact
+    orig_cyl_exact = worker_mod._cylinder_box_contact_depth_exact
+
+    def _spy_obb_exact(*args, **kwargs):
+        nonlocal obb_exact_calls
+        obb_exact_calls += 1
+        return orig_obb_exact(*args, **kwargs)
+
+    def _spy_cyl_exact(*args, **kwargs):
+        nonlocal cyl_exact_calls
+        cyl_exact_calls += 1
+        return orig_cyl_exact(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_obb_box_contact_depth_exact", _spy_obb_exact)
+    monkeypatch.setattr(worker_mod, "_cylinder_box_contact_depth_exact", _spy_cyl_exact)
     b_sub = {
         "centre": (2.414 * sub, 0.0, 0.0),
         "size": (2.0 * sub, 2.0 * sub, 2.0 * sub),
@@ -10614,7 +10789,7 @@ def test_sphere_capsule_subnormal_and_segment_error_bounds(monkeypatch) -> None:
     }
     assert worker_mod._obb_box_contact_depth(
         (0.0, 0.0, 0.0), (sub, sub, sub), ident, b_sub, tol=0.0
-    ) == worker_mod._obb_box_contact_depth_exact(
+    ) == orig_obb_exact(
         (0.0, 0.0, 0.0),
         (sub, sub, sub),
         ident,
@@ -10630,9 +10805,10 @@ def test_sphere_capsule_subnormal_and_segment_error_bounds(monkeypatch) -> None:
     }
     assert worker_mod._cylinder_box_contact_depth(
         (0.0, 0.0, 0.0), sub, sub, ident, b_sub2, tol=0.0
-    ) == worker_mod._cylinder_box_contact_depth_exact(
+    ) == orig_cyl_exact(
         (0.0, 0.0, 0.0), sub, sub, ident, b_sub2["centre"], b_sub2["size"], q_rot, 0.0
     )
+    assert (obb_exact_calls, cyl_exact_calls) == (1, 1)
 
     pt_exact_calls = 0
     orig_pt_exact = realization._point_box_signed_distance_exact
