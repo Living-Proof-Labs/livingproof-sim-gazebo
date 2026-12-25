@@ -11067,7 +11067,7 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
             )
             with pytest.raises(ValueError, match="stride"):
                 worker.main()
-        for bad_axis in ("z", 1, ["x"]):
+        for bad_axis in ("z", 1, ["x"], "", 0, False, [], {}):
             monkeypatch.setattr(
                 sys,
                 "argv",
@@ -11084,6 +11084,17 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
             )
             with pytest.raises(ValueError, match="unsupported probe run axis"):
                 worker.main()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(sdf_path),
+                json.dumps({"models": [], "markers": [], "stride": 0}),
+            ],
+        )
+        with pytest.raises(ValueError, match="stride"):
+            worker.main()
         for bad_speed in (
             None,
             True,
@@ -11129,34 +11140,40 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
                 worker.main()
         assert fixture_calls == 0
 
-        # Valid extreme finite target clamps cleanly to +/-abs(speed).
-        velocities.clear()
-        callbacks.clear()
-        drive_poses[:] = [(-1e308, 0.0, 0.1)]
-        drive_idx = 0
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "_world_worker",
-                str(sdf_path),
-                json.dumps(
-                    {
-                        **base_scenario,
-                        "stride": 10,
-                        "run": {
-                            **base_scenario["run"],
-                            "speed": 0.25,
-                            "target": 1e308,
-                        },
-                    }
-                ),
-            ],
-        )
-        worker.main()
-        capsys.readouterr()
-        assert velocities["probe-x"] == [0.25]
-        assert velocities["probe-y"] == [0.0]
+        # Valid extreme finite targets clamp cleanly to +/-abs(speed); target=0.0 != None.
+        for pose_x, target_val, expected_vx in (
+            (-1e308, 1e308, 0.25),
+            (1e308, -1e308, -0.25),
+            (1.0, 0.0, -0.25),
+            (1.0, None, 0.25),
+        ):
+            velocities.clear()
+            callbacks.clear()
+            drive_poses[:] = [(pose_x, 0.0, 0.1)]
+            drive_idx = 0
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "_world_worker",
+                    str(sdf_path),
+                    json.dumps(
+                        {
+                            **base_scenario,
+                            "stride": 10,
+                            "run": {
+                                **base_scenario["run"],
+                                "speed": 0.25,
+                                "target": target_val,
+                            },
+                        }
+                    ),
+                ],
+            )
+            worker.main()
+            capsys.readouterr()
+            assert velocities["probe-x"] == [expected_vx]
+            assert velocities["probe-y"] == [0.0]
 
         # 2. reset_main() rejects invalid drive speed before TestFixture.
         before_calls = fixture_calls
@@ -11214,8 +11231,13 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
             _run_reset([None], [])
         with pytest.raises(RuntimeError, match="no probe pose"):
             _run_reset([{"boxes": {}}], [])
-        with pytest.raises(RuntimeError, match="non-finite probe state"):
-            _run_reset([{"boxes": {}, "probe": [math.nan, 0.0, 0.1]}], [])
+        for bad_probe in (
+            [math.nan, 0.0, 0.1],
+            [0.0, math.nan, 0.1],
+            [0.0, 0.0, math.inf],
+        ):
+            with pytest.raises(RuntimeError, match="non-finite probe state"):
+                _run_reset([{"boxes": {}, "probe": bad_probe}], [])
         with pytest.raises(RuntimeError, match="probe pose unavailable"):
             _run_reset([{"boxes": {}, "probe": [0.0, 0.0, 0.1]}], [None, None])
         with pytest.raises(RuntimeError, match="non-finite probe state"):
@@ -11227,13 +11249,19 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
                 [{"boxes": {}, "probe": [-1e308, 0.0, 0.1]}], [(1e308, 0.0, 0.1)]
             )
 
-        # Transient None on step 1 recovers on step 2; readback-only returns moved_x=0.0.
+        # Transient None on step 1 or step 2 preserves finite driven_x; readback-only returns 0.0.
         out = _run_reset(
             [{"boxes": {}, "probe": [1.0, 0.0, 0.1]}],
             [None, (1.25, 0.0, 0.1)],
             seconds=0.02,
         )
         assert out["moved_x"] == pytest.approx(0.25)
+        out_trail = _run_reset(
+            [{"boxes": {}, "probe": [1.0, 0.0, 0.1]}],
+            [(1.5, 0.0, 0.1), None],
+            seconds=0.02,
+        )
+        assert out_trail["moved_x"] == pytest.approx(0.5)
         out_zero = _run_reset(
             [{"boxes": {}, "probe": [1.0, 0.0, 0.1]}], [], seconds=0.0
         )

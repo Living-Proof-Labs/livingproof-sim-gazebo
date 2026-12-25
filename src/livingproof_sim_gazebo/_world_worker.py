@@ -205,9 +205,10 @@ def reset_main(path, scenario):
         raise RuntimeError("loaded world returned no bounding boxes")
     if "probe" not in state["before"]:
         raise RuntimeError("loaded world returned no probe pose")
-    before_x = state["before"]["probe"][0]
-    if not math.isfinite(before_x):
+    before_probe = state["before"]["probe"]
+    if not all(math.isfinite(coord) for coord in before_probe):
         raise RuntimeError("non-finite probe state")
+    before_x = before_probe[0]
     state["phase"], state["drive_left"] = "drive", drive_steps
     if (
         drive_steps
@@ -250,7 +251,7 @@ def main():
     coord = None
     run_speed = 0.0
     run_target = None
-    if run and run.get("axis"):
+    if run and run.get("axis") is not None:
         coord = run["axis"]
         if type(coord) is not str or coord not in ("x", "y"):
             raise ValueError(f"unsupported probe run axis {coord!r}")
