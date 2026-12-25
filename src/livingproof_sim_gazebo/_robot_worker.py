@@ -650,7 +650,9 @@ def _obb_box_contact_depth(
         quat_rotate(qbf, (0.0, 1.0, 0.0)),
         quat_rotate(qbf, (0.0, 0.0, 1.0)),
     )
-    candidates: list[tuple[float, float, float]] = [*axes_a, *axes_b]
+    candidates: list[tuple[tuple[float, float, float], float]] = [
+        (axis, 0.0) for axis in (*axes_a, *axes_b)
+    ]
     tiny_cross_norm = 0.0
     for ua in axes_a:
         for ub in axes_b:
@@ -661,13 +663,18 @@ def _obb_box_contact_depth(
                 norm_s = math.sqrt(_dot(cs, cs))
                 norm = max_c * norm_s
                 if norm > 1e-9:
-                    candidates.append((cs[0] / norm_s, cs[1] / norm_s, cs[2] / norm_s))
+                    candidates.append(
+                        (
+                            (cs[0] / norm_s, cs[1] / norm_s, cs[2] / norm_s),
+                            min(4.0, 96.0 * _FLOAT64_EPS / norm),
+                        )
+                    )
                 elif norm > tiny_cross_norm:
                     tiny_cross_norm = norm
     best_gap: float | None = None
     geom_scale = max(abs(v) for v in (*delta, *haf, *half_b))
-    max_sat_term = geom_scale
-    for axis in candidates:
+    max_axis_err = 0.0
+    for axis, dir_err_fac in candidates:
         ra = sum(haf[i] * abs(_dot(axes_a[i], axis)) for i in range(3))
         rb = sum(half_b[i] * abs(_dot(axes_b[i], axis)) for i in range(3))
         dot_delta = abs(_dot(delta, axis))
@@ -677,8 +684,8 @@ def _obb_box_contact_depth(
                 cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
             )
         axis_scale = max(ra, rb, dot_delta, geom_scale)
-        max_sat_term = max(max_sat_term, axis_scale)
-        axis_err = 6.0 * coord_err + 64.0 * _FLOAT64_EPS * axis_scale
+        axis_err = 6.0 * coord_err + (64.0 * _FLOAT64_EPS + dir_err_fac) * axis_scale
+        max_axis_err = max(max_axis_err, axis_err)
         if gap > tol_f:
             if abs(-gap + tol_f) <= axis_err:
                 return _obb_box_contact_depth_exact(
@@ -688,8 +695,7 @@ def _obb_box_contact_depth(
         if best_gap is None or gap > best_gap:
             best_gap = gap
     assert best_gap is not None
-    err_bound = 6.0 * coord_err + 64.0 * _FLOAT64_EPS * max_sat_term
-    if _sat_needs_exact(-best_gap, tol_f, err_bound):
+    if _sat_needs_exact(-best_gap, tol_f, max_axis_err):
         return _obb_box_contact_depth_exact(
             cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
         )
@@ -697,7 +703,8 @@ def _obb_box_contact_depth(
         cross_err = 12.0 * geom_scale * tiny_cross_norm
         if (
             tol_f < 0.0
-            or best_gap > tol_f / math.sqrt(3.0) - err_bound - cross_err
+            or geom_scale < 1e-300
+            or best_gap > tol_f / math.sqrt(3.0) - max_axis_err - cross_err
             or (best_gap < 0.0 and cross_err > 1e-10 * -best_gap)
         ):
             return _obb_box_contact_depth_exact(

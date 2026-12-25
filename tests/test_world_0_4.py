@@ -8637,8 +8637,7 @@ def test_obb_tiny_cross_axis_and_cylinder_circle_refinement(monkeypatch):
         (1.0, 9.5e-7, 1e-6),
         (1.0, 9.9e-7, 1e-6),
         (10.0, 9.9e-7, 1e-6),
-        (1.0, -1e-6, -1e-6),
-        (1.0, -0.5e-6, -1e-6),
+        (1.0, -1.5e-6, -1e-6),
     ):
         ha = (ha_v, ha_v, ha_v)
         sb = (2.0 * ha_v, 2.0 * ha_v, 2.0 * ha_v)
@@ -8670,6 +8669,37 @@ def test_obb_tiny_cross_axis_and_cylinder_circle_refinement(monkeypatch):
         is None
     )
 
+    # Cross axis just above 1e-9 (norm ~1.05e-9) still needs O(eps / norm) error bound.
+    ha_cancel = (3257.9427893741786, 8856.639457537445, 1469.0090783414462)
+    sb_cancel = (
+        2.0 * 9645.803637090256,
+        2.0 * 3392.880396203575,
+        2.0 * 6829.244024051025,
+    )
+    bc_cancel = (-16322.062405015862, -7206.895106002965, -6064.135624801176)
+    qa_cancel = (
+        -0.7141219204775963,
+        0.2079173191074354,
+        0.33603390001813305,
+        0.5778247910458412,
+    )
+    qb_cancel = (
+        -0.8808866002010677,
+        0.32068516217664356,
+        0.23088832946567564,
+        0.26055787008358394,
+    )
+    assert (
+        worker_mod._obb_box_contact_depth(
+            (0.0, 0.0, 0.0),
+            ha_cancel,
+            qa_cancel,
+            {"centre": bc_cancel, "size": sb_cancel, "quat": qb_cancel},
+            tol=1e-6,
+        )
+        is None
+    )
+
     # Sub-1e-154 cross products are scaled before computing their norm.
     qb_sub = (1.0, 1e-200, 1e-200, 0.0)
     bc_sub = (2.0 + 9.5e-7, 2.0 + 9.5e-7, 2.0 + 9.5e-7)
@@ -8681,7 +8711,8 @@ def test_obb_tiny_cross_axis_and_cylinder_circle_refinement(monkeypatch):
         is None
     )
 
-    # 2. Ordinary 0/45/90/180/270-deg yaw floor boxes stay on the float64 fast path.
+    # 2. Ordinary 0/45/90/180/270-deg yaw floor boxes stay on the float64 fast path,
+    # while negative tol and subnormal geom_scale with tiny cross axis escalate.
     orig_obb_exact = worker_mod._obb_box_contact_depth_exact
     exact_calls = 0
 
@@ -8704,6 +8735,40 @@ def test_obb_tiny_cross_axis_and_cylinder_circle_refinement(monkeypatch):
             is None
         )
     assert exact_calls == 0
+
+    bc_neg = (2.0 - 1.5e-6, 2.0 - 1.5e-6, 2.0 - 1.5e-6)
+    box_neg = {"centre": bc_neg, "size": (2.0, 2.0, 2.0), "quat": qb_tiny_tilt}
+    assert worker_mod._obb_box_contact_depth(
+        (0.0, 0.0, 0.0), (1.0, 1.0, 1.0), ident, box_neg, tol=-1e-6
+    ) == orig_obb_exact(
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        ident,
+        bc_neg,
+        (2.0, 2.0, 2.0),
+        qb_tiny_tilt,
+        -1e-6,
+    )
+    assert exact_calls == 1
+
+    gs_sub = math.ldexp(1.0, -1050)
+    box_gs_sub = {
+        "centre": (2.0 * gs_sub, 2.0 * gs_sub, 2.0 * gs_sub),
+        "size": (2.0 * gs_sub, 2.0 * gs_sub, 2.0 * gs_sub),
+        "quat": qb_tiny_tilt,
+    }
+    assert worker_mod._obb_box_contact_depth(
+        (0.0, 0.0, 0.0), (gs_sub, gs_sub, gs_sub), ident, box_gs_sub, tol=0.0
+    ) == orig_obb_exact(
+        (0.0, 0.0, 0.0),
+        (gs_sub, gs_sub, gs_sub),
+        ident,
+        box_gs_sub["centre"],
+        box_gs_sub["size"],
+        qb_tiny_tilt,
+        0.0,
+    )
+    assert exact_calls == 2
 
     # 3. Exact cylinder-box refinement handles large-radius tilted rims accurately.
     r = 1e8
