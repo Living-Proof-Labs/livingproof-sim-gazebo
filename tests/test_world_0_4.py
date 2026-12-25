@@ -9923,7 +9923,7 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
 
 
 def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
-    monkeypatch, tmp_path: Path
+    monkeypatch, capsys, tmp_path: Path
 ):
     import sys
     import types
@@ -9931,20 +9931,33 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
 
     from livingproof_sim_gazebo import simulator
 
-    # 1. Stepped-ramp midpoints stay finite when lo + hi would overflow float64.
-    for cx, sx, uphill, expected in (
-        (1e308, 1e308, "+", [7.5e307, 1.25e308]),
-        (1e308, 1e308, "-", [1.25e308, 7.5e307]),
-        (-1e308, 1e308, "+", [-1.25e308, -7.5e307]),
+    # 1. Stepped-ramp midpoints stay finite across axes, directions, steps > 2, and opposite signs.
+    for axis, c_val, s_val, uphill, steps_n, expected in (
+        ("x", 1e308, 1e308, "+", 2, [7.5e307, 1.25e308]),
+        ("x", 1e308, 1e308, "-", 2, [1.25e308, 7.5e307]),
+        ("x", -1e308, 1e308, "+", 2, [-1.25e308, -7.5e307]),
+        ("x", -1e308, 1e308, "-", 2, [-7.5e307, -1.25e308]),
+        (
+            "y",
+            1e308,
+            1e308,
+            "+",
+            3,
+            [2.0 * (1e308 / 3.0), 1e308, 4.0 * (1e308 / 3.0)],
+        ),
+        ("x", 1.0, 1.5, "+", 3, [0.5, 1.0, 1.5]),
     ):
+        centre = [c_val, 0.0, 0.5] if axis == "x" else [0.0, c_val, 0.5]
+        size = [s_val, 1.0, 1.0] if axis == "x" else [1.0, s_val, 1.0]
+        axis_idx = 0 if axis == "x" else 1
         ramp = {
             "name": "big-ramp",
             "type": "steps",
             "role": "ramp",
-            "centre": [cx, 0.0, 0.5],
-            "size": [sx, 1.0, 1.0],
-            "axis": "x",
-            "steps": 2,
+            "centre": centre,
+            "size": size,
+            "axis": axis,
+            "steps": steps_n,
             "uphill": uphill,
         }
         assert (
@@ -9952,13 +9965,38 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
             is None
         )
         steps = realization.stepped_ramp_steps(ramp)
-        assert [s["centre"][0] for s in steps] == pytest.approx(
+        assert [s["centre"][axis_idx] for s in steps] == pytest.approx(
             expected, rel=1e-15, abs=0.0
         )
-        assert all(math.isfinite(s["centre"][0]) for s in steps)
+        assert all(math.isfinite(s["centre"][axis_idx]) for s in steps)
         assert realization._world_04_geometry_problem(ramp, 2.5) is None
+    # Unvalidated opposite-sign extreme direct call stays finite (0.5 * (lo + hi)).
+    opp_ramp = {
+        "name": "opp-ramp",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.5e308, 1.0, 1.0],
+        "axis": "x",
+        "steps": 2,
+        "uphill": "+",
+    }
+    assert all(
+        math.isfinite(s["centre"][0]) for s in realization.stepped_ramp_steps(opp_ramp)
+    )
 
-    # 2. simulator._contacts() matches exact Fraction -1e-6 tolerance boundary for small radii.
+    # 2. simulator._contacts() matches exact Fraction -1e-6 tolerance boundary,
+    # rejects non-finite depths and bool/non-finite/huge-int radii, and avoids cancellation.
+    exact_calls = 0
+    orig_exact = simulator._point_box_within_probe_tol
+
+    def _spy_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    monkeypatch.setattr(simulator, "_point_box_within_probe_tol", _spy_exact)
+
     small_floor = {
         "name": "floor",
         "type": "box",
@@ -9977,12 +10015,12 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
         )
         assert Fraction(rad) + margins[2] < -Fraction(1e-6)
         assert _contacts([0.0, 0.0, z_miss], rad, [small_floor]) == []
-        # Strictly inside tolerance boundary reports zero-depth grazing contact.
         z_hit = math.nextafter(z_miss, 0.0)
         assert _contacts([0.0, 0.0, z_hit], rad, [small_floor]) == [
             {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
         ]
-    # Exact boundary test via floor_exact (non-zero centre cancellation) + fast path spy.
+    assert exact_calls > 0
+
     floor_exact = {
         "name": "floor",
         "type": "box",
@@ -9991,7 +10029,8 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
         "size": [10.0, 2.0, 0.25],
     }
     assert _contacts([0.0, 0.0, 1e-9 + 1e-6], 1e-9, [floor_exact]) == []
-    # Overflowing inside-box depth_f is handled cleanly without raising.
+    # Overflowing inside-box depth_f is excluded (strict JSON compliance), and never
+    # shadows a finite contact from another step on the same geometry.
     huge_floor = {
         "name": "floor",
         "type": "box",
@@ -9999,23 +10038,70 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
         "centre": [0.0, 0.0, -0.5e308],
         "size": [1e308, 1e308, 1e308],
     }
-    assert _contacts([0.0, 0.0, -0.5e308], 1.5e308, [huge_floor]) == [
-        {"geom_a": "floor", "geom_b": "probe", "depth": math.inf}
+    assert _contacts([0.0, 0.0, -0.5e308], 1.5e308, [huge_floor]) == []
+    finite_then_huge = _contacts(
+        [0.0, 0.0, -0.5e308], 1.5e308, [floor_exact, huge_floor]
+    )
+    assert finite_then_huge == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": 1.0e308}
     ]
+    json.dumps(finite_then_huge, allow_nan=False)
+    orig_gp = realization.geometry_primitives
+    pen_prim = {
+        "name": "r",
+        "collision_name": "step-1",
+        "role": "ramp",
+        "centre": [0.0, 0.0, -0.5e308],
+        "size": [10.0, 10.0, 1e308],
+        "quat": realization._IDENTITY_QUAT,
+    }
+    huge_prim = {
+        "name": "r",
+        "collision_name": "step-2",
+        "role": "ramp",
+        "centre": [0.0, 0.0, -0.5e308],
+        "size": [1e308, 1e308, 1e308],
+        "quat": realization._IDENTITY_QUAT,
+    }
+    monkeypatch.setattr(
+        realization, "geometry_primitives", lambda _items: [pen_prim, huge_prim]
+    )
+    mixed_ramp = _contacts([0.0, 0.0, -0.5e308], 1.5e308, [{"name": "r"}])
+    monkeypatch.setattr(realization, "geometry_primitives", orig_gp)
+    assert mixed_ramp == [{"geom_a": "probe", "geom_b": "r", "depth": 1.5e308}]
+    json.dumps(mixed_ramp, allow_nan=False)
+    # Outside-box large-radius exact penetration avoids catastrophic cancellation (0.25, not 0.0).
     assert _contacts([0.0, 0.0, -1e308], 1e308, [floor_exact]) == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": pytest.approx(0.25, rel=1e-12)}
+    ]
+    # 2-axis diagonal large-radius cancellation using an exact binary 3-4-5 triple at 2^1020.
+    unit = math.ldexp(1.0, 1020)
+    diag_exact_box = {
+        "name": "diag",
+        "type": "box",
+        "role": "obstacle",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [0.5, 0.5, 0.5],
+    }
+    diag_res = _contacts([3.0 * unit, 4.0 * unit, 0.0], 5.0 * unit, [diag_exact_box])
+    assert diag_res == [
+        {"geom_a": "diag", "geom_b": "probe", "depth": pytest.approx(0.35, rel=1e-12)}
+    ]
+    json.dumps(diag_res, allow_nan=False)
+
+    # bool, non-finite, huge-int, zero, and negative radii handled cleanly.
+    for bad_rad in (math.nan, math.inf, -math.inf, True, False, 10**400):
+        assert _contacts([0.0, 0.0, 0.1], bad_rad, [floor_exact]) == []  # type: ignore[arg-type]
+    assert _contacts([0.0, 0.0, 0.0], 0.0, [floor_exact]) == [
         {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
     ]
-    assert _contacts([0.0, 0.0, 0.1], math.nan, [floor_exact]) == []
+    assert _contacts([0.0, 0.0, 0.0], -5e-7, [floor_exact]) == [
+        {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
+    ]
+    assert _contacts([0.0, 0.0, 0.0], -2e-6, [floor_exact]) == []
+
     # Ordinary probe radius touching/penetrating floor stays on the float64 fast path.
     exact_calls = 0
-    orig_exact = simulator._point_box_within_probe_tol
-
-    def _spy_exact(*args, **kwargs):
-        nonlocal exact_calls
-        exact_calls += 1
-        return orig_exact(*args, **kwargs)
-
-    monkeypatch.setattr(simulator, "_point_box_within_probe_tol", _spy_exact)
     assert _contacts([0.0, 0.0, 0.1], 0.1, [floor_exact]) == [
         {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
     ]
@@ -10028,6 +10114,7 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
     velocities: dict[str, list[float]] = {}
     callbacks: dict[str, object] = {}
     probe_pose: list[tuple[float, float, float] | None] = [(2.5, 2.5, 0.1)]
+    run_post_first = [False]
 
     class _Vec:
         def __init__(self, x, y, z):
@@ -10095,8 +10182,14 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
                 def __init__(self, iterations):
                     self.iterations = iterations
 
-            # Iteration 1 precedes stride=10 so state["samples"] is still empty.
-            callbacks["pre"](_Info(1), None)
+            if run_post_first[0]:
+                callbacks["post"](_Info(10), None)
+                # Mutate pose after sampling to prove pre reads state["samples"][-1].
+                probe_pose[0] = (9.0, 9.0, 0.1)
+                callbacks["pre"](_Info(11), None)
+            else:
+                # Iteration 1 precedes stride=10 so state["samples"] is still empty.
+                callbacks["pre"](_Info(1), None)
 
     class _Fixture:
         def __init__(self, _sdf):
@@ -10149,11 +10242,16 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
         import livingproof_sim_gazebo._world_worker as worker
 
         def _run_case(
-            axis: str, target: float, pose: tuple[float, float, float] | None
+            axis: str,
+            target: float | None,
+            pose: tuple[float, float, float] | None,
+            *,
+            post_first: bool = False,
         ):
             velocities.clear()
             callbacks.clear()
             probe_pose[0] = pose
+            run_post_first[0] = post_first
             scenario = {
                 "world": "test",
                 "models": [],
@@ -10172,6 +10270,7 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
                 sys, "argv", ["_world_worker", str(sdf_path), json.dumps(scenario)]
             )
             worker.main()
+            capsys.readouterr()
 
         _run_case("y", 1.0, (2.5, 2.5, 0.1))
         assert velocities["probe-x"] == [0.0]
@@ -10181,12 +10280,34 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
         assert velocities["probe-x"] == [-0.25]
         assert velocities["probe-y"] == [0.0]
 
+        _run_case("y", 3.0, (2.5, 2.5, 0.1))
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.25]
+
+        _run_case("y", None, (2.5, 2.5, 0.1))
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.25]
+
+        _run_case("y", None, None)
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [0.25]
+
         _run_case("y", 1.0, None)
         assert velocities["probe-x"] == [0.0]
         assert velocities["probe-y"] == [0.0]
 
-        with pytest.raises(RuntimeError, match="non-finite probe state"):
-            _run_case("y", 1.0, (0.0, math.nan, 0.1))
+        # Once samples exist, pre uses state["samples"][-1][coord] (2.5, not mutated 9.0).
+        _run_case("y", 2.51, (2.5, 2.5, 0.1), post_first=True)
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [pytest.approx(0.1, abs=1e-9)]
+
+        for bad_pose in (
+            (0.0, math.nan, 0.1),
+            (0.0, math.inf, 0.1),
+            (0.0, -math.inf, 0.1),
+        ):
+            with pytest.raises(RuntimeError, match="non-finite probe state"):
+                _run_case("y", 1.0, bad_pose)
     finally:
         if prev_worker is None:
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)

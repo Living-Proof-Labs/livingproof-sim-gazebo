@@ -627,7 +627,8 @@ def _point_box_within_probe_tol(
     s_vals = tuple(realization._safe_float(v) for v in prim["size"])
     quat = prim.get("quat", realization._IDENTITY_QUAT)
     q_vals = tuple(realization._safe_float(v) for v in quat)
-    if any(v is None for v in (*p_vals, *c_vals, *s_vals, *q_vals)):
+    radius_f = realization._safe_float(radius)
+    if radius_f is None or any(v is None for v in (*p_vals, *c_vals, *s_vals, *q_vals)):
         return (False, math.nan)
     if any(s < 0.0 for s in s_vals):  # type: ignore[operator]
         return (False, math.nan)
@@ -637,26 +638,36 @@ def _point_box_within_probe_tol(
         s_vals,  # type: ignore[arg-type]
         q_vals,  # type: ignore[arg-type]
     )
-    rad_f = Fraction(float(radius))
+    rad_f = Fraction(radius_f)
     tol_f = Fraction(float(tol))
     if all(m >= 0 for m in margins):
         depth_f = rad_f + min(margins)
         if depth_f < -tol_f:
             return (False, math.nan)
         try:
-            return (True, max(0.0, float(depth_f)))
+            depth = float(depth_f)
         except OverflowError:
-            return (True, math.inf)
+            return (False, math.nan)
+        return (True, max(0.0, depth)) if math.isfinite(depth) else (False, math.nan)
     excess = tuple(max(Fraction(0), -m) for m in margins)
     dist_sq = excess[0] * excess[0] + excess[1] * excess[1] + excess[2] * excess[2]
     threshold = rad_f + tol_f
     if threshold < 0 or dist_sq > threshold * threshold:
         return (False, math.nan)
-    try:
-        dist = math.hypot(float(excess[0]), float(excess[1]), float(excess[2]))
-    except OverflowError:
+    if rad_f <= 0 or dist_sq >= rad_f * rad_f:
         return (True, 0.0)
-    return (True, max(0.0, float(radius) - dist))
+    nonzero = [e for e in excess if e > 0]
+    if len(nonzero) == 1:
+        depth_f = rad_f - nonzero[0]
+    else:
+        rad_sq = rad_f * rad_f
+        denom_approx = 1.0 + math.sqrt(float(dist_sq / rad_sq))
+        depth_f = (rad_sq - dist_sq) / (rad_f * Fraction(denom_approx))
+    try:
+        depth = float(depth_f)
+    except OverflowError:
+        return (False, math.nan)
+    return (True, max(0.0, depth)) if math.isfinite(depth) else (False, math.nan)
 
 
 def _contacts(
@@ -668,7 +679,8 @@ def _contacts(
     sorted. Stepped ramps report the deepest contact under the ramp's declared name.
     """
     found = []
-    if not math.isfinite(radius):
+    radius_f = realization._safe_float(radius)
+    if radius_f is None:
         return found
     for item in geometry:
         best_depth: float | None = None
@@ -676,9 +688,9 @@ def _contacts(
             distance = realization.point_box_signed_distance(centre, prim)
             if not math.isfinite(distance):
                 continue
-            depth = radius - distance
+            depth = radius_f - distance
             guard = (
-                1e-9 * max(_PROBE_CONTACT_TOL, abs(radius), abs(distance))
+                1e-9 * max(_PROBE_CONTACT_TOL, abs(radius_f), abs(distance))
                 + 4.0 * sys.float_info.min
             )
             sum_tol = depth + _PROBE_CONTACT_TOL
@@ -686,13 +698,17 @@ def _contacts(
                 not math.isfinite(depth)
                 or not math.isfinite(sum_tol)
                 or abs(sum_tol) <= guard
-                or 0.0 < abs(radius) < sys.float_info.min
+                or 0.0 < abs(radius_f) < sys.float_info.min
                 or 0.0 < abs(distance) < sys.float_info.min
             ):
                 hit, exact_depth = _point_box_within_probe_tol(
-                    centre, prim, radius, _PROBE_CONTACT_TOL
+                    centre, prim, radius_f, _PROBE_CONTACT_TOL
                 )
-                if hit and (best_depth is None or exact_depth > best_depth):
+                if (
+                    hit
+                    and math.isfinite(exact_depth)
+                    and (best_depth is None or exact_depth > best_depth)
+                ):
                     best_depth = exact_depth
                 continue
             if depth >= -_PROBE_CONTACT_TOL and (
