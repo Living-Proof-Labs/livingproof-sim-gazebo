@@ -1907,6 +1907,14 @@ def supported(world: dict, extension: dict) -> None:
             raise Unsupported(
                 fid, ver, f"dimensions.wall_height {_safe_repr(wall_height)}"
             )
+        if isinstance(dimensions, dict):
+            for dim_key in ("clear_width", "wall_thickness", "floor_thickness"):
+                if dim_key in dimensions:
+                    dim_val = dimensions[dim_key]
+                    if not _finite_number(dim_val) or float(dim_val) <= 0.0:
+                        raise Unsupported(
+                            fid, ver, f"dimensions.{dim_key} {_safe_repr(dim_val)}"
+                        )
         geometries = world.get("geometry")
         if not isinstance(geometries, list) or not geometries:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
