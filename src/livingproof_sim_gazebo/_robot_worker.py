@@ -1444,12 +1444,14 @@ def _cylinder_box_contact_depth_scaled(
                 return _CYL_OVERFLOW
             return 0.0
 
-    def _axis_err(normal: tuple[float, float, float]) -> float:
+    def _axis_err(
+        normal: tuple[float, float, float], dir_err_fac: float = 0.0
+    ) -> float:
         box_ext = sum(hb[k] * abs(_dot(box_axes_c[k], normal)) for k in range(3))
         cyl_ext = radius * math.hypot(normal[0], normal[1]) + half_len * abs(normal[2])
         cen_ext = abs(_dot(bc_c, normal))
         axis_scale = max(box_ext, cyl_ext, cen_ext, base_scale)
-        return rel_err + 64.0 * _FLOAT64_EPS * axis_scale
+        return rel_err + (64.0 * _FLOAT64_EPS + dir_err_fac) * axis_scale
 
     circle_scale = max(
         hb[0] + hb[1] + hb[2],
@@ -1472,9 +1474,10 @@ def _cylinder_box_contact_depth_scaled(
     best = _cylinder_box_penetration(axis0, bc_c, box_axes_c, hb, radius, half_len)
     if not math.isfinite(best):
         return _CYL_OVERFLOW
-    best_err = _axis_err(axis0)
+    axis0_err = _axis_err(axis0)
     if best < -tol:
-        return _CYL_OVERFLOW if _early_sep_needs_exact(best, best_err) else None
+        return _CYL_OVERFLOW if _early_sep_needs_exact(best, axis0_err) else None
+    axis_evals: list[tuple[float, float]] = [(best, axis0_err)]
     for axis in box_axes_c:
         cand = _cylinder_box_penetration(axis, bc_c, box_axes_c, hb, radius, half_len)
         if not math.isfinite(cand):
@@ -1482,8 +1485,8 @@ def _cylinder_box_contact_depth_scaled(
         axis_err = _axis_err(axis)
         if cand < -tol:
             return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
-        if cand < best:
-            best, best_err = cand, axis_err
+        axis_evals.append((cand, axis_err))
+        best = min(best, cand)
         cross_norm = math.hypot(axis[0], axis[1])
         if cross_norm > 1e-9:
             caxis = (-axis[1] / cross_norm, axis[0] / cross_norm, 0.0)
@@ -1497,11 +1500,11 @@ def _cylinder_box_contact_depth_scaled(
             )
             if not math.isfinite(cand):
                 return _CYL_OVERFLOW
-            axis_err = _axis_err(caxis)
+            axis_err = _axis_err(caxis, min(4.0, 96.0 * _FLOAT64_EPS / cross_norm))
             if cand < -tol:
                 return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
-            if cand < best:
-                best, best_err = cand, axis_err
+            axis_evals.append((cand, axis_err))
+            best = min(best, cand)
         elif (
             cross_norm > 0.0
             or not exact_quats
@@ -1516,11 +1519,16 @@ def _cylinder_box_contact_depth_scaled(
         cand = _cylinder_box_penetration(raxis, bc_c, box_axes_c, hb, radius, half_len)
         if not math.isfinite(cand):
             return _CYL_OVERFLOW
-        axis_err = _axis_err(raxis)
+        raxis_dir_err = (
+            4.0
+            if not math.isfinite(proj_err) or proj_err >= 4.0 * dist_2d
+            else proj_err / dist_2d
+        )
+        axis_err = _axis_err(raxis, raxis_dir_err)
         if cand < -tol:
             return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
-        if cand < best:
-            best, best_err = cand, axis_err
+        axis_evals.append((cand, axis_err))
+        best = min(best, cand)
     # Rim-vs-edge critical directions lie perpendicular to each box edge axis.
     for edge in box_axes_c:
         ref = (0.0, 0.0, 1.0) if abs(edge[2]) < 0.9 else (1.0, 0.0, 0.0)
@@ -1535,8 +1543,8 @@ def _cylinder_box_contact_depth_scaled(
             return _CYL_OVERFLOW
         if cand < -tol:
             return None
-        if cand < best:
-            best, best_err = cand, max(best_err, circle_err)
+        axis_evals.append((cand, circle_err))
+        best = min(best, cand)
     # Rim-vs-vertex directions lie in the plane of the cylinder axis and corner.
     max_extent = max(max(abs(v) for v in corner) for corner in corners)
     rho_tol = 1e-12 * max_extent
@@ -1566,13 +1574,19 @@ def _cylinder_box_contact_depth_scaled(
             return _CYL_OVERFLOW
         if cand < -tol:
             return None
-        if cand < best:
-            best, best_err = cand, max(best_err, circle_err)
+        axis_evals.append((cand, circle_err))
+        best = min(best, cand)
+    if any(not math.isfinite(err) for _, err in axis_evals):
+        return _CYL_OVERFLOW
+    upper = min(c + e for c, e in axis_evals)
+    if not math.isfinite(upper):
+        return _CYL_OVERFLOW
+    max_err = max((e for c, e in axis_evals if c - e <= upper), default=math.inf)
     if is_disjoint:
-        if _early_sep_needs_exact(best, best_err):
+        if _early_sep_needs_exact(best, max_err):
             return _CYL_OVERFLOW
         return 0.0
-    if not math.isfinite(best_err) or _sat_needs_exact(best, tol, best_err):
+    if not math.isfinite(max_err) or _sat_needs_exact(best, tol, max_err):
         return _CYL_OVERFLOW
     return max(0.0, best)
 
@@ -1799,6 +1813,38 @@ def _cylinder_box_sat_exact(
         if d2_sq <= r_q * r_q:
             return 0.0
 
+    sep_sentinel = object()
+
+    def _pen_lt_neg_tol(
+        num_s: Fraction, ns: tuple[Fraction, Fraction, Fraction]
+    ) -> bool:
+        """Return True iff ``(num_s + r_q * hypot(nx, ny)) / norm(ns) < -tol_q``."""
+        n_sq = _dot_exact(ns, ns)
+        p_sq = ns[0] * ns[0] + ns[1] * ns[1]
+        a = num_s
+        c = tol_q
+        b_sq = r_q * r_q * p_sq
+        if b_sq == 0:
+            if c == 0:
+                return a < 0
+            if c > 0:
+                return a < 0 and a * a > c * c * n_sq
+            return a <= 0 or a * a < c * c * n_sq
+        if c == 0:
+            return a < 0 and a * a > b_sq
+        c_sq_n = c * c * n_sq
+        if c > 0:
+            if a >= 0:
+                return False
+            rem = a * a - b_sq - c_sq_n
+            return rem > 0 and 4 * b_sq * c_sq_n < rem * rem
+        if a >= 0:
+            lhs = c_sq_n + b_sq - a * a
+            return c_sq_n > b_sq and lhs > 0 and lhs * lhs > 4 * b_sq * c_sq_n
+        d_sq = a * a
+        rem = b_sq - d_sq - c_sq_n
+        return rem <= 0 or rem * rem < 4 * d_sq * c_sq_n
+
     def _eval_pen_from_ns(
         num_s: Fraction, ns: tuple[Fraction, Fraction, Fraction]
     ) -> float:
@@ -1836,7 +1882,7 @@ def _cylinder_box_sat_exact(
         except OverflowError:
             return math.inf if diff_sq > 0 else -math.inf
 
-    def _pen_exact(n_q: tuple[Fraction, Fraction, Fraction]) -> float:
+    def _pen_exact(n_q: tuple[Fraction, Fraction, Fraction]) -> float | object:
         max_c = max(abs(n_q[0]), abs(n_q[1]), abs(n_q[2]))
         if max_c == 0:
             return math.inf
@@ -1845,6 +1891,8 @@ def _cylinder_box_sat_exact(
             hb_q[k] * abs(_dot_exact(box_axes_q[k], ns)) for k in range(3)
         ) - abs(_dot_exact(bc_c_q, ns))
         num_s = box_minus_centre + hl_q * abs(ns[2])
+        if _pen_lt_neg_tol(num_s, ns):
+            return sep_sentinel
         return _eval_pen_from_ns(num_s, ns)
 
     def _scale_vec_q(
@@ -1853,10 +1901,25 @@ def _cylinder_box_sat_exact(
         m = max(abs(v_q[0]), abs(v_q[1]), abs(v_q[2]))
         return v_q if m == 0 else (v_q[0] / m, v_q[1] / m, v_q[2] / m)
 
+    def _sgn_q_sqrt(p: Fraction, q: Fraction, k2: Fraction) -> int:
+        """Exact sign (-1, 0, 1) of ``p + q * sqrt(k2)`` for ``k2 > 0``."""
+        if q == 0:
+            return (p > 0) - (p < 0)
+        if p == 0:
+            return (q > 0) - (q < 0)
+        if (p > 0) == (q > 0):
+            return 1 if p > 0 else -1
+        diff = p * p - q * q * k2
+        if diff == 0:
+            return 0
+        return (1 if p > 0 else -1) if diff > 0 else (1 if q > 0 else -1)
+
     def _min_pen_circle(
         v1_q: tuple[Fraction, Fraction, Fraction],
         v2_q: tuple[Fraction, Fraction, Fraction],
-    ) -> float:
+        *,
+        vertex_k2: Fraction | None = None,
+    ) -> float | object:
         a_proj = [(_dot_exact(ax, v1_q), _dot_exact(ax, v2_q)) for ax in box_axes_q]
         active_axes = [
             (hb_q[k], a_proj[k][0], a_proj[k][1])
@@ -1869,8 +1932,75 @@ def _cylinder_box_sat_exact(
         g11 = _dot_exact(v1_q, v1_q)
         g12 = _dot_exact(v1_q, v2_q)
         g22 = _dot_exact(v2_q, v2_q)
+        separated = False
+
+        if vertex_k2 is not None:
+            # On v1=(kx, ky, 0), v2=(0, 0, 1), each open cone in u > 0 is linear in
+            # (K*u, v), so the exact unconstrained minimum lies in Q(sqrt(vertex_k2)).
+            slopes = sorted(
+                {-pu / pv for pu, pv in (*a_proj, (f0, f1), (bc_u, bc_v)) if pv != 0}
+            )
+            sample_vs = [
+                slopes[0] - f1,
+                *((slopes[i] + slopes[i + 1]) / 2 for i in range(len(slopes) - 1)),
+                slopes[-1] + f1,
+            ]
+            for v_m in sample_vs:
+                s_axes = [1 if pu + v_m * pv > 0 else -1 for _, pu, pv in active_axes]
+                bc_val = bc_u + v_m * bc_v
+                s_bc = (bc_val > 0) - (bc_val < 0)
+                s_z = (v_m > 0) - (v_m < 0)
+                c_u = (
+                    sum(
+                        hb_k * s_k * pu
+                        for (hb_k, pu, _), s_k in zip(active_axes, s_axes, strict=True)
+                    )
+                    - s_bc * bc_u
+                )
+                c_v = (
+                    sum(
+                        hb_k * s_k * pv
+                        for (hb_k, _, pv), s_k in zip(active_axes, s_axes, strict=True)
+                    )
+                    - s_bc * bc_v
+                    + s_z * hl_q
+                )
+                if _sgn_q_sqrt(-c_u, -r_q, vertex_k2) <= 0:
+                    continue
+                if s_z != 0 and ((-c_v > 0) - (-c_v < 0)) != s_z:
+                    continue
+                if any(
+                    _sgn_q_sqrt(
+                        pu * (-c_u) - pv * c_v * vertex_k2,
+                        -pu * r_q,
+                        vertex_k2,
+                    )
+                    != s_k
+                    for (_, pu, pv), s_k in zip(active_axes, s_axes, strict=True)
+                ):
+                    continue
+                if (
+                    s_bc != 0
+                    and _sgn_q_sqrt(
+                        bc_u * (-c_u) - bc_v * c_v * vertex_k2,
+                        -bc_u * r_q,
+                        vertex_k2,
+                    )
+                    != s_bc
+                ):
+                    continue
+                if tol_q < 0 or (
+                    _sgn_q_sqrt(
+                        c_u * c_u + vertex_k2 * (r_q * r_q + c_v * c_v - tol_q * tol_q),
+                        2 * r_q * c_u,
+                        vertex_k2,
+                    )
+                    > 0
+                ):
+                    return sep_sentinel
 
         def eval_uv(u: Fraction, v: Fraction) -> float:
+            nonlocal separated
             nx = u * v1_q[0] + v * v2_q[0]
             ny = u * v1_q[1] + v * v2_q[1]
             nz = u * z1 + v * z2
@@ -1882,22 +2012,30 @@ def _cylinder_box_sat_exact(
             ns = (nx / max_c, ny / max_c, nz / max_c)
             box_ext = sum(hb_k * abs(us * pu + vs * pv) for hb_k, pu, pv in active_axes)
             num_s = box_ext - abs(us * bc_u + vs * bc_v) + hl_q * abs(ns[2])
+            if _pen_lt_neg_tol(num_s, ns):
+                separated = True
+                return -math.inf
             return _eval_pen_from_ns(num_s, ns)
 
         def eval_angle(theta: float) -> float:
             return eval_uv(Fraction(math.cos(theta)), Fraction(math.sin(theta)))
 
-        best_c = min(eval_uv(f1, f0), eval_uv(f0, f1))
-        if best_c < -tol_f:
-            return best_c
+        best_c = eval_uv(f1, f0)
+        if separated:
+            return sep_sentinel
+        cand_v = eval_uv(f0, f1)
+        if separated:
+            return sep_sentinel
+        best_c = min(best_c, cand_v)
         cuts = [0.0, math.pi]
         for pu, pv in (*a_proj, (z1, z2), (bc_u, bc_v)):
             ab_scale = max(abs(pu), abs(pv))
             if ab_scale == 0:
                 continue
-            best_c = min(best_c, eval_uv(pv, -pu))
-            if best_c < -tol_f:
-                return best_c
+            cand_v = eval_uv(pv, -pu)
+            if separated:
+                return sep_sentinel
+            best_c = min(best_c, cand_v)
             af, bf = float(pu / ab_scale), float(pv / ab_scale)
             cuts.append(math.atan2(-af, bf) % math.pi)
         if z1 != 0 or z2 != 0:
@@ -1905,9 +2043,10 @@ def _cylinder_box_sat_exact(
             v_ext = g11 * z2 - g12 * z1
             ext_scale = max(abs(u_ext), abs(v_ext))
             if ext_scale != 0:
-                best_c = min(best_c, eval_uv(u_ext, v_ext))
-                if best_c < -tol_f:
-                    return best_c
+                cand_v = eval_uv(u_ext, v_ext)
+                if separated:
+                    return sep_sentinel
+                best_c = min(best_c, cand_v)
                 cuts.append(
                     math.atan2(float(v_ext / ext_scale), float(u_ext / ext_scale))
                     % math.pi
@@ -1921,10 +2060,13 @@ def _cylinder_box_sat_exact(
             for sub in range(4):
                 samples.append(lo + (hi - lo) * (sub / 4.0))
         samples.append(math.pi)
-        vals = [(theta, eval_angle(theta)) for theta in samples]
+        vals: list[tuple[float, float]] = []
+        for theta in samples:
+            val = eval_angle(theta)
+            if separated:
+                return sep_sentinel
+            vals.append((theta, val))
         best_c = min(best_c, min(val for _, val in vals))
-        if best_c < -tol_f:
-            return best_c
         phi = (math.sqrt(5.0) - 1.0) * 0.5
         count = len(vals) - 1
         for idx in range(count):
@@ -1948,12 +2090,17 @@ def _cylinder_box_sat_exact(
                 b = vals[idx + 1][0]
                 c = b - phi * (b - a)
                 d = a + phi * (b - a)
-                fc, fd = eval_angle(c), eval_angle(d)
+                fc = eval_angle(c)
+                if separated:
+                    return sep_sentinel
+                fd = eval_angle(d)
+                if separated:
+                    return sep_sentinel
                 for _ in range(64):
                     if c <= a or d >= b:
                         break
                     if fc == -math.inf or fd == -math.inf:
-                        return -math.inf
+                        break
                     if math.isnan(fc) or math.isnan(fd):
                         if math.isfinite(fc):
                             best_c = min(best_c, fc)
@@ -1966,44 +2113,54 @@ def _cylinder_box_sat_exact(
                         a, c, fc = c, d, fd
                         d = a + phi * (b - a)
                         fd = eval_angle(d)
+                        if separated:
+                            return sep_sentinel
                         continue
                     if fd == math.inf:
                         b, d, fd = d, c, fc
                         c = b - phi * (b - a)
                         fc = eval_angle(c)
+                        if separated:
+                            return sep_sentinel
                         continue
                     if fc < fd:
                         b, d, fd = d, c, fc
                         c = b - phi * (b - a)
                         fc = eval_angle(c)
+                        if separated:
+                            return sep_sentinel
                     else:
                         a, c, fc = c, d, fd
                         d = a + phi * (b - a)
                         fd = eval_angle(d)
-                if math.isfinite(fc) or fc == -math.inf:
+                        if separated:
+                            return sep_sentinel
+                if math.isfinite(fc):
                     best_c = min(best_c, fc)
-                if math.isfinite(fd) or fd == -math.inf:
+                if math.isfinite(fd):
                     best_c = min(best_c, fd)
-                if best_c < -tol_f:
-                    return best_c
         return best_c
 
-    best = _pen_exact((f0, f0, f1))
-    if best < -tol_f:
+    first = _pen_exact((f0, f0, f1))
+    if first is sep_sentinel:
         return None
+    best: float = first  # type: ignore[assignment]
     for axis_q in box_axes_q:
-        best = min(best, _pen_exact(axis_q))
-        if best < -tol_f:
+        cand = _pen_exact(axis_q)
+        if cand is sep_sentinel:
             return None
+        best = min(best, cand)  # type: ignore[type-var]
         cross_q = (-axis_q[1], axis_q[0], f0)
         if cross_q[0] != 0 or cross_q[1] != 0:
-            best = min(best, _pen_exact(cross_q))
-            if best < -tol_f:
+            cand = _pen_exact(cross_q)
+            if cand is sep_sentinel:
                 return None
+            best = min(best, cand)  # type: ignore[type-var]
     if d2_sq > 0:
-        best = min(best, _pen_exact((closest_q[0], closest_q[1], f0)))
-        if best < -tol_f:
+        cand = _pen_exact((closest_q[0], closest_q[1], f0))
+        if cand is sep_sentinel:
             return None
+        best = min(best, cand)  # type: ignore[type-var]
     for edge_q in box_axes_q:
         edge_norm_sq = _dot_exact(edge_q, edge_q)
         if edge_norm_sq == 0:
@@ -2015,9 +2172,10 @@ def _cylinder_box_sat_exact(
         )
         v1_q = _scale_vec_q(_cross_exact(edge_q, ref_q))
         v2_q = _scale_vec_q(_cross_exact(edge_q, v1_q))
-        best = min(best, _min_pen_circle(v1_q, v2_q))
-        if best < -tol_f:
+        cand = _min_pen_circle(v1_q, v2_q)
+        if cand is sep_sentinel:
             return None
+        best = min(best, cand)  # type: ignore[type-var]
     seen_azimuths: set[tuple[Fraction, Fraction]] = set()
     for corner_q in corners_q:
         cx, cy = corner_q[0], corner_q[1]
@@ -2030,11 +2188,11 @@ def _cylinder_box_sat_exact(
         if key in seen_azimuths:
             continue
         seen_azimuths.add(key)
-        best = min(best, _min_pen_circle((key[0], key[1], f0), (f0, f0, f1)))
-        if best < -tol_f:
+        k2 = key[0] * key[0] + key[1] * key[1]
+        cand = _min_pen_circle((key[0], key[1], f0), (f0, f0, f1), vertex_k2=k2)
+        if cand is sep_sentinel:
             return None
-    if best < -tol_f:
-        return None
+        best = min(best, cand)  # type: ignore[type-var]
     return 0.0 if is_disjoint else max(0.0, best)
 
 
