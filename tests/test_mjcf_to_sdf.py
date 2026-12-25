@@ -315,8 +315,21 @@ def test_translate_and_compute_rangefinder_sensors(tmp_path):
     )
     # Wall front face is at x = 2.0 - 0.1 = 1.9 m; site is at x = 0.0, z = 0.7.
     assert readings["range_front"] == pytest.approx([1.9], abs=1e-6)
-    # Cutoff is 1.0 m < 1.9 m, so range_short reports -1.0 (no hit within cutoff).
-    assert readings["range_short"] == [-1.0]
+    # Cutoff is 1.0 m < 1.9 m, so range_short clamps the hit distance to cutoff (MuJoCo parity).
+    assert readings["range_short"] == pytest.approx([1.0], abs=1e-6)
+
+    # Positive cutoff above or equal to hit distance reports the exact hit distance.
+    far_and_exact = compute_sensor_values(
+        [
+            {**translated.sensors[1], "name": "range_far", "cutoff": 5.0},
+            {**translated.sensors[1], "name": "range_exact", "cutoff": 1.9},
+        ],
+        translated.initial_link_states,
+        (0.0, 0.0, -9.81),
+        wall_geometry,
+    )
+    assert far_and_exact["range_far"] == pytest.approx([1.9], abs=1e-6)
+    assert far_and_exact["range_exact"] == pytest.approx([1.9], abs=1e-6)
 
     open_readings = compute_sensor_values(
         list(translated.sensors),
@@ -325,6 +338,7 @@ def test_translate_and_compute_rangefinder_sensors(tmp_path):
         (),
     )
     assert open_readings["range_front"] == [-1.0]
+    assert open_readings["range_short"] == [-1.0]
 
 
 def test_step_control_period_rejects_non_advancing_and_short_steps():
@@ -3081,12 +3095,238 @@ def test_rangefinder_cutoff_validation(tmp_path):
     assert compute_sensor_values(
         [{**base_sensor, "cutoff": exact_hit}], state, (0.0, 0.0, -9.81), wall
     )["rf"] == [exact_hit]
+    below_hit = math.nextafter(exact_hit, 0.0)
     assert compute_sensor_values(
-        [{**base_sensor, "cutoff": math.nextafter(exact_hit, 0.0)}],
+        [{**base_sensor, "cutoff": below_hit}],
         state,
         (0.0, 0.0, -9.81),
         wall,
-    )["rf"] == [-1.0]
+    )["rf"] == [below_hit]
     assert compute_sensor_values(
         [{**base_sensor, "cutoff": 1.0}], state, (0.0, 0.0, -9.81), wall
+    )["rf"] == [1.0]
+    assert compute_sensor_values(
+        [{**base_sensor, "cutoff": 1.0}], state, (0.0, 0.0, -9.81), ()
     )["rf"] == [-1.0]
+
+
+def test_frame_sensors_world_ref_strict_objtype_duplicates_and_no_aliasing(tmp_path):
+    base_body = (
+        '<worldbody><body name="base" pos="1 2 0.5"><freejoint/>'
+        '<site name="s1" pos="0.2 0 0"/>'
+        '<site name="s2" pos="-0.1 0.3 0"/>'
+        "</body></worldbody>"
+    )
+    # body/xbody "world" as reference behaves identically to omitting ref.
+    xml_world = (
+        f"<mujoco>{base_body}<sensor>"
+        '<framepos name="fp_world_body" objtype="site" objname="s1" reftype="body" refname="world"/>'
+        '<framequat name="fq_world_xbody" objtype="site" objname="s1" reftype="xbody" refname="world"/>'
+        '<framepos name="fp_world_obj" objtype="body" objname="world" reftype="body" refname="base"/>'
+        '<framelinvel name="fv_world_obj" objtype="xbody" objname="world"/>'
+        '<framepos name="fp_share_a" objtype="site" objname="s1"/>'
+        '<framepos name="fp_share_b" objtype="site" objname="s1" reftype="site" refname="s1"/>'
+        "</sensor></mujoco>"
+    )
+    names = [
+        "fp_world_body",
+        "fq_world_xbody",
+        "fp_world_obj",
+        "fv_world_obj",
+        "fp_share_a",
+        "fp_share_b",
+    ]
+    tr = _translate_xml(tmp_path, xml_world, sensors=names)
+    by_name = {s["name"]: s for s in tr.sensors}
+    assert "ref" not in by_name["fp_world_body"]
+    assert "ref" not in by_name["fq_world_xbody"]
+    assert by_name["fp_world_obj"]["link"] is None
+    assert by_name["fp_world_obj"]["ref"]["link"] == "base"
+    assert by_name["fv_world_obj"]["link"] is None
+
+    # Dict list fields are not aliased across sensors sharing a site or between target and ref.
+    assert by_name["fp_share_a"]["local_pos"] is not by_name["fp_share_b"]["local_pos"]
+    assert (
+        by_name["fp_share_a"]["local_pos"]
+        is not by_name["fp_share_b"]["ref"]["local_pos"]
+    )
+    assert (
+        by_name["fp_share_a"]["local_quat"]
+        is not by_name["fp_share_b"]["ref"]["local_quat"]
+    )
+
+    c45 = math.sqrt(0.5)
+    rz90 = [c45, 0.0, 0.0, c45]
+    link_states = {
+        "base": {
+            "pos": [1.0, 2.0, 0.5],
+            "quat": rz90,
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+    }
+    out = compute_sensor_values(list(tr.sensors), link_states, (0.0, 0.0, -9.81))
+    assert out["fp_world_body"] == pytest.approx([1.0, 2.2, 0.5], abs=1e-9)
+    assert out["fq_world_xbody"] == pytest.approx(rz90, abs=1e-9)
+    # World origin expressed in base frame (at (1, 2, 0.5) rotated Rz(+90 deg)):
+    #   Rz(-90) * (-1, -2, -0.5) = (-2, 1, -0.5).
+    assert out["fp_world_obj"] == pytest.approx([-2.0, 1.0, -0.5], abs=1e-9)
+    assert out["fv_world_obj"] == [0.0, 0.0, 0.0]
+
+    # reftype="site" refname="world" is not valid ("world" is a body, not a site).
+    bad_site_world = (
+        f"<mujoco>{base_body}<sensor>"
+        '<framepos name="fp" objtype="site" objname="s1" reftype="site" refname="world"/>'
+        "</sensor></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="sensor 'fp'"):
+        _translate_xml(tmp_path, bad_site_world, sensors=["fp"])
+
+    # Cross-type site/body attribute fallbacks are rejected.
+    for bad_fallback in (
+        '<framepos name="fp" objtype="site" body="base"/>',
+        '<framepos name="fp" body="base"/>',
+        '<framepos name="fp" objtype="body" site="s1"/>',
+        '<framepos name="fp" objtype="xbody" site="s1"/>',
+    ):
+        xml_bad = f"<mujoco>{base_body}<sensor>{bad_fallback}</sensor></mujoco>"
+        with pytest.raises(ContractValidationError, match="sensor 'fp'"):
+            _translate_xml(tmp_path, xml_bad, sensors=["fp"])
+
+    # Duplicate sensor names fail even if the second fails ref validation or uses another tag.
+    for dup_sensors in (
+        (
+            '<framepos name="dup" objtype="site" objname="s1"/>'
+            '<framepos name="dup" objtype="site" objname="s2" refname="base"/>'
+        ),
+        (
+            '<framepos name="dup" objtype="site" objname="s1"/><gyro name="dup" site="s2"/>'
+        ),
+        (
+            '<touch name="dup" site="s1"/><framepos name="dup" objtype="site" objname="s1"/>'
+        ),
+    ):
+        xml_dup = f"<mujoco>{base_body}<sensor>{dup_sensors}</sensor></mujoco>"
+        with pytest.raises(ContractValidationError, match="duplicate MJCF sensor name"):
+            _translate_xml(tmp_path, xml_dup, sensors=[])
+
+
+def test_frame_sensors_extreme_value_overflow_fallback():
+    c45 = math.sqrt(0.5)
+    rz90 = [c45, 0.0, 0.0, c45]
+    unit_spec = {
+        "local_pos": [0.0, 0.0, 0.0],
+        "local_quat": [1.0, 0.0, 0.0, 0.0],
+    }
+    sensors = [
+        {
+            "name": "fp",
+            "type": "framepos",
+            "link": "obj",
+            **unit_spec,
+            "ref": {"link": "ref", **unit_spec},
+        },
+        {
+            "name": "fv",
+            "type": "framelinvel",
+            "link": "obj",
+            **unit_spec,
+            "ref": {"link": "ref", **unit_spec},
+        },
+        {
+            "name": "fa",
+            "type": "frameangvel",
+            "link": "obj",
+            **unit_spec,
+            "ref": {"link": "ref", **unit_spec},
+        },
+    ]
+
+    # Huge separation with zero reference angular velocity must not emit NaN in framelinvel.
+    states_zero_ang = {
+        "obj": {
+            "pos": [1e308, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [1.0, 2.0, 3.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "ref": {
+            "pos": [-1e308, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    out = compute_sensor_values(sensors, states_zero_ang, (0.0, 0.0, -9.81))
+    assert out["fv"] == [1.0, 2.0, 3.0]
+    assert out["fp"] == [math.inf, 0.0, 0.0]
+
+    # Overflowing separation with non-zero rangvel yields exact finite Coriolis term.
+    states_cor = {
+        "obj": {
+            "pos": [1e308, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [1e308, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "ref": {
+            "pos": [-1e308, 0.0, 0.0],
+            "quat": rz90,
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [-1e308, 0.5, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    out_cor = compute_sensor_values(sensors, states_cor, (0.0, 0.0, -9.81))
+    # rvec = (2e308, 0, 0), rangvel = (-1e308, 0.5, 0) => cor = (0, 0, 1e308).
+    # Rz(-90) * (0, 0, 1e308) = (0, 0, 1e308); Rz(-90) * (2e308, -0.5, 0) = (-0.5, -inf, 0).
+    assert out_cor["fv"] == pytest.approx([0.0, 0.0, 1e308], rel=1e-12)
+    assert out_cor["fa"][0] == pytest.approx(-0.5, abs=1e-12)
+    assert out_cor["fa"][1] == -math.inf
+    assert out_cor["fa"][2] == 0.0
+
+    # Exact cancellation between overflowing lv_diff (+2e308) and cor (-2e308).
+    states_cancel = {
+        "obj": {
+            "pos": [1e308, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 1.5e308],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "ref": {
+            "pos": [0.0, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, -0.5e308],
+            "angvel": [0.0, -2.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    out_cancel = compute_sensor_values([sensors[1]], states_cancel, (0.0, 0.0, -9.81))
+    assert out_cancel["fv"] == [0.0, 0.0, 0.0]
+
+    # Exact rotation when float64 quat_rotate overflows inside t = 2 * cross(u, v)
+    # (1.5e308 * sqrt(2) > float max) keeps exact finite components.
+    states_rot_ovf = {
+        "obj": {
+            "pos": [1.5e308, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [1.5e308, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "ref": {
+            "pos": [0.0, 0.0, 0.0],
+            "quat": [1.0, 0.0, 0.0, 1.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    out_rot = compute_sensor_values(sensors, states_rot_ovf, (0.0, 0.0, -9.81))
+    assert out_rot["fp"] == pytest.approx([0.0, -1.5e308, 0.0], rel=1e-12)
+    assert out_rot["fa"] == pytest.approx([0.0, -1.5e308, 0.0], rel=1e-12)
