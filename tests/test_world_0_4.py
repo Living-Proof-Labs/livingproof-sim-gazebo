@@ -11984,3 +11984,391 @@ def test_collider_guards_ray_box_and_safe_repr():
         del bad_v03["dimensions"]
         with pytest.raises(realization.Unsupported, match="<int with "):
             realization.supported(bad_v03, ext_v03)
+
+
+def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
+    """Guard unknown-key sorting/repr, to_sdf probe, probe_start, boxes_reached, and _world_worker."""
+    import math
+    import subprocess
+    import sys
+    import types
+    from collections import UserString
+    from decimal import Decimal
+    from fractions import Fraction
+
+    huge = 10**5000
+
+    def _base_v04():
+        return {
+            "format": "livingproof-world/0.4",
+            "id": "w",
+            "content_version": "0.1.0",
+            "units": "m",
+            "dimensions": {"wall_height": 2.0},
+            "geometry": [
+                {
+                    "name": "floor",
+                    "type": "box",
+                    "role": "floor",
+                    "centre": [0.0, 0.0, -0.1],
+                    "size": [10.0, 10.0, 0.2],
+                }
+            ],
+            "places": [
+                {
+                    "name": "spawn",
+                    "type": "pose",
+                    "position": [0.0, 0.0, 0.0],
+                    "yaw_deg": 0.0,
+                },
+                {
+                    "name": "end",
+                    "type": "segment",
+                    "points": [[1.0, -0.5, 0.0], [1.0, 0.5, 0.0]],
+                    "reference": [1.0, 0.0, 0.0],
+                },
+                {
+                    "name": "start-line",
+                    "type": "segment",
+                    "points": [[0.0, -0.5, 0.0], [0.0, 0.5, 0.0]],
+                    "reference": [0.0, 0.0, 0.0],
+                },
+                {
+                    "name": "r",
+                    "type": "polyline",
+                    "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                },
+            ],
+            "traversals": [
+                {
+                    "name": "t",
+                    "from": "start-line",
+                    "start": "spawn",
+                    "route": "r",
+                    "finish": "end",
+                }
+            ],
+            "boundaries": {
+                "vertices": [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]],
+                "edges": [
+                    {"name": "e1", "kind": "wall"},
+                    {"name": "e2", "kind": "wall"},
+                    {"name": "e3", "kind": "wall"},
+                ],
+            },
+        }
+
+    ext_v04 = realization.default_realization(
+        "w", "0.1.0", world_format="livingproof-world/0.4"
+    )
+    ext_v03 = realization.default_realization(
+        "w", "0.1.0", world_format="livingproof-world/0.3"
+    )
+
+    # 1. supported() rejects non-dict world/extension cleanly.
+    with pytest.raises(realization.Unsupported, match="world must be an object"):
+        realization.supported(None, ext_v04)  # type: ignore[arg-type]
+    with pytest.raises(realization.Unsupported, match="extension must be an object"):
+        realization.supported(_base_v04(), None)  # type: ignore[arg-type]
+
+    # 2. All 9 unknown-key validation sites handle huge ints and mixed key types.
+    def _with_extra(d: dict, extras: dict) -> dict:
+        return {**d, **extras}
+
+    def _case_pairs(mutate):
+        return (
+            mutate({huge: 1}),
+            mutate({1: 1, "extra": 1}),
+        )
+
+    def _v03_base():
+        w = _base_v04()
+        w["format"] = "livingproof-world/0.3"
+        del w["dimensions"]
+        return w
+
+    cases = [
+        *_case_pairs(lambda ex: (_with_extra(_base_v04(), ex), ext_v04)),
+        *_case_pairs(
+            lambda ex: (
+                {
+                    **_base_v04(),
+                    "geometry": [_with_extra(_base_v04()["geometry"][0], ex)],
+                },
+                ext_v04,
+            )
+        ),
+        *_case_pairs(
+            lambda ex: (
+                {
+                    **_base_v04(),
+                    "geometry": [
+                        *_base_v04()["geometry"],
+                        _with_extra(
+                            {
+                                "name": "ramp-1",
+                                "role": "ramp",
+                                "type": "box",
+                                "centre": [0.0, 0.0, 0.2],
+                                "size": [1.0, 1.0, 0.1],
+                                "axis": "x",
+                                "pitch_deg": 5.0,
+                            },
+                            ex,
+                        ),
+                    ],
+                },
+                ext_v04,
+            )
+        ),
+        *_case_pairs(
+            lambda ex: (
+                {
+                    **_base_v04(),
+                    "geometry": [
+                        *_base_v04()["geometry"],
+                        _with_extra(
+                            {
+                                "name": "ramp-steps",
+                                "role": "ramp",
+                                "type": "steps",
+                                "centre": [0.0, 0.0, 0.1],
+                                "size": [1.0, 1.0, 0.2],
+                                "axis": "x",
+                                "steps": 2,
+                                "uphill": "+",
+                            },
+                            ex,
+                        ),
+                    ],
+                },
+                ext_v04,
+            )
+        ),
+        *_case_pairs(
+            lambda ex: (
+                {
+                    **_base_v04(),
+                    "places": [
+                        _with_extra(_base_v04()["places"][0], ex),
+                        *_base_v04()["places"][1:],
+                    ],
+                },
+                ext_v04,
+            )
+        ),
+        *_case_pairs(
+            lambda ex: (
+                {
+                    **_base_v04(),
+                    "boundaries": _with_extra(_base_v04()["boundaries"], ex),
+                },
+                ext_v04,
+            )
+        ),
+        *_case_pairs(
+            lambda ex: (
+                {
+                    **_v03_base(),
+                    "geometry": [_with_extra(_v03_base()["geometry"][0], ex)],
+                },
+                ext_v03,
+            )
+        ),
+        *_case_pairs(lambda ex: (_base_v04(), _with_extra(ext_v04, ex))),
+        *_case_pairs(
+            lambda ex: (
+                _base_v04(),
+                {**ext_v04, "physics": _with_extra(ext_v04["physics"], ex)},
+            )
+        ),
+    ]
+    for idx, (bad_w, bad_ext) in enumerate(cases):
+        expected = "<int with " if idx % 2 == 0 else "'extra'"
+        with pytest.raises(realization.Unsupported, match=expected):
+            realization.supported(bad_w, bad_ext)
+
+    # 3. to_sdf validates probe vectors strictly.
+    for bad_probe in (
+        [math.nan, 0.0, 0.0],
+        [0.0, 0.0],
+        [True, 0.0, 0.0],
+        [10**400, 0.0, 0.0],
+        ["0.0", 0.0, 0.0],
+        UserString("012"),
+        [Decimal("0.0"), 0.0, 0.0],
+        [Fraction(0), 0.0, 0.0],
+    ):
+        with pytest.raises(ValueError, match="probe must be a sequence of 3 finite"):
+            realization.to_sdf(_base_v04(), ext_v04, probe=bad_probe)  # type: ignore[arg-type]
+
+    # 4. probe_start rejects UserString and formats huge ints safely.
+    with pytest.raises(ValueError, match="has no pose place named"):
+        realization.probe_start(_base_v04(), ext_v04, start=UserString("spawn"))  # type: ignore[arg-type]
+    user_str_world = _base_v04()
+    user_str_world["places"] = [
+        {**user_str_world["places"][0], "name": UserString("spawn")},
+        *user_str_world["places"][1:],
+    ]
+    with pytest.raises(ValueError, match="has no pose place named"):
+        realization.probe_start(user_str_world, ext_v04, start="spawn")
+    with pytest.raises(ValueError, match="<int with "):
+        realization.probe_start(_base_v04(), ext_v04, start=huge)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="<int with "):
+        realization.probe_start({**_base_v04(), "id": huge}, ext_v04, start="missing")
+
+    # 5. boxes_reached rejects non-numeric radius/tol and bare str/bytes skip.
+    obs = {"o": {"min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]}}
+    for bad_num in ("0.1", UserString("0.1"), Decimal("0.1"), Fraction(1, 10)):
+        assert (
+            realization.boxes_reached(
+                [{"x": 0.0, "y": 0.0, "z": 0.0}], obs, bad_num, 0.0
+            )  # type: ignore[arg-type]
+            == []
+        )
+        assert (
+            realization.boxes_reached(
+                [{"x": 0.0, "y": 0.0, "z": 0.0}], obs, 0.0, bad_num
+            )  # type: ignore[arg-type]
+            == []
+        )
+    for bad_skip in ("floor", b"floor", UserString("floor")):
+        with pytest.raises(TypeError, match="skip must be a collection"):
+            realization.boxes_reached(
+                [{"x": 0.0, "y": 0.0, "z": 0.0}],
+                obs,
+                0.1,
+                0.0,
+                skip=bad_skip,  # type: ignore[arg-type]
+            )
+
+    # 6. realization._worker guards empty stdout cleanly.
+    def _empty_run(*args, **kwargs):
+        return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="empty")
+
+    monkeypatch.setattr(subprocess, "run", _empty_run)
+    with pytest.raises(RuntimeError, match="no output"):
+        realization._worker("<sdf/>", {"models": [], "markers": []})
+
+    # 7. _world_worker normalizes non-unit quaternions, rejects NaN, and formats axis safely.
+    try:
+        from livingproof_sim_gazebo import _world_worker as ww
+    except ModuleNotFoundError:
+        fake_gz = types.ModuleType("gz")
+        fake_math = types.ModuleType("gz.math7")
+        fake_msgs = types.ModuleType("gz.msgs10")
+        fake_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+        fake_contacts.Contacts = object  # type: ignore[attr-defined]
+        fake_sim = types.ModuleType("gz.sim8")
+        for attr in ("Joint", "Link", "Model", "TestFixture", "World", "world_entity"):
+            setattr(fake_sim, attr, object)
+        fake_transport = types.ModuleType("gz.transport13")
+        fake_transport.Node = object  # type: ignore[attr-defined]
+        stubs = {
+            "gz": fake_gz,
+            "gz.math7": fake_math,
+            "gz.msgs10": fake_msgs,
+            "gz.msgs10.contacts_pb2": fake_contacts,
+            "gz.sim8": fake_sim,
+            "gz.transport13": fake_transport,
+        }
+        for mod_name, mod in stubs.items():
+            monkeypatch.setitem(sys.modules, mod_name, mod)
+        import importlib
+
+        ww = importlib.import_module("livingproof_sim_gazebo._world_worker")
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Quat:
+        def __init__(self, w, x, y, z):
+            self._q = (w, x, y, z)
+
+        def w(self):
+            return self._q[0]
+
+        def x(self):
+            return self._q[1]
+
+        def y(self):
+            return self._q[2]
+
+        def z(self):
+            return self._q[3]
+
+    class _Box:
+        def min(self):
+            return _Vec(-1.0, -0.5, -0.1)
+
+        def max(self):
+            return _Vec(1.0, 0.5, 0.1)
+
+    class _Pose:
+        def __init__(self, pos, quat):
+            self._p = pos
+            self._q = quat
+
+        def pos(self):
+            return self._p
+
+        def rot(self):
+            return self._q
+
+    scaled = ww.world_aabb(
+        _Box(), _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 2.0, 0.0, 0.0))
+    )
+    assert scaled["min"] == pytest.approx([-1.0, -0.5, -0.1])
+    assert scaled["max"] == pytest.approx([1.0, 0.5, 0.1])
+    assert ww.rotation_deg(
+        _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 2.0, 0.0, 0.0))
+    ) == pytest.approx(180.0)
+    assert math.isnan(
+        ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), _Quat(math.nan, 0.0, 0.0, 0.0)))
+    )
+    assert math.isnan(
+        ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 0.0, 0.0, 0.0)))
+    )
+    with pytest.raises(ValueError, match="non-finite bounding box or pose"):
+        ww.world_aabb(
+            _Box(), _Pose(_Vec(math.nan, 0.0, 0.0), _Quat(1.0, 0.0, 0.0, 0.0))
+        )
+    with pytest.raises(ValueError, match="invalid pose quaternion"):
+        ww.world_aabb(_Box(), _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 0.0, 0.0, 0.0)))
+
+    # _world_worker.main handles huge int axis cleanly via _safe_repr.
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "_world_worker",
+            "dummy.sdf",
+            '{"models":[],"markers":[],"dt":0.001,"run":{"settle":0.0,"axis":1}}',
+        ],
+    )
+    with pytest.raises(ValueError, match="unsupported probe run axis 1"):
+        ww.main()
+    import json as _json
+
+    monkeypatch.setattr(
+        _json,
+        "loads",
+        lambda _s: {
+            "models": [],
+            "markers": [],
+            "dt": 0.001,
+            "run": {"settle": 0.0, "axis": huge},
+        },
+    )
+    with pytest.raises(ValueError, match="<int with "):
+        ww.main()

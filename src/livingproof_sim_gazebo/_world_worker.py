@@ -38,13 +38,21 @@ def world_aabb(local_box, pose):
     lo, hi = vec(local_box.min()), vec(local_box.max())
     pos = vec(pose.pos())
     quat = tuple(quat_list(pose))
+    if not all(math.isfinite(v) for v in (*lo, *hi, *pos, *quat)):
+        raise ValueError("non-finite bounding box or pose")
+    norm = math.hypot(*quat)
+    if not math.isfinite(norm) or norm == 0.0:
+        raise ValueError("invalid pose quaternion")
+    q_unit = tuple(v / norm for v in quat)
     corners = [
         tuple(pos[i] + off[i] for i in range(3))
         for x in (lo[0], hi[0])
         for y in (lo[1], hi[1])
         for z in (lo[2], hi[2])
-        for off in [_quat_rotate(quat, (x, y, z))]
+        for off in [_quat_rotate(q_unit, (x, y, z))]
     ]
+    if not all(math.isfinite(coord) for c in corners for coord in c):
+        raise ValueError("non-finite transformed bounding box")
     return {
         "min": [min(c[i] for c in corners) for i in range(3)],
         "max": [max(c[i] for c in corners) for i in range(3)],
@@ -53,7 +61,13 @@ def world_aabb(local_box, pose):
 
 def rotation_deg(pose):
     q = pose.rot()
-    return math.degrees(2 * math.acos(min(1.0, abs(q.w()))))
+    quat = (q.w(), q.x(), q.y(), q.z())
+    if not all(math.isfinite(v) for v in quat):
+        return math.nan
+    norm = math.hypot(*quat)
+    if not math.isfinite(norm) or norm == 0.0:
+        return math.nan
+    return math.degrees(2 * math.acos(min(1.0, abs(quat[0]) / norm)))
 
 
 def yaw_deg(pose):
@@ -254,7 +268,7 @@ def main():
     if run and run.get("axis") is not None:
         coord = run["axis"]
         if type(coord) is not str or coord not in ("x", "y"):
-            raise ValueError(f"unsupported probe run axis {coord!r}")
+            raise ValueError(f"unsupported probe run axis {_safe_repr(coord)}")
         run_speed = _finite_float(run.get("speed"), "probe run speed")
         if run.get("target") is not None:
             run_target = _finite_float(run["target"], "probe run target")
