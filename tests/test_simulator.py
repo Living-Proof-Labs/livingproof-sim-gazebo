@@ -922,3 +922,25 @@ def test_robot_loop_checks_nonzero_worker_exit_without_screencast(monkeypatch):
     sim._timestep = 0.001
     with pytest.raises(RuntimeError, match="rc=137.*worker crashed on shutdown"):
         sim._robot_loop("<sdf/>", {}, 0, {}, None)
+
+
+def test_point_box_within_probe_tol_validates_tol():
+    import math
+
+    from livingproof_sim_gazebo.simulator import _point_box_within_probe_tol
+
+    box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
+    for bad_tol in (math.nan, math.inf, -math.inf, True, False, "0.1", None):
+        hit, depth = _point_box_within_probe_tol((0.5, 0.0, 0.0), box, 0.0, bad_tol)  # type: ignore[arg-type]
+        assert hit is False
+        assert math.isnan(depth)
+    assert _point_box_within_probe_tol((0.5, 0.0, 0.0), box, 0.0, 0.0) == (True, 0.0)
+    assert _point_box_within_probe_tol((0.5 + 1e-9, 0.0, 0.0), box, 0.0, 1e-9) == (
+        True,
+        0.0,
+    )
+    hit_miss, depth_miss = _point_box_within_probe_tol(
+        (0.5 + 2e-9, 0.0, 0.0), box, 0.0, 1e-9
+    )
+    assert hit_miss is False
+    assert math.isnan(depth_miss)

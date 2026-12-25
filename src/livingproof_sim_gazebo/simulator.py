@@ -628,8 +628,10 @@ def _point_box_within_probe_tol(
     quat = prim.get("quat", realization._IDENTITY_QUAT)
     q_vals = realization._safe_vec(quat, 4)
     radius_f = realization._safe_float(radius)
+    tol_f_val = realization._safe_float(tol) if isinstance(tol, (int, float)) else None
     if (
         radius_f is None
+        or tol_f_val is None
         or p_vals is None
         or c_vals is None
         or s_vals is None
@@ -645,7 +647,7 @@ def _point_box_within_probe_tol(
         q_vals,  # type: ignore[arg-type]
     )
     rad_f = Fraction(radius_f)
-    tol_f = Fraction(float(tol))
+    tol_f = Fraction(tol_f_val)
     if all(m >= 0 for m in margins):
         depth_f = rad_f + min(margins)
         if depth_f < -tol_f:

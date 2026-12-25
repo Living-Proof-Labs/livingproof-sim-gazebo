@@ -285,20 +285,11 @@ def _ray_box_distance_exact_from_fractions(
     direction_f: tuple[Fraction, Fraction, Fraction],
     box: dict[str, Any],
 ) -> Fraction | None:
-    centre = box["centre"]
-    size = box["size"]
-    quat = box.get("quat", _IDENTITY_QUAT)
-    c_vals = _safe_vec(centre, 3)
-    s_vals = _safe_vec(size, 3)
-    q_vals = _safe_vec(quat, 4)
-    if c_vals is None or s_vals is None or q_vals is None:
+    parsed = _box_fractions(box)
+    if parsed is None:
         return None
-    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
-    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
-    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
-    if any(s < 0.0 for s in sf):
-        return None
-    return _ray_box_distance_fraction(origin_f, direction_f, cf, sf, qf_raw)
+    cf, sf, qf_exact = parsed
+    return _ray_box_distance_fraction(origin_f, direction_f, cf, sf, qf_exact)
 
 
 def compute_sensor_values(
@@ -2556,23 +2547,11 @@ def compute_collider_contacts(
             subnormal_half = 2.0 * cyl_hl != cyl_len
         else:
             raw_size = params["size"]
-            if (
-                not isinstance(raw_size, Sequence)
-                or isinstance(raw_size, (str, bytes, bytearray, memoryview, range))
-                or len(raw_size) != 3
-            ):
+            size_vals = _safe_vec(raw_size, 3)
+            if size_vals is None:
                 continue
-            sx = _safe_float(raw_size[0])
-            sy = _safe_float(raw_size[1])
-            sz = _safe_float(raw_size[2])
-            if (
-                sx is None
-                or sy is None
-                or sz is None
-                or sx < 0.0
-                or sy < 0.0
-                or sz < 0.0
-            ):
+            sx, sy, sz = size_vals
+            if sx < 0.0 or sy < 0.0 or sz < 0.0:
                 continue
             box_size = (sx, sy, sz)
             box_half = (0.5 * sx, 0.5 * sy, 0.5 * sz)
@@ -2581,7 +2560,9 @@ def compute_collider_contacts(
 
         lpos = tuple(st["pos"])
         lquat_raw = tuple(st["quat"])
-        col_lquat_raw = tuple(col["local_quat"])
+        col_lquat_raw = (
+            _IDENTITY_QUAT if shape == "sphere" else tuple(col["local_quat"])
+        )
         local_pos = tuple(col["local_pos"])
         lquat = _normalize_quat_float(lquat_raw)
         col_lquat = (

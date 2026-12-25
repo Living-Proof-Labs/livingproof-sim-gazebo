@@ -11712,3 +11712,275 @@ def test_unsupported_huge_int_boxes_reached_exact_and_thin_ramp_underside(
         0.0,
         1.0,
     )
+
+
+def test_collider_guards_ray_box_and_safe_repr():
+    """Sphere omitted local_quat, box UserString size, ray-box reuse, and safe repr."""
+    from collections import UserString
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import _robot_worker
+
+    floor = [
+        {
+            "name": "floor",
+            "role": "floor",
+            "type": "box",
+            "centre": [0.0, 0.0, -0.5],
+            "size": [10.0, 10.0, 1.0],
+        }
+    ]
+    st = {"pos": [0.0, 0.0, 0.1], "quat": [1.0, 0.0, 0.0, 0.0]}
+
+    # 1. Sphere collider omitting local_quat or carrying NaN local_quat stays valid.
+    sphere_omitted = {
+        "name": "s_omitted",
+        "link": "base",
+        "shape": "sphere",
+        "local_pos": [0.0, 0.0, 0.0],
+        "params": {"radius": 0.5},
+    }
+    assert _robot_worker.compute_collider_contacts(
+        [sphere_omitted], {"base": st}, floor
+    ) == [{"geom_a": "floor", "geom_b": "s_omitted", "depth": pytest.approx(0.4)}]
+    sphere_nan_quat = {
+        **sphere_omitted,
+        "name": "s_nan_q",
+        "local_quat": [math.nan, 0.0, 0.0, 0.0],
+    }
+    assert _robot_worker.compute_collider_contacts(
+        [sphere_nan_quat], {"base": st}, floor
+    ) == [{"geom_a": "floor", "geom_b": "s_nan_q", "depth": pytest.approx(0.4)}]
+
+    # 2. Box collider rejects UserString size via _safe_vec.
+    box_user_string = {
+        "name": "b_user_str",
+        "link": "base",
+        "shape": "box",
+        "local_pos": [0.0, 0.0, 0.0],
+        "local_quat": [1.0, 0.0, 0.0, 0.0],
+        "params": {"size": UserString("123")},
+    }
+    assert (
+        _robot_worker.compute_collider_contacts([box_user_string], {"base": st}, floor)
+        == []
+    )
+    box_ok = {
+        **box_user_string,
+        "name": "b_ok",
+        "params": {"size": [0.4, 0.4, 0.4]},
+    }
+    assert _robot_worker.compute_collider_contacts([box_ok], {"base": st}, floor) == [
+        {"geom_a": "b_ok", "geom_b": "floor", "depth": pytest.approx(0.1)}
+    ]
+
+    # 3. _ray_box_distance_exact_from_fractions delegates to _box_fractions.
+    zero_quat_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 2.0, 2.0],
+        "quat": [0.0, 0.0, 0.0, 0.0],
+    }
+    assert _robot_worker._ray_box_distance_exact_from_fractions(
+        (Fraction(-3), Fraction(0), Fraction(0)),
+        (Fraction(1), Fraction(0), Fraction(0)),
+        zero_quat_box,
+    ) == Fraction(2)
+    assert (
+        _robot_worker._ray_box_distance_exact_from_fractions(
+            (Fraction(-3), Fraction(0), Fraction(0)),
+            (Fraction(1), Fraction(0), Fraction(0)),
+            {**zero_quat_box, "size": UserString("222")},
+        )
+        is None
+    )
+    assert (
+        _robot_worker._ray_box_distance_exact_from_fractions(
+            (Fraction(-3), Fraction(0), Fraction(0)),
+            (Fraction(1), Fraction(0), Fraction(0)),
+            {**zero_quat_box, "size": [2.0, -1.0, 2.0]},
+        )
+        is None
+    )
+
+    # 4. Oversized ints in untrusted metadata raise SpecError / Unsupported, not ValueError.
+    huge = 10**5000
+    with pytest.raises(realization.SpecError, match="<int with "):
+        realization._require_sha256(huge)  # type: ignore[arg-type]
+
+    def _base_v04():
+        return {
+            "format": "livingproof-world/0.4",
+            "id": "w",
+            "content_version": "0.1.0",
+            "units": "m",
+            "dimensions": {"wall_height": 2.0},
+            "geometry": [
+                {
+                    "name": "floor",
+                    "type": "box",
+                    "role": "floor",
+                    "centre": [0.0, 0.0, -0.1],
+                    "size": [10.0, 10.0, 0.2],
+                }
+            ],
+            "places": [
+                {
+                    "name": "spawn",
+                    "type": "pose",
+                    "position": [0.0, 0.0, 0.0],
+                    "yaw_deg": 0.0,
+                }
+            ],
+            "traversals": [
+                {
+                    "name": "t",
+                    "from": "spawn",
+                    "start": "spawn",
+                    "route": "r",
+                    "finish": "spawn",
+                }
+            ],
+        }
+
+    ext_v04 = realization.default_realization(
+        "w", "0.1.0", world_format="livingproof-world/0.4"
+    )
+    for bad_world in (
+        {
+            **_base_v04(),
+            "geometry": [
+                {
+                    "name": "g",
+                    "type": "box",
+                    "role": huge,
+                    "centre": [0.0, 0.0, -0.1],
+                    "size": [1.0, 1.0, 0.2],
+                }
+            ],
+        },
+        {
+            **_base_v04(),
+            "geometry": [
+                {
+                    "name": "g",
+                    "type": huge,
+                    "role": "floor",
+                    "centre": [0.0, 0.0, -0.1],
+                    "size": [1.0, 1.0, 0.2],
+                }
+            ],
+        },
+        {
+            **_base_v04(),
+            "geometry": [
+                {
+                    "name": "g",
+                    "type": huge,
+                    "role": "ramp",
+                    "centre": [0.0, 0.0, 0.5],
+                    "size": [1.0, 1.0, 0.1],
+                }
+            ],
+        },
+        {
+            **_base_v04(),
+            "geometry": [
+                {
+                    "name": "g",
+                    "type": "box",
+                    "role": "ramp",
+                    "centre": [0.0, 0.0, 0.5],
+                    "size": [1.0, 1.0, 0.1],
+                    "axis": huge,
+                    "pitch_deg": 10.0,
+                }
+            ],
+        },
+        {
+            **_base_v04(),
+            "geometry": [
+                {
+                    "name": "g",
+                    "type": "steps",
+                    "role": "ramp",
+                    "centre": [0.0, 0.0, 0.5],
+                    "size": [1.0, 1.0, 1.0],
+                    "axis": huge,
+                    "steps": 2,
+                    "uphill": "+",
+                }
+            ],
+        },
+        {
+            **_base_v04(),
+            "geometry": [
+                {
+                    "name": "g",
+                    "type": "steps",
+                    "role": "ramp",
+                    "centre": [0.0, 0.0, 0.5],
+                    "size": [1.0, 1.0, 1.0],
+                    "axis": "x",
+                    "steps": 2,
+                    "uphill": huge,
+                }
+            ],
+        },
+        {
+            **_base_v04(),
+            "places": [{"name": "p", "type": huge}],
+        },
+    ):
+        with pytest.raises(realization.Unsupported, match="<int with "):
+            realization.supported(bad_world, ext_v04)
+
+    bad_engine_world = _base_v04()
+    bad_engine_world["places"].append(
+        {
+            "name": "start-line",
+            "type": "segment",
+            "points": [[0.0, -0.5, 0.0], [0.0, 0.5, 0.0]],
+            "reference": [0.0, 0.0, 0.0],
+        }
+    )
+    bad_engine_world["places"].append(
+        {
+            "name": "r",
+            "type": "polyline",
+            "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        }
+    )
+    bad_engine_world["places"].append(
+        {
+            "name": "end",
+            "type": "segment",
+            "points": [[1.0, -0.5, 0.0], [1.0, 0.5, 0.0]],
+            "reference": [1.0, 0.0, 0.0],
+        }
+    )
+    bad_engine_world["traversals"][0]["from"] = "start-line"
+    bad_engine_world["traversals"][0]["finish"] = "end"
+    bad_engine_ext = {**ext_v04, "physics": {**ext_v04["physics"], "engine": huge}}
+    with pytest.raises(realization.Unsupported, match="<int with "):
+        realization.supported(bad_engine_world, bad_engine_ext)
+
+    ext_v03 = realization.default_realization(
+        "w", "0.1.0", world_format="livingproof-world/0.3"
+    )
+    for key in ("type", "role"):
+        bad_v03 = {
+            **bad_engine_world,
+            "format": "livingproof-world/0.3",
+            "geometry": [
+                {
+                    "name": "floor",
+                    "type": huge if key == "type" else "box",
+                    "role": huge if key == "role" else "floor",
+                    "centre": [0.0, 0.0, -0.1],
+                    "size": [10.0, 10.0, 0.2],
+                }
+            ],
+        }
+        del bad_v03["dimensions"]
+        with pytest.raises(realization.Unsupported, match="<int with "):
+            realization.supported(bad_v03, ext_v03)
