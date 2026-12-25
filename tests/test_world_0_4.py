@@ -13933,3 +13933,103 @@ def test_cylinder_tilted_edge_exact_separation():
     assert (
         worker_mod._exists_polys_pos_open([(-1, 2), (1, -2)], (0, 1), (1, 1)) is False
     )
+
+
+def test_world_04_dimensions_optional_value_validation():
+    class _IntSub(int):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    world = {
+        "format": realization.FORMAT_04,
+        "id": "dims-opt-check",
+        "content_version": "0.1.0",
+        "units": "m",
+        "dimensions": {"wall_height": 2.0},
+        "geometry": [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [2.0, 2.0, 0.1],
+            }
+        ],
+        "places": [
+            {
+                "name": "spawn-centre",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "start-line",
+                "type": "segment",
+                "points": [[-0.5, -0.5, 0.0], [-0.5, 0.5, 0.0]],
+                "reference": [-0.5, 0.0, 0.0],
+            },
+            {
+                "name": "path",
+                "type": "polyline",
+                "points": [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]],
+            },
+            {
+                "name": "finish-line",
+                "type": "segment",
+                "points": [[0.5, -0.5, 0.0], [0.5, 0.5, 0.0]],
+                "reference": [0.5, 0.0, 0.0],
+            },
+        ],
+        "traversals": [
+            {
+                "name": "cross",
+                "from": "start-line",
+                "start": "spawn-centre",
+                "route": "path",
+                "finish": "finish-line",
+            }
+        ],
+    }
+    ext = realization.default_realization("dims-opt-check", "0.1.0")
+    # Minimal dimensions object (wall_height only) and tiny positive optional values pass.
+    realization.supported(world, ext)
+    tiny = copy.deepcopy(world)
+    tiny["dimensions"].update(
+        {
+            "clear_width": 1e-323,
+            "wall_thickness": 0.15,
+            "floor_thickness": 1,
+        }
+    )
+    realization.supported(tiny, ext)
+
+    bad_values = (
+        "bogus",
+        -1.0,
+        0.0,
+        -0.0,
+        0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        None,
+        10**400,
+        _IntSub(1),
+        _FloatSub(1.0),
+    )
+    for key in ("clear_width", "wall_thickness", "floor_thickness"):
+        for bad in bad_values:
+            candidate = copy.deepcopy(world)
+            candidate["dimensions"][key] = bad
+            with pytest.raises(realization.Unsupported, match=rf"dimensions\.{key} "):
+                realization.supported(candidate, ext)
+
+    # wall_height error keeps precedence when both wall_height and an optional key are invalid.
+    both_bad = copy.deepcopy(world)
+    both_bad["dimensions"] = {"wall_height": 0.0, "clear_width": "bogus"}
+    with pytest.raises(realization.Unsupported, match=r"dimensions\.wall_height "):
+        realization.supported(both_bad, ext)
