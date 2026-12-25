@@ -4040,8 +4040,11 @@ def test_joint_limited_and_autolimits_parity(tmp_path):
     # Validation errors: limited="true" without range, invalid limited value, and bad range even when unlimited.
     for attrs, pat in (
         ('limited="true"', "limited='true' without range"),
+        ('limited="" range="-1 1"', "limited must be 'true', 'false', or 'auto'"),
+        ('limited="   " range="-1 1"', "limited must be 'true', 'false', or 'auto'"),
         ('limited="yes" range="-1 1"', "limited must be 'true', 'false', or 'auto'"),
         ('limited="0" range="-1 1"', "limited must be 'true', 'false', or 'auto'"),
+        ('limited="false" range=""', "not enough values to unpack"),
         ('limited="false" range="2 -2"', "requires finite range lo <= hi"),
         ('limited="false" range="nan 1"', "requires finite range lo <= hi"),
     ):
@@ -4052,3 +4055,66 @@ def test_joint_limited_and_autolimits_parity(tmp_path):
         )
         with pytest.raises(ValueError, match=pat):
             _tr(bad_xml)
+
+    # Inherited limited="true" without range fails; providing range on child succeeds.
+    inh_err_xml = (
+        '<mujoco><default><joint limited="true"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.1">'
+        '<joint name="floating_base_joint" type="free" limited="false"/>'
+        '<body name="b"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(ValueError, match="limited='true' without range"):
+        _tr(inh_err_xml)
+
+    # Root default limited="true", free joint bypass, childclass propagation, re-declared default,
+    # degree-mode slide joints, multiple compiler tags overriding autolimits, and lo == hi.
+    edge_xml = (
+        '<mujoco><compiler angle="degree" autolimits="true"/>'
+        '<compiler autolimits="false"/>'
+        "<default>"
+        '<default class="cls_unlim"><joint limited="false" range="-2 2"/></default>'
+        '<default class="cls_lim"><joint limited="true"/></default>'
+        "</default>"
+        '<default class="cls_unlim"><joint damping="0.1"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.1" childclass="cls_unlim">'
+        '<joint name="floating_base_joint" type="free" limited="false"/>'
+        '<body name="b1"><joint name="j_childclass" type="hinge" axis="0 1 0"/></body>'
+        '<body name="b2"><joint name="j_child_true" type="hinge" axis="0 1 0" limited="true"/></body>'
+        '<body name="b3"><joint name="j_inh_lim" class="cls_lim" type="hinge" axis="0 1 0" range="-30 30"/></body>'
+        '<body name="b4"><joint name="j_slide_true" type="slide" axis="1 0 0" limited="true" range="-2 2"/></body>'
+        '<body name="b5"><joint name="j_slide_auto" type="slide" axis="1 0 0" range="-2 2"/></body>'
+        '<body name="b6"><joint name="j_eq" type="hinge" axis="0 1 0" limited="true" range="0 0"/></body>'
+        "</body></worldbody></mujoco>"
+    )
+    tr_edge = _tr(edge_xml)
+    meta_edge = {j["name"]: j for j in tr_edge.joints}
+    lim_edge = _sdf_limits(tr_edge.sdf)
+    assert meta_edge["j_childclass"]["limited"] is False
+    assert lim_edge["j_childclass"] == pytest.approx((-1e6, 1e6))
+    assert meta_edge["j_child_true"]["limited"] is True
+    assert lim_edge["j_child_true"] == pytest.approx(
+        (-math.radians(2.0), math.radians(2.0))
+    )
+    assert meta_edge["j_inh_lim"]["limited"] is True
+    assert lim_edge["j_inh_lim"] == pytest.approx((-math.pi / 6.0, math.pi / 6.0))
+    assert meta_edge["j_slide_true"]["limited"] is True
+    assert meta_edge["j_slide_true"]["range"] == pytest.approx([-2.0, 2.0])
+    assert lim_edge["j_slide_true"] == pytest.approx((-2.0, 2.0))
+    assert meta_edge["j_slide_auto"]["limited"] is False
+    assert meta_edge["j_slide_auto"]["range"] == pytest.approx([-2.0, 2.0])
+    assert lim_edge["j_slide_auto"] == pytest.approx((-1e6, 1e6))
+    assert meta_edge["j_eq"]["limited"] is True
+    assert lim_edge["j_eq"] == pytest.approx((0.0, 0.0))
+
+    # Root <default><joint limited="true"/></default> does not break <joint type="free" limited="false"/>.
+    free_ok_xml = (
+        '<mujoco><default><joint limited="true"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.1">'
+        '<joint name="floating_base_joint" type="free" limited="false"/>'
+        '<body name="b"><joint name="j" type="hinge" axis="0 1 0" range="-1 1"/></body>'
+        "</body></worldbody></mujoco>"
+    )
+    tr_free = _tr(free_ok_xml)
+    assert [j["name"] for j in tr_free.joints] == ["j"]
+    assert tr_free.joints[0]["limited"] is True
