@@ -3339,14 +3339,23 @@ def test_frame_sensors_explicit_empty_objname_and_extra_world_dup_cases(tmp_path
         "</body></worldbody>"
     )
     # Explicit objname="" must not silently fall back to site=/body=.
-    for bad_empty in (
-        '<framepos name="fp" objtype="site" objname="" site="s1"/>',
-        '<framepos name="fp" objtype="body" objname="" body="base"/>',
-        '<framepos name="fp" objtype="xbody" objname="" body="base"/>',
+    for stype in (
+        "framequat",
+        "framepos",
+        "framexaxis",
+        "frameyaxis",
+        "framezaxis",
+        "framelinvel",
+        "frameangvel",
     ):
-        xml_bad = f"<mujoco>{base_body}<sensor>{bad_empty}</sensor></mujoco>"
-        with pytest.raises(ContractValidationError, match="sensor 'fp'"):
-            _translate_xml(tmp_path, xml_bad, sensors=["fp"])
+        for bad_empty in (
+            f'<{stype} name="fp" objtype="site" objname="" site="s1"/>',
+            f'<{stype} name="fp" objtype="body" objname="" body="base"/>',
+            f'<{stype} name="fp" objtype="xbody" objname="" body="base"/>',
+        ):
+            xml_bad = f"<mujoco>{base_body}<sensor>{bad_empty}</sensor></mujoco>"
+            with pytest.raises(ContractValidationError, match="sensor 'fp'"):
+                _translate_xml(tmp_path, xml_bad, sensors=["fp"])
 
     # world obj + world ref, and frame*axis/frameangvel with world obj and body ref.
     xml_extra = (
@@ -3602,7 +3611,7 @@ def test_frame_state_link_key_offsets_and_sensor_overflow_fallbacks():
     assert imu_out["gyr"] == pytest.approx([0.0, -1.5e308, 0.0], rel=1e-12)
     assert imu_out["acc"] == pytest.approx([0.0, -1.5e308, 0.0], rel=1e-12)
 
-    # Accelerometer subtraction overflow (linacc - gravity) stays finite/exact.
+    # Accelerometer subtraction overflow (linacc - gravity) overflows to exact signed inf.
     acc_sub = compute_sensor_values(
         [imu_sensors[2]],
         {
@@ -3641,3 +3650,279 @@ def test_frame_state_link_key_offsets_and_sensor_overflow_fallbacks():
     )
     assert all(math.isnan(v) for v in inf_out["vel"])
     assert inf_out["fp_noref"] == [math.inf, 0.0, 0.0]
+
+
+def test_sensor_exact_unnormalized_quat_and_rangefinder_origin_overflow():
+    id_q = [1.0, 0.0, 0.0, 0.0]
+    zero = [0.0, 0.0, 0.0]
+    # q=(3, 4, 0, 0) rotates (0, 1.5e308, 0) exactly to (0, -4.2e307, 1.44e308);
+    # float-normalizing q beforehand shifts the y component by ~1.28e292.
+    q34 = [3.0, 4.0, 0.0, 0.0]
+    q34_inv = [3.0, -4.0, 0.0, 0.0]
+    # Site offset in link frame cancels rotated lpos exactly only without prior float norm.
+    sensors_q34 = [
+        {
+            "name": "fp_noref",
+            "type": "framepos",
+            "link": "obj",
+            "local_pos": [0.0, 1.5e308, 0.0],
+            "local_quat": id_q,
+        },
+        {
+            "name": "fp_ref",
+            "type": "framepos",
+            "link": "obj",
+            "local_pos": [0.0, 1.5e308, 0.0],
+            "local_quat": id_q,
+            "ref": {
+                "link": "ref",
+                "local_pos": [0.0, 1.5e308, 0.0],
+                "local_quat": id_q,
+            },
+        },
+        {
+            "name": "vel",
+            "type": "velocimeter",
+            "link": "imu",
+            "local_pos": zero,
+            "local_quat": q34,
+        },
+        {
+            "name": "gyr",
+            "type": "gyro",
+            "link": "imu",
+            "local_pos": zero,
+            "local_quat": q34,
+        },
+        {
+            "name": "acc",
+            "type": "accelerometer",
+            "link": "imu",
+            "local_pos": zero,
+            "local_quat": q34,
+        },
+        {
+            "name": "fa_ref",
+            "type": "frameangvel",
+            "link": "imu",
+            "local_pos": zero,
+            "local_quat": id_q,
+            "ref": {
+                "link": "ref_id",
+                "local_pos": zero,
+                "local_quat": q34,
+            },
+        },
+    ]
+    states_q34 = {
+        "obj": {
+            "pos": [0.0, 4.2e307, -1.44e308],
+            "quat": q34,
+            "linvel": zero,
+            "angvel": zero,
+            "linacc": zero,
+        },
+        "ref": {
+            "pos": [0.0, 4.2e307, -1.44e308],
+            "quat": q34,
+            "linvel": zero,
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": zero,
+        },
+        "ref_id": {
+            "pos": zero,
+            "quat": id_q,
+            "linvel": zero,
+            "angvel": zero,
+            "linacc": zero,
+        },
+        "imu": {
+            "pos": zero,
+            "quat": id_q,
+            "linvel": [0.0, -4.2e307, 1.44e308],
+            "angvel": [0.0, -4.2e307, 1.44e308],
+            "linacc": [0.0, -4.2e307, 1.44e308],
+        },
+    }
+    q34_out = compute_sensor_values(sensors_q34, states_q34, (0.0, 0.0, 0.0))
+    # Exact R(q34) * (0, 1.5e308, 0) = (0, -4.2e307, 1.44e308), so the residual
+    # comes purely from float64 representation of -4.2e307 / 1.44e308, not ~1.28e292.
+    assert abs(q34_out["fp_noref"][1]) < 2e291
+    assert abs(q34_out["fp_noref"][2]) < 2e291
+    assert q34_out["fp_ref"] == [0.0, 0.0, 0.0]
+    assert q34_out["vel"][0] == 0.0
+    assert q34_out["vel"][1] == pytest.approx(1.5e308, rel=1e-15)
+    assert abs(q34_out["vel"][2]) < 2e292
+    assert q34_out["gyr"][1] == pytest.approx(1.5e308, rel=1e-15)
+    assert abs(q34_out["gyr"][2]) < 2e292
+    assert q34_out["acc"][1] == pytest.approx(1.5e308, rel=1e-15)
+    assert abs(q34_out["acc"][2]) < 2e292
+    assert q34_out["fa_ref"][1] == pytest.approx(1.5e308, rel=1e-15)
+    assert abs(q34_out["fa_ref"][2]) < 2e292
+
+    # Zero link/local quaternions act as identity on overflow fallback.
+    zero_q_out = compute_sensor_values(
+        [
+            {
+                "name": "vel_zq",
+                "type": "velocimeter",
+                "link": "z",
+                "local_pos": [1.5e308, 0.0, 0.0],
+                "local_quat": [0.0, 0.0, 0.0, 0.0],
+            },
+            {
+                "name": "fp_zq",
+                "type": "framepos",
+                "link": "z",
+                "local_pos": [1.5e308, 0.0, 0.0],
+                "local_quat": id_q,
+            },
+        ],
+        {
+            "z": {
+                "pos": [-1.5e308, 0.0, 0.0],
+                "quat": [0.0, 0.0, 0.0, 0.0],
+                "linvel": [1.5e308, 0.0, 0.0],
+                "angvel": [0.0, 0.0, 1.0],
+                "linacc": zero,
+            }
+        },
+        zero,
+    )
+    assert zero_q_out["fp_zq"] == [0.0, 0.0, 0.0]
+    assert zero_q_out["vel_zq"] == [1.5e308, 1.5e308, 0.0]
+
+    # Exact framelinvel with ref: non-zero Coriolis term with unnormalized q34.
+    fv_q34_out = compute_sensor_values(
+        [
+            {
+                "name": "fv_ref",
+                "type": "framelinvel",
+                "link": "obj",
+                "local_pos": [0.0, 1.5e308, 0.0],
+                "local_quat": q34_inv,
+                "ref": {
+                    "link": "ref",
+                    "local_pos": [0.0, 0.0, 0.0],
+                    "local_quat": id_q,
+                },
+            }
+        ],
+        {
+            "obj": {
+                "pos": [0.0, 4.2e307, -1.44e308],
+                "quat": q34,
+                "linvel": zero,
+                "angvel": zero,
+                "linacc": zero,
+            },
+            "ref": {
+                "pos": zero,
+                "quat": q34,
+                "linvel": zero,
+                "angvel": [1.0, 0.0, 0.0],
+                "linacc": zero,
+            },
+        },
+        zero,
+    )
+    assert fv_q34_out["fv_ref"] == pytest.approx(
+        [0.0, -1.596672247627776e291, -1.1975041857208318e291],
+        rel=1e-12,
+        abs=1e-12,
+    )
+
+    # rangefinder origin overflowing sys.float_info.max (1e308 + 1e308 = 2e308)
+    # pointing along -x toward a box at x = 1.7e308 (half-width 1.0 -> exact ~3e307).
+    ry_neg90 = [1.0, 0.0, -1.0, 0.0]
+    ry_pos90 = [1.0, 0.0, 1.0, 0.0]
+    rf_states = {
+        "rf_link": {
+            "pos": [1.0e308, 0.0, 0.0],
+            "quat": id_q,
+            "linvel": zero,
+            "angvel": zero,
+            "linacc": zero,
+        }
+    }
+    rf_box = [
+        {
+            "name": "far_box",
+            "shape": "box",
+            "centre": [1.7e308, 0.0, 0.0],
+            "size": [2.0, 2.0, 2.0],
+            "quat": id_q,
+        }
+    ]
+    rf_sensors = [
+        {
+            "name": "rf_hit",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": [1.0e308, 0.0, 0.0],
+            "local_quat": ry_neg90,
+        },
+        {
+            "name": "rf_cut",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": [1.0e308, 0.0, 0.0],
+            "local_quat": ry_neg90,
+            "cutoff": 5.0,
+        },
+        {
+            "name": "rf_zero_cut",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": [1.0e308, 0.0, 0.0],
+            "local_quat": ry_neg90,
+            "cutoff": 0.0,
+        },
+        {
+            "name": "rf_miss",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": [1.0e308, 0.0, 0.0],
+            "local_quat": ry_pos90,
+        },
+    ]
+    rf_out = compute_sensor_values(rf_sensors, rf_states, zero, rf_box)
+    assert rf_out["rf_hit"] == pytest.approx([3.0e307], rel=1e-12)
+    assert rf_out["rf_cut"] == [5.0]
+    assert rf_out["rf_zero_cut"] == pytest.approx([3.0e307], rel=1e-12)
+    assert rf_out["rf_miss"] == [-1.0]
+
+    # Hit distance > sys.float_info.max: clamped to cutoff when cutoff > 0, else -1.0.
+    near_origin_box = [
+        {
+            "name": "origin_box",
+            "shape": "box",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [2.0, 2.0, 2.0],
+            "quat": id_q,
+        }
+    ]
+    rf_huge_out = compute_sensor_values(
+        rf_sensors[:3], rf_states, zero, near_origin_box
+    )
+    assert rf_huge_out["rf_hit"] == [-1.0]
+    assert rf_huge_out["rf_cut"] == [5.0]
+    assert rf_huge_out["rf_zero_cut"] == [-1.0]
+
+    # Invalid cutoff still raises ValueError even on overflow fallback.
+    with pytest.raises(ValueError, match="cutoff"):
+        compute_sensor_values(
+            [
+                {
+                    "name": "rf_bad",
+                    "type": "rangefinder",
+                    "link": "rf_link",
+                    "local_pos": [1.0e308, 0.0, 0.0],
+                    "local_quat": ry_neg90,
+                    "cutoff": True,
+                }
+            ],
+            rf_states,
+            zero,
+            rf_box,
+        )
