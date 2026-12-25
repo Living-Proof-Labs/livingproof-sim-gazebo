@@ -1315,10 +1315,14 @@ def translate_robot(
             ):
                 objtype = s_el.get("objtype", "site")
                 if objtype == "site":
-                    objname = s_el.get("objname") or s_el.get("site")
+                    objname = s_el.get("objname")
+                    if objname is None:
+                        objname = s_el.get("site")
                     target = sites_by_name.get(objname or "")
                 elif objtype in ("body", "xbody"):
-                    objname = s_el.get("objname") or s_el.get("body")
+                    objname = s_el.get("objname")
+                    if objname is None:
+                        objname = s_el.get("body")
                     target = (
                         world_frame_spec
                         if objname == "world"
