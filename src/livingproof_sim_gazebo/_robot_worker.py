@@ -34,6 +34,7 @@ from livingproof_sim_gazebo.realization import (
     _ray_box_distance_fraction,
     _safe_float,
     _safe_repr,
+    _safe_vec,
     _segment_box_distance_with_err,
     _segment_box_excess_fraction,
     _two_sum_err,
@@ -204,10 +205,10 @@ def _box_fractions(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    c_vals = tuple(_safe_float(v) for v in centre)
-    s_vals = tuple(_safe_float(v) for v in size)
-    q_vals = tuple(_safe_float(v) for v in quat)
-    if any(v is None for v in (*c_vals, *s_vals, *q_vals)):
+    c_vals = _safe_vec(centre, 3)
+    s_vals = _safe_vec(size, 3)
+    q_vals = _safe_vec(quat, 4)
+    if c_vals is None or s_vals is None or q_vals is None:
         return None
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
     sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
@@ -287,10 +288,10 @@ def _ray_box_distance_exact_from_fractions(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    c_vals = tuple(_safe_float(v) for v in centre)
-    s_vals = tuple(_safe_float(v) for v in size)
-    q_vals = tuple(_safe_float(v) for v in quat)
-    if any(v is None for v in (*c_vals, *s_vals, *q_vals)):
+    c_vals = _safe_vec(centre, 3)
+    s_vals = _safe_vec(size, 3)
+    q_vals = _safe_vec(quat, 4)
+    if c_vals is None or s_vals is None or q_vals is None:
         return None
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
     sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
@@ -824,15 +825,21 @@ def _obb_box_contact_depth(
     bc_raw = box["centre"]
     bsize_raw = box["size"]
     quat_b_raw = box.get("quat", (1.0, 0.0, 0.0, 0.0))
-    c_vals = tuple(_safe_float(v) for v in centre)
-    ha_vals = tuple(_safe_float(v) for v in half_a)
-    qa_vals = tuple(_safe_float(v) for v in quat_a)
-    bc_vals = tuple(_safe_float(v) for v in bc_raw)
-    bs_vals = tuple(_safe_float(v) for v in bsize_raw)
-    qb_vals = tuple(_safe_float(v) for v in quat_b_raw)
+    c_vals = _safe_vec(centre, 3)
+    ha_vals = _safe_vec(half_a, 3)
+    qa_vals = _safe_vec(quat_a, 4)
+    bc_vals = _safe_vec(bc_raw, 3)
+    bs_vals = _safe_vec(bsize_raw, 3)
+    qb_vals = _safe_vec(quat_b_raw, 4)
     tol_f = _safe_float(tol)
-    if tol_f is None or any(
-        v is None for v in (*c_vals, *ha_vals, *qa_vals, *bc_vals, *bs_vals, *qb_vals)
+    if (
+        tol_f is None
+        or c_vals is None
+        or ha_vals is None
+        or qa_vals is None
+        or bc_vals is None
+        or bs_vals is None
+        or qb_vals is None
     ):
         return None
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
@@ -2044,19 +2051,23 @@ def _cylinder_box_contact_depth(
     bc_raw = box["centre"]
     bsize_raw = box["size"]
     bquat_raw = box.get("quat", (1.0, 0.0, 0.0, 0.0))
-    c_vals = tuple(_safe_float(v) for v in centre)
+    c_vals = _safe_vec(centre, 3)
     r_f = _safe_float(radius)
     hl_f = _safe_float(half_len)
-    q_vals = tuple(_safe_float(v) for v in quat)
-    bc_vals = tuple(_safe_float(v) for v in bc_raw)
-    bs_vals = tuple(_safe_float(v) for v in bsize_raw)
-    bq_vals = tuple(_safe_float(v) for v in bquat_raw)
+    q_vals = _safe_vec(quat, 4)
+    bc_vals = _safe_vec(bc_raw, 3)
+    bs_vals = _safe_vec(bsize_raw, 3)
+    bq_vals = _safe_vec(bquat_raw, 4)
     tol_f = _safe_float(tol)
     if (
         r_f is None
         or hl_f is None
         or tol_f is None
-        or any(v is None for v in (*c_vals, *q_vals, *bc_vals, *bs_vals, *bq_vals))
+        or c_vals is None
+        or q_vals is None
+        or bc_vals is None
+        or bs_vals is None
+        or bq_vals is None
     ):
         return None
     cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
@@ -2297,17 +2308,21 @@ def _capsule_box_contact_depth(
     bc_raw = box["centre"]
     bsize_raw = box["size"]
     raw_bquat = box.get("quat", (1.0, 0.0, 0.0, 0.0))
-    bc_vals = tuple(_safe_float(v) for v in bc_raw)
-    bs_vals = tuple(_safe_float(v) for v in bsize_raw)
-    bq_vals = tuple(_safe_float(v) for v in raw_bquat)
-    p0_vals = tuple(_safe_float(v) for v in p0)
-    p1_vals = tuple(_safe_float(v) for v in p1)
+    bc_vals = _safe_vec(bc_raw, 3)
+    bs_vals = _safe_vec(bsize_raw, 3)
+    bq_vals = _safe_vec(raw_bquat, 4)
+    p0_vals = _safe_vec(p0, 3)
+    p1_vals = _safe_vec(p1, 3)
     r_f = _safe_float(radius)
     tol_f = _safe_float(tol)
     if (
         r_f is None
         or tol_f is None
-        or any(v is None for v in (*bc_vals, *bs_vals, *bq_vals, *p0_vals, *p1_vals))
+        or bc_vals is None
+        or bs_vals is None
+        or bq_vals is None
+        or p0_vals is None
+        or p1_vals is None
     ):
         return None
     bc: tuple[float, float, float] = bc_vals  # type: ignore[assignment]
@@ -2358,6 +2373,8 @@ def _capsule_box_contact_depth(
         ):
             return _exact_from_frac()
         return max(0.0, depth)
+    if seg_err > 0.0:
+        return _exact_from_frac()
 
     hb = (0.5 * bsize[0], 0.5 * bsize[1], 0.5 * bsize[2])
     hp0 = (0.5 * p0f[0], 0.5 * p0f[1], 0.5 * p0f[2])
@@ -2567,26 +2584,50 @@ def compute_collider_contacts(
         col_lquat_raw = tuple(col["local_quat"])
         local_pos = tuple(col["local_pos"])
         lquat = _normalize_quat_float(lquat_raw)
-        col_lquat = _normalize_quat_float(col_lquat_raw)
+        col_lquat = (
+            _IDENTITY_QUAT
+            if shape == "sphere"
+            else _normalize_quat_float(col_lquat_raw)
+        )
         off = quat_rotate(lquat, local_pos)
         centre = (lpos[0] + off[0], lpos[1] + off[1], lpos[2] + off[2])
-        gquat_raw = quat_mul(lquat, col_lquat)
-        gquat = _normalize_quat_float(gquat_raw)
+        gquat_raw = _IDENTITY_QUAT if shape == "sphere" else quat_mul(lquat, col_lquat)
+        gquat = (
+            _IDENTITY_QUAT if shape == "sphere" else _normalize_quat_float(gquat_raw)
+        )
         off_scale = max((abs(v) for v in (*local_pos, *off)), default=0.0)
         has_link_rot = any(v != 0.0 for v in lquat_raw[1:])
-        has_any_rot = has_link_rot or any(v != 0.0 for v in col_lquat_raw[1:])
+        has_any_rot = has_link_rot or (
+            shape != "sphere" and any(v != 0.0 for v in col_lquat_raw[1:])
+        )
         off_err = 64.0 * _FLOAT64_EPS * off_scale if has_link_rot else 0.0
         sum_err = max(abs(_two_sum_err(lpos[i], off[i])) for i in range(3))
         rot_err = 128.0 * _FLOAT64_EPS * shape_extent if has_any_rot else 0.0
-        inputs_finite = _all_finite(lpos, lquat_raw, col_lquat_raw, local_pos)
+        inputs_finite = (
+            _all_finite(lpos, lquat_raw, local_pos)
+            if shape == "sphere"
+            else _all_finite(lpos, lquat_raw, col_lquat_raw, local_pos)
+        )
         needs_exact = inputs_finite and (
             not _all_finite(off, centre, gquat_raw, gquat)
             or _quat_needs_exact(lquat_raw, lquat)
-            or _quat_needs_exact(col_lquat_raw, col_lquat)
-            or _quat_needs_exact(gquat_raw, gquat)
+            or (
+                shape != "sphere"
+                and (
+                    _quat_needs_exact(col_lquat_raw, col_lquat)
+                    or _quat_needs_exact(gquat_raw, gquat)
+                )
+            )
             or subnormal_half
             or _has_subnormal(
-                (*lpos, *local_pos, *lquat_raw, *col_lquat_raw, *off, *centre)
+                (
+                    *lpos,
+                    *local_pos,
+                    *lquat_raw,
+                    *(col_lquat_raw if shape != "sphere" else ()),
+                    *off,
+                    *centre,
+                )
             )
             or not (
                 math.isfinite(off_err)
@@ -2632,7 +2673,11 @@ def compute_collider_contacts(
         if needs_exact:
             off_f = _frame_off_exact(lquat_raw, local_pos)
             centre_f = _frame_pos_exact(lpos, off_f)
-            q_f = _frame_quat_exact(lquat_raw, col_lquat_raw)
+            q_f = (
+                (Fraction(1), Fraction(0), Fraction(0), Fraction(0))
+                if shape == "sphere"
+                else _frame_quat_exact(lquat_raw, col_lquat_raw)
+            )
             if shape == "capsule":
                 assert cap_len is not None
                 half_len_f = Fraction(cap_len) / 2
@@ -2726,7 +2771,13 @@ def compute_collider_contacts(
                             or not math.isfinite(depth_guard)
                             or max(abs(sphere_r), abs(distance), _CONTACT_TOL) > 1e6
                             or abs(sum_tol) <= guard
-                            or (depth_err > 0.0 and abs(depth) <= depth_guard)
+                            or (
+                                depth_err > 0.0
+                                and (
+                                    abs(depth) <= depth_guard
+                                    or (depth > 0.0 and 4.0 * depth_err > 1e-10 * depth)
+                                )
+                            )
                             or _has_subnormal((*centre, sphere_r, distance))
                         ):
                             if centre_f is None:

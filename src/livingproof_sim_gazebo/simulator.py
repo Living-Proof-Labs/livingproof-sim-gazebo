@@ -622,15 +622,21 @@ def _point_box_within_probe_tol(
     centre: list[float], prim: dict[str, Any], radius: float, tol: float
 ) -> tuple[bool, float]:
     """Exact Fraction check for ``radius - signed_distance(centre, prim) >= -tol``."""
-    p_vals = tuple(realization._safe_float(v) for v in centre)
-    c_vals = tuple(realization._safe_float(v) for v in prim["centre"])
-    s_vals = tuple(realization._safe_float(v) for v in prim["size"])
+    p_vals = realization._safe_vec(centre, 3)
+    c_vals = realization._safe_vec(prim["centre"], 3)
+    s_vals = realization._safe_vec(prim["size"], 3)
     quat = prim.get("quat", realization._IDENTITY_QUAT)
-    q_vals = tuple(realization._safe_float(v) for v in quat)
+    q_vals = realization._safe_vec(quat, 4)
     radius_f = realization._safe_float(radius)
-    if radius_f is None or any(v is None for v in (*p_vals, *c_vals, *s_vals, *q_vals)):
+    if (
+        radius_f is None
+        or p_vals is None
+        or c_vals is None
+        or s_vals is None
+        or q_vals is None
+    ):
         return (False, math.nan)
-    if any(s < 0.0 for s in s_vals):  # type: ignore[operator]
+    if any(s < 0.0 for s in s_vals):
         return (False, math.nan)
     margins = realization._point_box_margins_fraction(
         (Fraction(p_vals[0]), Fraction(p_vals[1]), Fraction(p_vals[2])),  # type: ignore[arg-type]
