@@ -177,9 +177,11 @@ class SpecMismatch(Exception):
 class Unsupported(Exception):
     """A declared feature or extension setting has no faithful Gazebo mapping."""
 
-    def __init__(self, world: str, version_: str, feature: str):
+    def __init__(self, world: object, version_: object, feature: str):
         self.world, self.version, self.feature = world, version_, feature
-        super().__init__(f"UNSUPPORTED: {world} {version_}: {feature}")
+        world_text = world if type(world) is str else _safe_repr(world)
+        version_text = version_ if type(version_) is str else _safe_repr(version_)
+        super().__init__(f"UNSUPPORTED: {world_text} {version_text}: {feature}")
 
 
 def _identity(world_id, version, world_format) -> dict:
@@ -1814,7 +1816,7 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(fid, ver, f"world id {fid!r} contains invalid XML characters")
     world_format = world.get("format")
     if type(world_format) is not str or world_format not in SUPPORTED_FORMATS:
-        raise Unsupported(fid, ver, f"world format {world_format!r}")
+        raise Unsupported(fid, ver, f"world format {_safe_repr(world_format)}")
     for key in sorted(set(world) - WORLD_KEYS):
         raise Unsupported(fid, ver, f"top-level field {key!r}")
     if "boundaries" in world:
@@ -1824,7 +1826,7 @@ def supported(world: dict, extension: dict) -> None:
     if _same_value(world_format, SUPPORTED_FORMAT) and "traversals" in world:
         raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
     if not _same_value(world.get("units"), "m"):
-        raise Unsupported(fid, ver, f"units {world.get('units')!r}")
+        raise Unsupported(fid, ver, f"units {_safe_repr(world.get('units'))}")
     if world_format == FORMAT_04:
         dimensions = world.get("dimensions")
         wall_height = (
@@ -2368,6 +2370,28 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
+def _aabb_within_tol_exact(
+    centre: tuple[float, float, float],
+    lo: tuple[float, float, float],
+    hi: tuple[float, float, float],
+    radius: float,
+    tol: float,
+) -> bool:
+    threshold = Fraction(radius) + Fraction(tol)
+    if threshold < 0:
+        return False
+    excess = tuple(
+        max(
+            Fraction(lo[i]) - Fraction(centre[i]),
+            Fraction(0),
+            Fraction(centre[i]) - Fraction(hi[i]),
+        )
+        for i in range(3)
+    )
+    dist_sq = excess[0] * excess[0] + excess[1] * excess[1] + excess[2] * excess[2]
+    return dist_sq <= threshold * threshold
+
+
 def boxes_reached(
     samples: list[dict], boxes: dict, radius: float, tol: float, skip=("floor",)
 ) -> list[str]:
@@ -2376,22 +2400,97 @@ def boxes_reached(
     Uses the sampled probe centre and the loaded world's axis-aligned boxes
     (rotated pitched ramps therefore use their inflated ``world_aabb()`` bounds;
     ``GazeboSimulator._contacts()`` and ``compute_collider_contacts()`` use exact
-    oriented boxes).
+    oriented boxes). Validates numeric inputs and falls back to exact rational
+    arithmetic near the tolerance boundary, on subnormals, or on overflow.
     """
+    radius_f = _safe_float(radius)
+    tol_f = _safe_float(tol)
+    if radius_f is None or tol_f is None:
+        return []
     hit = set()
     for name, box in boxes.items():
         if name in skip:
             continue
-        lo, hi = box["min"], box["max"]
+        lo_vals = _safe_vec(box["min"], 3)
+        hi_vals = _safe_vec(box["max"], 3)
+        if lo_vals is None or hi_vals is None:
+            continue
+        lo: tuple[float, float, float] = lo_vals  # type: ignore[assignment]
+        hi: tuple[float, float, float] = hi_vals  # type: ignore[assignment]
+        if any(lo[i] > hi[i] for i in range(3)):
+            continue
         for sample in samples:
-            centre = (sample["x"], sample["y"], sample["z"])
-            distance = math.hypot(
-                *(max(lo[i] - centre[i], 0.0, centre[i] - hi[i]) for i in range(3))
+            centre_vals = _safe_vec((sample["x"], sample["y"], sample["z"]), 3)
+            if centre_vals is None:
+                continue
+            centre: tuple[float, float, float] = centre_vals  # type: ignore[assignment]
+            lo_diffs = tuple(lo[i] - centre[i] for i in range(3))
+            hi_diffs = tuple(centre[i] - hi[i] for i in range(3))
+            excess = tuple(max(lo_diffs[i], 0.0, hi_diffs[i]) for i in range(3))
+            if not all(math.isfinite(v) for v in (*lo_diffs, *hi_diffs, *excess)):
+                if _aabb_within_tol_exact(centre, lo, hi, radius_f, tol_f):
+                    hit.add(name)
+                    break
+                continue
+            distance = math.hypot(*excess)
+            diff = distance - radius_f
+            margin = diff - tol_f
+            ex_errs = tuple(
+                abs(_two_sum_err(lo[i], -centre[i]))
+                if excess[i] > 0.0 and lo_diffs[i] >= hi_diffs[i]
+                else (abs(_two_sum_err(centre[i], -hi[i])) if excess[i] > 0.0 else 0.0)
+                for i in range(3)
             )
-            if distance - radius <= tol:
+            ex_err = math.hypot(*ex_errs)
+            guard = (
+                ex_err
+                + 1e-9 * max(abs(distance), abs(radius_f), abs(tol_f))
+                + 4.0 * sys.float_info.min
+            )
+            if (
+                not (
+                    math.isfinite(distance)
+                    and math.isfinite(diff)
+                    and math.isfinite(margin)
+                    and math.isfinite(ex_err)
+                    and math.isfinite(guard)
+                )
+                or _has_subnormal(
+                    (*centre, *lo, *hi, *excess, distance, radius_f, tol_f)
+                )
+                or abs(margin) <= guard
+            ):
+                if _aabb_within_tol_exact(centre, lo, hi, radius_f, tol_f):
+                    hit.add(name)
+                    break
+                continue
+            if margin <= 0.0:
                 hit.add(name)
                 break
     return sorted(hit)
+
+
+def _local_z_is_positive(
+    point: list[float] | tuple[float, float, float],
+    centre: list[float] | tuple[float, float, float],
+    quat: tuple[float, float, float, float],
+    rel: tuple[float, float, float],
+) -> bool:
+    """Return True iff ``point`` lies strictly above the pitched ramp's midplane."""
+    if not all(math.isfinite(v) for v in rel):
+        return False
+    mag = max(1.0, abs(rel[0]), abs(rel[1]), abs(rel[2]))
+    if abs(rel[2]) > 1e-12 * mag:
+        return rel[2] > 0.0
+    rel_in = (
+        Fraction(float(point[0])) - Fraction(float(centre[0])),
+        Fraction(float(point[1])) - Fraction(float(centre[1])),
+        Fraction(float(point[2])) - Fraction(float(centre[2])),
+    )
+    inv_q = tuple(Fraction(float(v)) for v in _quat_conj(quat))
+    if inv_q == (Fraction(0), Fraction(0), Fraction(0), Fraction(0)):
+        return rel_in[2] > 0
+    return _quat_rotate_rational(inv_q, rel_in)[2] > 0
 
 
 def _surface_normal_at(
@@ -2408,11 +2507,13 @@ def _surface_normal_at(
     spawned at a ramp-floor or ramp-landing junction (or inside an overlapping
     landing slab) lifts vertically rather than sinking into the flat surface.
     A point strictly above flat tops by more than ``_EPS`` and closer to a
-    pitched ramp by more than ``_EPS`` lifts along the ramp normal. Non-walkable
-    roles (wall, threshold, coaming, obstacle) are ignored. When multiple
-    pitched ramps tie within ``_EPS`` of the nearest supporting face, selects
-    the candidate normal (including +z) with greatest minimum signed clearance
-    across all world geometry.
+    pitched ramp top face (on the upper half, ``rel[2] > 0.0``, checked with
+    exact rationals near ``rel[2] == 0.0`` so thin-ramp undersides do not match)
+    by more than ``_EPS`` lifts along the ramp normal. Non-walkable roles (wall,
+    threshold, coaming, obstacle) are ignored. When multiple pitched ramps tie
+    within ``_EPS`` of the nearest supporting face, selects the candidate normal
+    (including +z) with greatest minimum signed clearance across all world
+    geometry.
     """
     candidates: list[tuple[float, tuple[float, float, float]]] = []
     flat_dist: float | None = None
@@ -2430,7 +2531,7 @@ def _surface_normal_at(
             if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
                 continue
             dist = abs(rel[2] - hz)
-            if dist <= 1e-3:
+            if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
                 normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
                 if normal[2] < 0.0:
                     normal = (-normal[0], -normal[1], -normal[2])

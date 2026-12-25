@@ -11453,3 +11453,262 @@ def test_contact_validation_sphere_precision_and_subnormal_capsule(monkeypatch) 
     assert seg_exact_calls == 0 and d_seg > 0.0 and err_seg > 0.0
     d_seg_ex = orig_seg_exact(p0_seg, p1_seg, box_seg["centre"], box_seg["size"], q_seg)
     assert abs(d_seg - d_seg_ex) <= err_seg
+
+
+def test_unsupported_huge_int_boxes_reached_exact_and_thin_ramp_underside(
+    monkeypatch,
+) -> None:
+    """Guard Unsupported formatting, boxes_reached exactness, and ramp undersides."""
+    from collections import UserString
+    from fractions import Fraction
+
+    # 1. Unsupported formats non-str world/version without str() digit limits.
+    doc, _ = _load_fixture("released/hallway-open/0.3.0/world.json")
+    ext = realization.default_realization(doc["id"], doc["content_version"])
+    for field in ("id", "content_version", "format", "units"):
+        bad = copy.deepcopy(doc)
+        bad[field] = 10**5000
+        with pytest.raises(realization.Unsupported, match="<int with 16610 bits>"):
+            realization.supported(bad, ext)
+
+    class EvilStr(str):
+        def __str__(self) -> str:
+            raise AssertionError("custom __str__ must not run")
+
+    class EvilInt(int):
+        def __repr__(self) -> str:
+            raise ValueError("repr overflow")
+
+    err = realization.Unsupported(EvilStr("w"), EvilInt(42), "bad feature")
+    assert str(err) == "UNSUPPORTED: 'w' <int with 6 bits>: bad feature"
+    assert str(realization.Unsupported(None, "1.0.0", "feat")) == (
+        "UNSUPPORTED: None 1.0.0: feat"
+    )
+    assert str(realization.Unsupported("w", "1.0.0", "feat")) == (
+        "UNSUPPORTED: w 1.0.0: feat"
+    )
+
+    # 2. boxes_reached escalates near boundaries, subnormals, and overflow.
+    exact_calls = 0
+    orig_exact = realization._aabb_within_tol_exact
+
+    def _spy_exact(*args, **kwargs):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_exact(*args, **kwargs)
+
+    monkeypatch.setattr(realization, "_aabb_within_tol_exact", _spy_exact)
+
+    obs = {"obs": {"min": [1.0, -1.0, 0.0], "max": [2.0, 1.0, 1.0]}}
+    assert realization.boxes_reached(
+        [{"x": -0.1, "y": 0.0, "z": 0.5}], obs, 1.0, 0.1
+    ) == ["obs"]
+    assert exact_calls == 1
+    assert (
+        realization.boxes_reached(
+            [{"x": math.nextafter(-0.1, -math.inf), "y": 0.0, "z": 0.5}],
+            obs,
+            1.0,
+            0.1,
+        )
+        == []
+    )
+    assert exact_calls == 2
+
+    # Well-separated query stays on the float fast path.
+    assert (
+        realization.boxes_reached([{"x": -10.0, "y": 0.0, "z": 0.5}], obs, 0.1, 0.01)
+        == []
+    )
+    assert exact_calls == 2
+
+    # Subnormal, subtraction overflow, hypot overflow, and opposite-sign margin.
+    sub_boxes = {"sub": {"min": [2e-320, 0.0, 0.0], "max": [3e-320, 1e-320, 1e-320]}}
+    assert realization.boxes_reached(
+        [{"x": 0.0, "y": 0.0, "z": 0.0}], sub_boxes, 1e-320, 1e-320
+    ) == ["sub"]
+    assert exact_calls == 3
+
+    huge_boxes = {"huge": {"min": [1e308, 0.0, 0.0], "max": [1e308, 1.0, 1.0]}}
+    assert realization.boxes_reached(
+        [{"x": -1e308, "y": 0.0, "z": 0.0}], huge_boxes, 1e308, 1e308
+    ) == ["huge"]
+    assert exact_calls == 4
+    assert (
+        realization.boxes_reached(
+            [{"x": -1e308, "y": 0.0, "z": 0.0}], huge_boxes, 0.1, 0.01
+        )
+        == []
+    )
+    assert exact_calls == 5
+
+    diag_huge = {
+        "diag": {"min": [1.5e308, 1.5e308, 0.0], "max": [1.5e308, 1.5e308, 0.0]}
+    }
+    assert (
+        realization.boxes_reached(
+            [{"x": 0.0, "y": 0.0, "z": 0.0}], diag_huge, 1.5e308, 0.0
+        )
+        == []
+    )
+    assert exact_calls == 6
+    assert (
+        realization.boxes_reached([{"x": 0.0, "y": 0.0, "z": 0.0}], obs, -1e308, 1e308)
+        == []
+    )
+    assert exact_calls == 7
+    assert realization.boxes_reached(
+        [{"x": 1.0, "y": 0.0, "z": 0.5}], obs, 0.5, -0.5
+    ) == ["obs"]
+    assert exact_calls == 8
+    assert (
+        realization.boxes_reached([{"x": 0.5, "y": 0.0, "z": 0.5}], obs, 1.0, -0.6)
+        == []
+    )
+    assert (
+        realization.boxes_reached([{"x": 0.5, "y": 0.0, "z": 0.5}], obs, -1.0, 0.5)
+        == []
+    )
+
+    # Sorted multi-hit output and skip behavior.
+    multi = {
+        "floor": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 0.0]},
+        "zeta": {"min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]},
+        "alpha": {"min": [-1.0, 0.0, 0.0], "max": [0.0, 1.0, 1.0]},
+    }
+    assert realization.boxes_reached(
+        [{"x": 0.0, "y": 0.5, "z": 0.5}], multi, 0.1, 0.0
+    ) == ["alpha", "zeta"]
+
+    # Invalid inputs are ignored safely instead of crashing or matching.
+    assert (
+        realization.boxes_reached([{"x": 1.0, "y": 0.0, "z": 0.5}], obs, True, 0.1)
+        == []
+    )
+    assert (
+        realization.boxes_reached([{"x": 1.0, "y": 0.0, "z": 0.5}], obs, 0.1, math.nan)
+        == []
+    )
+    assert (
+        realization.boxes_reached([{"x": 1.0, "y": 0.0, "z": 0.5}], obs, math.inf, 0.1)
+        == []
+    )
+    assert (
+        realization.boxes_reached([{"x": 1.0, "y": 0.0, "z": 0.5}], obs, 0.1, 10**400)
+        == []
+    )
+    bad_boxes = {
+        "inv": {"min": [2.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]},
+        "str": {"min": "123", "max": "456"},
+        "bytes": {"min": b"123", "max": b"456"},
+        "range": {"min": range(3), "max": range(3)},
+        "ustr": {"min": UserString("123"), "max": UserString("456")},
+        "nan": {"min": [math.nan, 0.0, 0.0], "max": [1.0, 1.0, 1.0]},
+    }
+    assert (
+        realization.boxes_reached(
+            [
+                {"x": True, "y": 0.0, "z": 0.0},
+                {"x": -math.inf, "y": 0.0, "z": 0.0},
+                {"x": 10**400, "y": 0.0, "z": 0.0},
+                {"x": 1.5, "y": 0.5, "z": 0.5},
+            ],
+            bad_boxes,
+            1.0,
+            1.0,
+        )
+        == []
+    )
+
+    # 3. _surface_normal_at rejects undersides and midplanes of thin pitched ramps.
+    for axis, thickness, pitch_deg in (
+        ("x", 0.0005, 10.0),
+        ("y", 0.0004, -15.0),
+        ("x", 0.001999, 45.0),
+        ("y", 0.002, -45.0),
+        ("x", 0.0021, 45.0),
+    ):
+        ramp = {
+            "name": f"thin-{axis}-{thickness}",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.5],
+            "size": [2.0, 1.0, thickness],
+            "axis": axis,
+            "pitch_deg": pitch_deg,
+        }
+        _, _, quat = realization.pitched_ramp_box(ramp)
+        expected_top = realization._quat_rotate(quat, (0.0, 0.0, 1.0))
+        hz = 0.5 * thickness
+        under = [
+            ramp["centre"][i] + realization._quat_rotate(quat, (0.0, 0.0, -hz))[i]
+            for i in range(3)
+        ]
+        mid = list(ramp["centre"])
+        top = [
+            ramp["centre"][i] + realization._quat_rotate(quat, (0.0, 0.0, hz))[i]
+            for i in range(3)
+        ]
+        assert realization._surface_normal_at(under, [ramp], 0.1) == (0.0, 0.0, 1.0)
+        assert realization._surface_normal_at(mid, [ramp], 0.1) == (0.0, 0.0, 1.0)
+        assert realization._surface_normal_at(top, [ramp], 0.1) == pytest.approx(
+            expected_top, abs=1e-12
+        )
+        world_under = {
+            "id": "thin-ramp-world",
+            "geometry": [ramp],
+            "places": [
+                {
+                    "name": "spawn-centre",
+                    "type": "pose",
+                    "position": under,
+                    "yaw_deg": 0.0,
+                }
+            ],
+        }
+        assert realization.probe_start(world_under, ext) == pytest.approx(
+            [under[0], under[1], under[2] + ext["probe"]["radius"]], abs=1e-12
+        )
+
+    # Exact rational sign check rejects an off-centre point with negative local z.
+    ramp_45 = {
+        "name": "ultra-thin",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [2.0, 1.0, 1e-16],
+        "axis": "x",
+        "pitch_deg": -45.0,
+    }
+    _, _, q45 = realization.pitched_ramp_box(ramp_45)
+    off_pt = [
+        ramp_45["centre"][i] + realization._quat_rotate(q45, (-0.9, 0.0, -5e-17))[i]
+        for i in range(3)
+    ]
+    assert realization._local_z_is_positive(
+        off_pt,
+        ramp_45["centre"],
+        q45,
+        realization._quat_rotate(
+            realization._quat_conj(q45),
+            tuple(off_pt[i] - ramp_45["centre"][i] for i in range(3)),
+        ),
+    ) is (
+        realization._quat_rotate_rational(
+            tuple(Fraction(v) for v in realization._quat_conj(q45)),
+            tuple(
+                Fraction(off_pt[i]) - Fraction(ramp_45["centre"][i]) for i in range(3)
+            ),
+        )[2]
+        > 0
+    )
+    assert realization._surface_normal_at([math.nan, 0.0, 0.0], [ramp_45], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+    assert realization._surface_normal_at([math.inf, 0.0, 0.0], [ramp_45], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
