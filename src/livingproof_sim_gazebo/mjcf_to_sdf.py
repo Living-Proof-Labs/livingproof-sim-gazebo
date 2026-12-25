@@ -1093,18 +1093,34 @@ def translate_robot(
                     f"MJCF joint {jname!r} requires finite non-negative frictionloss, "
                     f"got {friction!r}."
                 )
+            limited_attr = _parse_bool_attr(
+                j_attrs.get("limited"),
+                label=f"MJCF joint {jname!r} limited",
+                allow_auto=True,
+            )
             has_range = "range" in j_attrs
             if has_range:
-                lo, hi = _floats(j_attrs["range"], 2)
-                if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+                range_lo, range_hi = _floats(j_attrs["range"], 2)
+                if (
+                    not (math.isfinite(range_lo) and math.isfinite(range_hi))
+                    or range_lo > range_hi
+                ):
                     raise ValueError(
                         f"MJCF joint {jname!r} requires finite range lo <= hi, got "
                         f"{j_attrs['range']!r}."
                     )
                 if angle_deg and jtype == "hinge":
-                    lo, hi = math.radians(lo), math.radians(hi)
+                    range_lo, range_hi = math.radians(range_lo), math.radians(range_hi)
             else:
-                lo, hi = -1e6, 1e6
+                range_lo, range_hi = -1e6, 1e6
+            if limited_attr is True and not has_range:
+                raise ValueError(
+                    f"MJCF joint {jname!r} sets limited='true' without range."
+                )
+            limited = (
+                limited_attr if limited_attr is not None else autolimits
+            ) and has_range
+            lo, hi = (range_lo, range_hi) if limited else (-1e6, 1e6)
             if jname in unlimited_effort_joints:
                 effort = max(1e6, joint_effort_by_joint.get(jname, 0.0))
             else:
@@ -1136,8 +1152,9 @@ def translate_robot(
                     "name": jname,
                     "sdf_name": sdf_jname,
                     "type": jtype,
-                    "range": [lo, hi],
+                    "range": [range_lo, range_hi],
                     "has_range": has_range,
+                    "limited": limited,
                     "damping": damping,
                     "friction": friction,
                 }
