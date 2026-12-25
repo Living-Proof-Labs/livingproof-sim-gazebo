@@ -2297,10 +2297,17 @@ def to_sdf(
         )
     out.append("    </model>")
     if probe is not None:
-        probe_vals = _safe_vec(probe, 3)
-        if probe_vals is None or not all(
-            isinstance(item, (int, float)) for item in probe
+        if (
+            not isinstance(probe, Sequence)
+            or isinstance(probe, (str, UserString, bytes, bytearray, memoryview, range))
+            or len(probe) != 3
+            or not all(isinstance(item, (int, float)) for item in probe)
         ):
+            raise ValueError(
+                f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
+            )
+        probe_vals = _safe_vec(probe, 3)
+        if probe_vals is None:
             raise ValueError(
                 f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
             )
@@ -2444,7 +2451,7 @@ def boxes_reached(
     oriented boxes). Validates numeric inputs and falls back to exact rational
     arithmetic near the tolerance boundary, on subnormals, or on overflow.
     """
-    if isinstance(skip, (str, UserString, bytes, bytearray)):
+    if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError("skip must be a collection of box names, not a string or bytes")
     radius_f = _safe_float(radius) if isinstance(radius, (int, float)) else None
     tol_f = _safe_float(tol) if isinstance(tol, (int, float)) else None
@@ -2655,7 +2662,11 @@ def probe_start(world: dict, extension: dict, start: str | None = None) -> list[
             )
     else:
         centre = next(
-            (place["position"] for place in poses if place["name"] == "spawn-centre"),
+            (
+                place["position"]
+                for place in poses
+                if type(place["name"]) is str and place["name"] == "spawn-centre"
+            ),
             poses[0]["position"] if poses else [0.0, 0.0, 0.0],
         )
     radius = float(extension["probe"]["radius"])

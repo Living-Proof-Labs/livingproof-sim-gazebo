@@ -976,6 +976,8 @@ def test_start_pose_and_empty_worker_stdout_guards(monkeypatch):
     import math
     import subprocess
     from collections import UserString
+    from decimal import Decimal
+    from fractions import Fraction
 
     from livingproof_sim import ContractValidationError
 
@@ -991,7 +993,30 @@ def test_start_pose_and_empty_worker_stdout_guards(monkeypatch):
                 "position": [1.0, 2.0, 0.5],
                 "yaw_deg": 45.0,
             },
-            {"name": 1, "type": "pose", "position": [1.0, 2.0, 0.0], "yaw_deg": 0.0},
+            {
+                "name": "p0",
+                "type": "pose",
+                "position": [1.0, 2.0, 0.0],
+                "yaw_deg": 30.0,
+            },
+            {
+                "name": "pneg0",
+                "type": "pose",
+                "position": [1.0, 2.0, -0.0],
+                "yaw_deg": 30.0,
+            },
+            {
+                "name": "seg",
+                "type": "segment",
+                "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                "reference": [0.0, 0.0, 0.0],
+            },
+            {
+                "name": UserString("us"),
+                "type": "pose",
+                "position": [1.0, 2.0, 0.0],
+                "yaw_deg": 0.0,
+            },
             {
                 "name": "nanp",
                 "type": "pose",
@@ -1005,28 +1030,88 @@ def test_start_pose_and_empty_worker_stdout_guards(monkeypatch):
                 "yaw_deg": 0.0,
             },
             {
+                "name": "decp",
+                "type": "pose",
+                "position": [Decimal("1.0"), 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "fracp",
+                "type": "pose",
+                "position": [Fraction(1, 2), 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "hugep",
+                "type": "pose",
+                "position": [10**400, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
                 "name": "nany",
                 "type": "pose",
                 "position": [0.0, 0.0, 0.0],
                 "yaw_deg": math.inf,
             },
+            {
+                "name": "booly",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": True,
+            },
+            {
+                "name": "decy",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": Decimal("1.0"),
+            },
+            {
+                "name": "hugey",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 10**400,
+            },
         ],
     }
     assert sim_mod._start_pose(spec, "p1") == (1.0, 2.0, 0.5, 45.0)
-    for bad_start in (huge, UserString("p1"), True):
+    assert sim_mod._start_pose(spec, "p0") == (1.0, 2.0, 30.0)
+    assert sim_mod._start_pose(spec, "pneg0") == (1.0, 2.0, 30.0)
+    for bad_start in (huge, UserString("p1"), True, "us", "seg"):
         with pytest.raises(ContractValidationError) as exc_info:
             sim_mod._start_pose(spec, bad_start)  # type: ignore[arg-type]
         assert exc_info.value.key == "start"
     with pytest.raises(ContractValidationError, match="<int with "):
         sim_mod._start_pose({"id": huge, "places": []}, "missing")
-    for bad_place in ("nanp", "boolp", "nany"):
+    for bad_place in (
+        "nanp",
+        "boolp",
+        "decp",
+        "fracp",
+        "hugep",
+        "nany",
+        "booly",
+        "decy",
+        "hugey",
+    ):
         with pytest.raises(ContractValidationError) as exc_info:
             sim_mod._start_pose(spec, bad_place)
         assert exc_info.value.key == "start"
 
-    def _empty_run(*args, **kwargs):
-        return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="no output")
-
-    monkeypatch.setattr(subprocess, "run", _empty_run)
-    with pytest.raises(RuntimeError, match="no output"):
-        sim_mod._worker("<sdf/>", 1, 1)
+    for empty_stdout in ("", "\n", "   \n"):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, out=empty_stdout, **kwargs: subprocess.CompletedProcess(
+                args[0], 0, stdout=out, stderr="no output"
+            ),
+        )
+        with pytest.raises(RuntimeError, match="no output"):
+            sim_mod._worker("<sdf/>", 1, 1)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0, stdout='{"samples": []}\n\n', stderr=""
+        ),
+    )
+    assert sim_mod._worker("<sdf/>", 0, 1) == []

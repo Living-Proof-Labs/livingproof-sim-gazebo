@@ -12232,7 +12232,13 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
             )  # type: ignore[arg-type]
             == []
         )
-    for bad_skip in ("floor", b"floor", UserString("floor")):
+    for bad_skip in (
+        "floor",
+        b"floor",
+        UserString("floor"),
+        memoryview(b"floor"),
+        range(3),
+    ):
         with pytest.raises(TypeError, match="skip must be a collection"):
             realization.boxes_reached(
                 [{"x": 0.0, "y": 0.0, "z": 0.0}],
@@ -12250,125 +12256,188 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
     with pytest.raises(RuntimeError, match="no output"):
         realization._worker("<sdf/>", {"models": [], "markers": []})
 
-    # 7. _world_worker normalizes non-unit quaternions, rejects NaN, and formats axis safely.
+    # 7. _world_worker normalizes non-unit/subnormal/huge quaternions, rejects NaN/Inf, and formats axis safely.
+    import livingproof_sim_gazebo as pkg
+
+    worker_name = "livingproof_sim_gazebo._world_worker"
+    prev_worker = sys.modules.get(worker_name)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    stubbed = False
     try:
-        from livingproof_sim_gazebo import _world_worker as ww
-    except ModuleNotFoundError:
-        fake_gz = types.ModuleType("gz")
-        fake_math = types.ModuleType("gz.math7")
-        fake_msgs = types.ModuleType("gz.msgs10")
-        fake_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
-        fake_contacts.Contacts = object  # type: ignore[attr-defined]
-        fake_sim = types.ModuleType("gz.sim8")
-        for attr in ("Joint", "Link", "Model", "TestFixture", "World", "world_entity"):
-            setattr(fake_sim, attr, object)
-        fake_transport = types.ModuleType("gz.transport13")
-        fake_transport.Node = object  # type: ignore[attr-defined]
-        stubs = {
-            "gz": fake_gz,
-            "gz.math7": fake_math,
-            "gz.msgs10": fake_msgs,
-            "gz.msgs10.contacts_pb2": fake_contacts,
-            "gz.sim8": fake_sim,
-            "gz.transport13": fake_transport,
-        }
-        for mod_name, mod in stubs.items():
-            monkeypatch.setitem(sys.modules, mod_name, mod)
-        import importlib
+        try:
+            from livingproof_sim_gazebo import _world_worker as ww
+        except ModuleNotFoundError:
+            stubbed = True
+            fake_gz = types.ModuleType("gz")
+            fake_math = types.ModuleType("gz.math7")
+            fake_msgs = types.ModuleType("gz.msgs10")
+            fake_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+            fake_contacts.Contacts = object  # type: ignore[attr-defined]
+            fake_sim = types.ModuleType("gz.sim8")
+            for attr in (
+                "Joint",
+                "Link",
+                "Model",
+                "TestFixture",
+                "World",
+                "world_entity",
+            ):
+                setattr(fake_sim, attr, object)
+            fake_transport = types.ModuleType("gz.transport13")
+            fake_transport.Node = object  # type: ignore[attr-defined]
+            stubs = {
+                "gz": fake_gz,
+                "gz.math7": fake_math,
+                "gz.msgs10": fake_msgs,
+                "gz.msgs10.contacts_pb2": fake_contacts,
+                "gz.sim8": fake_sim,
+                "gz.transport13": fake_transport,
+            }
+            for mod_name, mod in stubs.items():
+                monkeypatch.setitem(sys.modules, mod_name, mod)
+            import importlib
 
-        ww = importlib.import_module("livingproof_sim_gazebo._world_worker")
+            ww = importlib.import_module(worker_name)
 
-    class _Vec:
-        def __init__(self, x, y, z):
-            self._v = (x, y, z)
+        class _Vec:
+            def __init__(self, x, y, z):
+                self._v = (x, y, z)
 
-        def x(self):
-            return self._v[0]
+            def x(self):
+                return self._v[0]
 
-        def y(self):
-            return self._v[1]
+            def y(self):
+                return self._v[1]
 
-        def z(self):
-            return self._v[2]
+            def z(self):
+                return self._v[2]
 
-    class _Quat:
-        def __init__(self, w, x, y, z):
-            self._q = (w, x, y, z)
+        class _Quat:
+            def __init__(self, w, x, y, z):
+                self._q = (w, x, y, z)
 
-        def w(self):
-            return self._q[0]
+            def w(self):
+                return self._q[0]
 
-        def x(self):
-            return self._q[1]
+            def x(self):
+                return self._q[1]
 
-        def y(self):
-            return self._q[2]
+            def y(self):
+                return self._q[2]
 
-        def z(self):
-            return self._q[3]
+            def z(self):
+                return self._q[3]
 
-    class _Box:
-        def min(self):
-            return _Vec(-1.0, -0.5, -0.1)
+        class _Box:
+            def __init__(self, lo=(-1.0, -0.5, -0.1), hi=(1.0, 0.5, 0.1)):
+                self._lo = lo
+                self._hi = hi
 
-        def max(self):
-            return _Vec(1.0, 0.5, 0.1)
+            def min(self):
+                return _Vec(*self._lo)
 
-    class _Pose:
-        def __init__(self, pos, quat):
-            self._p = pos
-            self._q = quat
+            def max(self):
+                return _Vec(*self._hi)
 
-        def pos(self):
-            return self._p
+        class _Pose:
+            def __init__(self, pos, quat):
+                self._p = pos
+                self._q = quat
 
-        def rot(self):
-            return self._q
+            def pos(self):
+                return self._p
 
-    scaled = ww.world_aabb(
-        _Box(), _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 2.0, 0.0, 0.0))
-    )
-    assert scaled["min"] == pytest.approx([-1.0, -0.5, -0.1])
-    assert scaled["max"] == pytest.approx([1.0, 0.5, 0.1])
-    assert ww.rotation_deg(
-        _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 2.0, 0.0, 0.0))
-    ) == pytest.approx(180.0)
-    assert math.isnan(
-        ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), _Quat(math.nan, 0.0, 0.0, 0.0)))
-    )
-    assert math.isnan(
-        ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 0.0, 0.0, 0.0)))
-    )
-    with pytest.raises(ValueError, match="non-finite bounding box or pose"):
-        ww.world_aabb(
-            _Box(), _Pose(_Vec(math.nan, 0.0, 0.0), _Quat(1.0, 0.0, 0.0, 0.0))
+            def rot(self):
+                return self._q
+
+        scaled = ww.world_aabb(
+            _Box(), _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 2.0, 0.0, 0.0))
         )
-    with pytest.raises(ValueError, match="invalid pose quaternion"):
-        ww.world_aabb(_Box(), _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 0.0, 0.0, 0.0)))
+        assert scaled["min"] == pytest.approx([-1.0, -0.5, -0.1])
+        assert scaled["max"] == pytest.approx([1.0, 0.5, 0.1])
+        assert ww.rotation_deg(
+            _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 2.0, 0.0, 0.0))
+        ) == pytest.approx(180.0)
 
-    # _world_worker.main handles huge int axis cleanly via _safe_repr.
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "_world_worker",
-            "dummy.sdf",
-            '{"models":[],"markers":[],"dt":0.001,"run":{"settle":0.0,"axis":1}}',
-        ],
-    )
-    with pytest.raises(ValueError, match="unsupported probe run axis 1"):
-        ww.main()
-    import json as _json
+        # Subnormal and huge finite quaternions normalize via _normalize_quat_float.
+        sub_q = _Quat(5e-324, 5e-324, 0.0, 0.0)
+        sub_aabb = ww.world_aabb(
+            _Box(lo=(0.0, 0.0, 0.0), hi=(0.0, 1.0, 0.0)),
+            _Pose(_Vec(0.0, 0.0, 0.0), sub_q),
+        )
+        assert sub_aabb["min"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
+        assert sub_aabb["max"] == pytest.approx([0.0, 0.0, 1.0], abs=1e-12)
+        assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), sub_q)) == pytest.approx(90.0)
 
-    monkeypatch.setattr(
-        _json,
-        "loads",
-        lambda _s: {
-            "models": [],
-            "markers": [],
-            "dt": 0.001,
-            "run": {"settle": 0.0, "axis": huge},
-        },
-    )
-    with pytest.raises(ValueError, match="<int with "):
-        ww.main()
+        huge_q = _Quat(1e308, 1e308, 1e308, 1e308)
+        huge_aabb = ww.world_aabb(
+            _Box(lo=(0.0, 0.0, 0.0), hi=(1.0, 0.0, 0.0)),
+            _Pose(_Vec(0.0, 0.0, 0.0), huge_q),
+        )
+        assert huge_aabb["min"] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
+        assert huge_aabb["max"] == pytest.approx([0.0, 1.0, 0.0], abs=1e-12)
+        assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), huge_q)) == pytest.approx(
+            120.0
+        )
+
+        for bad_quat in (
+            _Quat(math.nan, 0.0, 0.0, 0.0),
+            _Quat(math.inf, 0.0, 0.0, 0.0),
+            _Quat(0.0, 0.0, 0.0, 0.0),
+        ):
+            assert math.isnan(ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), bad_quat)))
+
+        with pytest.raises(ValueError, match="non-finite bounding box or pose"):
+            ww.world_aabb(
+                _Box(), _Pose(_Vec(math.nan, 0.0, 0.0), _Quat(1.0, 0.0, 0.0, 0.0))
+            )
+        with pytest.raises(ValueError, match="non-finite bounding box or pose"):
+            ww.world_aabb(
+                _Box(lo=(-math.inf, -0.5, -0.1)),
+                _Pose(_Vec(0.0, 0.0, 0.0), _Quat(1.0, 0.0, 0.0, 0.0)),
+            )
+        with pytest.raises(ValueError, match="invalid pose quaternion"):
+            ww.world_aabb(_Box(), _Pose(_Vec(0.0, 0.0, 0.0), _Quat(0.0, 0.0, 0.0, 0.0)))
+        with pytest.raises(ValueError, match="non-finite transformed bounding box"):
+            ww.world_aabb(
+                _Box(lo=(0.0, 0.0, 0.0), hi=(1e308, 0.0, 0.0)),
+                _Pose(_Vec(1e308, 0.0, 0.0), _Quat(1.0, 0.0, 0.0, 0.0)),
+            )
+
+        # _world_worker.main handles huge int axis cleanly via _safe_repr.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                "dummy.sdf",
+                '{"models":[],"markers":[],"dt":0.001,"run":{"settle":0.0,"axis":1}}',
+            ],
+        )
+        with pytest.raises(ValueError, match="unsupported probe run axis 1"):
+            ww.main()
+        import json as _json
+
+        monkeypatch.setattr(
+            _json,
+            "loads",
+            lambda _s: {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": {"settle": 0.0, "axis": huge},
+            },
+        )
+        with pytest.raises(ValueError, match="<int with "):
+            ww.main()
+    finally:
+        if stubbed:
+            if prev_worker is None:
+                sys.modules.pop(worker_name, None)
+            else:
+                sys.modules[worker_name] = prev_worker
+            if had_attr:
+                pkg._world_worker = prev_attr
+            else:
+                delattr(pkg, "_world_worker")

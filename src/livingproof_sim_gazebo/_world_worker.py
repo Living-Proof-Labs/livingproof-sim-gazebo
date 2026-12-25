@@ -15,6 +15,7 @@ from gz.transport13 import Node
 from livingproof_sim_gazebo.realization import (
     MAX_UINT64,
     _finite_number,
+    _normalize_quat_float,
     _quat_rotate,
     _safe_repr,
 )
@@ -40,10 +41,9 @@ def world_aabb(local_box, pose):
     quat = tuple(quat_list(pose))
     if not all(math.isfinite(v) for v in (*lo, *hi, *pos, *quat)):
         raise ValueError("non-finite bounding box or pose")
-    norm = math.hypot(*quat)
-    if not math.isfinite(norm) or norm == 0.0:
+    if max(abs(v) for v in quat) == 0.0:
         raise ValueError("invalid pose quaternion")
-    q_unit = tuple(v / norm for v in quat)
+    q_unit = _normalize_quat_float(quat)
     corners = [
         tuple(pos[i] + off[i] for i in range(3))
         for x in (lo[0], hi[0])
@@ -62,12 +62,10 @@ def world_aabb(local_box, pose):
 def rotation_deg(pose):
     q = pose.rot()
     quat = (q.w(), q.x(), q.y(), q.z())
-    if not all(math.isfinite(v) for v in quat):
+    if not all(math.isfinite(v) for v in quat) or max(abs(v) for v in quat) == 0.0:
         return math.nan
-    norm = math.hypot(*quat)
-    if not math.isfinite(norm) or norm == 0.0:
-        return math.nan
-    return math.degrees(2 * math.acos(min(1.0, abs(quat[0]) / norm)))
+    q_unit = _normalize_quat_float(quat)
+    return math.degrees(2 * math.acos(min(1.0, abs(q_unit[0]))))
 
 
 def yaw_deg(pose):

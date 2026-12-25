@@ -782,7 +782,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip()[-500:]
         raise RuntimeError(f"Gazebo trial worker failed: {detail}")
-    lines = done.stdout.splitlines()
+    lines = done.stdout.strip().splitlines()
     if not lines:
         detail = (done.stderr or done.stdout).strip()[-500:]
         raise RuntimeError(f"Gazebo trial worker returned no output: {detail}")
