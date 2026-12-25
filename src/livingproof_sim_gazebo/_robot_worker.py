@@ -1578,10 +1578,13 @@ def _cylinder_box_contact_depth_scaled(
         best = min(best, cand)
     if any(not math.isfinite(err) for _, err in axis_evals):
         return _CYL_OVERFLOW
-    upper = min(c + e for c, e in axis_evals)
+    upper = math.nextafter(min(c + e for c, e in axis_evals), math.inf)
     if not math.isfinite(upper):
         return _CYL_OVERFLOW
-    max_err = max((e for c, e in axis_evals if c - e <= upper), default=math.inf)
+    max_err = max(
+        (e for c, e in axis_evals if math.nextafter(c - e, -math.inf) <= upper),
+        default=math.inf,
+    )
     if is_disjoint:
         if _early_sep_needs_exact(best, max_err):
             return _CYL_OVERFLOW
@@ -2171,8 +2174,12 @@ def _cylinder_box_sat_exact(
             else (f1, f0, f0)
         )
         v1_q = _scale_vec_q(_cross_exact(edge_q, ref_q))
-        v2_q = _scale_vec_q(_cross_exact(edge_q, v1_q))
-        cand = _min_pen_circle(v1_q, v2_q)
+        if edge_q[2] == 0:
+            edge_k2 = v1_q[0] * v1_q[0] + v1_q[1] * v1_q[1]
+            cand = _min_pen_circle(v1_q, (f0, f0, f1), vertex_k2=edge_k2)
+        else:
+            v2_q = _scale_vec_q(_cross_exact(edge_q, v1_q))
+            cand = _min_pen_circle(v1_q, v2_q)
         if cand is sep_sentinel:
             return None
         best = min(best, cand)  # type: ignore[type-var]
