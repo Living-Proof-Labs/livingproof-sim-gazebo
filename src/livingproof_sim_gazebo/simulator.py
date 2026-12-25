@@ -513,7 +513,13 @@ def _start_pose(
             f"{realization._safe_repr(start)}.",
             key="start",
         )
-    for place in spec.get("places", []):
+    places = spec.get("places", [])
+    if not isinstance(places, list):
+        raise ContractValidationError(
+            f"world {realization._safe_repr(spec.get('id'))} places must be a list.",
+            key="start",
+        )
+    for place in places:
         if not isinstance(place, dict):
             continue
         if type(place.get("name")) is str and place.get("name") == start:
@@ -526,12 +532,11 @@ def _start_pose(
             raw_yaw = place.get("yaw_deg", 0.0)
             yaw = (
                 realization._safe_float(raw_yaw)
-                if isinstance(raw_yaw, (int, float))
+                if realization._number(raw_yaw)
                 else None
             )
             if pos_vals is None or not all(
-                isinstance(coord, (int, float)) and not isinstance(coord, bool)
-                for coord in place["position"]
+                realization._number(coord) for coord in place["position"]
             ):
                 raise ContractValidationError(
                     f"world place {realization._safe_repr(start)} has invalid position.",
@@ -654,10 +659,8 @@ def _point_box_within_probe_tol(
     s_vals = realization._safe_vec(prim["size"], 3)
     quat = prim.get("quat", realization._IDENTITY_QUAT)
     q_vals = realization._safe_vec(quat, 4)
-    radius_f = (
-        realization._safe_float(radius) if isinstance(radius, (int, float)) else None
-    )
-    tol_f_val = realization._safe_float(tol) if isinstance(tol, (int, float)) else None
+    radius_f = realization._safe_float(radius) if realization._number(radius) else None
+    tol_f_val = realization._safe_float(tol) if realization._number(tol) else None
     if (
         radius_f is None
         or tol_f_val is None
@@ -716,9 +719,7 @@ def _contacts(
     sorted. Stepped ramps report the deepest contact under the ramp's declared name.
     """
     found = []
-    radius_f = (
-        realization._safe_float(radius) if isinstance(radius, (int, float)) else None
-    )
+    radius_f = realization._safe_float(radius) if realization._number(radius) else None
     if radius_f is None:
         return found
     for item in geometry:

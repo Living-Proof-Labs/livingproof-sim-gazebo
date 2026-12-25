@@ -97,16 +97,28 @@ def read_back(world, ecm, names, markers, *, include_probe: bool = True):
         pose = Link(model.link_by_name(ecm, marker.replace("/", "--"))).world_pose(ecm)
         if pose is None:
             return None
-        places[marker] = {"xyz": vec(pose.pos()), "yaw_deg": yaw_deg(pose)}
+        xyz = vec(pose.pos())
+        quat = tuple(quat_list(pose))
+        if not all(math.isfinite(v) for v in (*xyz, *quat)):
+            raise ValueError(f"non-finite place pose for {_safe_repr(marker)}")
+        if max(abs(v) for v in quat) == 0.0:
+            raise ValueError(f"invalid place pose quaternion for {_safe_repr(marker)}")
+        yaw = yaw_deg(pose)
+        if not math.isfinite(yaw):
+            raise ValueError(f"non-finite place yaw for {_safe_repr(marker)}")
+        places[marker] = {"xyz": xyz, "yaw_deg": yaw}
     gravity = world.gravity(ecm)
     if gravity is None:
         return None
+    gravity_vec = vec(gravity)
+    if not all(math.isfinite(v) for v in gravity_vec):
+        raise ValueError("non-finite world gravity")
     read = {
         "boxes": boxes,
         "rotation_deg": rot,
         "rotation_quat": quats,
         "places": places,
-        "gravity": vec(gravity),
+        "gravity": gravity_vec,
     }
     if include_probe:
         probe = world.model_by_name(ecm, "probe")
@@ -114,7 +126,10 @@ def read_back(world, ecm, names, markers, *, include_probe: bool = True):
             pose = Link(Model(probe).link_by_name(ecm, "ball")).world_pose(ecm)
             if pose is None:
                 return None
-            read["probe"] = vec(pose.pos())
+            probe_xyz = vec(pose.pos())
+            if not all(math.isfinite(v) for v in probe_xyz):
+                raise ValueError("non-finite probe pose")
+            read["probe"] = probe_xyz
     return read
 
 
@@ -231,7 +246,7 @@ def reset_main(path, scenario):
     moved = state.get("driven_x", before_x) - before_x
     if not math.isfinite(moved):
         raise RuntimeError("non-finite probe state")
-    print(json.dumps({"before": state["before"], "moved_x": moved}))
+    print(json.dumps({"before": state["before"], "moved_x": moved}, allow_nan=False))
 
 
 def main():
@@ -368,12 +383,17 @@ def main():
     if not run:
         if state["read"] is None:
             raise RuntimeError("loaded world returned no bounding boxes")
-        print(json.dumps(state["read"]))
+        print(json.dumps(state["read"], allow_nan=False))
         return
     # No wall-clock wait for contact messages: whatever has arrived is supplementary only.
     with lock:
         found = sorted(contacts)
-    print(json.dumps({"samples": state["samples"], "contacts": found, "steps": steps}))
+    print(
+        json.dumps(
+            {"samples": state["samples"], "contacts": found, "steps": steps},
+            allow_nan=False,
+        )
+    )
 
 
 if __name__ == "__main__":

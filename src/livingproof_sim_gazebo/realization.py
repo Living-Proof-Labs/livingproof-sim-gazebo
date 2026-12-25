@@ -219,6 +219,10 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
     loaded = []
     for path in sorted(root.glob("*.gazebo.json")):
         data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise SpecError(
+                f"{path.name} must contain a JSON object, got {type(data).__name__}."
+            )
         data["_path"] = path.name
         loaded.append(data)
     return loaded
@@ -411,7 +415,7 @@ def _safe_repr(value) -> str:
 
 def _first_unknown_key(mapping, allowed):
     """Return the first key in ``mapping`` outside ``allowed`` without mixed-type or huge-int errors."""
-    extra = set(mapping) - allowed
+    extra = [key for key in mapping if type(key) is not str or key not in allowed]
     if not extra:
         return None
     return min(
@@ -427,8 +431,6 @@ def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
     try:
         radius = float(radius_raw)
         density = float(density_raw)
-        mass = density * 4.0 / 3.0 * math.pi * (radius**3)
-        inertia = 0.4 * mass * radius * radius
     except OverflowError:
         return None
     if not (
@@ -436,12 +438,39 @@ def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
         and radius > 0.0
         and math.isfinite(density)
         and density > 0.0
-        and math.isfinite(mass)
-        and mass > 0.0
-        and math.isfinite(inertia)
-        and inertia > 0.0
     ):
         return None
+    mass = math.nan
+    inertia = math.nan
+    try:
+        mass = density * 4.0 / 3.0 * math.pi * (radius**3)
+        inertia = 0.4 * mass * radius * radius
+    except OverflowError:
+        pass
+    if not (
+        math.isfinite(mass) and mass > 0.0 and math.isfinite(inertia) and inertia > 0.0
+    ):
+        # Avoid premature overflow/underflow of radius**3 when the true mass and
+        # inertia are representable finite positive floats.
+        m_coef, e_coef = math.frexp(4.0 / 3.0 * math.pi)
+        m_d, e_d = math.frexp(density)
+        m_r, e_r = math.frexp(radius)
+        mass_m, mass_e_extra = math.frexp(m_coef * m_d * (m_r**3))
+        mass_e = e_coef + e_d + 3 * e_r + mass_e_extra
+        inertia_m, inertia_e_extra = math.frexp(0.4 * mass_m * (m_r**2))
+        inertia_e = mass_e + 2 * e_r + inertia_e_extra
+        try:
+            mass = math.ldexp(mass_m, mass_e)
+            inertia = math.ldexp(inertia_m, inertia_e)
+        except OverflowError:
+            return None
+        if not (
+            math.isfinite(mass)
+            and mass > 0.0
+            and math.isfinite(inertia)
+            and inertia > 0.0
+        ):
+            return None
     return mass, inertia
 
 
@@ -1955,6 +1984,10 @@ def supported(world: dict, extension: dict) -> None:
     unknown = _first_unknown_key(extension, EXTENSION_KEYS[""] | {"_path"})
     if unknown is not None:
         raise Unsupported(fid, ver, f"extension field {_safe_repr(unknown)}")
+    if "note" in extension and type(extension["note"]) is not str:
+        raise Unsupported(fid, ver, f"extension note {_safe_repr(extension['note'])}")
+    if "_path" in extension and type(extension["_path"]) is not str:
+        raise Unsupported(fid, ver, f"extension _path {_safe_repr(extension['_path'])}")
     if not _same_identity(
         (
             extension.get("world_id"),
@@ -2032,6 +2065,9 @@ def supported(world: dict, extension: dict) -> None:
             "extension probe.radius and probe.density must produce finite positive "
             "mass and inertia",
         )
+    drive = extension["probe"].get("drive")
+    if type(drive) is not str or not drive:
+        raise Unsupported(fid, ver, f"extension probe.drive {_safe_repr(drive)}")
     for key in ("mu", "effort_limit", "max_speed"):
         value = extension["probe"].get(key)
         if not _finite_number(value) or value < 0:
@@ -2060,7 +2096,11 @@ def _boundaries_problem(value) -> str | None:
     if len(edges) != len(vertices):
         return "boundaries must have one edge per vertex"
     for index, edge in enumerate(edges):
-        if not isinstance(edge, dict) or set(edge) != {"name", "kind"}:
+        if (
+            not isinstance(edge, dict)
+            or len(edge) != 2
+            or any(type(k) is not str or k not in {"name", "kind"} for k in edge)
+        ):
             return f"boundaries edges[{index}] must have exactly name and kind"
         if type(edge["name"]) is not str or not edge["name"]:
             return f"boundaries edges[{index}] name must be a non-empty string"
@@ -2086,7 +2126,9 @@ def _traversals_problem(world: dict) -> str | None:
     for index, item in enumerate(traversals):
         if not isinstance(item, dict):
             return f"traversals[{index}] must be an object"
-        if set(item) != TRAVERSAL_KEYS:
+        if len(item) != len(TRAVERSAL_KEYS) or any(
+            type(k) is not str or k not in TRAVERSAL_KEYS for k in item
+        ):
             return (
                 f"traversals[{index}] must have exactly "
                 f"{', '.join(sorted(TRAVERSAL_KEYS))}"
@@ -2304,7 +2346,7 @@ def to_sdf(
             not isinstance(probe, Sequence)
             or isinstance(probe, (str, UserString, bytes, bytearray, memoryview, range))
             or len(probe) != 3
-            or not all(isinstance(item, (int, float)) for item in probe)
+            or not all(_number(item) for item in probe)
         ):
             raise ValueError(
                 f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
@@ -2456,13 +2498,14 @@ def boxes_reached(
     """
     if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError("skip must be a collection of box names, not a string or bytes")
-    radius_f = _safe_float(radius) if isinstance(radius, (int, float)) else None
-    tol_f = _safe_float(tol) if isinstance(tol, (int, float)) else None
+    skip_items = tuple(skip)
+    radius_f = _safe_float(radius) if _number(radius) else None
+    tol_f = _safe_float(tol) if _number(tol) else None
     if radius_f is None or tol_f is None:
         return []
     hit = set()
     for name, box in boxes.items():
-        if name in skip:
+        if name in skip_items:
             continue
         lo_vals = _safe_vec(box["min"], 3)
         hi_vals = _safe_vec(box["max"], 3)
