@@ -1234,3 +1234,146 @@ def test_start_pose_and_contacts_reject_subclasses_and_bad_places():
     )
     assert sim_mod._contacts([0.5, 0.0, 0.0], _MyFloat(0.1), [box]) == []
     assert sim_mod._contacts([0.5, 0.0, 0.0], _MyInt(1), [box]) == []
+
+
+def test_validate_time_span_rejects_overflow_and_uint64_in_all_modes(monkeypatch):
+    import math
+    from contextlib import nullcontext
+
+    from livingproof_sim_gazebo import realization
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    sim_mod._validate_time_span(0, 1, 1e300)
+    sim_mod._validate_time_span(1, 1, 1e300)
+    for bad_steps, bad_period, bad_dt in (
+        (10**9, 1, 1e300),
+        (2, 1, 10**308),
+        (1, 1, math.nan),
+    ):
+        with pytest.raises(ValueError, match="not finite float seconds"):
+            sim_mod._validate_time_span(bad_steps, bad_period, bad_dt)
+    with pytest.raises(ValueError, match="uint64"):
+        sim_mod._validate_time_span(realization.MAX_UINT64, 2, 0.001)
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        sim_mod, "_worker", lambda *_args, **_kwargs: launched.append("probe") or []
+    )
+    monkeypatch.setattr(
+        sim_mod,
+        "_open_robot_session",
+        lambda *_args, **_kwargs: launched.append("robot"),
+    )
+
+    sim = sim_mod.GazeboSimulator()
+    sim._ready = True
+    sim._period_steps = 1
+    sim._timestep = 1e300
+    sim._sdf = "<sdf/>"
+    sim._start_probe = [0.0, 0.0, 0.1]
+    sim._radius = 0.1
+    sim._geometry = []
+
+    assert len(sim.run({"steps": 0})) == 1
+    with pytest.raises(ValueError, match="not finite float seconds"):
+        sim.run({"steps": 10**9})
+    sim._period_steps = 2
+    sim._timestep = 0.001
+    with pytest.raises(ValueError, match="uint64"):
+        sim.run({"steps": realization.MAX_UINT64})
+
+    class _FakeTranslated:
+        def __init__(self) -> None:
+            self.model_name = "r"
+            self.base_body = "base"
+            self.joints: list[dict] = []
+            self.actuators: list[dict] = []
+            self.sensors: list[dict] = []
+            self.colliders: list[dict] = []
+            self.initial_joint_positions: dict[str, float] = {}
+            self.initial_actuator_targets: dict[str, float] = {}
+            self.initial_link_states: dict[str, dict] = {
+                "base": {"pos": [0.0, 0.0, 0.0]}
+            }
+
+    sim._translated = _FakeTranslated()  # type: ignore[assignment]
+    sim._period_steps = 1
+    sim._timestep = 1e300
+    with pytest.raises(ValueError, match="not finite float seconds"):
+        sim.run({"steps": 10**9})
+    sim._period_steps = 2
+    sim._timestep = 0.001
+    with pytest.raises(ValueError, match="uint64"):
+        sim.run({"steps": realization.MAX_UINT64})
+
+    class _DummyRobot:
+        def model(self):
+            raise AssertionError("not called")
+
+        def control(self, _sensors, _command):
+            return {}
+
+    sim._setup_has_robot_model = True
+    sim._period_steps = 1
+    sim._timestep = 1e300
+    with pytest.raises(ValueError, match="not finite float seconds"):
+        sim.run_with_robot({"steps": 10**9}, _DummyRobot())  # type: ignore[arg-type]
+    sim._period_steps = 2
+    sim._timestep = 0.001
+    with pytest.raises(ValueError, match="uint64"):
+        sim.run_with_robot(
+            {"steps": realization.MAX_UINT64},
+            _DummyRobot(),  # type: ignore[arg-type]
+        )
+    assert launched == []
+
+    # run_with_robot validates against the newly installed robot's _period_steps/_timestep.
+    class _ModelHolder:
+        def to_config(self):
+            return {"name": "own"}
+
+    class _OwnRobot:
+        def model(self):
+            return _ModelHolder()
+
+        def control(self, _sensors, _command):
+            return {}
+
+    sim._setup_has_robot_model = False
+    sim._world = ({}, "w", "0.1.0", "0" * 64)
+    sim._period_steps = 1
+    sim._timestep = 0.001
+    monkeypatch.setattr(sim_mod, "_check_robots_own_model", lambda _m: None)
+
+    def _fake_install(_world, _own, _start):
+        sim._period_steps = 1
+        sim._timestep = 1e300
+
+    monkeypatch.setattr(sim, "_install", _fake_install)
+    with pytest.raises(ValueError, match="not finite float seconds"):
+        sim.run_with_robot({"steps": 10**9}, _OwnRobot())  # type: ignore[arg-type]
+    assert launched == []
+
+    class _FakeSession:
+        returncode = 0
+        last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.0],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+    sim._setup_has_robot_model = True
+    sim._period_steps = 1
+    sim._timestep = 1e300
+    monkeypatch.setattr(
+        sim_mod,
+        "_open_robot_session",
+        lambda *_args, **_kwargs: nullcontext(_FakeSession()),
+    )
+    obs = sim.run_with_robot({"steps": 0}, _DummyRobot())  # type: ignore[arg-type]
+    assert len(obs) == 1 and obs[0].time_s == 0.0

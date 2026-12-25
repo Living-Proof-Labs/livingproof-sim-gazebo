@@ -287,11 +287,7 @@ class GazeboSimulator:
         steps = _validate_steps(trial.get("steps", DEFAULT_LOOP_STEPS))
         if self._translated is not None:
             return self._execute_robot(steps, {}, None, dict(trial))
-        if steps * self._period_steps > realization.MAX_UINT64:
-            raise ValueError(
-                "trial 'steps' times realized steps per control period exceeds uint64 "
-                f"limit ({realization.MAX_UINT64})."
-            )
+        _validate_time_span(steps, self._period_steps, self._timestep)
         samples = _worker(self._sdf, steps, self._period_steps) if steps else []
         observations = []
         for step, position in enumerate([self._start_probe, *samples]):
@@ -351,6 +347,7 @@ class GazeboSimulator:
         robot: RobotController | None,
         trial: dict[str, Any] | None = None,
     ) -> list[SimulationObservation]:
+        _validate_time_span(steps, self._period_steps, self._timestep)
         self._trial_for_media = trial or {}
         assert self._sdf is not None and self._translated is not None
         meta = {
@@ -586,6 +583,29 @@ def _validate_steps(steps: Any) -> int:
             f"({realization.MAX_UINT64})."
         )
     return steps
+
+
+def _validate_time_span(steps: int, period_steps: int, timestep: float) -> None:
+    total_steps = steps * period_steps
+    if total_steps > realization.MAX_UINT64:
+        raise ValueError(
+            "trial 'steps' times realized steps per control period exceeds uint64 "
+            f"limit ({realization.MAX_UINT64})."
+        )
+    if steps == 0:
+        return
+    try:
+        total_time = total_steps * timestep
+        rounded_time = round(total_time, 9)
+        is_finite = math.isfinite(total_time) and math.isfinite(rounded_time)
+    except OverflowError as exc:
+        raise ValueError(
+            f"trial duration for {steps} steps is not finite float seconds."
+        ) from exc
+    if not is_finite:
+        raise ValueError(
+            f"trial duration for {steps} steps is not finite float seconds."
+        )
 
 
 def _period_steps(control_dt_s: float, timestep: float) -> int:
