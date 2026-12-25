@@ -9395,14 +9395,16 @@ def test_segment_box_distance_subnormal_and_underflow(monkeypatch):
     # Counterexample 2: identity-quaternion subnormal segment returned 5e-324 != 1e-323 (50% error).
     p0_err = (sub, 2.0 * sub, 0.0)
     p1_err = (2.0 * sub, -sub, 0.0)
+    assert realization.segment_box_distance(p0_err, p1_err, origin_box) == 2.0 * sub
     assert realization.segment_box_distance(
         p0_err, p1_err, origin_box
     ) == realization._segment_box_distance_exact(
         p0_err, p1_err, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)
     )
 
-    # All 11 mixed/subnormal differential fuzz cases match exact Fraction arithmetic.
+    # 1,000 mixed/subnormal differential fuzz cases match exact Fraction arithmetic.
     import random
+    import sys
 
     rng = random.Random(12345)
     for idx in range(1000):
@@ -9435,28 +9437,7 @@ def test_segment_box_distance_subnormal_and_underflow(monkeypatch):
         else:
             assert got == pytest.approx(exp, rel=1e-9, abs=0.0)
 
-    # Normal inputs that trigger subnormal / zero-underflow intermediates stay exact.
-    normal_to_sub = [
-        ((-1e-15, 1e-308, 0.0), (1.0, 0.0, 0.0), origin_box),
-        ((1e-308, 1.0, 0.0), (1e-308 - 2e-308, -1e16, 0.0), origin_box),
-        (
-            (0.5, 1e-308, 0.0),
-            (0.5 + 1e-16, 0.0, 0.0),
-            {
-                "centre": [0.0, 0.0, 0.0],
-                "size": [1.0, 0.0, 0.0],
-                "quat": (1.0, 0.0, 0.0, 0.0),
-            },
-        ),
-    ]
-    for p0, p1, box in normal_to_sub:
-        got = realization.segment_box_distance(p0, p1, box)
-        exp = realization._segment_box_distance_exact(
-            p0, p1, box["centre"], box["size"], box["quat"]
-        )
-        assert got == exp
-
-    # Ordinary world-0.4 floor and pitched-ramp segments stay on the float64 fast path.
+    # Strictly normal inputs that hit mid-loop subnormal, zero-underflow, or collapsed-mid guards.
     orig_seg = realization._segment_box_distance_exact
     exact_calls = 0
 
@@ -9466,6 +9447,33 @@ def test_segment_box_distance_subnormal_and_underflow(monkeypatch):
         return orig_seg(*args)
 
     monkeypatch.setattr(realization, "_segment_box_distance_exact", _spy_seg)
+    min_norm = sys.float_info.min
+    eps = math.ldexp(1.0, -52)
+    normal_to_sub = [
+        # t subnormal
+        ((-min_norm, 0.0, 0.0), (1e6, 0.0, 0.0), origin_box),
+        # mid subnormal
+        ((-3.0 * min_norm, 2.0, 0.0), (2.0 - 3.0 * min_norm, 2.0, 0.0), origin_box),
+        # mid collapsed to endpoint
+        ((-1.0, -1.0 - eps, 0.0), (1.0, 1.0, 0.0), origin_box),
+        # td zero underflow with normal inputs
+        ((-1e-16, 2.5 * min_norm, 0.0), (1.0, 0.0, 0.0), origin_box),
+        # raw_t subnormal
+        (
+            (math.ldexp(1.0, -520), 0.0, 0.0),
+            (math.ldexp(2.0, -520), 1.0, 0.0),
+            origin_box,
+        ),
+    ]
+    for p0, p1, box in normal_to_sub:
+        before = exact_calls
+        got = realization.segment_box_distance(p0, p1, box)
+        assert exact_calls == before + 1
+        exp = orig_seg(p0, p1, box["centre"], box["size"], box["quat"])
+        assert got == exp
+
+    # Ordinary world-0.4 floor and pitched-ramp segments stay on the float64 fast path.
+    exact_calls = 0
     floor = {
         "centre": [0.0, 0.0, -0.05],
         "size": [10.0, 2.0, 0.1],
