@@ -622,6 +622,7 @@ def compute_sensor_values(
 
 
 _CONTACT_TOL = 1e-6
+_POSE_NEEDS_EXACT = object()
 _BOX_EDGES = tuple(
     (idx, idx ^ (1 << bit))
     for idx in range(8)
@@ -807,7 +808,10 @@ def _obb_box_contact_depth(
     quat_a: tuple[float, float, float, float],
     box: dict[str, Any],
     tol: float = _CONTACT_TOL,
-) -> float | None:
+    *,
+    _pose_err: float = 0.0,
+    _defer_exact: bool = False,
+) -> float | None | object:
     """15-axis Separating Axis Theorem contact depth for two oriented boxes.
 
     Per-axis tolerance ``tol`` yields exact overlap detection for ``depth > 0``
@@ -843,6 +847,16 @@ def _obb_box_contact_depth(
     qbf_exact = qbf_raw if any(qbf_raw) else (1.0, 0.0, 0.0, 0.0)
     if any(s < 0.0 for s in (*haf, *bsf)):
         return None
+
+    def _exact_or_defer() -> float | None | object:
+        if _defer_exact:
+            return _POSE_NEEDS_EXACT
+        return _obb_box_contact_depth_exact(
+            cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
+        )
+
+    if not math.isfinite(_pose_err) or _pose_err < 0.0:
+        return _exact_or_defer()
     qaf = _normalize_quat_float(qaf_raw)
     qbf = _normalize_quat_float(qbf_raw)
     half_b = (0.5 * bsf[0], 0.5 * bsf[1], 0.5 * bsf[2])
@@ -869,10 +883,10 @@ def _obb_box_contact_depth(
         or max(abs(v) for v in (*cf, *haf, *bcf, *bsf, tol_f)) > 1e6
         or any(2.0 * half_b[i] != bsf[i] for i in range(3))
     ):
-        return _obb_box_contact_depth_exact(
-            cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
-        )
-    coord_err = max(abs(_two_sum_err(bcf[i], -cf[i])) for i in range(3))
+        return _exact_or_defer()
+    coord_err = max(abs(_two_sum_err(bcf[i], -cf[i])) for i in range(3)) + _pose_err
+    if not math.isfinite(coord_err):
+        return _exact_or_defer()
     axes_a = (
         quat_rotate(qaf, (1.0, 0.0, 0.0)),
         quat_rotate(qaf, (0.0, 1.0, 0.0)),
@@ -913,25 +927,21 @@ def _obb_box_contact_depth(
         dot_delta = abs(_dot(delta, axis))
         gap = dot_delta - (ra + rb)
         if not math.isfinite(gap):
-            return _obb_box_contact_depth_exact(
-                cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
-            )
+            return _exact_or_defer()
         axis_scale = max(ra, rb, dot_delta, geom_scale)
         axis_err = 6.0 * coord_err + (64.0 * _FLOAT64_EPS + dir_err_fac) * axis_scale
+        if not math.isfinite(axis_err):
+            return _exact_or_defer()
         max_axis_err = max(max_axis_err, axis_err)
         if gap > tol_f:
             if abs(-gap + tol_f) <= axis_err:
-                return _obb_box_contact_depth_exact(
-                    cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
-                )
+                return _exact_or_defer()
             return None
         if best_gap is None or gap > best_gap:
             best_gap = gap
     assert best_gap is not None
     if _sat_needs_exact(-best_gap, tol_f, max_axis_err):
-        return _obb_box_contact_depth_exact(
-            cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
-        )
+        return _exact_or_defer()
     if tiny_cross_norm > 0.0:
         cross_err = 12.0 * geom_scale * tiny_cross_norm
         if (
@@ -940,9 +950,7 @@ def _obb_box_contact_depth(
             or best_gap > tol_f / math.sqrt(3.0) - max_axis_err - cross_err
             or (best_gap < 0.0 and cross_err > 1e-10 * -best_gap)
         ):
-            return _obb_box_contact_depth_exact(
-                cf, haf, qaf_exact, bcf, bsf, qbf_exact, tol_f
-            )
+            return _exact_or_defer()
     return max(0.0, -best_gap)
 
 
@@ -1298,6 +1306,7 @@ def _cylinder_box_contact_depth_scaled(
     | None = None,
     *,
     rel_err: float = 0.0,
+    exact_quats: bool = True,
 ) -> float | None | object:
     if not (
         math.isfinite(radius + tol)
@@ -1389,7 +1398,9 @@ def _cylinder_box_contact_depth_scaled(
             and all(box_axes_c[j][2] == 0.0 for j in range(3) if j != k)
             for k, ax in enumerate(box_axes_c)
         ):
-            if quats is not None and not _is_relative_upright_exact(quats[0], quats[1]):
+            if not exact_quats or (
+                quats is not None and not _is_relative_upright_exact(quats[0], quats[1])
+            ):
                 return _CYL_OVERFLOW
             return None
         tol_half = half_len + tol
@@ -1491,8 +1502,12 @@ def _cylinder_box_contact_depth_scaled(
                 return _CYL_OVERFLOW if _early_sep_needs_exact(cand, axis_err) else None
             if cand < best:
                 best, best_err = cand, axis_err
-        elif cross_norm > 0.0 or (
-            quats is not None and not _is_relative_upright_exact(quats[0], quats[1])
+        elif (
+            cross_norm > 0.0
+            or not exact_quats
+            or (
+                quats is not None and not _is_relative_upright_exact(quats[0], quats[1])
+            )
         ):
             return _CYL_OVERFLOW
     if dist_2d > 0.0:
@@ -2030,7 +2045,12 @@ def _cylinder_box_contact_depth(
     quat: tuple[float, float, float, float],
     box: dict[str, Any],
     tol: float = _CONTACT_TOL,
-) -> float | None:
+    *,
+    _pose_err: float = 0.0,
+    _defer_exact: bool = False,
+    _exact_quats: bool = True,
+    _qaf_exact: tuple[float, float, float, float] | None = None,
+) -> float | None | object:
     """Cylinder-vs-OBB contact test with minimum translation penetration depth.
 
     Checks exact slab intersection first, then minimizes directional penetration
@@ -2070,6 +2090,17 @@ def _cylinder_box_contact_depth(
         return None
     qaf_exact = qaf_raw if any(qaf_raw) else (1.0, 0.0, 0.0, 0.0)
     qbf_exact = qbf_raw if any(qbf_raw) else (1.0, 0.0, 0.0, 0.0)
+    qaf_upright = _qaf_exact if _qaf_exact is not None else qaf_exact
+
+    def _exact_or_defer() -> float | None | object:
+        if _defer_exact:
+            return _POSE_NEEDS_EXACT
+        return _cylinder_box_contact_depth_exact(
+            cf, r_f, hl_f, qaf_exact, bcf, bsf, qbf_exact, tol_f
+        )
+
+    if not math.isfinite(_pose_err) or _pose_err < 0.0:
+        return _exact_or_defer()
     qf = _normalize_quat_float(qaf_raw)
     bqf = _normalize_quat_float(qbf_raw)
     hb = (0.5 * bsf[0], 0.5 * bsf[1], 0.5 * bsf[2])
@@ -2081,7 +2112,9 @@ def _cylinder_box_contact_depth(
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 1.0, 0.0))),
         quat_rotate(inv_c, quat_rotate(bqf, (0.0, 0.0, 1.0))),
     )
-    rel_err = 6.0 * max(abs(_two_sum_err(bcf[i], -cf[i])) for i in range(3))
+    rel_err = 6.0 * (
+        max(abs(_two_sum_err(bcf[i], -cf[i])) for i in range(3)) + _pose_err
+    )
     if (
         not _quat_needs_exact(qaf_raw, qf)
         and not _quat_needs_exact(qbf_raw, bqf)
@@ -2114,14 +2147,13 @@ def _cylinder_box_contact_depth(
             hb,
             box_axes_c,
             tol_f,
-            quats=(qaf_exact, qbf_exact),
+            quats=(qaf_upright, qbf_exact),
             rel_err=rel_err,
+            exact_quats=_exact_quats,
         )
         if direct is not _CYL_OVERFLOW:
-            return direct  # type: ignore[return-value]
-    return _cylinder_box_contact_depth_exact(
-        cf, r_f, hl_f, qaf_exact, bcf, bsf, qbf_exact, tol_f
-    )
+            return direct
+    return _exact_or_defer()
 
 
 def _dot_exact(
@@ -2288,7 +2320,10 @@ def _capsule_box_contact_depth(
     radius: float,
     box: dict[str, Any],
     tol: float = _CONTACT_TOL,
-) -> float | None:
+    *,
+    _pose_err: float = 0.0,
+    _defer_exact: bool = False,
+) -> float | None | object:
     """Capsule-vs-OBB contact test with exact minimum translation penetration depth.
 
     Outside the box core, depth is ``radius - segment_box_distance``. When the
@@ -2328,7 +2363,9 @@ def _capsule_box_contact_depth(
     bquat = _normalize_quat_float(bq_vals)  # type: ignore[arg-type]
     norm_box = {**box, "centre": bc, "size": bsize, "quat": bq_exact}
 
-    def _exact_from_frac() -> float | None:
+    def _exact_from_frac() -> float | None | object:
+        if _defer_exact:
+            return _POSE_NEEDS_EXACT
         return _capsule_box_contact_depth_from_fractions(
             (Fraction(p0f[0]), Fraction(p0f[1]), Fraction(p0f[2])),
             (Fraction(p1f[0]), Fraction(p1f[1]), Fraction(p1f[2])),
@@ -2337,29 +2374,46 @@ def _capsule_box_contact_depth(
             tol_f,
         )
 
+    def _core_exact() -> float | None | object:
+        if _defer_exact:
+            return _POSE_NEEDS_EXACT
+        return _capsule_box_contact_depth_exact(
+            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
+        )
+
+    if not math.isfinite(_pose_err) or _pose_err < 0.0:
+        return _exact_from_frac()
+
     dist, seg_err = _segment_box_distance_with_err(p0f, p1f, norm_box)
     if not math.isfinite(dist):
         return _exact_from_frac()
     if dist > 0.0:
         r_tol = r_f + tol_f
         err_rt = abs(_two_sum_err(r_f, tol_f))
+        total_seg_err = seg_err + 2.0 * _pose_err
         if (
             not math.isfinite(r_tol)
             or not math.isfinite(err_rt)
-            or not math.isfinite(seg_err)
+            or not math.isfinite(total_seg_err)
             or max(abs(r_f), abs(tol_f)) > 1e6
-            or abs(dist - r_tol) <= 4.0 * (err_rt + seg_err)
+            or abs(dist - r_tol) <= 4.0 * (err_rt + total_seg_err)
             or _has_subnormal((r_f, tol_f, dist))
         ):
             return _exact_from_frac()
         if dist > r_tol:
             return None
         depth = r_f - dist
-        if not math.isfinite(depth) or (
-            seg_err > 0.0
-            and (
-                abs(depth) <= 4.0 * seg_err
-                or (depth > 0.0 and 4.0 * seg_err > 1e-10 * depth)
+        err_depth = abs(_two_sum_err(r_f, -dist))
+        depth_err = total_seg_err + err_depth if math.isfinite(err_depth) else math.inf
+        if (
+            not math.isfinite(depth)
+            or not math.isfinite(depth_err)
+            or (
+                depth_err > 0.0
+                and (
+                    abs(depth) <= 4.0 * depth_err
+                    or (depth > 0.0 and 4.0 * depth_err > 1e-10 * depth)
+                )
             )
         ):
             return _exact_from_frac()
@@ -2379,9 +2433,7 @@ def _capsule_box_contact_depth(
             for i in range(3)
         )
     ):
-        return _capsule_box_contact_depth_exact(
-            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-        )
+        return _core_exact()
 
     mid = (hp0[0] + hp1[0], hp0[1] + hp1[1], hp0[2] + hp1[2])
     half_axis = (hp1[0] - hp0[0], hp1[1] - hp0[1], hp1[2] - hp0[2])
@@ -2389,22 +2441,23 @@ def _capsule_box_contact_depth(
     if not all(math.isfinite(v) for v in (*mid, *half_axis, *delta)) or _has_subnormal(
         (*mid, *half_axis, *delta)
     ):
-        return _capsule_box_contact_depth_exact(
-            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-        )
-    half_axis_err = max(abs(_two_sum_err(hp1[i], -hp0[i])) for i in range(3))
-    coord_err = max(
+        return _core_exact()
+    half_axis_err = (
+        max(abs(_two_sum_err(hp1[i], -hp0[i])) for i in range(3)) + 2.0 * _pose_err
+    )
+    coord_err = (
         max(
-            abs(_two_sum_err(hp0[i], hp1[i])),
-            abs(_two_sum_err(hp1[i], -hp0[i])),
-            abs(_two_sum_err(bc[i], -mid[i])),
+            max(
+                abs(_two_sum_err(hp0[i], hp1[i])),
+                abs(_two_sum_err(hp1[i], -hp0[i])),
+                abs(_two_sum_err(bc[i], -mid[i])),
+            )
+            for i in range(3)
         )
-        for i in range(3)
+        + _pose_err
     )
     if not (math.isfinite(half_axis_err) and math.isfinite(coord_err)):
-        return _capsule_box_contact_depth_exact(
-            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-        )
+        return _core_exact()
     box_axes = (
         quat_rotate(bquat, (1.0, 0.0, 0.0)),
         quat_rotate(bquat, (0.0, 1.0, 0.0)),
@@ -2421,9 +2474,7 @@ def _capsule_box_contact_depth(
             or _has_subnormal((half_len,))
             or half_axis_err > 1e-10 * half_len
         ):
-            return _capsule_box_contact_depth_exact(
-                p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-            )
+            return _core_exact()
         unit_axis = (
             half_axis[0] / half_len,
             half_axis[1] / half_len,
@@ -2464,21 +2515,15 @@ def _capsule_box_contact_depth(
         dot_delta = abs(_dot(delta, axis))
         pen = box_proj + cap_proj - dot_delta
         if not math.isfinite(pen):
-            return _capsule_box_contact_depth_exact(
-                p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-            )
+            return _core_exact()
         axis_scale = max(geom_scale, box_proj, cap_proj, dot_delta)
         axis_err = 6.0 * coord_err + (64.0 * _FLOAT64_EPS + dir_err_fac) * axis_scale
         if not math.isfinite(axis_err):
-            return _capsule_box_contact_depth_exact(
-                p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-            )
+            return _core_exact()
         max_err_bound = max(max_err_bound, axis_err)
         best = min(best, pen)
     if _sat_needs_exact(best, tol_f, max_err_bound):
-        return _capsule_box_contact_depth_exact(
-            p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-        )
+        return _core_exact()
     if tiny_cross_norm > 0.0:
         cross_err = 12.0 * geom_scale * tiny_cross_norm
         if (
@@ -2488,15 +2533,98 @@ def _capsule_box_contact_depth(
             or (best >= -tol_f and best <= -tol_f + max_err_bound + cross_err)
             or (best > 0.0 and cross_err > 1e-10 * best)
         ):
-            return _capsule_box_contact_depth_exact(
-                p0f, p1f, r_f, bc, bsize, bq_exact, tol_f
-            )
+            return _core_exact()
     if best < -tol_f:
         return None
     return max(0.0, best)
 
 
 _POSE_ERR_TOL = 1e-11
+
+
+def _exact_collider_pose(
+    shape: str,
+    lpos: tuple[float, ...],
+    local_pos: tuple[float, ...],
+    lquat_raw: tuple[float, ...],
+    col_lquat_raw: tuple[float, ...],
+    cap_len: float | None,
+) -> tuple[
+    tuple[Fraction, Fraction, Fraction],
+    tuple[Fraction, Fraction, Fraction, Fraction],
+    tuple[Fraction, Fraction, Fraction] | None,
+    tuple[Fraction, Fraction, Fraction] | None,
+]:
+    off_f = _frame_off_exact(lquat_raw, local_pos)  # type: ignore[arg-type]
+    centre_f = _frame_pos_exact(lpos, off_f)  # type: ignore[arg-type]
+    q_f = (
+        (Fraction(1), Fraction(0), Fraction(0), Fraction(0))
+        if shape == "sphere"
+        else _frame_quat_exact(lquat_raw, col_lquat_raw)  # type: ignore[arg-type]
+    )
+    cap_p0_f: tuple[Fraction, Fraction, Fraction] | None = None
+    cap_p1_f: tuple[Fraction, Fraction, Fraction] | None = None
+    if shape == "capsule":
+        assert cap_len is not None
+        half_len_f = Fraction(cap_len) / 2
+        unit_axis_f = _quat_rotate_rational(
+            q_f, (Fraction(0), Fraction(0), Fraction(1))
+        )
+        cap_p0_f = (
+            centre_f[0] - half_len_f * unit_axis_f[0],
+            centre_f[1] - half_len_f * unit_axis_f[1],
+            centre_f[2] - half_len_f * unit_axis_f[2],
+        )
+        cap_p1_f = (
+            centre_f[0] + half_len_f * unit_axis_f[0],
+            centre_f[1] + half_len_f * unit_axis_f[1],
+            centre_f[2] + half_len_f * unit_axis_f[2],
+        )
+    return centre_f, q_f, cap_p0_f, cap_p1_f
+
+
+def _exact_collider_prim_depth(
+    shape: str,
+    centre_f: tuple[Fraction, Fraction, Fraction],
+    q_f: tuple[Fraction, Fraction, Fraction, Fraction],
+    cap_p0_f: tuple[Fraction, Fraction, Fraction] | None,
+    cap_p1_f: tuple[Fraction, Fraction, Fraction] | None,
+    sphere_r: float | None,
+    cap_r: float | None,
+    cyl_r: float | None,
+    cyl_len: float | None,
+    box_size: tuple[float, float, float] | None,
+    prim_item: dict[str, Any],
+) -> float | None:
+    if shape == "sphere":
+        assert sphere_r is not None
+        return _sphere_box_contact_depth_from_fractions(
+            centre_f, Fraction(sphere_r), prim_item, _CONTACT_TOL
+        )
+    if shape == "capsule":
+        assert cap_r is not None and cap_p0_f is not None and cap_p1_f is not None
+        return _capsule_box_contact_depth_from_fractions(
+            cap_p0_f, cap_p1_f, Fraction(cap_r), prim_item, _CONTACT_TOL
+        )
+    if shape == "cylinder":
+        assert cyl_r is not None and cyl_len is not None
+        return _cylinder_box_contact_depth_from_fractions(
+            centre_f,
+            Fraction(cyl_r),
+            Fraction(cyl_len) / 2,
+            q_f,
+            prim_item,
+            _CONTACT_TOL,
+        )
+    assert box_size is not None
+    ha_f = (
+        Fraction(box_size[0]) / 2,
+        Fraction(box_size[1]) / 2,
+        Fraction(box_size[2]) / 2,
+    )
+    return _obb_box_contact_depth_from_fractions(
+        centre_f, ha_f, q_f, prim_item, _CONTACT_TOL
+    )
 
 
 def compute_collider_contacts(
@@ -2536,7 +2664,9 @@ def compute_collider_contacts(
                 continue
             half_len = 0.5 * cap_len
             shape_extent = half_len
-            subnormal_half = 2.0 * half_len != cap_len
+            subnormal_half = 2.0 * half_len != cap_len or _has_subnormal(
+                (cap_len, half_len)
+            )
         elif shape == "cylinder":
             cyl_r = _safe_float(params["radius"])
             cyl_len = _safe_float(params["length"])
@@ -2544,7 +2674,9 @@ def compute_collider_contacts(
                 continue
             cyl_hl = 0.5 * cyl_len
             shape_extent = math.hypot(cyl_r, cyl_hl)
-            subnormal_half = 2.0 * cyl_hl != cyl_len
+            subnormal_half = 2.0 * cyl_hl != cyl_len or _has_subnormal(
+                (cyl_len, cyl_hl)
+            )
         else:
             raw_size = params["size"]
             size_vals = _safe_vec(raw_size, 3)
@@ -2556,7 +2688,9 @@ def compute_collider_contacts(
             box_size = (sx, sy, sz)
             box_half = (0.5 * sx, 0.5 * sy, 0.5 * sz)
             shape_extent = math.hypot(*box_half)
-            subnormal_half = any(2.0 * box_half[i] != box_size[i] for i in range(3))
+            subnormal_half = any(
+                2.0 * box_half[i] != box_size[i] for i in range(3)
+            ) or _has_subnormal((*box_size, *box_half))
 
         lpos = tuple(st["pos"])
         lquat_raw = tuple(st["quat"])
@@ -2578,9 +2712,8 @@ def compute_collider_contacts(
         )
         off_scale = max((abs(v) for v in (*local_pos, *off)), default=0.0)
         has_link_rot = any(v != 0.0 for v in lquat_raw[1:])
-        has_any_rot = has_link_rot or (
-            shape != "sphere" and any(v != 0.0 for v in col_lquat_raw[1:])
-        )
+        has_col_rot = shape != "sphere" and any(v != 0.0 for v in col_lquat_raw[1:])
+        has_any_rot = has_link_rot or has_col_rot
         off_err = 64.0 * _FLOAT64_EPS * off_scale if has_link_rot else 0.0
         sum_err = max(abs(_two_sum_err(lpos[i], off[i])) for i in range(3))
         rot_err = 128.0 * _FLOAT64_EPS * shape_extent if has_any_rot else 0.0
@@ -2622,6 +2755,7 @@ def compute_collider_contacts(
 
         cap_p0: tuple[float, float, float] | None = None
         cap_p1: tuple[float, float, float] | None = None
+        cap_sum_err = 0.0
         if shape == "capsule" and not needs_exact:
             assert cap_len is not None
             half_len = 0.5 * cap_len
@@ -2647,75 +2781,46 @@ def compute_collider_contacts(
             ):
                 needs_exact = True
 
+        pose_err = 0.0
+        exact_col_quats = True
+        qaf_exact_cyl: tuple[float, float, float, float] | None = None
+        if inputs_finite and not needs_exact:
+            pose_err = (
+                off_err
+                + sum_err
+                + rot_err
+                + (cap_sum_err if shape == "capsule" else 0.0)
+            )
+            if not math.isfinite(pose_err):
+                needs_exact = True
+                pose_err = 0.0
+            elif shape == "cylinder":
+                if has_link_rot and has_col_rot:
+                    exact_col_quats = False
+                elif has_link_rot:
+                    qaf_exact_cyl = lquat_raw if any(lquat_raw) else _IDENTITY_QUAT
+                elif has_col_rot:
+                    qaf_exact_cyl = (
+                        col_lquat_raw if any(col_lquat_raw) else _IDENTITY_QUAT
+                    )
+                else:
+                    qaf_exact_cyl = _IDENTITY_QUAT
+
         centre_f: tuple[Fraction, Fraction, Fraction] | None = None
         q_f: tuple[Fraction, Fraction, Fraction, Fraction] | None = None
         cap_p0_f: tuple[Fraction, Fraction, Fraction] | None = None
         cap_p1_f: tuple[Fraction, Fraction, Fraction] | None = None
         if needs_exact:
-            off_f = _frame_off_exact(lquat_raw, local_pos)
-            centre_f = _frame_pos_exact(lpos, off_f)
-            q_f = (
-                (Fraction(1), Fraction(0), Fraction(0), Fraction(0))
-                if shape == "sphere"
-                else _frame_quat_exact(lquat_raw, col_lquat_raw)
+            centre_f, q_f, cap_p0_f, cap_p1_f = _exact_collider_pose(
+                shape, lpos, local_pos, lquat_raw, col_lquat_raw, cap_len
             )
-            if shape == "capsule":
-                assert cap_len is not None
-                half_len_f = Fraction(cap_len) / 2
-                unit_axis_f = _quat_rotate_rational(
-                    q_f, (Fraction(0), Fraction(0), Fraction(1))
-                )
-                cap_p0_f = (
-                    centre_f[0] - half_len_f * unit_axis_f[0],
-                    centre_f[1] - half_len_f * unit_axis_f[1],
-                    centre_f[2] - half_len_f * unit_axis_f[2],
-                )
-                cap_p1_f = (
-                    centre_f[0] + half_len_f * unit_axis_f[0],
-                    centre_f[1] + half_len_f * unit_axis_f[1],
-                    centre_f[2] + half_len_f * unit_axis_f[2],
-                )
 
         for geom_name, prims in by_geometry:
             best_depth: float | None = None
             for prim in prims:
-                if needs_exact:
-                    assert centre_f is not None and q_f is not None
-                    if shape == "sphere":
-                        assert sphere_r is not None
-                        hit_depth = _sphere_box_contact_depth_from_fractions(
-                            centre_f, Fraction(sphere_r), prim, _CONTACT_TOL
-                        )
-                    elif shape == "capsule":
-                        assert (
-                            cap_r is not None
-                            and cap_p0_f is not None
-                            and cap_p1_f is not None
-                        )
-                        hit_depth = _capsule_box_contact_depth_from_fractions(
-                            cap_p0_f, cap_p1_f, Fraction(cap_r), prim, _CONTACT_TOL
-                        )
-                    elif shape == "cylinder":
-                        assert cyl_r is not None and cyl_len is not None
-                        hit_depth = _cylinder_box_contact_depth_from_fractions(
-                            centre_f,
-                            Fraction(cyl_r),
-                            Fraction(cyl_len) / 2,
-                            q_f,
-                            prim,
-                            _CONTACT_TOL,
-                        )
-                    else:
-                        assert box_size is not None
-                        ha_f = (
-                            Fraction(box_size[0]) / 2,
-                            Fraction(box_size[1]) / 2,
-                            Fraction(box_size[2]) / 2,
-                        )
-                        hit_depth = _obb_box_contact_depth_from_fractions(
-                            centre_f, ha_f, q_f, prim, _CONTACT_TOL
-                        )
-                elif shape == "sphere":
+                hit_depth: float | None
+                need_prim_exact = needs_exact
+                if not needs_exact and shape == "sphere":
                     assert sphere_r is not None
                     distance, dist_err = _point_box_signed_distance_with_err(
                         centre, prim
@@ -2761,35 +2866,84 @@ def compute_collider_contacts(
                             )
                             or _has_subnormal((*centre, sphere_r, distance))
                         ):
-                            if centre_f is None:
-                                off_f = _frame_off_exact(lquat_raw, local_pos)
-                                centre_f = _frame_pos_exact(lpos, off_f)
-                            hit_depth = _sphere_box_contact_depth_from_fractions(
-                                centre_f, Fraction(sphere_r), prim, _CONTACT_TOL
-                            )
+                            need_prim_exact = True
+                            hit_depth = None
                         else:
                             hit_depth = (
                                 max(0.0, depth)
                                 if math.isfinite(depth) and depth >= -_CONTACT_TOL
                                 else None
                             )
-                elif shape == "capsule":
+                elif not needs_exact and shape == "capsule":
                     assert (
                         cap_r is not None and cap_p0 is not None and cap_p1 is not None
                     )
-                    hit_depth = _capsule_box_contact_depth(cap_p0, cap_p1, cap_r, prim)
-                elif shape == "cylinder":
+                    hit_raw = _capsule_box_contact_depth(
+                        cap_p0,
+                        cap_p1,
+                        cap_r,
+                        prim,
+                        _pose_err=pose_err,
+                        _defer_exact=inputs_finite,
+                    )
+                    if hit_raw is _POSE_NEEDS_EXACT:
+                        need_prim_exact = True
+                        hit_depth = None
+                    else:
+                        hit_depth = hit_raw  # type: ignore[assignment]
+                elif not needs_exact and shape == "cylinder":
                     assert cyl_r is not None and cyl_len is not None
-                    hit_depth = _cylinder_box_contact_depth(
+                    hit_raw = _cylinder_box_contact_depth(
                         centre,
                         cyl_r,
                         0.5 * cyl_len,
                         gquat,
                         prim,
+                        _pose_err=pose_err,
+                        _defer_exact=inputs_finite,
+                        _exact_quats=exact_col_quats,
+                        _qaf_exact=qaf_exact_cyl,
                     )
-                else:
+                    if hit_raw is _POSE_NEEDS_EXACT:
+                        need_prim_exact = True
+                        hit_depth = None
+                    else:
+                        hit_depth = hit_raw  # type: ignore[assignment]
+                elif not needs_exact:
                     assert box_half is not None
-                    hit_depth = _obb_box_contact_depth(centre, box_half, gquat, prim)
+                    hit_raw = _obb_box_contact_depth(
+                        centre,
+                        box_half,
+                        gquat,
+                        prim,
+                        _pose_err=pose_err,
+                        _defer_exact=inputs_finite,
+                    )
+                    if hit_raw is _POSE_NEEDS_EXACT:
+                        need_prim_exact = True
+                        hit_depth = None
+                    else:
+                        hit_depth = hit_raw  # type: ignore[assignment]
+                else:
+                    hit_depth = None
+                if need_prim_exact:
+                    if centre_f is None or q_f is None:
+                        centre_f, q_f, cap_p0_f, cap_p1_f = _exact_collider_pose(
+                            shape, lpos, local_pos, lquat_raw, col_lquat_raw, cap_len
+                        )
+                    hit_depth = _exact_collider_prim_depth(
+                        shape,
+                        centre_f,
+                        q_f,
+                        cap_p0_f,
+                        cap_p1_f,
+                        sphere_r,
+                        cap_r,
+                        cyl_r,
+                        cyl_len,
+                        box_size,
+                        prim,
+                    )
                 if (
                     hit_depth is not None
                     and math.isfinite(hit_depth)

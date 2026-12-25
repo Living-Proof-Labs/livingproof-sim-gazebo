@@ -1115,3 +1115,59 @@ def test_start_pose_and_empty_worker_stdout_guards(monkeypatch):
         ),
     )
     assert sim_mod._worker("<sdf/>", 0, 1) == []
+
+
+def test_contacts_pitched_ramp_tiny_depth_precision_and_start_pose_non_dict():
+    import math
+
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo import realization
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    ramp = {
+        "name": "ramp-1",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [2.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 30.0,
+    }
+    prim = realization.geometry_primitives([ramp])[0]
+    rad = math.radians(30.0)
+    normal = (-math.sin(rad), 0.0, math.cos(rad))
+    dist = 0.05 + 0.1 - 1e-13
+    centre = [
+        0.0 + dist * normal[0],
+        0.0 + dist * normal[1],
+        0.5 + dist * normal[2],
+    ]
+    exact_hit, exact_depth = sim_mod._point_box_within_probe_tol(
+        centre, prim, 0.1, sim_mod._PROBE_CONTACT_TOL
+    )
+    assert exact_hit is True
+    hits = sim_mod._contacts(centre, 0.1, [ramp])
+    assert len(hits) == 1
+    assert hits[0]["depth"] == pytest.approx(exact_depth, rel=1e-12)
+
+    big_box = {
+        "name": "big",
+        "type": "box",
+        "role": "wall",
+        "centre": [-1e5, 0.0, 0.0],
+        "size": [2e5, 1.0, 1.0],
+    }
+    for rad, cx in ((0.1, 0.099999999999), (1.0, 0.9999999999928)):
+        hit_b, exact_b = sim_mod._point_box_within_probe_tol(
+            [cx, 0.0, 0.0], big_box, rad, sim_mod._PROBE_CONTACT_TOL
+        )
+        assert hit_b is True
+        assert exact_b > 0.0
+        hits_b = sim_mod._contacts([cx, 0.0, 0.0], rad, [big_box])
+        assert len(hits_b) == 1
+        assert hits_b[0]["depth"] == pytest.approx(exact_b, rel=1e-12)
+
+    with pytest.raises(ContractValidationError) as exc_info:
+        sim_mod._start_pose({"id": "w", "places": ["bad"]}, "missing")
+    assert exc_info.value.key == "start"

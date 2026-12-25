@@ -70,11 +70,11 @@ def rotation_deg(pose):
 
 def yaw_deg(pose):
     q = pose.rot()
-    return math.degrees(
-        math.atan2(
-            2 * (q.w() * q.z() + q.x() * q.y()), 1 - 2 * (q.y() ** 2 + q.z() ** 2)
-        )
-    )
+    quat = (q.w(), q.x(), q.y(), q.z())
+    if not all(math.isfinite(v) for v in quat) or max(abs(v) for v in quat) == 0.0:
+        return math.nan
+    w, x, y, z = _normalize_quat_float(quat)
+    return math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
 
 
 def read_back(world, ecm, names, markers, *, include_probe: bool = True):

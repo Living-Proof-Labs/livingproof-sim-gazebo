@@ -881,9 +881,12 @@ def _point_box_signed_distance_with_err(
             return (0.0, 0.0)
         return (-depth, max_margin_err + math.ulp(depth))
     dist = _point_aabb_distance(rel, half)
-    excess_err = math.hypot(*(e for m, e in zip(margins, margin_errs) if m < 0.0))
+    neg_errs = [e for m, e in zip(margins, margin_errs) if m < 0.0]
+    excess_err = math.hypot(*neg_errs)
     if excess_err > 0.0 and excess_err > 1e-10 * dist:
         return _exact()
+    if len(neg_errs) == 1 and excess_err == 0.0:
+        return (dist, 0.0)
     return (dist, excess_err + (math.ulp(dist) if dist > 0.0 else 0.0))
 
 
