@@ -74,9 +74,10 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 - Pitched ramps (`role: "ramp"`, `type: "box"`): `size` is
   `[length, width, thickness]` along the ramp's own frame (`length` along
   `axis`), pitched by `pitch_deg` (`1e-9 < |pitch_deg| <= 45`) so positive
-  `pitch_deg` raises the `+axis` end. Translated as an oriented static box
-  (`roll = +pitch_deg` for `axis: "y"` with swapped `x`/`y` local box size;
-  `pitch = -pitch_deg` for `axis: "x"`).
+  `pitch_deg` raises the `+axis` end. Corner heights must satisfy
+  `min z >= -1e-6` m and `max z < wall_height - 1e-9` m. Translated as an
+  oriented static box (`roll = +pitch_deg` for `axis: "y"` with swapped
+  `x`/`y` local box size; `pitch = -pitch_deg` for `axis: "x"`).
 - Stepped ramps (`role: "ramp"`, `type: "steps"`): expanded into `steps`
   equal axis-aligned box collisions and visuals inside a single static model
   named after the ramp (`collision` names `step-1` .. `step-N`). `steps` is

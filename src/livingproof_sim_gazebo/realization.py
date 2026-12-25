@@ -546,7 +546,7 @@ def stepped_ramp_steps(geometry: dict) -> list[dict]:
         height = (k + 1) * rise
         centre = [0.0, 0.0, base + height / 2.0]
         size = [0.0, 0.0, height]
-        centre[axis], size[axis] = (lo + hi) / 2.0, run
+        centre[axis], size[axis] = lo + 0.5 * (hi - lo), run
         centre[1 - axis], size[1 - axis] = (
             float(centre_in[1 - axis]),
             float(size_in[1 - axis]),

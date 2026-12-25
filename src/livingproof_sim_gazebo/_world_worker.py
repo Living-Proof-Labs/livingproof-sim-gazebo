@@ -262,10 +262,23 @@ def main():
             if run.get("target") is None:
                 v = run["speed"]
             else:
-                pos = state["samples"][-1][coord] if state["samples"] else 0.0
-                v = max(
-                    -abs(run["speed"]),
-                    min(abs(run["speed"]), 10.0 * (run["target"] - pos)),
+                if state["samples"]:
+                    pos = state["samples"][-1][coord]
+                else:
+                    pose = Link(probe.link_by_name(ecm, "ball")).world_pose(ecm)
+                    if pose is None:
+                        pos = None
+                    else:
+                        pos = pose.pos().x() if coord == "x" else pose.pos().y()
+                        if not math.isfinite(pos):
+                            raise RuntimeError("non-finite probe state")
+                v = (
+                    0.0
+                    if pos is None
+                    else max(
+                        -abs(run["speed"]),
+                        min(abs(run["speed"]), 10.0 * (run["target"] - pos)),
+                    )
                 )
             vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
         Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [vx])

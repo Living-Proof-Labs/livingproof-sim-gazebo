@@ -20,6 +20,7 @@ import sys
 import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -614,6 +615,50 @@ def _read_media_result(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+_PROBE_CONTACT_TOL = 1e-6
+
+
+def _point_box_within_probe_tol(
+    centre: list[float], prim: dict[str, Any], radius: float, tol: float
+) -> tuple[bool, float]:
+    """Exact Fraction check for ``radius - signed_distance(centre, prim) >= -tol``."""
+    p_vals = tuple(realization._safe_float(v) for v in centre)
+    c_vals = tuple(realization._safe_float(v) for v in prim["centre"])
+    s_vals = tuple(realization._safe_float(v) for v in prim["size"])
+    quat = prim.get("quat", realization._IDENTITY_QUAT)
+    q_vals = tuple(realization._safe_float(v) for v in quat)
+    if any(v is None for v in (*p_vals, *c_vals, *s_vals, *q_vals)):
+        return (False, math.nan)
+    if any(s < 0.0 for s in s_vals):  # type: ignore[operator]
+        return (False, math.nan)
+    margins = realization._point_box_margins_fraction(
+        (Fraction(p_vals[0]), Fraction(p_vals[1]), Fraction(p_vals[2])),  # type: ignore[arg-type]
+        c_vals,  # type: ignore[arg-type]
+        s_vals,  # type: ignore[arg-type]
+        q_vals,  # type: ignore[arg-type]
+    )
+    rad_f = Fraction(float(radius))
+    tol_f = Fraction(float(tol))
+    if all(m >= 0 for m in margins):
+        depth_f = rad_f + min(margins)
+        if depth_f < -tol_f:
+            return (False, math.nan)
+        try:
+            return (True, max(0.0, float(depth_f)))
+        except OverflowError:
+            return (True, math.inf)
+    excess = tuple(max(Fraction(0), -m) for m in margins)
+    dist_sq = excess[0] * excess[0] + excess[1] * excess[1] + excess[2] * excess[2]
+    threshold = rad_f + tol_f
+    if threshold < 0 or dist_sq > threshold * threshold:
+        return (False, math.nan)
+    try:
+        dist = math.hypot(float(excess[0]), float(excess[1]), float(excess[2]))
+    except OverflowError:
+        return (True, 0.0)
+    return (True, max(0.0, float(radius) - dist))
+
+
 def _contacts(
     centre: list[float], radius: float, geometry: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -623,15 +668,35 @@ def _contacts(
     sorted. Stepped ramps report the deepest contact under the ramp's declared name.
     """
     found = []
+    if not math.isfinite(radius):
+        return found
     for item in geometry:
         best_depth: float | None = None
         for prim in realization.geometry_primitives([item]):
             distance = realization.point_box_signed_distance(centre, prim)
+            if not math.isfinite(distance):
+                continue
             depth = radius - distance
+            guard = (
+                1e-9 * max(_PROBE_CONTACT_TOL, abs(radius), abs(distance))
+                + 4.0 * sys.float_info.min
+            )
+            sum_tol = depth + _PROBE_CONTACT_TOL
             if (
-                math.isfinite(depth)
-                and depth >= -1e-6
-                and (best_depth is None or depth > best_depth)
+                not math.isfinite(depth)
+                or not math.isfinite(sum_tol)
+                or abs(sum_tol) <= guard
+                or 0.0 < abs(radius) < sys.float_info.min
+                or 0.0 < abs(distance) < sys.float_info.min
+            ):
+                hit, exact_depth = _point_box_within_probe_tol(
+                    centre, prim, radius, _PROBE_CONTACT_TOL
+                )
+                if hit and (best_depth is None or exact_depth > best_depth):
+                    best_depth = exact_depth
+                continue
+            if depth >= -_PROBE_CONTACT_TOL and (
+                best_depth is None or depth > best_depth
             ):
                 best_depth = depth
         if best_depth is not None:
