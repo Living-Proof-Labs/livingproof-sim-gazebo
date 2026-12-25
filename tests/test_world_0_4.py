@@ -14033,3 +14033,133 @@ def test_world_04_dimensions_optional_value_validation():
     both_bad["dimensions"] = {"wall_height": 0.0, "clear_width": "bogus"}
     with pytest.raises(realization.Unsupported, match=r"dimensions\.wall_height "):
         realization.supported(both_bad, ext)
+
+
+def test_cylinder_exact_sat_prefilters_and_float_search(monkeypatch):
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_mul
+    from livingproof_sim_gazebo.realization import _normalize_quat_float
+
+    floor = {
+        "name": "floor",
+        "type": "box",
+        "role": "floor",
+        "centre": [0.0, 0.0, -0.05],
+        "size": [6.0, 2.0, 0.1],
+    }
+    col90x = (math.cos(math.pi / 4.0), math.sin(math.pi / 4.0), 0.0, 0.0)
+
+    def _qtilt(ang: float) -> tuple[float, float, float, float]:
+        return _normalize_quat_float(
+            (
+                math.cos(ang / 2.0),
+                math.sin(ang / 2.0) * 0.6,
+                math.sin(ang / 2.0) * 0.8,
+                0.0,
+            )
+        )
+
+    ident = (1.0, 0.0, 0.0, 0.0)
+    # 1. Exact depth matches float fast path across upright and tilted col_rot contacts,
+    #    including the tiny-tilt cases that hit _cylinder_box_sat_exact.
+    d_upright = worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.099), 0.05, 0.1, ident, floor
+    )
+    assert d_upright == pytest.approx(0.001, rel=1e-12, abs=0.0)
+    for ang, z, exp in (
+        (0.01, 0.050, 0.0005990900219499808),
+        (1e-6, 0.0495, 0.0005000599999909923),
+        (1e-8, 0.0499, 0.00010000059999998572),
+    ):
+        qa = _normalize_quat_float(quat_mul(_qtilt(ang), col90x))
+        got = worker_mod._cylinder_box_contact_depth(
+            (0.0, 0.0, z), 0.05, 0.1, qa, floor
+        )
+        got_ex = worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, z), 0.05, 0.1, qa, floor["centre"], floor["size"], ident, 1e-6
+        )
+        assert got == pytest.approx(exp, rel=1e-10, abs=0.0)
+        assert got_ex == pytest.approx(exp, rel=1e-10, abs=0.0)
+
+    # 2. Disjoint tolerance-accepted cylinder returns 0.0 (and separated returns None)
+    #    with zero false positives when the cylinder is strictly outside the box.
+    q_tilted = _normalize_quat_float(quat_mul(_qtilt(0.05), col90x))
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.055),
+            0.05,
+            0.1,
+            q_tilted,
+            floor["centre"],
+            floor["size"],
+            ident,
+            0.01,
+        )
+        == 0.0
+    )
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.055),
+            0.05,
+            0.1,
+            q_tilted,
+            floor["centre"],
+            floor["size"],
+            ident,
+            0.0001,
+        )
+        is None
+    )
+
+    # 3. Verify _cone_has_sep_exact pre-filter skips Sturm work on deeply overlapping
+    #    tilted cones (no cone can separate when L(s) + r * sqrt(q_min) >= 0) while
+    #    still invoking _cone_has_sep_exact when a cone can separate.
+    cone_calls = 0
+    orig_cone = worker_mod._cone_has_sep_exact
+
+    def _spy_cone(*args, **kwargs):
+        nonlocal cone_calls
+        cone_calls += 1
+        return orig_cone(*args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_cone_has_sep_exact", _spy_cone)
+    qb_tilted = _normalize_quat_float((0.8, 0.3, 0.4, 0.2))
+    deep = worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        0.5,
+        0.5,
+        ident,
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        qb_tilted,
+        0.0,
+    )
+    assert deep is not None and deep > 0.4
+    assert cone_calls == 0
+
+    # Negative tol disables the tol_q >= 0 pre-filters and still decides exact separation.
+    neg_hit = worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        0.5,
+        0.5,
+        ident,
+        (0.0, 0.0, 0.0),
+        (1.0, 1.0, 1.0),
+        qb_tilted,
+        -0.5,
+    )
+    assert neg_hit == pytest.approx(deep, rel=1e-12, abs=0.0)
+    assert cone_calls > 0
+    assert (
+        worker_mod._cylinder_box_contact_depth_exact(
+            (0.0, 0.0, 0.0),
+            0.5,
+            0.5,
+            ident,
+            (0.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            qb_tilted,
+            -2.0,
+        )
+        is None
+    )

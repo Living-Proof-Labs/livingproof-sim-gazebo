@@ -2137,6 +2137,8 @@ def _cylinder_box_sat_exact(
         num_s: Fraction, ns: tuple[Fraction, Fraction, Fraction]
     ) -> bool:
         """Return True iff ``(num_s + r_q * hypot(nx, ny)) / norm(ns) < -tol_q``."""
+        if tol_q >= 0 and num_s >= 0:
+            return False
         n_sq = _dot_exact(ns, ns)
         p_sq = ns[0] * ns[0] + ns[1] * ns[1]
         a = num_s
@@ -2359,6 +2361,9 @@ def _cylinder_box_sat_exact(
                 c_v += s_z * hl_q * z2
                 l0 = c_u * a_ray[0] + c_v * a_ray[1]
                 l1 = (c_u * b_ray[0] + c_v * b_ray[1]) - l0
+                l_min = l0 if l1 >= 0 else l0 + l1
+                if tol_q >= 0 and l_min >= 0:
+                    continue
                 na = (
                     a_ray[0] * v1_q[0] + a_ray[1] * v2_q[0],
                     a_ray[0] * v1_q[1] + a_ray[1] * v2_q[1],
@@ -2373,6 +2378,17 @@ def _cylinder_box_sat_exact(
                 q0 = na[0] * na[0] + na[1] * na[1]
                 q1 = 2 * (na[0] * dn[0] + na[1] * dn[1])
                 q2 = dn[0] * dn[0] + dn[1] * dn[1]
+                if tol_q >= 0 and r_q > 0:
+                    if q2 == 0 or q1 >= 0:
+                        if l_min * l_min <= r2 * q0:
+                            continue
+                    elif q1 + 2 * q2 <= 0:
+                        if l_min * l_min <= r2 * (q0 + q1 + q2):
+                            continue
+                    else:
+                        q2_4 = 4 * q2
+                        if q2_4 * l_min * l_min <= r2 * (q2_4 * q0 - q1 * q1):
+                            continue
                 g0 = q0 + na[2] * na[2]
                 g1 = q1 + 2 * na[2] * dn[2]
                 g2 = q2 + dn[2] * dn[2]
@@ -2438,6 +2454,66 @@ def _cylinder_box_sat_exact(
                     math.atan2(float(v_ext / ext_scale), float(u_ext / ext_scale))
                     % math.pi
                 )
+        if is_disjoint:
+            # Exact cone and ray checks above already ruled out separation;
+            # caller returns 0.0 for disjoint cylinders without using depth.
+            return 0.0
+        can_float_search = False
+        if tol_q >= 0:
+            try:
+                v1x_f, v1y_f = float(v1_q[0]), float(v1_q[1])
+                v2x_f, v2y_f = float(v2_q[0]), float(v2_q[1])
+                z1_f, z2_f = float(z1), float(z2)
+                bc_u_f, bc_v_f = float(bc_u), float(bc_v)
+                r_f, hl_f = float(r_q), float(hl_q)
+                axes_f = [
+                    (float(hb_k), float(pu), float(pv)) for hb_k, pu, pv in active_axes
+                ]
+                fvals = [
+                    v1x_f,
+                    v1y_f,
+                    v2x_f,
+                    v2y_f,
+                    z1_f,
+                    z2_f,
+                    bc_u_f,
+                    bc_v_f,
+                    r_f,
+                    hl_f,
+                    *(x for triple in axes_f for x in triple),
+                ]
+                can_float_search = all(
+                    math.isfinite(x) and (x == 0.0 or 1e-100 <= abs(x) <= 1e100)
+                    for x in fvals
+                )
+            except OverflowError:
+                can_float_search = False
+
+        def eval_angle_search(theta: float) -> float:
+            if can_float_search:
+                u_f = math.cos(theta)
+                v_f = math.sin(theta)
+                nx_f = u_f * v1x_f + v_f * v2x_f
+                ny_f = u_f * v1y_f + v_f * v2y_f
+                nz_f = u_f * z1_f + v_f * z2_f
+                n_len_f = math.hypot(nx_f, ny_f, nz_f)
+                if math.isfinite(n_len_f) and n_len_f > 0.0:
+                    box_ext_f = 0.0
+                    for hb_f, pu_f, pv_f in axes_f:
+                        box_ext_f += hb_f * abs(u_f * pu_f + v_f * pv_f)
+                    bc_abs_f = abs(u_f * bc_u_f + v_f * bc_v_f)
+                    hl_abs_f = hl_f * abs(nz_f)
+                    r_xy_f = r_f * math.hypot(nx_f, ny_f)
+                    total_f = box_ext_f - bc_abs_f + hl_abs_f + r_xy_f
+                    term_scale = max(box_ext_f, bc_abs_f, hl_abs_f, r_xy_f)
+                    if (
+                        math.isfinite(total_f)
+                        and math.isfinite(term_scale)
+                        and total_f > 1e-4 * term_scale
+                    ):
+                        return total_f / n_len_f
+            return eval_angle(theta)
+
         cuts.sort()
         samples: list[float] = []
         for idx in range(len(cuts) - 1):
@@ -2449,11 +2525,12 @@ def _cylinder_box_sat_exact(
         samples.append(math.pi)
         vals: list[tuple[float, float]] = []
         for theta in samples:
-            val = eval_angle(theta)
+            val = eval_angle_search(theta)
             if separated:
                 return sep_sentinel
             vals.append((theta, val))
-        best_c = min(best_c, min(val for _, val in vals))
+        if not can_float_search:
+            best_c = min(best_c, min(val for _, val in vals))
         phi = (math.sqrt(5.0) - 1.0) * 0.5
         count = len(vals) - 1
         for idx in range(count):
@@ -2465,7 +2542,7 @@ def _cylinder_box_sat_exact(
             scale_ref = max(
                 abs(v) for v in (prev_val, cur_val, next_val) if math.isfinite(v)
             )
-            val_tol = 1e-12 * scale_ref
+            val_tol = 1e-11 * scale_ref if can_float_search else 1e-12 * scale_ref
             prev_ok = (not math.isfinite(prev_val) and prev_val > 0) or (
                 math.isfinite(prev_val) and cur_val <= prev_val + val_tol
             )
@@ -2477,10 +2554,10 @@ def _cylinder_box_sat_exact(
                 b = vals[idx + 1][0]
                 c = b - phi * (b - a)
                 d = a + phi * (b - a)
-                fc = eval_angle(c)
+                fc = eval_angle_search(c)
                 if separated:
                     return sep_sentinel
-                fd = eval_angle(d)
+                fd = eval_angle_search(d)
                 if separated:
                     return sep_sentinel
                 for _ in range(64):
@@ -2499,33 +2576,53 @@ def _cylinder_box_sat_exact(
                     if fc == math.inf:
                         a, c, fc = c, d, fd
                         d = a + phi * (b - a)
-                        fd = eval_angle(d)
+                        fd = eval_angle_search(d)
                         if separated:
                             return sep_sentinel
                         continue
                     if fd == math.inf:
                         b, d, fd = d, c, fc
                         c = b - phi * (b - a)
-                        fc = eval_angle(c)
+                        fc = eval_angle_search(c)
                         if separated:
                             return sep_sentinel
                         continue
                     if fc < fd:
                         b, d, fd = d, c, fc
                         c = b - phi * (b - a)
-                        fc = eval_angle(c)
+                        fc = eval_angle_search(c)
                         if separated:
                             return sep_sentinel
                     else:
                         a, c, fc = c, d, fd
                         d = a + phi * (b - a)
-                        fd = eval_angle(d)
+                        fd = eval_angle_search(d)
                         if separated:
                             return sep_sentinel
-                if math.isfinite(fc):
-                    best_c = min(best_c, fc)
-                if math.isfinite(fd):
-                    best_c = min(best_c, fd)
+                if can_float_search:
+                    # Confirm winning bracket points with exact Fraction math.
+                    exact_cur = eval_angle(vals[idx][0])
+                    if separated:
+                        return sep_sentinel
+                    if math.isfinite(exact_cur):
+                        best_c = min(best_c, exact_cur)
+                    fc_exact = eval_angle(c)
+                    if separated:
+                        return sep_sentinel
+                    if math.isfinite(fc_exact):
+                        best_c = min(best_c, fc_exact)
+                    fd_exact = eval_angle(d)
+                    if separated:
+                        return sep_sentinel
+                    if math.isfinite(fd_exact):
+                        best_c = min(best_c, fd_exact)
+                else:
+                    if math.isfinite(cur_val):
+                        best_c = min(best_c, cur_val)
+                    if math.isfinite(fc):
+                        best_c = min(best_c, fc)
+                    if math.isfinite(fd):
+                        best_c = min(best_c, fd)
         return best_c
 
     first = _pen_exact((f0, f0, f1))
