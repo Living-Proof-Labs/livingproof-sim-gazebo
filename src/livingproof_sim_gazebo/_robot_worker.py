@@ -2493,25 +2493,48 @@ def _cylinder_box_sat_exact(
             if can_float_search:
                 u_f = math.cos(theta)
                 v_f = math.sin(theta)
-                nx_f = u_f * v1x_f + v_f * v2x_f
-                ny_f = u_f * v1y_f + v_f * v2y_f
-                nz_f = u_f * z1_f + v_f * z2_f
+                nx_a, nx_b = u_f * v1x_f, v_f * v2x_f
+                ny_a, ny_b = u_f * v1y_f, v_f * v2y_f
+                nz_a, nz_b = u_f * z1_f, v_f * z2_f
+                nx_f = nx_a + nx_b
+                ny_f = ny_a + ny_b
+                nz_f = nz_a + nz_b
                 n_len_f = math.hypot(nx_f, ny_f, nz_f)
-                if math.isfinite(n_len_f) and n_len_f > 0.0:
+                n_err_scale = math.hypot(
+                    abs(nx_a) + abs(nx_b),
+                    abs(ny_a) + abs(ny_b),
+                    abs(nz_a) + abs(nz_b),
+                )
+                if (
+                    math.isfinite(n_len_f)
+                    and math.isfinite(n_err_scale)
+                    and n_len_f > 1e-4 * n_err_scale
+                ):
                     box_ext_f = 0.0
+                    box_scale_f = 0.0
                     for hb_f, pu_f, pv_f in axes_f:
-                        box_ext_f += hb_f * abs(u_f * pu_f + v_f * pv_f)
-                    bc_abs_f = abs(u_f * bc_u_f + v_f * bc_v_f)
+                        pa, pb = u_f * pu_f, v_f * pv_f
+                        box_ext_f += hb_f * abs(pa + pb)
+                        box_scale_f += hb_f * (abs(pa) + abs(pb))
+                    bc_a, bc_b = u_f * bc_u_f, v_f * bc_v_f
+                    bc_abs_f = abs(bc_a + bc_b)
                     hl_abs_f = hl_f * abs(nz_f)
                     r_xy_f = r_f * math.hypot(nx_f, ny_f)
                     total_f = box_ext_f - bc_abs_f + hl_abs_f + r_xy_f
-                    term_scale = max(box_ext_f, bc_abs_f, hl_abs_f, r_xy_f)
+                    term_scale = max(
+                        box_scale_f,
+                        abs(bc_a) + abs(bc_b),
+                        hl_f * (abs(nz_a) + abs(nz_b)),
+                        r_f * math.hypot(abs(nx_a) + abs(nx_b), abs(ny_a) + abs(ny_b)),
+                    )
                     if (
                         math.isfinite(total_f)
                         and math.isfinite(term_scale)
                         and total_f > 1e-4 * term_scale
                     ):
-                        return total_f / n_len_f
+                        out = total_f / n_len_f
+                        if math.isfinite(out):
+                            return out
             return eval_angle(theta)
 
         cuts.sort()
@@ -2566,10 +2589,11 @@ def _cylinder_box_sat_exact(
                     if fc == -math.inf or fd == -math.inf:
                         break
                     if math.isnan(fc) or math.isnan(fd):
-                        if math.isfinite(fc):
-                            best_c = min(best_c, fc)
-                        if math.isfinite(fd):
-                            best_c = min(best_c, fd)
+                        if not can_float_search:
+                            if math.isfinite(fc):
+                                best_c = min(best_c, fc)
+                            if math.isfinite(fd):
+                                best_c = min(best_c, fd)
                         break
                     if fc == math.inf and fd == math.inf:
                         break

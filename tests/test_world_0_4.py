@@ -14111,9 +14111,10 @@ def test_cylinder_exact_sat_prefilters_and_float_search(monkeypatch):
         is None
     )
 
-    # 3. Verify _cone_has_sep_exact pre-filter skips Sturm work on deeply overlapping
-    #    tilted cones (no cone can separate when L(s) + r * sqrt(q_min) >= 0) while
-    #    still invoking _cone_has_sep_exact when a cone can separate.
+    # 3. Verify _cone_has_sep_exact pre-filters skip Sturm work when tol >= 0
+    #    (both l_min >= 0 at bc=0 and q_min at offset bc=(0.8, 0.3, 0.0)), while
+    #    still calling _cone_has_sep_exact for a disjoint positive-tol tilted box
+    #    and when tol < 0.
     cone_calls = 0
     orig_cone = worker_mod._cone_has_sep_exact
 
@@ -14137,7 +14138,35 @@ def test_cylinder_exact_sat_prefilters_and_float_search(monkeypatch):
     assert deep is not None and deep > 0.4
     assert cone_calls == 0
 
+    offset_hit = worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        0.5,
+        0.5,
+        ident,
+        (0.8, 0.3, 0.0),
+        (1.0, 1.0, 1.0),
+        qb_tilted,
+        0.0,
+    )
+    assert offset_hit == pytest.approx(0.37402913817999794, rel=1e-12, abs=0.0)
+    assert cone_calls == 0
+
+    # Disjoint tilted box inside r + tol enters _min_pen_circle, runs Sturm, and returns 0.0.
+    disjoint_hit = worker_mod._cylinder_box_contact_depth_exact(
+        (0.0, 0.0, 0.0),
+        0.3,
+        0.3,
+        ident,
+        (0.55, 0.55, 0.7),
+        (0.6, 0.6, 0.6),
+        qb_tilted,
+        0.3,
+    )
+    assert disjoint_hit == 0.0
+    assert cone_calls > 0
+
     # Negative tol disables the tol_q >= 0 pre-filters and still decides exact separation.
+    cone_calls = 0
     neg_hit = worker_mod._cylinder_box_contact_depth_exact(
         (0.0, 0.0, 0.0),
         0.5,
