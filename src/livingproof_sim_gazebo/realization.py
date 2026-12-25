@@ -1010,19 +1010,17 @@ def segment_box_distance(
     a_sub_errs = tuple(abs(_two_sum_err(p0f[i], -cf[i])) for i in range(3))
     b_sub_errs = tuple(abs(_two_sum_err(p1f[i], -cf[i])) for i in range(3))
     d_sub_errs = tuple(abs(_two_sum_err(b[i], -a[i])) for i in range(3))
+    if not all(
+        math.isfinite(v) for v in (*a_sub_errs, *b_sub_errs, *d_sub_errs)
+    ) or _has_subnormal((*p0f, *p1f, *cf, *sf, *a_in, *b_in, *a, *b, *d, *half)):
+        return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
     if qf != _IDENTITY_QUAT:
-        if not all(
-            math.isfinite(v) for v in (*a_sub_errs, *b_sub_errs, *d_sub_errs)
-        ) or _has_subnormal(
-            (*p0f, *p1f, *cf, *sf, *a_in, *b_in, *a, *b, *d, *half, *qf_raw, *qf)
-        ):
+        if _has_subnormal((*qf_raw, *qf)):
             return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
         ab_mag = max(abs(v) for v in (*a_in, *b_in, *a, *b))
         pos_err = 2.0 * max(*a_sub_errs, *b_sub_errs) + 64.0 * _FLOAT64_EPS * ab_mag
         pos_errs = (pos_err, pos_err, pos_err)
     else:
-        if not all(math.isfinite(v) for v in (*a_sub_errs, *b_sub_errs, *d_sub_errs)):
-            return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
         pos_errs = (
             max(a_sub_errs[0], b_sub_errs[0]),
             max(a_sub_errs[1], b_sub_errs[1]),
@@ -1053,7 +1051,11 @@ def segment_box_distance(
             ) <= 2.0 * pos_errs[i] + d_sub_errs[i]:
                 return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             t = num / d[i]
-            if not math.isfinite(t):
+            if (
+                not math.isfinite(t)
+                or (num != 0.0 and t == 0.0)
+                or _has_subnormal((t,))
+            ):
                 return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             if 0.0 < t < 1.0:
                 breakpoints.add(t)
@@ -1065,16 +1067,24 @@ def segment_box_distance(
     for idx in range(len(ts) - 1):
         t0, t1 = ts[idx], ts[idx + 1]
         mid = 0.5 * (t0 + t1)
+        if not math.isfinite(mid) or mid <= t0 or mid >= t1 or _has_subnormal((mid,)):
+            return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
         active: list[tuple[float, float]] = []
         for i in range(3):
             td = mid * d[i]
             val = a[i] + td
+            if (
+                not math.isfinite(val)
+                or (mid != 0.0 and d[i] != 0.0 and td == 0.0)
+                or _has_subnormal((td, val))
+            ):
+                return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             val_err = (
                 pos_errs[i]
                 + abs(_two_sum_err(a[i], td))
                 + (4.0 * _FLOAT64_EPS * (abs(a[i]) + abs(td)) if td != 0.0 else 0.0)
             )
-            if not (math.isfinite(val) and math.isfinite(val_err)):
+            if not math.isfinite(val_err):
                 return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             max_err = max(max_err, val_err)
             if val < -half[i]:
@@ -1085,7 +1095,7 @@ def segment_box_distance(
                 max_err = max(max_err, abs(_two_sum_err(a[i], -half[i])))
             else:
                 continue
-            if not math.isfinite(u):
+            if not math.isfinite(u) or _has_subnormal((u,)):
                 return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             active.append((u, d[i]))
         scale = max((max(abs(u), abs(di)) for u, di in active), default=0.0)
@@ -1097,7 +1107,17 @@ def segment_box_distance(
                 ds = di / scale
                 q2 += ds * ds
                 q1 += 2.0 * ds * us
-            t_star = max(t0, min(t1, -q1 / (2.0 * q2))) if q2 > 0.0 else mid
+            if q2 > 0.0:
+                raw_t = -q1 / (2.0 * q2)
+                if (
+                    not math.isfinite(raw_t)
+                    or (q1 != 0.0 and raw_t == 0.0)
+                    or _has_subnormal((raw_t,))
+                ):
+                    return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
+                t_star = max(t0, min(t1, raw_t))
+            else:
+                t_star = mid
             max_err = max(
                 max_err,
                 16.0 * _FLOAT64_EPS * scale * (1.0 if qf != _IDENTITY_QUAT else 0.0),
@@ -1109,6 +1129,10 @@ def segment_box_distance(
             return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
         for i in range(3):
             td = t_star * d[i]
+            if (t_star != 0.0 and d[i] != 0.0 and td == 0.0) or _has_subnormal(
+                (td, pt[i])
+            ):
+                return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
             if td != 0.0:
                 max_err = max(
                     max_err,
@@ -1117,8 +1141,11 @@ def segment_box_distance(
                 )
         best = min(best, _point_aabb_distance(pt, half))
     max_err = max(max_err, *d_sub_errs)
-    if not math.isfinite(max_err) or (
-        max_err > 0.0 and (best <= max_err or max_err > 1e-10 * best)
+    if (
+        not math.isfinite(max_err)
+        or not math.isfinite(best)
+        or _has_subnormal((best,))
+        or (max_err > 0.0 and (best <= max_err or max_err > 1e-10 * best))
     ):
         return _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
     return best

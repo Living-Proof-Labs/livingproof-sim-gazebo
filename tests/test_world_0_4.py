@@ -9371,3 +9371,132 @@ def test_compute_collider_contacts_exact_pose_and_param_guards():
     finally:
         _robot_worker._frame_off_exact = orig_frame_off
     assert exact_calls == 0
+
+
+def test_segment_box_distance_subnormal_and_underflow(monkeypatch):
+    """segment_box_distance escalates subnormals, zero underflow, and collapsed midpoints."""
+    sub = math.ldexp(1.0, -1074)
+    origin_box = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [0.0, 0.0, 0.0],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+
+    # Counterexample 1: identity-quaternion subnormal segment through origin returned 5e-324 != 0.0.
+    p0_touch = (5.0 * sub, 3.0 * sub, 0.0)
+    p1_touch = (-5.0 * sub, -2.0 * sub, 0.0)
+    assert realization.segment_box_distance(p0_touch, p1_touch, origin_box) == 0.0
+    assert realization.segment_box_distance(
+        p0_touch, p1_touch, origin_box
+    ) == realization._segment_box_distance_exact(
+        p0_touch, p1_touch, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)
+    )
+
+    # Counterexample 2: identity-quaternion subnormal segment returned 5e-324 != 1e-323 (50% error).
+    p0_err = (sub, 2.0 * sub, 0.0)
+    p1_err = (2.0 * sub, -sub, 0.0)
+    assert realization.segment_box_distance(p0_err, p1_err, origin_box) == 2.0 * sub
+    assert realization.segment_box_distance(
+        p0_err, p1_err, origin_box
+    ) == realization._segment_box_distance_exact(
+        p0_err, p1_err, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)
+    )
+
+    # 1,000 mixed/subnormal differential fuzz cases match exact Fraction arithmetic.
+    import random
+    import sys
+
+    rng = random.Random(12345)
+    for idx in range(1000):
+        scale = rng.choice([sub, 1e-320, 1e-308, 1e-16, 1e-6, 1.0, 1e5])
+        centre = [rng.choice([0.0, scale * rng.randint(-10, 10)]) for _ in range(3)]
+        size = [rng.choice([0.0, scale * rng.randint(0, 10)]) for _ in range(3)]
+        quat = (
+            (1.0, 0.0, 0.0, 0.0)
+            if idx % 2 == 0
+            else (
+                1.0,
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-1.0, 1.0),
+                rng.uniform(-1.0, 1.0),
+            )
+        )
+        p0 = [
+            centre[j] + rng.randint(-5, 5) * scale + rng.choice([0.0, sub, -sub])
+            for j in range(3)
+        ]
+        p1 = [
+            centre[j] + rng.randint(-5, 5) * scale + rng.choice([0.0, sub, -sub])
+            for j in range(3)
+        ]
+        box = {"centre": centre, "size": size, "quat": quat}
+        got = realization.segment_box_distance(p0, p1, box)
+        exp = realization._segment_box_distance_exact(p0, p1, centre, size, quat)
+        if exp == 0.0:
+            assert got == 0.0
+        else:
+            assert got == pytest.approx(exp, rel=1e-9, abs=0.0)
+
+    # Strictly normal inputs that hit mid-loop subnormal, zero-underflow, or collapsed-mid guards.
+    orig_seg = realization._segment_box_distance_exact
+    exact_calls = 0
+
+    def _spy_seg(*args):
+        nonlocal exact_calls
+        exact_calls += 1
+        return orig_seg(*args)
+
+    monkeypatch.setattr(realization, "_segment_box_distance_exact", _spy_seg)
+    min_norm = sys.float_info.min
+    eps = math.ldexp(1.0, -52)
+    normal_to_sub = [
+        # t subnormal
+        ((-min_norm, 0.0, 0.0), (1e6, 0.0, 0.0), origin_box),
+        # mid subnormal
+        ((-3.0 * min_norm, 2.0, 0.0), (2.0 - 3.0 * min_norm, 2.0, 0.0), origin_box),
+        # mid collapsed to endpoint
+        ((-1.0, -1.0 - eps, 0.0), (1.0, 1.0, 0.0), origin_box),
+        # td zero underflow with normal inputs
+        ((-1e-16, 2.5 * min_norm, 0.0), (1.0, 0.0, 0.0), origin_box),
+        # raw_t subnormal
+        (
+            (math.ldexp(1.0, -520), 0.0, 0.0),
+            (math.ldexp(2.0, -520), 1.0, 0.0),
+            origin_box,
+        ),
+    ]
+    for p0, p1, box in normal_to_sub:
+        before = exact_calls
+        got = realization.segment_box_distance(p0, p1, box)
+        assert exact_calls == before + 1
+        exp = orig_seg(p0, p1, box["centre"], box["size"], box["quat"])
+        assert got == exp
+
+    # Ordinary world-0.4 floor and pitched-ramp segments stay on the float64 fast path.
+    exact_calls = 0
+    floor = {
+        "centre": [0.0, 0.0, -0.05],
+        "size": [10.0, 2.0, 0.1],
+        "quat": (1.0, 0.0, 0.0, 0.0),
+    }
+    ramp = {
+        "centre": [2.0, 0.0, 0.3],
+        "size": [3.0, 1.5, 0.2],
+        "quat": (math.cos(0.1), 0.0, -math.sin(0.1), 0.0),
+    }
+    assert realization.segment_box_distance(
+        (0.0, 0.0, 0.05), (0.0, 0.0, 0.35), floor
+    ) == pytest.approx(0.05)
+    assert realization.segment_box_distance(
+        (2.0, 0.0, 0.6), (2.2, 0.0, 0.9), ramp
+    ) == pytest.approx(
+        orig_seg(
+            (2.0, 0.0, 0.6),
+            (2.2, 0.0, 0.9),
+            ramp["centre"],
+            ramp["size"],
+            ramp["quat"],
+        ),
+        rel=1e-12,
+    )
+    assert exact_calls == 0
