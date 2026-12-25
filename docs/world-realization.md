@@ -205,9 +205,11 @@ points inside a walkable flat box within the `1e-3` m top band, and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops;
-perpendicular to the nearest pitched ramp face when the pose is closer to a
-pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m of a
-walkable flat top, placing the probe tangent to that ramp face; and at a
+perpendicular to the nearest pitched ramp top face (requiring positive local
+height above the ramp midplane, `rel.z > 0`, evaluated with exact rationals
+near `rel.z == 0` so thin-ramp undersides do not match) when the pose is closer
+to a pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m
+of a walkable flat top, placing the probe tangent to that ramp face; and at a
 ramp-to-ramp seam, choosing from `+z` and pitched ramps tying within `1e-6` m
 of the nearest face by greatest minimum signed clearance across all world
 geometry). Joint velocity
