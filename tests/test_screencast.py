@@ -3836,15 +3836,15 @@ def test_screencast_finish_cleanup_zero_quat_bool_cutoff_strict_utf8_and_close_b
     post(SimpleNamespace(paused=False), object())
     assert "zero quaternion" in str(state_z["error"])
 
-    # 4. _RobotWorkerSession._read_stdout_line raises _ReadIOError on invalid UTF-8.
+    # 4. _RobotWorkerSession._read_stdout_line preserves replacement decoding -> invalid_json.
     err_log = tmp_path / "w.log"
     err_log.write_text("", encoding="utf-8")
     sess_utf8 = simulator._RobotWorkerSession(
         SimpleNamespace(stdout=io.BytesIO(b""), stdin=None, stderr=None), err_log
     )
     sess_utf8._stdout_buf.extend(b"\xff\xfe\n")
-    with pytest.raises(simulator._ReadIOError, match="invalid UTF-8"):
-        sess_utf8._read_stdout_line()
+    with pytest.raises(RuntimeError, match=r"category=invalid_json"):
+        sess_utf8.read_observation()
 
     # 5. _RobotWorkerSession.close() kills process group on BaseException during wait().
     killed_pids = []
