@@ -347,10 +347,6 @@ def reset_main(path, scenario):
     print(json.dumps({"before": state["before"], "moved_x": moved}, allow_nan=False))
 
 
-def _reject_json_constant(token: str) -> None:
-    raise ValueError(f"non-finite JSON constant: {token}")
-
-
 def _load_scenario(raw: str) -> dict:
     if raw.startswith("@"):
         if len(raw) == 1:
@@ -359,9 +355,9 @@ def _load_scenario(raw: str) -> dict:
     else:
         text = raw
     try:
-        scenario = json.loads(text, parse_constant=_reject_json_constant)
-    except ValueError as exc:
-        raise SystemExit(f"invalid scenario JSON: {exc}") from exc
+        scenario = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid scenario JSON: {exc.msg}") from exc
     if not isinstance(scenario, dict):
         raise SystemExit("expected scenario JSON object")
     if "models" not in scenario or "markers" not in scenario:

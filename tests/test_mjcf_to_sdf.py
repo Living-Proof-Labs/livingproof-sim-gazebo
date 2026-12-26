@@ -383,7 +383,8 @@ def test_step_control_period_rejects_non_advancing_and_short_steps():
     assert exc_info.value.code == 1
     reply = json.loads(stdout.getvalue().strip())
     assert reply["ok"] is False
-    assert "False" in reply["error"]
+    assert reply["category"] == "server_run_failed"
+    assert reply["error"] == "server_run_failed"
     assert state["snapshot"] is None
 
     # 3. Short step (fewer iterations than period_steps) must fail.

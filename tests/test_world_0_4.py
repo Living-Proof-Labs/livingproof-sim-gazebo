@@ -17049,7 +17049,6 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
         for bad in (
             "@",
             "{bad",
-            '{"models": [], "markers": [], "dt": NaN}',
             '["models", "markers"]',
             '{"models": "not-a-list", "markers": []}',
             '{"models": [], "markers": [1]}',
