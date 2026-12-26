@@ -71,7 +71,7 @@ def _transport_env(
 def _kill_process_group(proc: subprocess.Popen[str]) -> None:
     """Kill a worker's dedicated process group (including child helpers like gz topic)."""
     pid = getattr(proc, "pid", None)
-    if isinstance(pid, int) and pid > 0:
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
             if os.getpgid(pid) == pid:
                 os.killpg(pid, signal.SIGKILL)

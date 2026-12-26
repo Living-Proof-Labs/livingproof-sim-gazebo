@@ -4630,7 +4630,9 @@ def test_duplicate_body_site_and_multiple_nonfree_joints_rejected(tmp_path):
         '<body name="base" pos="0 0 2"><freejoint/></body>'
         "</worldbody></mujoco>"
     )
-    with pytest.raises(ContractValidationError, match="duplicate MJCF body name"):
+    with pytest.raises(
+        ContractValidationError, match="duplicate MJCF body name 'base' in "
+    ):
         _translate_xml(tmp_path, dup_base_sibling)
 
     # Duplicate non-base body name rejected.
@@ -4645,7 +4647,14 @@ def test_duplicate_body_site_and_multiple_nonfree_joints_rejected(tmp_path):
     with pytest.raises(ContractValidationError, match="duplicate MJCF body name"):
         _translate_xml(tmp_path, dup_child_body)
 
-    # Duplicate site name rejected.
+    # Unnamed sites may repeat without colliding; duplicate named sites fail.
+    unnamed_sites = (
+        '<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>'
+        '<site pos="0 0 0"/><site pos="1 0 0"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert _translate_xml(tmp_path, unnamed_sites).base_body == "base"
+
     dup_site = (
         '<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>'
         '<site name="imu_site" pos="0 0 0"/>'

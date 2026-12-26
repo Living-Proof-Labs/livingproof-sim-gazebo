@@ -4579,15 +4579,17 @@ class ScreencastRecorder:
         proc = getattr(self, "_topic_echo", None)
         if proc is None or proc.poll() is not None:
             return
-        proc.terminate()
+        with suppress(OSError):
+            proc.terminate()
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+        except OSError:
+            pass
 
     def _capture(self, snapshot: dict[str, Any], time_s: float) -> None:
         if not self._encoder.due(time_s):
@@ -5052,9 +5054,10 @@ def main() -> None:
             paused_started = cast.finish(fixture.server())
         except BaseException:
             if cast.paused_server_started:
-                traceback.print_exc(file=sys.stderr)
-                sys.stdout.flush()
-                sys.stderr.flush()
+                with suppress(OSError):
+                    traceback.print_exc(file=sys.stderr)
+                    sys.stdout.flush()
+                    sys.stderr.flush()
                 os._exit(1)
             raise
         if paused_started:

@@ -651,7 +651,9 @@ def _collect_external_pair_overrides(
     return overrides
 
 
-def _find_body_with_class(root: ET.Element, name: str) -> tuple[ET.Element | None, str]:
+def _find_body_with_class(
+    root: ET.Element, name: str, model_path: Path | None = None
+) -> tuple[ET.Element | None, str]:
     worldbody = root.find("worldbody")
     if worldbody is None:
         return None, ""
@@ -667,8 +669,9 @@ def _find_body_with_class(root: ET.Element, name: str) -> tuple[ET.Element | Non
 
     search(worldbody, "")
     if len(matches) > 1:
+        suffix = f" in {model_path}" if model_path is not None else ""
         raise ContractValidationError(
-            f"duplicate MJCF body name {name!r}.",
+            f"duplicate MJCF body name {name!r}{suffix}.",
             key="robot_model",
         )
     return matches[0] if matches else (None, "")
@@ -773,7 +776,7 @@ def translate_robot(
 
     defaults = _collect_defaults(root)
     base_name = robot_model["base_body"]
-    base_el, base_inherited_class = _find_body_with_class(root, base_name)
+    base_el, base_inherited_class = _find_body_with_class(root, base_name, model_path)
     if base_el is None:
         raise ContractValidationError(
             f"base_body {base_name!r} not found in MJCF {model_path}.",
