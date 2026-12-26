@@ -14985,3 +14985,757 @@ def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
 
     # 4. _robot_worker reuses realization._fraction_to_float.
     assert worker_mod._fraction_to_float is realization._fraction_to_float
+
+
+def test_sensor_exact_fallbacks_and_rangefinder_direction_uncertainty():
+    from unittest.mock import patch
+
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    zero3 = [0.0, 0.0, 0.0]
+    ident = [1.0, 0.0, 0.0, 0.0]
+    base_state = {
+        "pos": zero3,
+        "quat": ident,
+        "linvel": zero3,
+        "angvel": zero3,
+        "linacc": zero3,
+    }
+
+    # 1. framepos without ref: rotated-offset cancellation, collapsed normal lquat,
+    #    subnormal lquat, and simple offset cancellation.
+    lq = (0.6, 0.0, 0.8, 0.0)
+    lp = (0.0, 0.0, 1e20)
+    off_ex = worker_mod._frame_off_exact(lq, lp)
+    lpos_cancel = (-float(off_ex[0]), 0.0, -float(off_ex[2]))
+    expected_fp = [
+        realization._fraction_to_float(v)
+        for v in worker_mod._frame_pos_exact(lpos_cancel, off_ex)
+    ]
+    got = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fp_rot",
+                "type": "framepos",
+                "link": "b",
+                "local_pos": list(lp),
+                "local_quat": ident,
+            },
+            {
+                "name": "fp_collapse",
+                "type": "framepos",
+                "link": "b_col",
+                "local_pos": [0.0, 0.0, 1e30],
+                "local_quat": ident,
+            },
+            {
+                "name": "fp_sub",
+                "type": "framepos",
+                "link": "b_sub",
+                "local_pos": [0.0, 0.0, 1.0],
+                "local_quat": ident,
+            },
+            {
+                "name": "fp_simple",
+                "type": "framepos",
+                "link": "b_simple",
+                "local_pos": [0.0, 0.0, 1e20],
+                "local_quat": ident,
+            },
+        ],
+        {
+            "b": {**base_state, "pos": list(lpos_cancel), "quat": list(lq)},
+            "b_col": {**base_state, "quat": [1e200, 1e-125, 0.0, 0.0]},
+            "b_sub": {**base_state, "quat": [1e-320, 2e-320, 0.0, 0.0]},
+            "b_simple": {
+                **base_state,
+                "pos": [-1e20, 0.0, 0.0],
+                "quat": [0.7, 0.0, 0.7, 0.0],
+            },
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got["fp_rot"] == expected_fp
+    assert got["fp_collapse"] == [0.0, -2e-295, 1e30]
+    assert got["fp_sub"] == [0.0, -0.8, -0.6]
+    assert got["fp_simple"] == [0.0, 0.0, 0.0]
+
+    # 2. framelinvel without ref: rotated-offset and cross-product cancellation.
+    lp_lv = (0.0, 0.0, 1e16)
+    ang_lv = (0.0, 1.0, 0.0)
+    vel_off_ex = worker_mod._cross_exact(
+        (Fraction(0), Fraction(1), Fraction(0)),
+        worker_mod._frame_off_exact(lq, lp_lv),
+    )
+    lvel_cancel = (-float(vel_off_ex[0]), 0.0, -float(vel_off_ex[2]))
+    expected_lv_rot = [
+        realization._fraction_to_float(Fraction(lvel_cancel[i]) + vel_off_ex[i])
+        for i in range(3)
+    ]
+    lp_cross = (0.0, 1e16, 1e16)
+    ang_cross = (0.0, 1.0, 1.0 + 2.0**-51)
+    expected_lv_cross = [
+        realization._fraction_to_float(v)
+        for v in worker_mod._cross_exact(
+            tuple(Fraction(v) for v in ang_cross),
+            tuple(Fraction(v) for v in lp_cross),
+        )
+    ]
+    got_lv = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "lv_rot",
+                "type": "framelinvel",
+                "link": "b",
+                "local_pos": list(lp_lv),
+                "local_quat": ident,
+            },
+            {
+                "name": "lv_cross",
+                "type": "framelinvel",
+                "link": "b_cross",
+                "local_pos": list(lp_cross),
+                "local_quat": ident,
+            },
+            {
+                "name": "vel_rot",
+                "type": "velocimeter",
+                "link": "b",
+                "local_pos": list(lp_lv),
+                "local_quat": ident,
+            },
+        ],
+        {
+            "b": {
+                **base_state,
+                "quat": list(lq),
+                "linvel": list(lvel_cancel),
+                "angvel": list(ang_lv),
+            },
+            "b_cross": {**base_state, "angvel": list(ang_cross)},
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_lv["lv_rot"] == expected_lv_rot
+    assert got_lv["lv_cross"] == expected_lv_cross
+    exp_vel_rot = worker_mod._rotate_by_inv_quat_exact(
+        worker_mod._frame_quat_exact(lq, tuple(ident)),
+        tuple(Fraction(lvel_cancel[i]) + vel_off_ex[i] for i in range(3)),
+    )
+    assert got_lv["vel_rot"] == exp_vel_rot
+
+    # 3. framelinvel with ref: lv_diff + cor cancellation with exact poses & identity quats.
+    base_z = 1.0 + 1e-10
+    ref_wy = 1e20
+    base_vx = float(Fraction(base_z) * Fraction(ref_wy))
+    cor_ex = worker_mod._cross_exact(
+        (Fraction(0), Fraction(0), Fraction(base_z)),
+        (Fraction(0), Fraction(ref_wy), Fraction(0)),
+    )
+    expected_ref_lv = [
+        realization._fraction_to_float(Fraction(base_vx if i == 0 else 0) + cor_ex[i])
+        for i in range(3)
+    ]
+    got_ref_lv = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "lv_ref",
+                "type": "framelinvel",
+                "link": "b1",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "r1", "local_pos": zero3, "local_quat": ident},
+            },
+            {
+                "name": "lv_ref2",
+                "type": "framelinvel",
+                "link": "b2",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "r2", "local_pos": zero3, "local_quat": ident},
+            },
+        ],
+        {
+            "b1": {
+                **base_state,
+                "pos": [0.0, 0.0, base_z],
+                "linvel": [base_vx, 0.0, 0.0],
+            },
+            "r1": {**base_state, "angvel": [0.0, ref_wy, 0.0]},
+            "b2": {
+                **base_state,
+                "pos": [0.0, 0.0, 1.0 + 2.0**-52],
+                "linvel": [1e16 + 4.0, 0.0, 0.0],
+            },
+            "r2": {**base_state, "angvel": [0.0, 1e16 + 2.0, 0.0]},
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_ref_lv["lv_ref"] == expected_ref_lv
+    exp_ref2 = worker_mod._cross_exact(
+        (Fraction(0), Fraction(0), Fraction(1.0 + 2.0**-52)),
+        (Fraction(0), Fraction(1e16 + 2.0), Fraction(0)),
+    )
+    assert got_ref_lv["lv_ref2"] == [
+        realization._fraction_to_float(
+            Fraction(1e16 + 4.0 if i == 0 else 0) + exp_ref2[i]
+        )
+        for i in range(3)
+    ]
+
+    # 4. rangefinder: O(1) unit-scale quat_mul cancellation, collapsed normal local_quat,
+    #    subnormal local_quat, and non-grazing rotated fast path.
+    grazing_box = [
+        {
+            "name": "g",
+            "type": "box",
+            "centre": [0.0, 0.5 + 1e-15, 10.0],
+            "size": [10.0, 1.0, 1.0],
+        }
+    ]
+    got_rf_cancel = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "rf_o1",
+                "type": "rangefinder",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": [
+                    1.0,
+                    -0.925068631523111,
+                    0.46906727495406275,
+                    0.7831949055705778,
+                ],
+            }
+        ],
+        {
+            "b": {
+                **base_state,
+                "quat": [
+                    1.0,
+                    0.9250686315231109,
+                    -0.46906727495406275,
+                    -0.7831949055705778,
+                ],
+            }
+        },
+        (0.0, 0.0, -9.81),
+        grazing_box,
+    )
+    assert got_rf_cancel["rf_o1"] == [-1.0]
+
+    far_box = [
+        {
+            "name": "far",
+            "type": "box",
+            "centre": [0.0, -0.5, 1e25],
+            "size": [1.0, 1.0, 1.0],
+        }
+    ]
+    rf_col_spec = {
+        "name": "rf_col",
+        "type": "rangefinder",
+        "link": "b",
+        "local_pos": zero3,
+        "local_quat": [1e200, 1e-125, 0.0, 0.0],
+    }
+    got_rf_col = worker_mod.compute_sensor_values(
+        [rf_col_spec, {**rf_col_spec, "name": "rf_col_cut", "cutoff": 100.0}],
+        {"b": {**base_state, "pos": [0.0, 1e-300, 0.0]}},
+        (0.0, 0.0, -9.81),
+        far_box,
+    )
+    assert got_rf_col["rf_col"] == [1e25]
+    assert got_rf_col["rf_col_cut"] == [100.0]
+
+    sub_lq = [1e-322, 1.5e-322, 0.0, 0.0]
+    wall_box = [
+        {
+            "name": "w",
+            "type": "box",
+            "centre": [0.0, -12.0, -5.0],
+            "size": [2.0, 2.0, 2.0],
+        }
+    ]
+    exp_rf_sub_f = worker_mod._eval_exact_rangefinder(
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+        (0.0, 0.0, 0.0),
+        tuple(sub_lq),
+        wall_box,
+    )
+    assert exp_rf_sub_f is not None
+    exp_rf_sub = realization._fraction_to_float(exp_rf_sub_f)
+    got_rf_sub = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "rf_sub",
+                "type": "rangefinder",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": sub_lq,
+            }
+        ],
+        {"b": base_state},
+        (0.0, 0.0, -9.81),
+        wall_box,
+    )
+    assert got_rf_sub["rf_sub"] == [exp_rf_sub]
+
+    front_box = [
+        {"name": "f", "type": "box", "centre": [0.0, 0.0, 5.0], "size": [4.0, 4.0, 1.0]}
+    ]
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        side_effect=AssertionError("unexpected exact rangefinder call"),
+    ):
+        got_rf_fast = worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf_fast",
+                    "type": "rangefinder",
+                    "link": "b",
+                    "local_pos": zero3,
+                    "local_quat": [math.cos(0.05), 0.0, math.sin(0.05), 0.0],
+                }
+            ],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            front_box,
+        )
+    assert got_rf_fast["rf_fast"][0] == pytest.approx(4.5 / math.cos(0.1), rel=1e-12)
+
+    # 5. Remaining sensor branches: collapsed rlocal_quat on ref sensors and
+    #    subnormal local_quat on gyro/accelerometer.
+    col_rq = [1e200, 1e-125, 0.0, 0.0]
+    sub_gq = [1e-320, 2e-320, 0.0, 0.0]
+    got_rem = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fp_ref_col",
+                "type": "framepos",
+                "link": "b",
+                "local_pos": [0.0, 0.0, 1e30],
+                "local_quat": ident,
+                "ref": {"link": "r", "local_pos": zero3, "local_quat": col_rq},
+            },
+            {
+                "name": "lv_ref_col",
+                "type": "framelinvel",
+                "link": "bv",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "r", "local_pos": zero3, "local_quat": col_rq},
+            },
+            {
+                "name": "av_ref_col",
+                "type": "frameangvel",
+                "link": "bv",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "r", "local_pos": zero3, "local_quat": col_rq},
+            },
+            {
+                "name": "gyro_sub",
+                "type": "gyro",
+                "link": "bg",
+                "local_pos": zero3,
+                "local_quat": sub_gq,
+            },
+            {
+                "name": "acc_sub",
+                "type": "accelerometer",
+                "link": "bg",
+                "local_pos": zero3,
+                "local_quat": sub_gq,
+            },
+        ],
+        {
+            "b": base_state,
+            "bv": {
+                **base_state,
+                "linvel": [0.0, 0.0, 1e30],
+                "angvel": [0.0, 0.0, 1e30],
+            },
+            "bg": {**base_state, "angvel": [0.0, 0.0, 1.0], "linacc": [0.0, 0.0, 1.0]},
+            "r": base_state,
+        },
+        (0.0, 0.0, 0.0),
+    )
+    assert got_rem["fp_ref_col"] == [0.0, 2e-295, 1e30]
+    assert got_rem["lv_ref_col"] == [0.0, 2e-295, 1e30]
+    assert got_rem["av_ref_col"] == [0.0, 2e-295, 1e30]
+    assert got_rem["gyro_sub"] == [0.0, 0.8, -0.6]
+    assert got_rem["acc_sub"] == [0.0, 0.8, -0.6]
+
+
+def test_sensor_rot_cancel_cross_prop_err_and_rangefinder_branches():
+    from unittest.mock import patch
+
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    zero3 = [0.0, 0.0, 0.0]
+    ident = [1.0, 0.0, 0.0, 0.0]
+    base_state = {
+        "pos": zero3,
+        "quat": ident,
+        "linvel": zero3,
+        "angvel": zero3,
+        "linacc": zero3,
+    }
+
+    # 1. Blocking #1: non-identity raw quaternions whose float product cancels to identity
+    #    must still trigger exact rotation via has_rot / has_rrot.
+    lq_cancel = [0.6, 0.8, 0.0, 0.0]
+    sq_cancel = [0.66, -0.8800000000000001, 0.0, 0.0]
+    big_z = [0.0, 0.0, 1e30]
+    q_exact = worker_mod._frame_quat_exact(tuple(lq_cancel), tuple(sq_cancel))
+    exp_rot_vec = worker_mod._rotate_by_inv_quat_exact(
+        q_exact, (Fraction(0), Fraction(0), Fraction(1e30))
+    )
+    assert exp_rot_vec[1] > 1e12
+    got_rot_cancel = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "gyro_c",
+                "type": "gyro",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": sq_cancel,
+            },
+            {
+                "name": "acc_c",
+                "type": "accelerometer",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": sq_cancel,
+            },
+            {
+                "name": "vel_c",
+                "type": "velocimeter",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": sq_cancel,
+            },
+            {
+                "name": "fp_ref_c",
+                "type": "framepos",
+                "link": "bv",
+                "local_pos": big_z,
+                "local_quat": ident,
+                "ref": {"link": "r", "local_pos": zero3, "local_quat": sq_cancel},
+            },
+            {
+                "name": "lv_ref_c",
+                "type": "framelinvel",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "r", "local_pos": zero3, "local_quat": sq_cancel},
+            },
+            {
+                "name": "av_ref_c",
+                "type": "frameangvel",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "r", "local_pos": zero3, "local_quat": sq_cancel},
+            },
+        ],
+        {
+            "b": {
+                **base_state,
+                "quat": lq_cancel,
+                "linvel": big_z,
+                "angvel": big_z,
+                "linacc": big_z,
+            },
+            "bv": base_state,
+            "r": {**base_state, "quat": lq_cancel},
+        },
+        (0.0, 0.0, 0.0),
+    )
+    for name in ("gyro_c", "acc_c", "vel_c", "fp_ref_c", "lv_ref_c", "av_ref_c"):
+        assert got_rot_cancel[name] == exp_rot_vec
+
+    # 2. Blocking #2: propagated error from off and rvec amplified by large angular velocity.
+    got_cross_err = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "lv_ref_drop",
+                "type": "framelinvel",
+                "link": "b_drop",
+                "local_pos": [1.0, 1e-12, 0.0],
+                "local_quat": ident,
+                "ref": {"link": "r_drop", "local_pos": zero3, "local_quat": ident},
+            },
+            {
+                "name": "lv_off_drop",
+                "type": "framelinvel",
+                "link": "b_off",
+                "local_pos": [0.28, 0.0, -0.9599999999999987],
+                "local_quat": ident,
+            },
+            {
+                "name": "vel_off_drop",
+                "type": "velocimeter",
+                "link": "b_off",
+                "local_pos": [0.28, 0.0, -0.9599999999999987],
+                "local_quat": ident,
+            },
+        ],
+        {
+            "b_drop": {**base_state, "pos": [0.0, 1e5, 0.0]},
+            "r_drop": {
+                **base_state,
+                "pos": [0.0, 1e5, 0.0],
+                "angvel": [1e20, 0.0, 0.0],
+            },
+            "b_off": {
+                **base_state,
+                "quat": [0.5999999999999996, 0.0, 0.8, 0.0],
+                "angvel": [1e30, 0.0, 0.0],
+            },
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_cross_err["lv_ref_drop"] == [0.0, 0.0, -1e8]
+    off_drop_ex = worker_mod._frame_off_exact(
+        (0.5999999999999996, 0.0, 0.8, 0.0), (0.28, 0.0, -0.9599999999999987)
+    )
+    vel_drop_ex = worker_mod._cross_exact(
+        (Fraction(1e30), Fraction(0), Fraction(0)), off_drop_ex
+    )
+    assert got_cross_err["lv_off_drop"] == [
+        realization._fraction_to_float(v) for v in vel_drop_ex
+    ]
+    assert got_cross_err["vel_off_drop"] == worker_mod._rotate_by_inv_quat_exact(
+        worker_mod._frame_quat_exact((0.5999999999999996, 0.0, 0.8, 0.0), tuple(ident)),
+        vel_drop_ex,
+    )
+
+    # 3. Direct _rangefinder_box_uncertain branch coverage via compute_sensor_values:
+    #    cutoff monotonicity, best_hi skip, rotated ramp, zero-thickness box, inside vs
+    #    boundary origin, and subnormal direction fallback.
+    rot_lq = [math.cos(0.05), 0.0, math.sin(0.05), 0.0]
+    front_box = {
+        "name": "front",
+        "type": "box",
+        "centre": [0.0, 0.0, 5.0],
+        "size": [4.0, 4.0, 1.0],
+    }
+    base_rf = {
+        "name": "rf_cut",
+        "type": "rangefinder",
+        "link": "b",
+        "local_pos": zero3,
+        "local_quat": rot_lq,
+    }
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        side_effect=AssertionError("non-grazing cutoff should stay on fast path"),
+    ):
+        hit_no_cut = worker_mod.compute_sensor_values(
+            [base_rf], {"b": base_state}, (0.0, 0.0, -9.81), [front_box]
+        )["rf_cut"][0]
+        assert worker_mod.compute_sensor_values(
+            [{**base_rf, "cutoff": hit_no_cut}],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [front_box],
+        )["rf_cut"] == [hit_no_cut]
+        below = math.nextafter(hit_no_cut, 0.0)
+        assert worker_mod.compute_sensor_values(
+            [{**base_rf, "cutoff": below}],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [front_box],
+        )["rf_cut"] == [below]
+
+    # best_hi skip: a farther grazing box behind a verified closer hit is skipped.
+    grazing_far = {
+        "name": "grazing_far",
+        "type": "box",
+        "centre": [0.0, 0.5 + 1e-15, 10.0],
+        "size": [10.0, 1.0, 1.0],
+    }
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        side_effect=AssertionError("far grazing box should be skipped by best_hi"),
+    ):
+        got_skip = worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf_skip",
+                    "type": "rangefinder",
+                    "link": "b",
+                    "local_pos": zero3,
+                    "local_quat": [
+                        1.0,
+                        -0.925068631523111,
+                        0.46906727495406275,
+                        0.7831949055705778,
+                    ],
+                }
+            ],
+            {
+                "b": {
+                    **base_state,
+                    "quat": [
+                        1.0,
+                        0.9250686315231109,
+                        -0.46906727495406275,
+                        -0.7831949055705778,
+                    ],
+                }
+            },
+            (0.0, 0.0, -9.81),
+            [front_box, grazing_far],
+        )
+    assert got_skip["rf_skip"][0] == pytest.approx(4.5, rel=1e-12)
+
+    # Rotated ramp: non-grazing hit stays on float fast path (pad uses 144*eps margin).
+    pitched_ramp = {
+        "name": "ramp",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 5.0],
+        "size": [4.0, 4.0, 1.0],
+        "axis": "x",
+        "pitch_deg": 15.0,
+    }
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        side_effect=AssertionError("unexpected exact call on rotated ramp"),
+    ):
+        got_ramp = worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf_ramp",
+                    "type": "rangefinder",
+                    "link": "b",
+                    "local_pos": zero3,
+                    "local_quat": rot_lq,
+                }
+            ],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [pitched_ramp],
+        )
+    assert got_ramp["rf_ramp"][0] > 4.0
+
+    # Zero-thickness plane: hit escalates to exact and returns exact hit distance.
+    plane_box = {
+        "name": "plane",
+        "type": "box",
+        "centre": [0.0, 0.0, 5.0],
+        "size": [4.0, 4.0, 0.0],
+    }
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        wraps=worker_mod._eval_exact_rangefinder,
+    ) as spy_plane:
+        got_plane = worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf_plane",
+                    "type": "rangefinder",
+                    "link": "b",
+                    "local_pos": zero3,
+                    "local_quat": rot_lq,
+                }
+            ],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [plane_box],
+        )
+    assert spy_plane.call_count == 1
+    assert got_plane["rf_plane"][0] == pytest.approx(5.0 / math.cos(0.1), rel=1e-12)
+
+    # Origin strictly inside box stays on fast path (0.0); origin on face escalates.
+    inside_box = {
+        "name": "in",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [4.0, 4.0, 4.0],
+    }
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        side_effect=AssertionError("unexpected exact call when strictly inside"),
+    ):
+        got_in = worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf_in",
+                    "type": "rangefinder",
+                    "link": "b",
+                    "local_pos": zero3,
+                    "local_quat": rot_lq,
+                }
+            ],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [inside_box],
+        )
+    assert got_in["rf_in"] == [0.0]
+
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        wraps=worker_mod._eval_exact_rangefinder,
+    ) as spy_bnd:
+        got_bnd = worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf_bnd",
+                    "type": "rangefinder",
+                    "link": "b",
+                    "local_pos": [0.0, 0.0, -2.0],
+                    "local_quat": rot_lq,
+                }
+            ],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [inside_box],
+        )
+    assert spy_bnd.call_count == 1
+    assert got_bnd["rf_bnd"] == [0.0]
+
+    # Subnormal direction triggers _eval_exact_rangefinder fallback.
+    real_quat_rotate = worker_mod.quat_rotate
+
+    def _subnormal_dir_rotate(q, v):
+        if v == (0.0, 0.0, 1.0):
+            return (0.0, 0.0, 1e-320)
+        return real_quat_rotate(q, v)
+
+    with (
+        patch.object(worker_mod, "quat_rotate", side_effect=_subnormal_dir_rotate),
+        patch.object(
+            worker_mod,
+            "_eval_exact_rangefinder",
+            wraps=worker_mod._eval_exact_rangefinder,
+        ) as spy_sub_dir,
+    ):
+        got_sub_dir = worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf_subdir",
+                    "type": "rangefinder",
+                    "link": "b",
+                    "local_pos": zero3,
+                    "local_quat": ident,
+                }
+            ],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [front_box],
+        )
+    assert spy_sub_dir.call_count == 1
+    assert got_sub_dir["rf_subdir"] == [4.5]
