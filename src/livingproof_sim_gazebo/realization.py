@@ -165,19 +165,33 @@ class SpecMismatch(Exception):
     def __init__(self, expected: dict, received: dict):
         self.expected = expected
         self.received = received
-        super().__init__(
-            "world spec does not match this Gazebo realization, so Gazebo was not "
-            f"started: expected id {_safe_repr(expected['id'])}, "
-            f"version {_safe_repr(expected['version'])}, "
-            f"format {_safe_repr(expected['format'])}; "
-            f"received id {_safe_repr(received['id'])}, "
-            f"version {_safe_repr(received['version'])}, "
-            f"format {_safe_repr(received['format'])}. "
-            "Pass the parsed world document, the SHA-256 of those bytes, and the same "
-            "world id and content version. Example: translate(document, sha256=digest, "
-            f"world_id={_safe_repr(expected['id'])}, "
-            f"content_version={_safe_repr(expected['version'])})."
-        )
+        if expected.get("format") is None:
+            message = (
+                "world spec has no matching Gazebo realization, so Gazebo was not "
+                f"started: expected id {_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])} (no registered realization); "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                f"Use a {FORMAT_04} world spec with matching valid world_id and "
+                "content_version using the built-in realizations directory, or add "
+                "a matching *.gazebo.json realization file."
+            )
+        else:
+            message = (
+                "world spec does not match this Gazebo realization, so Gazebo was not "
+                f"started: expected id {_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])}, "
+                f"format {_safe_repr(expected['format'])}; "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                "Pass the parsed world document, the SHA-256 of those bytes, and the same "
+                "world id and content version. Example: translate(document, sha256=digest, "
+                f"world_id={_safe_repr(expected['id'])}, "
+                f"content_version={_safe_repr(expected['version'])})."
+            )
+        super().__init__(message)
 
 
 class Unsupported(Exception):
@@ -409,13 +423,36 @@ def _finite_number(value) -> bool:
         return False
 
 
-def _safe_repr(value) -> str:
+_SAFE_REPR_MAX_ITEMS = 8
+_SAFE_REPR_MAX_DEPTH = 4
+
+
+def _safe_repr(value, *, _depth: int = 0, _seen: set[int] | None = None) -> str:
     """Format ``value`` without hitting Python's integer string-length limit."""
     try:
         return repr(value)
     except ValueError:
         if isinstance(value, int):
             return f"<int with {value.bit_length()} bits>"
+        if type(value) in (tuple, list) and _depth < _SAFE_REPR_MAX_DEPTH:
+            seen = set() if _seen is None else _seen
+            obj_id = id(value)
+            if obj_id in seen:
+                return "(...)" if type(value) is tuple else "[...]"
+            seen.add(obj_id)
+            try:
+                snapshot = list(value[:_SAFE_REPR_MAX_ITEMS])
+                parts = [
+                    _safe_repr(item, _depth=_depth + 1, _seen=seen) for item in snapshot
+                ]
+            finally:
+                seen.discard(obj_id)
+            if len(value) > _SAFE_REPR_MAX_ITEMS:
+                parts.append(f"... ({len(value)} items)")
+            if type(value) is tuple:
+                suffix = "," if len(value) == 1 else ""
+                return f"({', '.join(parts)}{suffix})"
+            return f"[{', '.join(parts)}]"
         return f"<{type(value).__name__}>"
 
 

@@ -64,8 +64,8 @@ def rotation_deg(pose):
     quat = (q.w(), q.x(), q.y(), q.z())
     if not all(math.isfinite(v) for v in quat) or max(abs(v) for v in quat) == 0.0:
         return math.nan
-    q_unit = _normalize_quat_float(quat)
-    return math.degrees(2 * math.acos(min(1.0, abs(q_unit[0]))))
+    w, x, y, z = _normalize_quat_float(quat)
+    return math.degrees(2.0 * math.atan2(math.hypot(x, y, z), abs(w)))
 
 
 def yaw_deg(pose):

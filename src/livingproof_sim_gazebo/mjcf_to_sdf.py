@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from collections import UserString
 from collections.abc import Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
@@ -431,12 +432,11 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -
                 f"MJCF inertial fullinertia requires positive diagonal values, got "
                 f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
             )
-        scale = max(ixx, iyy, izz, abs(ixy), abs(ixz), abs(iyz))
-        a, b, c = ixx / scale, iyy / scale, izz / scale
-        d, e, f = ixy / scale, ixz / scale, iyz / scale
+        a, b, c = Fraction(ixx), Fraction(iyy), Fraction(izz)
+        d, e, f = Fraction(ixy), Fraction(ixz), Fraction(iyz)
         minor2 = a * b - d * d
         minor3 = a * (b * c - f * f) - d * (d * c - f * e) + e * (d * f - b * e)
-        if minor2 <= 0.0 or minor3 <= 0.0:
+        if minor2 <= 0 or minor3 <= 0:
             raise ValueError(
                 f"MJCF inertial fullinertia must be positive definite, got "
                 f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."

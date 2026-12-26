@@ -128,7 +128,12 @@ translate(document, sha256=digest, world_id="hallway-open", content_version="0.1
 ```
 
 A digest that is not 64 lowercase hexadecimal characters raises `SpecError`
-with the same shape of example. Gazebo is not started in that case either.
+with the same shape of example. When no realization is registered for the
+requested or received world id and version, `SpecMismatch` reports that no
+registered realization matched and directs the caller to either supply a
+`livingproof-world/0.4` spec with matching valid identity tokens using the
+built-in realizations directory or add a matching `*.gazebo.json` realization
+file. Gazebo is not started in any of these cases.
 
 ## Translation to SDF
 
@@ -152,15 +157,18 @@ with the same shape of example. Gazebo is not started in that case either.
 - Pitched ramps become rotated static box models matching the `0.4` corner
   convention (all corner coordinates must remain finite); stepped ramps become
   static models with one box collision and visual per step inside link `link`
-  (all step centres, sizes, and offsets must remain finite, all step sizes must
-  remain positive, consecutive step centres along the ramp axis and vertically
-  must remain distinct with strictly increasing step tops, adjacent step bounds
-  (`lo` vs previous `hi` for `uphill: "+"`, `hi` vs previous `lo` for
-  `uphill: "-"`) and overall horizontal span must match the declared ramp bounds
-  within `1e-6 * run`, each step base and the overall top (`max_z_hi`) must
-  match the declared vertical bounds within `1e-6 * rise`, the declared base and
-  realized step bases (`min_z_lo` and `max_z_lo`) must lie within `1e-6` m of
-  `z = 0`, and `max(decl_top, max_z_hi)` must be below `wall_height - 1e-9` m).
+  (all step centres, sizes, offsets, and computed horizontal and vertical step
+  bounds must remain finite, all step sizes must remain positive, consecutive
+  step centres along the ramp axis and vertically must remain distinct with
+  strictly increasing step tops, adjacent step bounds—each step's lower bound
+  versus the previous step's upper bound for `uphill: "+"`, and each step's
+  upper bound versus the previous step's lower bound for `uphill: "-"`—and the
+  overall horizontal span must match the declared ramp bounds within
+  `1e-6 * run`, each step base and the highest realized step top must match the
+  declared vertical bounds within `1e-6 * rise`, the declared base as well as
+  the lowest and highest realized step bases must lie within `1e-6` m of
+  `z = 0`, and the greater of the declared top and the highest realized step top
+  must be below `wall_height - 1e-9` m).
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name (with `/` replaced by `--`).
   Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes

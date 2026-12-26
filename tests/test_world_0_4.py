@@ -3459,6 +3459,10 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
         "version": "0.1.0",
         "format": realization.FORMAT_04,
     }
+    empty_msg = str(raised_empty.value)
+    assert "no registered realization" in empty_msg
+    assert "format None" not in empty_msg
+    assert "translate(document" not in empty_msg
 
     # Explicit 0.1 and 0.3 realizations cannot be bypassed by declaring format 0.4.
     for pinned_id, pinned_ver in (
@@ -3477,16 +3481,21 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
                 content_version=pinned_ver,
             )
 
-    # Non-0.4 unknown specs stay refused.
+    # Non-0.4 unknown specs stay refused with accurate unregistered wording.
     non_04 = copy.deepcopy(future)
     non_04["format"] = "livingproof-world/0.3"
-    with pytest.raises(realization.SpecMismatch):
+    with pytest.raises(realization.SpecMismatch) as raised_non_04:
         realization.accept(
             non_04,
             sha256=digest,
             world_id="phase-c-future-world",
             content_version="0.1.0",
         )
+    non_04_msg = str(raised_non_04.value)
+    assert "no registered realization" in non_04_msg
+    assert "livingproof-world/0.3" in non_04_msg
+    assert "format None" not in non_04_msg
+    assert "translate(document" not in non_04_msg
 
     # Custom root without matching realization stays refused even for 0.4.
     with pytest.raises(realization.SpecMismatch):
@@ -11794,8 +11803,30 @@ def test_collider_guards_ray_box_and_safe_repr():
 
     # 4. Oversized ints in untrusted metadata raise SpecError / Unsupported, not ValueError.
     huge = 10**5000
+    huge_label = f"<int with {huge.bit_length()} bits>"
     with pytest.raises(realization.SpecError, match="<int with "):
         realization._require_sha256(huge)  # type: ignore[arg-type]
+    assert realization._safe_repr((huge, "x")) == f"({huge_label}, 'x')"
+    assert realization._safe_repr((huge,)) == f"({huge_label},)"
+    assert realization._safe_repr([huge, [huge]]) == f"[{huge_label}, [{huge_label}]]"
+    cyclic: list = [huge]
+    cyclic.append(cyclic)
+    assert realization._safe_repr(cyclic) == f"[{huge_label}, [...]]"
+    long_list = [huge, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert realization._safe_repr(long_list) == (
+        f"[{huge_label}, 1, 2, 3, 4, 5, 6, 7, ... (10 items)]"
+    )
+    deep = [[[[[huge]]]]]
+    assert realization._safe_repr(deep) == "[[[[<list>]]]]"
+
+    class _TupleSub(tuple):
+        pass
+
+    class _ListSub(list):
+        pass
+
+    assert realization._safe_repr(_TupleSub((huge,))) == "<_TupleSub>"
+    assert realization._safe_repr(_ListSub([huge])) == "<_ListSub>"
 
     def _base_v04():
         return {
@@ -12368,6 +12399,19 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
         assert huge_aabb["max"] == pytest.approx([0.0, 1.0, 0.0], abs=1e-12)
         assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), huge_q)) == pytest.approx(
             120.0
+        )
+
+        # Tiny rotations retain full precision via atan2(hypot(x, y, z), abs(w))
+        # instead of collapsing to 0.0 under acos.
+        tiny_q = _Quat(1.0, 1e-12, 0.0, 0.0)
+        assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), tiny_q)) == pytest.approx(
+            math.degrees(2.0 * math.atan2(1e-12, 1.0)), rel=1e-12
+        )
+        sub_angle_q = _Quat(1.0, 5e-324, 0.0, 0.0)
+        assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), sub_angle_q)) > 0.0
+        near_pi_q = _Quat(1e-12, 1.0, 0.0, 0.0)
+        assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), near_pi_q)) == pytest.approx(
+            math.degrees(2.0 * math.atan2(1.0, 1e-12)), rel=1e-12
         )
 
         for bad_quat in (
