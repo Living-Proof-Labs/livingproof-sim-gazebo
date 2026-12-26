@@ -1634,7 +1634,7 @@ def test_robot_worker_error_categories_fail_closed(monkeypatch, capsys):
             return True
 
     out_mut = io.StringIO()
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc_mut:
         rw.run_command_loop(
             io.StringIO('{"cmd": "step"}\n'),
             out_mut,
@@ -1642,6 +1642,7 @@ def test_robot_worker_error_categories_fail_closed(monkeypatch, capsys):
             mut_state,
             1,
         )
+    assert exc_mut.value.code == 1
     assert json.loads(out_mut.getvalue().strip()) == {
         "ok": False,
         "category": "worker_callback_error",
@@ -1650,15 +1651,21 @@ def test_robot_worker_error_categories_fail_closed(monkeypatch, capsys):
     assert token_marker not in out_mut.getvalue()
     assert token_marker in capsys.readouterr().err
 
-    # Unrecognized _CategorizedWorkerError category and custom RuntimeError subclasses fail closed.
+    # Unrecognized _CategorizedWorkerError category (at init or mutated) and custom RuntimeError subclasses fail closed.
     bad_cat_err = rw._CategorizedWorkerError(
         f"log {token_marker}", category=token_marker
     )
     assert bad_cat_err.category == "worker_error"
 
+    mutated_cat_err = rw._CategorizedWorkerError(
+        f"log {token_marker}", category="screencast_no_image"
+    )
+    mutated_cat_err.category = token_marker
+
     custom_rt_exc = type(f"Rt_{token_marker}", (RuntimeError,), {})
     for raise_exc, expected_cat in (
         (bad_cat_err, "worker_error"),
+        (mutated_cat_err, "worker_error"),
         (custom_rt_exc(f"rt {token_marker}"), "worker_error"),
         (RuntimeError(f"std {token_marker}"), "worker_error:RuntimeError"),
     ):
@@ -1668,7 +1675,7 @@ def test_robot_worker_error_categories_fail_closed(monkeypatch, capsys):
             lambda *_a, _e=raise_exc, **_kw: (_ for _ in ()).throw(_e),
         )
         out_rt = io.StringIO()
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit) as exc_rt:
             rw.run_command_loop(
                 io.StringIO('{"cmd": "step"}\n'),
                 out_rt,
@@ -1676,6 +1683,7 @@ def test_robot_worker_error_categories_fail_closed(monkeypatch, capsys):
                 mut_state,
                 1,
             )
+        assert exc_rt.value.code == 1
         assert json.loads(out_rt.getvalue().strip()) == {
             "ok": False,
             "category": expected_cat,

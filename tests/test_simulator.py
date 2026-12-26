@@ -1726,7 +1726,7 @@ def test_read_observation_error_payload_and_non_object_json(tmp_path):
                     "error": f"log {secret}",
                 }
             ),
-            "category=screencast_no_image",
+            r"category=screencast_no_image\)$",
             secret,
             True,
         ),
@@ -1793,7 +1793,15 @@ def test_worker_error_category_allowlist_rejects_spoofs_and_bad_prefixes():
     )
 
     class _SpoofStr(str):
-        pass
+        def __str__(self) -> str:
+            return "LEAK_TOKEN"
+
+    fake_builtin_name_cls = type(
+        _SpoofStr("ValueError"), (Exception,), {"__module__": "builtins"}
+    )
+    fake_builtin_identity_cls = type(
+        "ValueError", (Exception,), {"__module__": "builtins"}
+    )
 
     assert (
         safe_worker_error_category({"category": _SpoofStr("screencast_no_image")})
@@ -1808,8 +1816,26 @@ def test_worker_error_category_allowlist_rejects_spoofs_and_bad_prefixes():
         == DEFAULT_WORKER_ERROR_CATEGORY
     )
     assert (
+        normalize_worker_error_category(
+            "bad_token", fallback=_SpoofStr("screencast_no_image")
+        )
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
         worker_exception_category("arbitrary_prefix", RuntimeError("x"))
         == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        worker_exception_category(_SpoofStr("worker_error"), RuntimeError("x"))
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        worker_exception_category("worker_error", fake_builtin_name_cls("x"))
+        == "worker_error"
+    )
+    assert (
+        worker_exception_category("worker_error", fake_builtin_identity_cls("x"))
+        == "worker_error"
     )
     assert (
         worker_exception_category("worker_error", RuntimeError("x"))

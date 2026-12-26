@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import builtins
 from collections.abc import Mapping
 from typing import Any
 
@@ -53,14 +54,20 @@ SAFE_WORKER_ERROR_CATEGORIES: frozenset[str] = STATIC_WORKER_ERROR_CATEGORIES | 
 
 def worker_exception_category(prefix: str, exc: BaseException) -> str:
     """Map an exception instance to a bounded, shareable worker error category."""
-    if prefix not in ("worker_callback_error", "worker_error"):
+    if type(prefix) is not str or prefix not in (
+        "worker_callback_error",
+        "worker_error",
+    ):
         return DEFAULT_WORKER_ERROR_CATEGORY
     exc_type = type(exc)
+    exc_name = exc_type.__name__
     if (
         exc_type.__module__ == "builtins"
-        and exc_type.__name__ in SAFE_WORKER_EXCEPTION_NAMES
+        and type(exc_name) is str
+        and exc_name in SAFE_WORKER_EXCEPTION_NAMES
+        and getattr(builtins, exc_name, None) is exc_type
     ):
-        return f"{prefix}:{exc_type.__name__}"
+        return f"{prefix}:{exc_name}"
     return prefix
 
 
