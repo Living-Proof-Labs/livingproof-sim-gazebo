@@ -4235,3 +4235,36 @@ def test_redeclared_default_nested_child_and_duplicate_keyframe_names(tmp_path):
     )
     assert unnamed_ok.initial_joint_positions == {"j": pytest.approx(0.4)}
     assert unnamed_ok.initial_actuator_targets == {"p": pytest.approx(2.5)}
+
+
+def test_translate_robot_normalizes_start_pose_yaw(tmp_path):
+    xml = (
+        "<mujoco><worldbody>"
+        '<body name="base" pos="0 0 0.2"><freejoint/>'
+        '<geom type="sphere" size="0.05" mass="1"/>'
+        "</body></worldbody></mujoco>"
+    )
+    path = tmp_path / "robot.xml"
+    path.write_text(xml, encoding="utf-8")
+    model = {
+        "format": "mjcf",
+        "path": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": [],
+        "sensors": [],
+        "control_dt_s": 0.02,
+    }
+    spec_450 = translate_robot(model, start_pose=(0.0, 0.0, 450.0))
+    spec_90 = translate_robot(model, start_pose=(0.0, 0.0, 90.0))
+    spec_huge = translate_robot(model, start_pose=(0.0, 0.0, 1e308))
+    spec_expected_huge = translate_robot(
+        model, start_pose=(0.0, 0.0, math.remainder(1e308, 360.0))
+    )
+    assert spec_450.initial_link_states["base"]["quat"] == pytest.approx(
+        spec_90.initial_link_states["base"]["quat"], abs=1e-12
+    )
+    assert spec_huge.initial_link_states["base"]["quat"] == pytest.approx(
+        spec_expected_huge.initial_link_states["base"]["quat"], abs=1e-12
+    )

@@ -68,6 +68,13 @@ Explicit `*.gazebo.json` files still take precedence and cannot be bypassed by
 
 Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 
+- `dimensions` keys are restricted to `clear_width`, `wall_height`,
+  `wall_thickness`, and `floor_thickness` (rejecting unknown keys,
+  `str`-subclass keys, and legacy `0.1` keys `length` and `exterior_width`).
+  `wall_height` is required and must be finite and strictly positive; when
+  present, optional `clear_width`, `wall_thickness`, and `floor_thickness`
+  must also be finite and strictly positive (omitting optional keys remains
+  supported for minimal fixtures).
 - Raised axis-aligned box roles standing on `z = 0` (within `1e-6` m floor
   tolerance) below `wall_height` (with `1e-9` m margin):
   `threshold`, `coaming`, `obstacle`, and `step`.

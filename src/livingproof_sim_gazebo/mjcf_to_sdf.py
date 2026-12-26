@@ -1531,8 +1531,11 @@ def translate_robot(
         base_pos = (float(sx), float(sy), base_pos[2] + float(sz))
         if not all(math.isfinite(v) for v in base_pos):
             raise ValueError(f"start_pose overflows base pose z: {base_pos!r}.")
+        syaw = math.remainder(float(syaw_deg), 360.0)
+        if syaw == 0.0:
+            syaw = 0.0
         base_quat = quat_normalize(
-            quat_mul(quat_from_yaw(math.radians(float(syaw_deg))), base_quat)
+            quat_mul(quat_from_yaw(math.radians(syaw)), base_quat)
         )
 
     model_sdf = (

@@ -575,7 +575,7 @@ def compute_sensor_values(
                 if cutoff_f is None:
                     raise ValueError(
                         f"Rangefinder sensor {spec['name']!r} requires finite numeric "
-                        f"cutoff, got {cutoff!r}."
+                        f"cutoff, got {_safe_repr(cutoff)}."
                     )
             else:
                 cutoff_f = None
