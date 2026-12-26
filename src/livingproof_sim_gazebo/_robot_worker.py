@@ -20,6 +20,10 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from livingproof_sim_gazebo._worker_errors import (
+    normalize_worker_error_category,
+    worker_exception_category,
+)
 from livingproof_sim_gazebo.mjcf_to_sdf import (
     quat_conj,
     quat_mul,
@@ -4453,7 +4457,7 @@ class _CategorizedWorkerError(RuntimeError):
 
     def __init__(self, message: str, *, category: str) -> None:
         super().__init__(message)
-        self.category = category
+        self.category = normalize_worker_error_category(category)
 
 
 def _report_local_stderr(message: str) -> None:
@@ -4495,7 +4499,9 @@ def step_control_period(
         state["target_updates"] = None
 
     if state["error"] is not None:
-        category = str(state.get("error_category") or "worker_callback_error")
+        category = normalize_worker_error_category(
+            state.get("error_category"), fallback="worker_callback_error"
+        )
         raise _CategorizedWorkerError(str(state["error"]), category=category)
     if ran is False:
         raise _CategorizedWorkerError(
@@ -4783,9 +4789,9 @@ def run_command_loop(
         except RuntimeError as exc:
             _report_local_stderr(f"{type(exc).__name__}: {exc}")
             category = (
-                exc.category
+                normalize_worker_error_category(exc.category)
                 if isinstance(exc, _CategorizedWorkerError)
-                else f"worker_error:{type(exc).__name__}"
+                else worker_exception_category("worker_error", exc)
             )
             stdout.write(
                 json.dumps({"ok": False, "category": category, "error": category})
@@ -4903,7 +4909,9 @@ def make_post_update(
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = f"{type(exc).__name__}: {exc}"
-                state["error_category"] = f"worker_callback_error:{type(exc).__name__}"
+                state["error_category"] = worker_exception_category(
+                    "worker_callback_error", exc
+                )
 
     return post
 
@@ -5035,7 +5043,9 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = f"{type(exc).__name__}: {exc}"
-                state["error_category"] = f"worker_callback_error:{type(exc).__name__}"
+                state["error_category"] = worker_exception_category(
+                    "worker_callback_error", exc
+                )
 
     post = make_post_update(
         resolve_entities=_resolve_entities,

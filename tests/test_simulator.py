@@ -1640,6 +1640,7 @@ def test_read_observation_error_payload_and_non_object_json(tmp_path):
     from livingproof_sim_gazebo.simulator import _RobotWorkerSession
 
     secret = "SYNTHETIC_PAYLOAD_SECRET_44b2"
+    token_secret = "synthetic_marker_44b2"
     stderr_path = tmp_path / "worker.stderr"
     stderr_path.write_text("", encoding="utf-8")
 
@@ -1647,6 +1648,13 @@ def test_read_observation_error_payload_and_non_object_json(tmp_path):
         (
             json.dumps({"ok": False, "error": f"/home/alice {secret}"}),
             "category=worker_error",
+            secret,
+            True,
+        ),
+        (
+            json.dumps({"ok": False, "error": token_secret}),
+            "category=worker_error",
+            token_secret,
             True,
         ),
         (
@@ -1658,6 +1666,56 @@ def test_read_observation_error_payload_and_non_object_json(tmp_path):
                 }
             ),
             "category=worker_error",
+            secret,
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": token_secret,
+                    "error": f"detail {token_secret}",
+                }
+            ),
+            "category=worker_error",
+            token_secret,
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": f"worker_error:{token_secret}",
+                    "error": f"worker_error:{token_secret}",
+                }
+            ),
+            "category=worker_error",
+            token_secret,
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": f"worker_callback_error:Token_{token_secret}",
+                    "error": f"detail {token_secret}",
+                }
+            ),
+            "category=worker_error",
+            token_secret,
+            True,
+        ),
+        (
+            # Must not fall back from category to error even for an allowlisted error token.
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": None,
+                    "error": "screencast_no_image",
+                }
+            ),
+            r"category=worker_error\)$",
+            "screencast_no_image",
             True,
         ),
         (
@@ -1668,12 +1726,37 @@ def test_read_observation_error_payload_and_non_object_json(tmp_path):
                     "error": f"log {secret}",
                 }
             ),
-            "category=screencast_no_image",
+            r"category=screencast_no_image\)$",
+            secret,
             True,
         ),
-        ("[1, 2]", "category=invalid_json", False),
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": "worker_callback_error:AssertionError",
+                    "error": f"log {secret}",
+                }
+            ),
+            r"category=worker_callback_error:AssertionError\)$",
+            secret,
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": "worker_error:RuntimeError",
+                    "error": f"log {secret}",
+                }
+            ),
+            r"category=worker_error:RuntimeError\)$",
+            secret,
+            True,
+        ),
+        ("[1, 2]", "category=invalid_json", secret, False),
     ]
-    for line, pattern, expect_local in cases:
+    for line, pattern, absent_marker, expect_local in cases:
         r_fd, w_fd = os.pipe()
         os.write(w_fd, (line + "\n").encode("utf-8"))
         os.close(w_fd)
@@ -1693,8 +1776,68 @@ def test_read_observation_error_payload_and_non_object_json(tmp_path):
             session = _RobotWorkerSession(_FakeProc(), stderr_path)  # type: ignore[arg-type]
             with pytest.raises(RuntimeError, match=pattern) as exc_info:
                 session.read_observation()
-            assert secret not in str(exc_info.value)
+            assert absent_marker not in str(exc_info.value)
             if expect_local:
-                assert secret in session.last_stderr
+                assert absent_marker in session.last_stderr
         finally:
             r_file.close()
+
+
+def test_worker_error_category_allowlist_rejects_spoofs_and_bad_prefixes():
+    from livingproof_sim_gazebo._worker_errors import (
+        DEFAULT_WORKER_ERROR_CATEGORY,
+        SAFE_WORKER_ERROR_CATEGORIES,
+        normalize_worker_error_category,
+        safe_worker_error_category,
+        worker_exception_category,
+    )
+
+    class _SpoofStr(str):
+        def __str__(self) -> str:
+            return "LEAK_TOKEN"
+
+    fake_builtin_name_cls = type(
+        _SpoofStr("ValueError"), (Exception,), {"__module__": "builtins"}
+    )
+    fake_builtin_identity_cls = type(
+        "ValueError", (Exception,), {"__module__": "builtins"}
+    )
+
+    assert (
+        safe_worker_error_category({"category": _SpoofStr("screencast_no_image")})
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        safe_worker_error_category({"error": "screencast_no_image"})
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        normalize_worker_error_category("bad_token", fallback="also_bad_token")
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        normalize_worker_error_category(
+            "bad_token", fallback=_SpoofStr("screencast_no_image")
+        )
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        worker_exception_category("arbitrary_prefix", RuntimeError("x"))
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        worker_exception_category(_SpoofStr("worker_error"), RuntimeError("x"))
+        == DEFAULT_WORKER_ERROR_CATEGORY
+    )
+    assert (
+        worker_exception_category("worker_error", fake_builtin_name_cls("x"))
+        == "worker_error"
+    )
+    assert (
+        worker_exception_category("worker_error", fake_builtin_identity_cls("x"))
+        == "worker_error"
+    )
+    assert (
+        worker_exception_category("worker_error", RuntimeError("x"))
+        in SAFE_WORKER_ERROR_CATEGORIES
+    )
