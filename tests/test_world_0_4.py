@@ -1460,7 +1460,6 @@ def test_probe_start_uses_surface_normal_on_pitched_ramp():
 def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
     monkeypatch,
 ):
-    import sys
     import types
 
     class _Vec:
@@ -1873,7 +1872,6 @@ def test_reserved_model_names_rejected(tmp_path: Path):
 
 def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path: Path):
     """Targeted y-axis probe control reads sample['y'], x reads 'x', bad raises."""
-    import sys
     import types
 
     velocities: dict[str, list[float]] = {}
@@ -2589,7 +2587,6 @@ def test_world_worker_step_count_rejects_overflow_and_non_finite_inputs(
     monkeypatch, tmp_path: Path, capsys
 ):
     import importlib
-    import sys
     import types
 
     server_calls: list[int] = []
@@ -2924,7 +2921,6 @@ def test_trial_and_robot_workers_and_world_worker_uint64_and_safe_repr(
     monkeypatch, tmp_path: Path, capsys
 ):
     import importlib
-    import sys
     import types
 
     from livingproof_sim_gazebo._robot_worker import step_control_period
@@ -4659,7 +4655,6 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
     assert "\\u007f" in tag_sdf
 
     # 6. _world_worker preserves geometry names containing "::" via rsplit("::", 2)[0].
-    import sys
     import types
 
     captured_cb = {}
@@ -5379,7 +5374,6 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
     assert _cylinder_box_contact_depth(
         (0.0, 0.0, 1.1), 0.2, 0.2, (2.0, 0.0, 0.0, 0.0), unit_box
     ) == pytest.approx(0.1, abs=1e-12)
-    import sys
 
     fmax = sys.float_info.max
     assert _cylinder_box_contact_depth(
@@ -6993,7 +6987,6 @@ def test_exact_large_coord_contacts_and_ray_cutoffs() -> None:
 
 def test_cylinder_tilted_tolerance_and_odd_half_extents():
     import random
-    import sys
 
     import livingproof_sim_gazebo._robot_worker as worker_mod
 
@@ -7318,7 +7311,6 @@ def test_cylinder_tilted_tolerance_and_odd_half_extents():
 
 
 def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
-    import sys
 
     import livingproof_sim_gazebo._robot_worker as worker_mod
 
@@ -9408,7 +9400,6 @@ def test_segment_box_distance_subnormal_and_underflow(monkeypatch):
 
     # 1,000 mixed/subnormal differential fuzz cases match exact Fraction arithmetic.
     import random
-    import sys
 
     rng = random.Random(12345)
     for idx in range(1000):
@@ -9927,7 +9918,6 @@ def test_capsule_cross_axis_exact_tol_and_box_size_guards(monkeypatch):
 def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
     monkeypatch, capsys, tmp_path: Path
 ):
-    import sys
     import types
     from fractions import Fraction
 
@@ -10912,7 +10902,6 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
 ) -> None:
     """_world_worker validates stride/axis/speed/target pre-launch and hardens reset_main."""
     import importlib
-    import sys
     import types
 
     fixture_calls = 0
@@ -11992,7 +11981,6 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
     """Guard unknown-key sorting/repr, to_sdf probe, probe_start, boxes_reached, and _world_worker."""
     import math
     import subprocess
-    import sys
     import types
     from collections import UserString
     from decimal import Decimal
@@ -12449,7 +12437,6 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
     """Propagate pose rounding errors for box/cylinder/capsule, catch even subnormals, and normalize yaw_deg."""
     import importlib
     import math
-    import sys
     import types
     from fractions import Fraction
 
@@ -12882,7 +12869,6 @@ def test_read_back_guards_and_realization_validation_hardening(
     import importlib
     import json
     import math
-    import sys
     import types
 
     import livingproof_sim_gazebo as pkg
@@ -13533,7 +13519,6 @@ def test_world_worker_step_count_overflow_and_dimensions_keys(
     monkeypatch, tmp_path: Path
 ) -> None:
     """Reject rounded count * dt overflow in _world_worker and bad dimensions keys in 0.4."""
-    import sys
     import types
 
     # 1. _world_worker._step_count rejects rounded-up count * dt overflowing float64
@@ -14279,7 +14264,6 @@ def test_world_04_cutoff_repr_subnormal_bounds_and_pose_yaw():
         )
 
     # Mixed sys.float_info.max + odd subnormal pitched ramps report corner overflow cleanly.
-    import sys
 
     for axis, centre in (
         ("x", [sys.float_info.max, 0.0, 0.0]),
@@ -14910,3 +14894,94 @@ def test_near_parallel_wheel_xy_circle_and_exact_cone_filter() -> None:
         256.0 * worker_mod._FLOAT64_EPS * max(sum(hb_n2), 500000.0, math.hypot(*bc_n2))
     )
     assert cand2 - p_cax2 <= cerr2
+
+
+def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    # 1. Realized top step rounding above wall_height - _BOUND_EPS when decl_top passes.
+    top_ramp = {
+        "name": "sr-top",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 3.5],
+        "size": [1.0, 1.0, 7.0],
+        "axis": "x",
+        "steps": 25,
+        "uphill": "+",
+    }
+    err_top = realization._world_04_geometry_problem(top_ramp, 7.000000001)
+    assert err_top is not None and "must be below wall_height" in err_top
+    assert realization._world_04_geometry_problem(top_ramp, 7.000000002) is None
+
+    # 2. Realized step bottom rounding outside +/-_EPS when decl_base passes.
+    neg_bottom_ramp = {
+        "name": "sr-neg-floor",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0.0, 0.0, -5e-7],
+        "size": [1.0, 1.0, 1e-6],
+        "axis": "x",
+        "steps": 2,
+        "uphill": "+",
+    }
+    err_neg = realization._world_04_geometry_problem(neg_bottom_ramp, 10.0)
+    assert err_neg is not None and "must stand on the floor" in err_neg
+
+    pos_bottom_ramp = {
+        "name": "sr-pos-floor",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 6e-6],
+        "size": [1.0, 1.0, 1e-5],
+        "axis": "x",
+        "steps": 5,
+        "uphill": "+",
+    }
+    err_pos = realization._world_04_geometry_problem(pos_bottom_ramp, 10.0)
+    assert err_pos is not None and "must stand on the floor" in err_pos
+
+    valid_ramp = {**top_ramp, "name": "sr-ok"}
+    assert realization._world_04_geometry_problem(valid_ramp, 10.0) is None
+
+    # 3. _surface_normal_at ignores flat walkable slabs strictly above the query point.
+    ramp = {
+        "name": "ramp-under-slab",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.001],
+        "size": [2.0, 1.0, 0.004],
+        "axis": "x",
+        "pitch_deg": 20.0,
+    }
+    theta = math.radians(20.0)
+    pt = [-0.0013 * math.sin(theta), 0.0, 0.001 + 0.0013 * math.cos(theta)]
+    expected_normal = (-math.sin(theta), 0.0, math.cos(theta))
+    thin_slab_above = {
+        "name": "thin-slab-above",
+        "type": "box",
+        "role": "step",
+        "centre": [0.0, 0.0, pt[2] + 0.0004],
+        "size": [2.0, 2.0, 0.0004],
+    }
+    normal = realization._surface_normal_at(pt, [ramp, thin_slab_above], 0.1)
+    assert all(
+        math.isclose(a, b, abs_tol=1e-12) for a, b in zip(normal, expected_normal)
+    )
+    # Point at or above the flat slab top still lifts vertically.
+    top_pt = [0.0, 0.0, thin_slab_above["centre"][2] + 0.0002 + 0.0001]
+    assert realization._surface_normal_at(top_pt, [ramp, thin_slab_above], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+    # Point inside the flat slab top band still lifts vertically.
+    inside_pt = [0.0, 0.0, thin_slab_above["centre"][2]]
+    assert realization._surface_normal_at(inside_pt, [ramp, thin_slab_above], 0.1) == (
+        0.0,
+        0.0,
+        1.0,
+    )
+
+    # 4. _robot_worker reuses realization._fraction_to_float.
+    assert worker_mod._fraction_to_float is realization._fraction_to_float

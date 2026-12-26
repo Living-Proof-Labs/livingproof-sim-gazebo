@@ -213,7 +213,8 @@ supporting surface normal (straight up on flat floors, steps, stepped ramps,
 points inside a walkable flat box within the `1e-3` m top band, and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
-ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops;
+ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops
+as well as points below a walkable flat box's bottom;
 perpendicular to the nearest pitched ramp top face (requiring positive local
 height above the ramp midplane, `rel.z > 0`, evaluated with exact rationals
 near `rel.z == 0` so thin-ramp undersides do not match) when the pose is closer
