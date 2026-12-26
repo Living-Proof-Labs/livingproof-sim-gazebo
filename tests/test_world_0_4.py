@@ -3439,6 +3439,8 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
                 content_version=bad_ver,
             )
         assert str(raised_bad.value)
+        if isinstance(bad_id, str) and isinstance(bad_ver, str):
+            assert "ASCII world_id and content_version tokens" in str(raised_bad.value)
 
     # Empty custom root with mismatched undeclared identities also preserves doc identity.
     with pytest.raises(realization.SpecMismatch) as raised_empty:
@@ -3461,6 +3463,7 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
     }
     empty_msg = str(raised_empty.value)
     assert "no registered realization" in empty_msg
+    assert str(tmp_path) in empty_msg
     assert "format None" not in empty_msg
     assert "translate(document" not in empty_msg
 
@@ -3589,6 +3592,11 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
         "version": "0.2.0",
         "format": realization.FORMAT_04,
     }
+    e_msg = str(raised_e.value)
+    assert "duplicate realization files" in e_msg
+    assert "no registered realization" not in e_msg
+    assert "add a matching" not in e_msg
+    assert str(dup_req_root) in e_msg
 
     # Case (f): duplicate realizations declared for the document identity, none for
     # request.
@@ -3613,6 +3621,42 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
         "version": "0.2.0",
         "format": realization.FORMAT_04,
     }
+    f_msg = str(raised_f.value)
+    assert "duplicate realization files" in f_msg
+    assert "received world spec" in f_msg
+    assert "no registered realization" not in f_msg
+    assert "add a matching" not in f_msg
+    assert str(dup_doc_root) in f_msg
+
+    # Malformed realization missing world_format or with null world_format reports
+    # invalid_format rather than claiming no realization is registered.
+    for case_name, bad_payload in (
+        ("missing-fmt", {"world_id": "requested-world", "world_version": "0.9.0"}),
+        (
+            "null-fmt",
+            {
+                "world_id": "requested-world",
+                "world_version": "0.9.0",
+                "world_format": None,
+            },
+        ),
+    ):
+        bad_root = tmp_path / case_name
+        bad_root.mkdir()
+        (bad_root / "bad.gazebo.json").write_text(json.dumps(bad_payload))
+        with pytest.raises(realization.SpecMismatch) as raised_fmt:
+            realization.accept(
+                doc,
+                sha256=digest,
+                world_id="requested-world",
+                content_version="0.9.0",
+                root=bad_root,
+            )
+        fmt_msg = str(raised_fmt.value)
+        assert "missing or invalid world_format" in fmt_msg
+        assert "no registered realization" not in fmt_msg
+        assert "add a matching" not in fmt_msg
+        assert str(bad_root) in fmt_msg
 
     # Case (a): request matches a declared realization (with >= 2 declared), document
     # differs; expected names the requested realization and received keeps the doc.
@@ -11828,6 +11872,42 @@ def test_collider_guards_ray_box_and_safe_repr():
     assert realization._safe_repr(_TupleSub((huge,))) == "<_TupleSub>"
     assert realization._safe_repr(_ListSub([huge])) == "<_ListSub>"
 
+    shared = [huge]
+    assert realization._safe_repr([shared, shared]) == (
+        f"[[{huge_label}], [{huge_label}]]"
+    )
+    ind_list: list = [huge]
+    ind_list.append((ind_list,))
+    assert realization._safe_repr(ind_list) == f"[{huge_label}, ([...],)]"
+
+    class _BadRepr:
+        def __repr__(self):
+            raise ValueError("boom")
+
+    assert realization._safe_repr(_BadRepr()) == "<_BadRepr>"
+
+    grow: list = [huge]
+
+    class _Grow:
+        def __repr__(self):
+            grow.extend([1, 2, 3, 4, 5, 6, 7, 8])
+            return "'g'"
+
+    grow.append(_Grow())
+    assert realization._safe_repr(grow) == f"[{huge_label}, 'g']"
+
+    shrink: list = [huge]
+
+    class _Shrink:
+        def __repr__(self):
+            shrink.clear()
+            return "'s'"
+
+    shrink.extend([_Shrink(), 1, 2, 3, 4, 5, 6, 7, 8])
+    assert realization._safe_repr(shrink) == (
+        f"[{huge_label}, 's', 1, 2, 3, 4, 5, 6, ... (10 items)]"
+    )
+
     def _base_v04():
         return {
             "format": "livingproof-world/0.4",
@@ -12408,7 +12488,9 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
             math.degrees(2.0 * math.atan2(1e-12, 1.0)), rel=1e-12
         )
         sub_angle_q = _Quat(1.0, 5e-324, 0.0, 0.0)
-        assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), sub_angle_q)) > 0.0
+        assert ww.rotation_deg(
+            _Pose(_Vec(0.0, 0.0, 0.0), sub_angle_q)
+        ) == pytest.approx(math.degrees(2.0 * math.atan2(5e-324, 1.0)), rel=1e-12)
         near_pi_q = _Quat(1e-12, 1.0, 0.0, 0.0)
         assert ww.rotation_deg(_Pose(_Vec(0.0, 0.0, 0.0), near_pi_q)) == pytest.approx(
             math.degrees(2.0 * math.atan2(1.0, 1e-12)), rel=1e-12

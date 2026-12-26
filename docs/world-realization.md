@@ -128,12 +128,24 @@ translate(document, sha256=digest, world_id="hallway-open", content_version="0.1
 ```
 
 A digest that is not 64 lowercase hexadecimal characters raises `SpecError`
-with the same shape of example. When no realization is registered for the
-requested or received world id and version, `SpecMismatch` reports that no
-registered realization matched and directs the caller to either supply a
-`livingproof-world/0.4` spec with matching valid identity tokens using the
-built-in realizations directory or add a matching `*.gazebo.json` realization
-file. Gazebo is not started in any of these cases.
+with the same shape of example. `SpecMismatch` distinguishes the refusal cause
+when no single valid realization matches:
+
+- When no realization is registered for the requested or received world id and
+  version, it reports `(no registered realization)` and directs the caller to
+  either use a `livingproof-world/0.4` spec with matching valid identity tokens
+  in the built-in realizations directory or add a matching `*.gazebo.json` file
+  (naming the custom directory when one was passed).
+- When multiple `*.gazebo.json` files match the same world id and version, it
+  reports `(duplicate realization files)` and instructs keeping only one.
+- When a matched `*.gazebo.json` file has a missing, empty, or non-string
+  `world_format`, it reports the invalid `world_format` and instructs setting it
+  to a non-empty string.
+- When a `livingproof-world/0.4` spec matches no explicit realization in the
+  built-in directory and has invalid identity tokens, it reports the allowed
+  ASCII token format.
+
+Gazebo is not started in any of these cases.
 
 ## Translation to SDF
 
@@ -163,12 +175,13 @@ file. Gazebo is not started in any of these cases.
   strictly increasing step tops, adjacent step bounds—each step's lower bound
   versus the previous step's upper bound for `uphill: "+"`, and each step's
   upper bound versus the previous step's lower bound for `uphill: "-"`—and the
-  overall horizontal span must match the declared ramp bounds within
-  `1e-6 * run`, each step base and the highest realized step top must match the
-  declared vertical bounds within `1e-6 * rise`, the declared base as well as
-  the lowest and highest realized step bases must lie within `1e-6` m of
-  `z = 0`, and the greater of the declared top and the highest realized step top
-  must be below `wall_height - 1e-9` m).
+  overall horizontal span must match the declared ramp bounds within `1e-6`
+  times the per-step horizontal run, each step base and the highest realized
+  step top must match the declared vertical bounds within `1e-6` times the
+  per-step vertical rise, the declared base as well as the lowest and highest
+  realized step bases must lie within `1e-6` m of `z = 0`, and the greater of
+  the declared top and the highest realized step top must be below
+  `wall_height - 1e-9` m).
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name (with `/` replaced by `--`).
   Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes
