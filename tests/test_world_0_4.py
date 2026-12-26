@@ -14561,3 +14561,43 @@ def test_pitched_ramp_corners_exact_cancellation_and_zero_quat() -> None:
         tuple(realization._fraction_to_float(coord) for coord in corner)
         for corner in exact_t
     ]
+
+    # Nonzero tiny subnormal quaternions rotate exactly without underflow, and non-finite inputs return None.
+    sub_corners = realization._pitched_ramp_corners_exact(
+        [2.0, 4.0, 6.0], (0.0, 5e-324, 0.0, 0.0), (0.0, 0.0, 0.0)
+    )
+    assert sub_corners is not None
+    # First local corner (-1, -2, -3) rotated 180 deg around +x becomes (-1, +2, +3).
+    assert tuple(float(v) for v in sub_corners[0]) == (-1.0, 2.0, 3.0)
+    assert sorted(tuple(float(v) for v in corner) for corner in sub_corners) == sorted(
+        (sx, sy, sz) for sx in (-1.0, 1.0) for sy in (-2.0, 2.0) for sz in (-3.0, 3.0)
+    )
+    assert (
+        realization._pitched_ramp_corners_exact(
+            [math.nan, 1.0, 1.0], (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+        )
+        is None
+    )
+
+    # Even subnormals and large centres also route through exact rational corners.
+    even_sub = math.ldexp(2.0, -1056)
+    for centre, size in (
+        ([0.0, 0.0, 0.0], [even_sub, 1.0, even_sub]),
+        ([2e6, 0.0, 0.0], [2.0, 1.0, 1.0]),
+    ):
+        geom_edge = {
+            "name": "r-edge",
+            "type": "box",
+            "role": "ramp",
+            "centre": centre,
+            "size": size,
+            "axis": "x",
+            "pitch_deg": 45.0,
+        }
+        ls_e, _, q_e = realization.pitched_ramp_box(geom_edge)
+        exact_e = realization._pitched_ramp_corners_exact(ls_e, q_e, tuple(centre))
+        assert exact_e is not None
+        assert realization.pitched_ramp_corners(geom_edge) == [
+            tuple(realization._fraction_to_float(coord) for coord in corner)
+            for corner in exact_e
+        ]

@@ -633,6 +633,7 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
 
     if all_finite and (
         any(2.0 * (0.5 * v) != v for v in local_size)
+        or _has_subnormal((*local_size, *c))
         or any(abs(v) > 1e6 for v in (*local_size, *c))
     ):
         return _exact_corners()
