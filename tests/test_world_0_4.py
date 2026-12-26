@@ -14192,3 +14192,151 @@ def test_cylinder_exact_sat_prefilters_and_float_search(monkeypatch):
         )
         is None
     )
+
+
+def test_world_04_cutoff_repr_subnormal_bounds_and_pose_yaw():
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    # 1. Oversized integer cutoff uses _safe_repr instead of hitting Python's 4300-digit limit.
+    with pytest.raises(
+        ValueError,
+        match=r"Rangefinder sensor 'rf' requires finite numeric cutoff, got <int with 16610 bits>\.",
+    ):
+        worker_mod.compute_sensor_values(
+            [
+                {
+                    "name": "rf",
+                    "type": "rangefinder",
+                    "link": None,
+                    "local_pos": [0.0, 0.0, 0.0],
+                    "local_quat": [1.0, 0.0, 0.0, 0.0],
+                    "cutoff": 10**5000,
+                }
+            ],
+            {},
+            (0.0, 0.0, -9.81),
+            (),
+        )
+
+    # 2. Odd subnormal half-extents use exact Fraction in pitched_ramp_corners and bounds checks.
+    sub_ramp = {
+        "name": "rp",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [5e-324, 5e-324, 5e-324],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    corners = realization.pitched_ramp_corners(sub_ramp)
+    assert any(c[2] != 0.0 for c in corners)
+    assert max(c[2] for c in corners) == pytest.approx(5e-324, abs=0.0)
+
+    # Raised box at exact -1e-6 bottom minus 2.5e-324 exceeds float _EPS = 1e-6.
+    raised_err = realization._world_04_geometry_problem(
+        {
+            "name": "st",
+            "type": "box",
+            "role": "step",
+            "centre": [0.0, 0.0, -1e-6],
+            "size": [1.0, 1.0, 5e-324],
+        },
+        2.0,
+    )
+    assert raised_err is not None
+    assert "must stand on the floor" in raised_err
+    assert "rounded from exact extent" in raised_err
+
+    # Raised box at wall_height - _BOUND_EPS is rejected consistently for odd/even subnormals.
+    for sz in (5e-324, 1e-323):
+        top_err = realization._world_04_geometry_problem(
+            {
+                "name": "st-top",
+                "type": "box",
+                "role": "step",
+                "centre": [0.0, 0.0, 1e-6 - 1e-9],
+                "size": [1.0, 1.0, sz],
+            },
+            1e-6,
+        )
+        assert top_err is not None and "must be below wall_height" in top_err
+
+    # Mixed sys.float_info.max + odd subnormal pitched ramps report corner overflow cleanly.
+    import sys
+
+    for axis, centre in (
+        ("x", [sys.float_info.max, 0.0, 0.0]),
+        ("y", [0.0, sys.float_info.max, 0.0]),
+        ("x", [0.0, 0.0, sys.float_info.max]),
+    ):
+        ovf_err = realization._world_04_geometry_problem(
+            {
+                "name": "r-ovf",
+                "type": "box",
+                "role": "ramp",
+                "centre": centre,
+                "size": [sys.float_info.max, 5e-324, 5e-324],
+                "axis": axis,
+                "pitch_deg": 45.0,
+            },
+            2.0,
+        )
+        assert ovf_err == "geometry 'r-ovf' (ramp) corners overflow finite floats"
+
+    # Direct pitched_ramp_corners call with non-finite size stays non-finite instead of crashing.
+    nan_corners = realization.pitched_ramp_corners(
+        {
+            "name": "r-nan",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [math.nan, 5e-324, 5e-324],
+            "axis": "x",
+            "pitch_deg": 45.0,
+        }
+    )
+    assert all(math.isnan(coord) for corner in nan_corners for coord in corner)
+
+    # Raised box centered on z = 0 with thickness 5e-324 still satisfies floor and wall limits.
+    assert (
+        realization._world_04_geometry_problem(
+            {
+                "name": "st-zero",
+                "type": "box",
+                "role": "step",
+                "centre": [0.0, 0.0, 0.0],
+                "size": [1.0, 1.0, 5e-324],
+            },
+            2.0,
+        )
+        is None
+    )
+
+    # Stepped ramp whose step 1 exact z_lo (-2.5e-324) extends below decl_base (0) fails bounds.
+    step_err = realization._world_04_geometry_problem(
+        {
+            "name": "sr",
+            "type": "steps",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 5e-324],
+            "size": [1.0, 1.0, 1e-323],
+            "axis": "x",
+            "steps": 2,
+            "uphill": "+",
+        },
+        2.0,
+    )
+    assert step_err is not None and "exceed declared bounds" in step_err
+
+    # 3. realization._pose normalizes finite yaw_deg into [-pi, pi] without -0.0.
+    assert realization._pose([0.0, 0.0, 0.0], 450.0) == (
+        f"0.0 0.0 0.0 0 0 {math.radians(90.0)!r}"
+    )
+    assert realization._pose([0.0, 0.0, 0.0], -360.0) == "0.0 0.0 0.0 0 0 0.0"
+    assert realization._pose([0.0, 0.0, 0.0], -5e-324) == "0.0 0.0 0.0 0 0 0.0"
+    assert realization._pose([0.0, 0.0, 0.0], -1e-322) == "0.0 0.0 0.0 0 0 0.0"
+    huge_pose_yaw = float(realization._pose([0.0, 0.0, 0.0], 1e308).split()[-1])
+    assert -math.pi <= huge_pose_yaw <= math.pi
+    assert huge_pose_yaw == pytest.approx(
+        math.radians(math.remainder(1e308, 360.0)), abs=0.0
+    )
