@@ -1295,7 +1295,9 @@ def compute_sensor_values(
             cutoff = spec.get("cutoff")
             if cutoff is not None:
                 cutoff_f = (
-                    _safe_float(cutoff) if isinstance(cutoff, (int, float)) else None
+                    _safe_float(cutoff)
+                    if isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
+                    else None
                 )
                 if cutoff_f is None:
                     raise ValueError(
@@ -4797,9 +4799,23 @@ class ScreencastRecorder:
                     self._missing_image_error(), category="screencast_no_image"
                 )
             reference = self._encoder.finish()
-            self._result_path.write_text(
-                json.dumps(reference, allow_nan=False), encoding="utf-8"
+            encoder_dir = getattr(self._encoder, "_directory", None)
+            promoted_path = (
+                encoder_dir / reference["path"]
+                if isinstance(encoder_dir, Path)
+                and isinstance(reference, dict)
+                and isinstance(reference.get("path"), str)
+                else None
             )
+            try:
+                self._result_path.write_text(
+                    json.dumps(reference, allow_nan=False), encoding="utf-8"
+                )
+            except BaseException:
+                if promoted_path is not None:
+                    with suppress(OSError):
+                        promoted_path.unlink(missing_ok=True)
+                raise
             return paused_server_started
         except BaseException:
             with suppress(BaseException):
@@ -4955,6 +4971,8 @@ def make_post_update(
                 quat = [float(rot.w()), float(rot.x()), float(rot.y()), float(rot.z())]
                 if not all(math.isfinite(v) for v in (*pos, *quat)):
                     raise RuntimeError(f"non-finite pose on link {lname!r}")
+                if max(abs(v) for v in quat) == 0.0:
+                    raise RuntimeError(f"zero quaternion on link {lname!r}")
                 if capture:
                     raw_linvel = link.world_linear_velocity(ecm)
                     raw_angvel = link.world_angular_velocity(ecm)
@@ -5360,7 +5378,17 @@ def main() -> None:
 
     cast = None
     if meta.get("screencast"):
-        cast = ScreencastRecorder(sdf_path, meta["screencast"])
+        try:
+            cast = ScreencastRecorder(sdf_path, meta["screencast"])
+        except Exception as exc:
+            _report_local_stderr(f"screencast init error: {type(exc).__name__}: {exc}")
+            category = (
+                exc.category
+                if isinstance(exc, _CategorizedWorkerError)
+                else worker_exception_category("worker_error", exc)
+            )
+            _emit_worker_error(sys.stdout, category)
+            raise SystemExit(1) from exc
     try:
         stopped_cleanly = run_command_loop(
             sys.stdin.buffer, sys.stdout, fixture.server(), state, period_steps, cast
@@ -5371,7 +5399,19 @@ def main() -> None:
         raise
     if cast is not None:
         if stopped_cleanly:
-            _finish_with_screencast(cast, fixture.server())
+            try:
+                _finish_with_screencast(cast, fixture.server())
+            except Exception as exc:
+                _report_local_stderr(
+                    f"screencast finish error: {type(exc).__name__}: {exc}"
+                )
+                category = (
+                    exc.category
+                    if isinstance(exc, _CategorizedWorkerError)
+                    else worker_exception_category("worker_error", exc)
+                )
+                _emit_worker_error(sys.stdout, category)
+                raise SystemExit(1) from exc
         else:
             cast.abort()
 

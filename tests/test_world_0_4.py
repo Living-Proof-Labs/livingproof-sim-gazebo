@@ -17881,3 +17881,190 @@ def test_world_worker_rejects_reset_and_run_and_rounds_settle_steps(monkeypatch)
             pkg._world_worker = prev_attr
         elif hasattr(pkg, "_world_worker"):
             delattr(pkg, "_world_worker")
+
+
+def test_world_worker_pre_settle_cutoff_matches_step_count(monkeypatch, tmp_path):
+    import importlib
+    import sys
+    import types
+
+    import livingproof_sim_gazebo as pkg
+
+    captured = {}
+
+    class _FakeServer:
+        def set_update_rate(self, _r):
+            pass
+
+        def run(self, _blocking, iterations, _paused):
+            for i in range(1, iterations + 1):
+                info = types.SimpleNamespace(iterations=i, paused=False)
+                captured["pre"](info, object())
+            return True
+
+    class _FakeFixture:
+        def __init__(self, _path):
+            self._server = _FakeServer()
+
+        def on_pre_update(self, fn):
+            captured["pre"] = fn
+
+        def on_post_update(self, fn):
+            captured["post"] = fn
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return self._server
+
+    velocities = {"x": [], "y": []}
+
+    class _FakeJoint:
+        def __init__(self, ent):
+            self._ent = ent
+
+        def set_velocity(self, _ecm, vals):
+            velocities[self._ent].append(vals[0])
+
+    class _FakeModel:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, _name):
+            return 10
+
+        def joint_by_name(self, _ecm, name):
+            return "x" if name == "probe-x" else "y"
+
+    class _FakeLink:
+        def __init__(self, _ent):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _on):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _on):
+            pass
+
+    class _FakeWorld:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return 20
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_msgs10 = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Joint = _FakeJoint
+    gz_sim8.Link = _FakeLink
+    gz_sim8.Model = _FakeModel
+    gz_sim8.TestFixture = _FakeFixture
+    gz_sim8.World = _FakeWorld
+    gz_sim8.world_entity = lambda _ecm: 1
+    gz_transport13 = types.ModuleType("gz.transport13")
+    gz_transport13.Node = type(
+        "_Node", (), {"subscribe": lambda self, *_a, **_kw: True}
+    )
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math7),
+        ("gz.msgs10", gz_msgs10),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim8),
+        ("gz.transport13", gz_transport13),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        # settle=0.0019, seconds=0.0, dt=0.001 -> round=2 steps; must never drive on step 2.
+        velocities["x"].clear()
+        velocities["y"].clear()
+        scenario_json = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": {
+                    "settle": 0.0019,
+                    "seconds": 0.0,
+                    "axis": "x",
+                    "speed": 0.25,
+                },
+            }
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(tmp_path / "w.sdf"), scenario_json]
+        )
+        worker.main()
+        assert velocities["x"] == [0.0, 0.0]
+
+        # settle=0.0016, seconds=0.001, dt=0.001 -> settle 2 steps, drive only step 3.
+        velocities["x"].clear()
+        velocities["y"].clear()
+        scenario_json2 = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": {
+                    "settle": 0.0016,
+                    "seconds": 0.001,
+                    "axis": "x",
+                    "speed": 0.25,
+                },
+            }
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(tmp_path / "w.sdf"), scenario_json2]
+        )
+        worker.main()
+        assert velocities["x"] == [0.0, 0.0, 0.25]
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")
+
+
+def test_realization_rejects_geometry_place_collision_and_duplicate_boundary_edges():
+    from livingproof_sim_gazebo.realization import (
+        Unsupported,
+        default_realization,
+        supported,
+    )
+
+    spec_path = FIXTURES_04 / "released" / "ramp-ada" / "0.1.0" / "world.json"
+    base_world = json.loads(spec_path.read_text(encoding="utf-8"))
+    ext = default_realization(base_world["id"], base_world["content_version"])
+
+    colliding = json.loads(json.dumps(base_world))
+    colliding["places"].append(
+        {"name": "floor", "type": "pose", "position": [0.0, 0.0, 0.0], "yaw_deg": 0.0}
+    )
+    with pytest.raises(Unsupported, match="collides with a geometry name"):
+        supported(colliding, ext)
+
+    dup_edge = json.loads(json.dumps(base_world))
+    dup_edge["boundaries"] = {
+        "vertices": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+        "edges": [
+            {"name": "e1", "kind": "wall"},
+            {"name": "e1", "kind": "wall"},
+            {"name": "e3", "kind": "floor-edge"},
+        ],
+    }
+    with pytest.raises(Unsupported, match="is duplicated"):
+        supported(dup_edge, ext)

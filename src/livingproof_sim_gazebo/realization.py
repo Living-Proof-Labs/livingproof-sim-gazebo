@@ -2150,7 +2150,11 @@ def _place_z_problem(value: float, label: str, wall_height: float) -> str | None
 
 
 def _places_problem(
-    places, *, allow_z: bool = False, wall_height: float | None = None
+    places,
+    *,
+    allow_z: bool = False,
+    wall_height: float | None = None,
+    reserved_names: set[str] | None = None,
 ) -> str | None:
     if not isinstance(places, list):
         return "places must be a list"
@@ -2170,6 +2174,8 @@ def _places_problem(
             return f"place name {name!r} contains invalid XML characters"
         if name in seen_names:
             return f"place name {name!r} is duplicated"
+        if reserved_names is not None and name in reserved_names:
+            return f"place name {name!r} collides with a geometry name"
         seen_names.add(name)
         kind = place.get("type")
         if type(kind) is not str or kind not in key_map:
@@ -2266,8 +2272,15 @@ def _places_problem(
     return None
 
 
-def _world_04_places_problem(places, wall_height: float) -> str | None:
-    return _places_problem(places, allow_z=True, wall_height=wall_height)
+def _world_04_places_problem(
+    places, wall_height: float, *, reserved_names: set[str] | None = None
+) -> str | None:
+    return _places_problem(
+        places,
+        allow_z=True,
+        wall_height=wall_height,
+        reserved_names=reserved_names,
+    )
 
 
 def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
@@ -2364,7 +2377,9 @@ def supported(world: dict, extension: dict) -> None:
                     compiled_names.add(step_name)
             else:
                 compiled_names.add(geom_name)
-        problem = _world_04_places_problem(world.get("places"), float(wall_height))
+        problem = _world_04_places_problem(
+            world.get("places"), float(wall_height), reserved_names=seen_names
+        )
         if problem:
             raise Unsupported(fid, ver, problem)
         problem = _traversals_problem(world)
@@ -2413,7 +2428,9 @@ def supported(world: dict, extension: dict) -> None:
             )
             if problem:
                 raise Unsupported(fid, ver, problem)
-        problem = _places_problem(world.get("places"), allow_z=False)
+        problem = _places_problem(
+            world.get("places"), allow_z=False, reserved_names=seen_names
+        )
         if problem:
             raise Unsupported(fid, ver, problem)
         if world_format == "livingproof-world/0.3":
@@ -2536,6 +2553,7 @@ def _boundaries_problem(value) -> str | None:
             return f"boundaries vertices[{index}] must be a list of 2 finite numbers"
     if len(edges) != len(vertices):
         return "boundaries must have one edge per vertex"
+    seen_edge_names: set[str] = set()
     for index, edge in enumerate(edges):
         if (
             not isinstance(edge, dict)
@@ -2545,6 +2563,9 @@ def _boundaries_problem(value) -> str | None:
             return f"boundaries edges[{index}] must have exactly name and kind"
         if type(edge["name"]) is not str or not edge["name"]:
             return f"boundaries edges[{index}] name must be a non-empty string"
+        if edge["name"] in seen_edge_names:
+            return f"boundaries edges[{index}] name {edge['name']!r} is duplicated"
+        seen_edge_names.add(edge["name"])
         if type(edge["kind"]) is not str or edge["kind"] not in BOUNDARY_KINDS:
             return f"boundaries edges[{index}] kind must be one of {BOUNDARY_KINDS}"
     return None

@@ -377,11 +377,11 @@ def _load_scenario(raw: str) -> dict:
             "scenario.markers (place marker names)"
         )
     if not isinstance(scenario["models"], list) or not all(
-        isinstance(name, str) for name in scenario["models"]
+        type(name) is str for name in scenario["models"]
     ):
         raise SystemExit("expected scenario.models to be a list of strings")
     if not isinstance(scenario["markers"], list) or not all(
-        isinstance(name, str) for name in scenario["markers"]
+        type(name) is str for name in scenario["markers"]
     ):
         raise SystemExit("expected scenario.markers to be a list of strings")
     if "run" in scenario and scenario["run"] is not None:
@@ -419,13 +419,11 @@ def main():
         return reset_main(path, scenario)
     names = scenario["models"]
     run = scenario.get("run")
-    if run is not None:
-        if "dt" not in scenario:
-            raise SystemExit("expected scenario.dt when scenario.run is provided")
-        if "settle" not in run:
-            raise SystemExit(
-                "expected scenario.run.settle when scenario.run is provided"
-            )
+    settle_steps = (
+        0
+        if run is None
+        else _step_count(run["settle"], scenario["dt"], "probe run settle")
+    )
     steps = (
         5
         if run is None
@@ -452,9 +450,8 @@ def main():
         if run.get("target") is not None:
             run_target = _finite_float(run["target"], "probe run target")
     fixture = TestFixture(str(path))
-    state = {"enabled": False, "samples": [], "read": None, "step": 0, "error": None}
+    state = {"enabled": False, "samples": [], "read": None, "error": None}
     contacts, lock = set(), threading.Lock()
-    node = Node()
 
     def on_contacts(msg):
         with lock:
@@ -466,8 +463,10 @@ def main():
                     if model and model != "probe":
                         contacts.add(model)
 
-    if run and not node.subscribe(Contacts, "/probe/contact", on_contacts):
-        raise RuntimeError("could not subscribe to /probe/contact")
+    if run:
+        node = Node()
+        if not node.subscribe(Contacts, "/probe/contact", on_contacts):
+            raise RuntimeError("could not subscribe to /probe/contact")
 
     def pre(info, ecm):
         if state["error"] is not None or getattr(info, "paused", False):
@@ -500,18 +499,8 @@ def main():
                 world.model_by_name(ecm, "probe"), "model", "probe"
             )
             probe = Model(probe_ent)
-            dt = scenario["dt"]
-            try:
-                ratio = run["settle"] / dt
-            except OverflowError:
-                ratio = math.inf
-            adjusted = ratio + 1e-12 * max(1.0, ratio)
             vx = vy = 0.0
-            if (
-                coord is not None
-                and math.isfinite(adjusted)
-                and info.iterations > math.floor(adjusted)
-            ):
+            if coord is not None and info.iterations > settle_steps:
                 if run_target is None:
                     v = run_speed
                 else:

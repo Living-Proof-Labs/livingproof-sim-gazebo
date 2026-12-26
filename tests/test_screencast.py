@@ -3396,19 +3396,25 @@ def test_encoder_abort_does_not_promote_partial_after_internal_close_failure(tmp
     assert not (tmp_path / "trial2.webm").exists()
 
 
-def test_ipc_byte_cap_invalid_utf8_type_categories_and_overflow(monkeypatch):
+def test_ipc_byte_cap_invalid_utf8_type_categories_and_overflow():
     import io
     from types import SimpleNamespace
 
     from livingproof_sim_gazebo import _robot_worker as rw
 
     # Multi-byte UTF-8 line shorter than _MAX_IPC_LINE_BYTES chars but larger in bytes.
-    payload_bytes = ("\U0001f600" * (rw._MAX_IPC_LINE_BYTES // 4 + 1)).encode("utf-8")
+    payload_str = "\U0001f600" * (rw._MAX_IPC_LINE_BYTES // 4 + 1)
+    payload_bytes = payload_str.encode("utf-8")
+    assert len(payload_str) < rw._MAX_IPC_LINE_BYTES
     assert len(payload_bytes) > rw._MAX_IPC_LINE_BYTES
     out_big = io.StringIO()
     with pytest.raises(SystemExit):
         rw.run_command_loop(io.BytesIO(payload_bytes), out_big, object(), {}, 1)
     assert json.loads(out_big.getvalue())["category"] == "worker_command_too_large"
+    out_big_text = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(io.StringIO(payload_str), out_big_text, object(), {}, 1)
+    assert json.loads(out_big_text.getvalue())["category"] == "worker_command_too_large"
 
     # Invalid UTF-8 bytes emit a JSON worker_error frame instead of crashing.
     out_utf8 = io.StringIO()
@@ -3589,3 +3595,386 @@ def test_post_update_intermediate_joint_read_and_shutdown_timeout_message(monkey
     assert "category=worker_timeout" in msg
     assert "force-kill not confirmed" in msg
     assert "was force-killed" not in msg
+
+
+def test_encoder_baseexception_and_encode_failure_and_camerafeed_dims(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+
+    # 1. Encoder.encode() mid-frame failure prevents abort() from promoting .partial.
+    class _FailEncodeStream:
+        def encode(self, _frame=None):
+            if _frame is not None:
+                raise RuntimeError("encode boom")
+            return []
+
+    class _OkContainer:
+        def close(self):
+            pass
+
+        def mux(self, _pkt):
+            pass
+
+    class _FakeVideoFrame:
+        def __init__(self, _w, _h, _fmt):
+            self.planes = [type("_P", (), {"update": lambda self, _d: None})()]
+            self.pts = None
+            self.time_base = None
+
+    enc = object.__new__(screencast.Encoder)
+    enc._av = types.SimpleNamespace(VideoFrame=_FakeVideoFrame)
+    enc._directory = tmp_path
+    enc.name = "mid_fail.webm"
+    enc._partial = tmp_path / ".mid_fail.webm.partial"
+    enc._partial.write_bytes(b"partial-data")
+    enc.frames = 1
+    enc._last_pts = 0
+    enc._container = _OkContainer()
+    enc._stream = _FailEncodeStream()
+    enc._close_failed = False
+
+    with pytest.raises(RuntimeError, match="encode boom"):
+        enc.encode(b"\x00" * (screencast.WIDTH * screencast.HEIGHT * 3), 0.1)
+    assert enc._close_failed is True
+    enc.abort()
+    assert not enc._partial.exists()
+    assert not (tmp_path / "mid_fail.webm").exists()
+
+    # 2. Encoder.abort() unlinks .partial even when _close() raises BaseException.
+    enc_b = object.__new__(screencast.Encoder)
+    enc_b._directory = tmp_path
+    enc_b.name = "base_abort.webm"
+    enc_b._partial = tmp_path / ".base_abort.webm.partial"
+    enc_b._partial.write_bytes(b"partial-base")
+    enc_b.frames = 1
+    enc_b._close_failed = False
+
+    def _raise_interrupt():
+        raise KeyboardInterrupt("ctrl-c")
+
+    enc_b._close = _raise_interrupt
+    with pytest.raises(KeyboardInterrupt):
+        enc_b.abort()
+    assert not enc_b._partial.exists()
+    assert not (tmp_path / "base_abort.webm").exists()
+
+    # 3. Encoder.__init__() cleans up .partial and re-raises BaseException.
+    partial_init = tmp_path / ".init_base.webm.partial"
+
+    class _FakeAv:
+        @staticmethod
+        def open(path, **_kw):
+            Path(path).write_bytes(b"opened")
+            return types.SimpleNamespace(
+                add_stream=lambda *_a, **_k: (_ for _ in ()).throw(
+                    KeyboardInterrupt("stop")
+                ),
+                close=lambda: None,
+            )
+
+    monkeypatch.setitem(sys.modules, "av", _FakeAv)
+    with pytest.raises(KeyboardInterrupt):
+        screencast.Encoder(tmp_path, "init_base.webm")
+    assert not partial_init.exists()
+
+    # 4. CameraFeed ignores mismatched width/height messages even with matching byte len.
+    captured_cb = {}
+
+    class _FakeNode:
+        def subscribe(self, _cls, _topic, cb):
+            captured_cb["cb"] = cb
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_img = types.ModuleType("gz.msgs10.image_pb2")
+    gz_img.Image = object
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _FakeNode
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.image_pb2", gz_img),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    feed = screencast.CameraFeed("/cam")
+    stamp = types.SimpleNamespace(sec=1, nsec=0)
+    header = types.SimpleNamespace(stamp=stamp)
+    good_data = b"\x01" * (screencast.WIDTH * screencast.HEIGHT * 3)
+    captured_cb["cb"](
+        types.SimpleNamespace(header=header, width=10, height=10, data=good_data)
+    )
+    assert feed.count() == 0
+    captured_cb["cb"](
+        types.SimpleNamespace(
+            header=header,
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            data=good_data,
+        )
+    )
+    assert feed.count() == 1
+
+
+def test_screencast_finish_cleanup_zero_quat_bool_cutoff_strict_utf8_and_close_baseexc(
+    tmp_path, monkeypatch
+):
+    import io
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import simulator
+
+    # 1. ScreencastRecorder.finish() unlinks promoted .webm when media.json write fails.
+    video_path = tmp_path / "rec.webm"
+    video_path.write_bytes(b"webm")
+
+    class _PromoterEncoder:
+        frames = 1
+        _directory = tmp_path
+
+        def finish(self):
+            return {"role": "video", "path": "rec.webm"}
+
+        def abort(self):
+            pass
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._paused_server_started = False
+    rec._ticks = 1
+    rec._encoder = _PromoterEncoder()
+    rec._stop_topic_echo = lambda: None
+
+    class _FailPath:
+        def write_text(self, *_a, **_kw):
+            raise OSError("media write failed")
+
+    rec._result_path = _FailPath()
+    with pytest.raises(OSError, match="media write failed"):
+        rec.finish()
+    assert not video_path.exists()
+
+    # 2. rangefinder rejects bool cutoff.
+    with pytest.raises(ValueError, match="cutoff"):
+        rw.compute_sensor_values(
+            [
+                {
+                    "name": "rf",
+                    "type": "rangefinder",
+                    "link": "base",
+                    "local_pos": [0.0, 0.0, 0.0],
+                    "local_quat": [1.0, 0.0, 0.0, 0.0],
+                    "cutoff": True,
+                }
+            ],
+            {
+                "base": {
+                    "pos": [0.0, 0.0, 0.5],
+                    "quat": [1.0, 0.0, 0.0, 0.0],
+                    "linvel": [0.0, 0.0, 0.0],
+                    "angvel": [0.0, 0.0, 0.0],
+                    "linacc": [0.0, 0.0, 0.0],
+                }
+            },
+            (0.0, 0.0, -9.81),
+            [],
+        )
+
+    # 3. make_post_update rejects all-zero quaternion.
+    class _V:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Q:
+        def w(self):
+            return 0.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _ZeroLink:
+        def world_pose(self, _ecm):
+            return SimpleNamespace(pos=lambda: _V(0.0, 0.0, 0.0), rot=lambda: _Q())
+
+    state_z = {
+        "links": {"base": _ZeroLink()},
+        "joints": {},
+        "error": None,
+        "step_updates": 0,
+    }
+    post = rw.make_post_update(
+        resolve_entities=lambda _ecm: None,
+        state=state_z,
+        base_body="base",
+        joints_meta=[],
+        sensors_meta=[],
+        colliders_meta=[],
+        geometry=[],
+        gravity=(0.0, 0.0, -9.81),
+        initial_joint_positions={},
+    )
+    post(SimpleNamespace(paused=False), object())
+    assert "zero quaternion" in str(state_z["error"])
+
+    # 4. _RobotWorkerSession._read_stdout_line preserves replacement decoding -> invalid_json.
+    err_log = tmp_path / "w.log"
+    err_log.write_text("", encoding="utf-8")
+    sess_utf8 = simulator._RobotWorkerSession(
+        SimpleNamespace(stdout=io.BytesIO(b""), stdin=None, stderr=None), err_log
+    )
+    sess_utf8._stdout_buf.extend(b"\xff\xfe\n")
+    with pytest.raises(RuntimeError, match=r"category=invalid_json"):
+        sess_utf8.read_observation()
+
+    # 5. _RobotWorkerSession.close() kills process group on BaseException during wait().
+    killed_pids = []
+    monkeypatch.setattr(
+        simulator,
+        "_kill_process_group",
+        lambda proc, fallback_kill=True: (
+            killed_pids.append((proc.pid, fallback_kill)) or True
+        ),
+    )
+
+    class _CloseInterruptProc:
+        pid = 9123
+        stdin = SimpleNamespace(closed=True, close=lambda: None)
+        stdout = SimpleNamespace(closed=True, close=lambda: None)
+        stderr = SimpleNamespace(closed=True, close=lambda: None)
+
+        def __init__(self):
+            self.calls = 0
+
+        def wait(self, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise KeyboardInterrupt("stop")
+            return -9
+
+    ci_proc = _CloseInterruptProc()
+    ci_sess = simulator._RobotWorkerSession(ci_proc, err_log)
+    with pytest.raises(KeyboardInterrupt):
+        ci_sess.close()
+    assert killed_pids == [(9123, True)]
+    assert ci_sess._killed is True
+    assert ci_sess.returncode == -9
+
+
+def test_robot_worker_main_emits_screencast_error_category(tmp_path, monkeypatch):
+    import io
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    sdf_path = tmp_path / "w.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    meta_path = tmp_path / "m.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_name": "m",
+                "base_body": "base",
+                "joints": [],
+                "actuators": [],
+                "sensors": [],
+                "colliders": [],
+                "geometry": [],
+                "gravity": [0.0, 0.0, -9.81],
+                "period_steps": 1,
+                "control_dt_s": 0.01,
+                "physics_dt_s": 0.001,
+                "initial_joint_positions": {},
+                "initial_actuator_targets": {},
+                "initial_link_states": {
+                    "base": {
+                        "pos": [0.0, 0.0, 0.5],
+                        "quat": [1.0, 0.0, 0.0, 0.0],
+                        "linvel": [0.0, 0.0, 0.0],
+                        "angvel": [0.0, 0.0, 0.0],
+                        "linacc": [0.0, 0.0, 0.0],
+                    }
+                },
+                "screencast": {"dir": str(tmp_path), "name": "t.webm"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Fixture:
+        def __init__(self, _path):
+            pass
+
+        def on_pre_update(self, _fn):
+            pass
+
+        def on_post_update(self, _fn):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return object()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Joint = object
+    gz_sim8.Link = object
+    gz_sim8.Model = object
+    gz_sim8.TestFixture = _Fixture
+    gz_sim8.World = object
+    gz_sim8.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    monkeypatch.setattr(rw, "emit_step0_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr(rw, "run_command_loop", lambda *a, **kw: True)
+    monkeypatch.setattr(sys, "argv", ["_robot_worker", str(sdf_path), str(meta_path)])
+
+    class _FailCast:
+        paused_server_started = False
+
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def finish(self, _server=None):
+            raise rw._CategorizedWorkerError(
+                "no image /secret/local/path", category="screencast_no_image"
+            )
+
+        def abort(self):
+            pass
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _FailCast)
+    out = io.StringIO()
+    err = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    monkeypatch.setattr(sys, "stderr", err)
+    with pytest.raises(SystemExit) as exc_info:
+        rw.main()
+    assert exc_info.value.code == 1
+    frame = json.loads(out.getvalue())
+    assert frame["category"] == "screencast_no_image"
+    assert "/secret/local/path" not in out.getvalue()

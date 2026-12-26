@@ -72,7 +72,9 @@ For `livingproof-world/0.4` specs, `dimensions` keys are restricted to
 and `exterior_width`). `wall_height` is required and must be finite and
 strictly positive; when present, optional `clear_width`, `wall_thickness`, and
 `floor_thickness` must also be finite and strictly positive (omitting optional
-keys and `boundaries` remains supported for minimal fixtures).
+keys, `boundaries`, and metadata-only fields `title`, `description`,
+`specification`, `frame`, `tolerances`, `provenance`, and `license` remains
+supported for minimal fixtures).
 
 Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 
@@ -102,7 +104,15 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   `obstacle`, `step`, pitched `ramp`, and stepped `ramp`) are reported in
   `values["contacts"]` under the geometry's declared `name`, keeping hazard
   and ramp contacts distinguishable from `wall` and `floor` contacts within
-  the `livingproof-sim` `values.schema.json` contract. When the probe or a
+  the `livingproof-sim` `values.schema.json` contract. Contacts are computed
+  analytically from world poses and the spec using a `1e-6` m tolerance with
+  `depth` clamped to `>= 0.0` (whereas `livingproof-sim-mujoco` reports solver
+  contacts with signed `-contact.dist`). In probe mode, Gazebo places the
+  probe tangent to the supporting surface at `start` (offset by `+radius`
+  along the surface normal, falling back to `spawn-centre`, the first `pose`
+  place, or `[0, 0, 0]`), whereas `livingproof-sim-mujoco` drops the probe from
+  `0.75` m above the `start` pose (or from `[0, 0, 0.75]` when `start` is
+  omitted, without a `spawn-centre` fallback). When the probe or a
   robot collider touches multiple steps of the same stepped ramp
   simultaneously, Gazebo reports a single entry under the ramp's declared
   `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
@@ -205,9 +215,10 @@ Each `realizations/*.gazebo.json` file allows only these keys:
 | `probe` | `radius`, `density`, `mu`, `drive`, `effort_limit`, `max_speed` |
 
 Any other key, including `geometry`, `places`, a contact margin, a surface
-layer, or an offset, is unsupported. `note` (when present) must be a string and
+layer, or an offset, is unsupported (internally, `load_realizations()` sets a
+string `_path` field that `supported()` accepts). `note` (when present) must be a string and
 `probe.drive` must be a non-empty string. `physics.max_step_size` must be finite
-and strictly positive, `physics.gravity` must be 3 finite numbers, `surface.mu`,
+and strictly positive, `physics.gravity` must be a JSON array (`list`) of 3 finite numbers, `surface.mu`,
 `mu2`, `kp`, `kd`, and `max_vel` must be finite and non-negative, `probe.radius`
 and `probe.density` must be finite and strictly positive (yielding finite
 positive mass and inertia), and `probe.mu`, `effort_limit`, and `max_speed` must

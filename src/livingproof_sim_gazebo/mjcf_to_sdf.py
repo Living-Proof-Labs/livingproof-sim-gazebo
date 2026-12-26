@@ -334,10 +334,25 @@ def _pose_str(
     return " ".join(repr(float(v)) for v in (pos[0], pos[1], pos[2], r, p, y))
 
 
+_MAX_INCLUDE_DEPTH = 32
+_MAX_INCLUDE_FILES = 128
+_MAX_EXPANDED_ELEMENTS = 100_000
+
+
 def _expand_includes(
-    element: ET.Element, base_dir: Path, _active: frozenset[Path] = frozenset()
+    element: ET.Element,
+    base_dir: Path,
+    _active: frozenset[Path] = frozenset(),
+    _depth: int = 0,
+    _state: dict[str, int] | None = None,
 ) -> None:
     """Replace <include file="..."/> children in-place with included children."""
+    if _state is None:
+        _state = {"files": 0, "elements": sum(1 for _ in element.iter())}
+        if _state["elements"] > _MAX_EXPANDED_ELEMENTS:
+            raise ValueError(
+                f"MJCF expanded XML element count exceeds limit ({_MAX_EXPANDED_ELEMENTS})."
+            )
     i = 0
     while i < len(element):
         child = element[i]
@@ -348,16 +363,33 @@ def _expand_includes(
             inc_path = (base_dir / rel).resolve()
             if inc_path in _active:
                 raise ValueError(f"MJCF include cycle detected: {rel!r}")
+            if _depth + 1 > _MAX_INCLUDE_DEPTH:
+                raise ValueError(
+                    f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
+                )
+            _state["files"] += 1
+            if _state["files"] > _MAX_INCLUDE_FILES:
+                raise ValueError(
+                    f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
+                )
             if not inc_path.is_file():
                 raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
-            inc_root = ET.parse(inc_path).getroot()
-            _expand_includes(inc_root, inc_path.parent, _active | {inc_path})
+            inc_root = ET.fromstring(inc_path.read_bytes())
+            _state["elements"] += sum(1 for _ in inc_root.iter()) - 2
+            if _state["elements"] > _MAX_EXPANDED_ELEMENTS:
+                raise ValueError(
+                    "MJCF expanded XML element count exceeds limit "
+                    f"({_MAX_EXPANDED_ELEMENTS})."
+                )
+            _expand_includes(
+                inc_root, inc_path.parent, _active | {inc_path}, _depth + 1, _state
+            )
             element.remove(child)
             for offset, inc_child in enumerate(list(inc_root)):
                 element.insert(i + offset, inc_child)
             i += len(inc_root)
         else:
-            _expand_includes(child, base_dir, _active)
+            _expand_includes(child, base_dir, _active, _depth, _state)
             i += 1
 
 
@@ -433,7 +465,9 @@ def _collect_defaults(
             return resolved[cls]
         merged: dict[str, dict[str, str]] = {}
         parent = parents.get(cls)
-        if parent is not None and parent not in active:
+        if parent is not None:
+            if parent in active or parent == cls:
+                raise ValueError(f"MJCF default class cycle involving {cls!r}.")
             active.add(cls)
             parent_attrs = resolve(parent, active)
             active.remove(cls)
@@ -776,7 +810,8 @@ def translate_robot(
         raise ContractValidationError(
             f"robot model file not found: {model_path}", key="robot_model"
         )
-    actual_sha = hashlib.sha256(model_path.read_bytes()).hexdigest()
+    raw_model = model_path.read_bytes()
+    actual_sha = hashlib.sha256(raw_model).hexdigest()
     if actual_sha != robot_model["sha256"]:
         raise ContractValidationError(
             f"robot model sha256 mismatch for {model_path}: expected "
@@ -784,7 +819,7 @@ def translate_robot(
             key="robot_model",
         )
 
-    root = ET.parse(model_path).getroot()
+    root = ET.fromstring(raw_model)
     _expand_includes(root, model_path.parent, frozenset({model_path.resolve()}))
 
     compiler_attrs: dict[str, str] = {}
@@ -1577,8 +1612,55 @@ def translate_robot(
                 key="robot_model",
             )
         qpos_vals = _floats(key_el.get("qpos"))
+        base_joint_kinds = dict(qpos_joint_order)
+        world_qpos_slots: list[tuple[str | None, str, int]] = []
+        worldbody_el = root.find("worldbody")
+
+        def _collect_world_qpos(
+            body_el: ET.Element, inherited_class: str, in_base: bool
+        ) -> None:
+            active_class = body_el.get("childclass") or inherited_class
+            inside = in_base or (body_el is base_el)
+            # MuJoCo orders all joints of a body before any joints of its child bodies.
+            for child in body_el:
+                if child.tag == "freejoint":
+                    jname = child.get("name") or ""
+                    world_qpos_slots.append((jname if inside else None, "free", 7))
+                elif child.tag == "joint":
+                    j_attrs = _merged_attrs(child, "joint", defaults, active_class)
+                    jtype = j_attrs.get("type", "hinge")
+                    jname = j_attrs.get("name") or f"{body_el.get('name') or ''}_joint"
+                    if jtype not in ("free", "ball", "hinge", "slide"):
+                        raise ContractValidationError(
+                            f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
+                            key="robot_model",
+                        )
+                    width = 7 if jtype == "free" else (4 if jtype == "ball" else 1)
+                    if inside and jtype in ("free", "hinge", "slide"):
+                        world_qpos_slots.append((jname, jtype, width))
+                    else:
+                        world_qpos_slots.append((None, jtype, width))
+            for child in body_el.findall("body"):
+                _collect_world_qpos(child, active_class, inside)
+
+        if worldbody_el is not None:
+            for top_body in worldbody_el.findall("body"):
+                _collect_world_qpos(top_body, "", False)
+        else:
+            for jname, jkind in qpos_joint_order:
+                world_qpos_slots.append((jname, jkind, 7 if jkind == "free" else 1))
+
         cursor = 0
-        for jname, jkind in qpos_joint_order:
+        for jname, jkind, width in world_qpos_slots:
+            if jname is None:
+                if cursor + width > len(qpos_vals):
+                    raise ContractValidationError(
+                        f"keyframe {keyframe_name!r} qpos too short for worldbody "
+                        f"{jkind} joint.",
+                        key="robot_model",
+                    )
+                cursor += width
+                continue
             if jkind == "free":
                 if cursor + 7 > len(qpos_vals):
                     raise ContractValidationError(
@@ -1619,8 +1701,15 @@ def translate_robot(
                         f"MJCF keyframe {keyframe_name!r} has non-finite qpos for joint "
                         f"{jname!r}: {qpos_vals[cursor]!r}."
                     )
-                initial_joint_positions[jname] = qpos_vals[cursor]
+                if jname in base_joint_kinds:
+                    initial_joint_positions[jname] = qpos_vals[cursor]
                 cursor += 1
+        for idx, val in enumerate(qpos_vals):
+            if not math.isfinite(val):
+                raise ValueError(
+                    f"MJCF keyframe {keyframe_name!r} has non-finite qpos at "
+                    f"index {idx}: {val!r}."
+                )
         if key_el.get("ctrl") is not None:
             ctrl_vals = _floats(key_el.get("ctrl"))
             if len(ctrl_vals) < len(actuator_elements):

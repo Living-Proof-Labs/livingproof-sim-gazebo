@@ -307,6 +307,15 @@ class _RobotWorkerSession:
                         self.returncode = self._proc.wait(timeout=5)
                 except OSError:
                     pass
+                except BaseException:
+                    killed = False
+                    with suppress(OSError):
+                        killed = _kill_process_group(self._proc)
+                    if killed:
+                        self._killed = True
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        self.returncode = self._proc.wait(timeout=5)
+                    raise
             if self.returncode != 0:
                 self.last_stderr = self._stderr_tail().strip()
         finally:
