@@ -383,7 +383,7 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
 
     class _TimeoutProc:
         pid = 999998
-        returncode = -9
+        returncode = None
 
         def __init__(self):
             self.calls = 0
@@ -397,13 +397,19 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     timeout_proc = _TimeoutProc()
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
+    killpg_calls = []
+
+    def _race_killpg(pid, sig):
+        killpg_calls.append((pid, sig))
+        raise ProcessLookupError()
+
     monkeypatch.setattr(cli.signal, "signal", track_signal)
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: timeout_proc)
-    monkeypatch.setattr(
-        cli.os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError())
-    )
+    monkeypatch.setattr(cli.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(cli.os, "killpg", _race_killpg)
     monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
     assert cli.main() == 124
+    assert killpg_calls == [(999998, signal.SIGTERM), (999998, signal.SIGKILL)]
     assert timeout_proc.timeouts[1:] == [2, 5]
     assert any(handler is signal.SIG_IGN for _num, handler in signal_events)
     assert signal.getsignal(signal.SIGINT) is prev_sigint
@@ -491,19 +497,19 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
         assert killed == []
 
     # render.capture restores signals when opening server.log fails.
-    real_open = cli.Path.open
+    real_open = render.Path.open
 
     def _fail_server_log(self, *a, **kw):
         if self.name == "server.log":
             raise OSError("cannot open server.log")
         return real_open(self, *a, **kw)
 
-    monkeypatch.setattr(cli.Path, "open", _fail_server_log)
+    monkeypatch.setattr(render.Path, "open", _fail_server_log)
     with pytest.raises(OSError, match="cannot open server.log"):
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
-    monkeypatch.setattr(cli.Path, "open", real_open)
+    monkeypatch.setattr(render.Path, "open", real_open)
 
     # render.capture skips non-leader/reaped killpg and still cleans up sibling on wait OSError.
     render_killed = []

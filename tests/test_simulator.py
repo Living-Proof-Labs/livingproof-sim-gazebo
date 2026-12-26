@@ -1640,13 +1640,13 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         def _make_io_popen(seen, exc=comm_exc):
             def _popen(cmd, **kwargs):
                 proc = _fake_popen_factory(None, "", "", seen=seen)(cmd, **kwargs)
-                orig = proc.communicate
 
                 def _communicate(timeout=None):
                     if len(proc.timeouts) == 0:
                         proc.timeouts.append(timeout)
                         raise exc
-                    return orig(timeout=timeout)
+                    proc.timeouts.append(timeout)
+                    raise exc
 
                 proc.communicate = _communicate
                 return proc

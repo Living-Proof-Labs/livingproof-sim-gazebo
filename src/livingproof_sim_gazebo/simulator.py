@@ -1038,7 +1038,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         except subprocess.TimeoutExpired:
             with suppress(OSError):
                 _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError):
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise RuntimeError(
                 f"Gazebo trial worker timed out after {WORKER_TIMEOUT_S:.0f}s "
@@ -1047,7 +1047,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         except (OSError, ValueError, UnicodeError):
             with suppress(OSError):
                 _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError):
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise RuntimeError(
                 "Gazebo trial worker I/O failed (category=trial_worker_io_error)"
@@ -1055,7 +1055,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         except BaseException:
             with suppress(OSError):
                 _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError):
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise
         finally:

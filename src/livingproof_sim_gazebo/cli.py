@@ -196,9 +196,9 @@ def main():
         _signal_process_group(signal.SIGTERM)
         try:
             process.communicate(timeout=2)
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError, ValueError):
             _signal_process_group(signal.SIGKILL)
-            with suppress(subprocess.TimeoutExpired, OSError):
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError):
                 process.communicate(timeout=5)
         if isinstance(exc, Stopped):
             return 128 + exc.number
@@ -210,13 +210,15 @@ def main():
             return 124
         raise
     finally:
-        for stream_name in ("stdout", "stderr"):
-            stream = getattr(process, stream_name, None)
-            if stream is not None and not getattr(stream, "closed", True):
-                with suppress(OSError):
-                    stream.close()
-        for number, handler in old.items():
-            signal.signal(number, handler)
+        try:
+            for stream_name in ("stdout", "stderr"):
+                stream = getattr(process, stream_name, None)
+                if stream is not None and not getattr(stream, "closed", True):
+                    with suppress(OSError):
+                        stream.close()
+        finally:
+            for number, handler in old.items():
+                signal.signal(number, handler)
     if process.returncode:
         print(
             f"Gazebo worker failed (exit {process.returncode}): {stderr.strip()}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
