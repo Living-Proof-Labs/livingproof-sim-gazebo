@@ -3,8 +3,25 @@
 
 import json
 import math
+import os
 import sys
+import uuid
 from pathlib import Path
+
+
+def configure_transport_env() -> None:
+    """Keep Gazebo Transport discovery on loopback in this trial's own partition.
+
+    Call before gz.transport or gz.sim is imported, because discovery reads
+    GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
+    """
+
+    os.environ.setdefault("GZ_IP", "127.0.0.1")
+    os.environ.setdefault("GZ_PARTITION", f"livingproof_trial_{uuid.uuid4().hex}")
+
+
+if __name__ == "__main__":
+    configure_transport_env()
 
 import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity

@@ -4611,3 +4611,58 @@ def test_quat_to_rpy_gimbal_lock_and_non_finite(tmp_path):
         pose = [float(v) for v in match.group(1).split()]
         expected = _quat_from_rpy(0.0, math.radians(pitch_deg), math.radians(30.0))
         assert _rot_err(expected, _quat_from_rpy(pose[3], pose[4], pose[5])) < 1e-12
+
+
+def test_duplicate_body_site_and_multiple_nonfree_joints_rejected(tmp_path):
+    # Duplicate child body reusing base_body name rejected before creating self-loop.
+    dup_base_child = (
+        '<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>'
+        '<body name="base" pos="0 0 2"><joint name="j1" type="hinge" axis="0 1 0"/>'
+        "</body></body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF body name"):
+        _translate_xml(tmp_path, dup_base_child)
+
+    # Duplicate sibling body outside base_body also rejected as ambiguous base_body.
+    dup_base_sibling = (
+        "<mujoco><worldbody>"
+        '<body name="base" pos="0 0 1"><freejoint/></body>'
+        '<body name="base" pos="0 0 2"><freejoint/></body>'
+        "</worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF body name"):
+        _translate_xml(tmp_path, dup_base_sibling)
+
+    # Duplicate non-base body name rejected.
+    dup_child_body = (
+        '<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>'
+        '<body name="arm" pos="0 0 0.1"><joint name="j1" type="hinge" axis="0 1 0"/>'
+        "</body>"
+        '<body name="arm" pos="0 0 0.2"><joint name="j2" type="hinge" axis="0 1 0"/>'
+        "</body>"
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF body name"):
+        _translate_xml(tmp_path, dup_child_body)
+
+    # Duplicate site name rejected.
+    dup_site = (
+        '<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>'
+        '<site name="imu_site" pos="0 0 0"/>'
+        '<body name="arm" pos="0 0 0.1"><joint name="j1" type="hinge" axis="0 1 0"/>'
+        '<site name="imu_site" pos="1 0 0"/>'
+        "</body></body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF site name"):
+        _translate_xml(tmp_path, dup_site)
+
+    # Multiple distinct non-free joints on one body rejected.
+    multi_joints = (
+        '<mujoco><worldbody><body name="base" pos="0 0 1"><freejoint/>'
+        '<body name="arm" pos="0 0 0.1">'
+        '<joint name="j1" type="hinge" axis="1 0 0"/>'
+        '<joint name="j2" type="hinge" axis="0 1 0"/>'
+        "</body></body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="multiple non-free joints"):
+        _translate_xml(tmp_path, multi_joints)

@@ -656,19 +656,22 @@ def _find_body_with_class(root: ET.Element, name: str) -> tuple[ET.Element | Non
     if worldbody is None:
         return None, ""
 
-    def search(
-        parent: ET.Element, inherited_class: str
-    ) -> tuple[ET.Element | None, str]:
+    matches: list[tuple[ET.Element, str]] = []
+
+    def search(parent: ET.Element, inherited_class: str) -> None:
         for body in parent.findall("body"):
             if body.get("name") == name:
-                return body, inherited_class
+                matches.append((body, inherited_class))
             child_class = body.get("childclass") or inherited_class
-            found, found_class = search(body, child_class)
-            if found is not None:
-                return found, found_class
-        return None, ""
+            search(body, child_class)
 
-    return search(worldbody, "")
+    search(worldbody, "")
+    if len(matches) > 1:
+        raise ContractValidationError(
+            f"duplicate MJCF body name {name!r}.",
+            key="robot_model",
+        )
+    return matches[0] if matches else (None, "")
 
 
 def _find_body(root: ET.Element, name: str) -> ET.Element | None:
@@ -788,6 +791,8 @@ def translate_robot(
     base_has_freejoint = False
     all_link_names = {b.get("name") for b in base_el.iter("body") if b.get("name")}
     used_sdf_joint_names: set[str] = set()
+    seen_body_names: set[str] = set()
+    seen_site_names: set[str] = set()
     seen_joint_names: set[str] = set()
     seen_geom_names: set[str] = set()
     robot_geom_names = {g.get("name") for g in base_el.iter("geom") if g.get("name")}
@@ -882,6 +887,12 @@ def translate_robot(
         name = body_el.get("name")
         if not name:
             raise ValueError("MJCF <body> missing name attribute.")
+        if name in seen_body_names:
+            raise ContractValidationError(
+                f"duplicate MJCF body name {name!r} in {model_path}.",
+                key="robot_model",
+            )
+        seen_body_names.add(name)
         active_class = body_el.get("childclass") or inherited_class
         if is_base:
             rel_pos = (0.0, 0.0, 0.0)
@@ -934,6 +945,12 @@ def translate_robot(
             sname = site_el.get("name")
             if not sname:
                 continue
+            if sname in seen_site_names:
+                raise ContractValidationError(
+                    f"duplicate MJCF site name {sname!r} in {model_path}.",
+                    key="robot_model",
+                )
+            seen_site_names.add(sname)
             s_attrs = _merged_attrs(site_el, "site", defaults, active_class)
             s_pos = (
                 _floats(s_attrs.get("pos"), 3) if "pos" in s_attrs else [0.0, 0.0, 0.0]
@@ -1058,6 +1075,7 @@ def translate_robot(
             base_has_freejoint = True
             qpos_joint_order.append((free_name, "free"))
 
+        body_nonfree_joints = 0
         for j_el in child_joints:
             if j_el.tag == "freejoint":
                 _accept_free_joint(j_el.get("name") or "")
@@ -1084,6 +1102,14 @@ def translate_robot(
                     key="robot_model",
                 )
             seen_joint_names.add(jname)
+            if body_nonfree_joints >= 1:
+                raise ContractValidationError(
+                    f"MJCF body {name!r} has multiple non-free joints "
+                    f"(including {jname!r}); multiple non-free joints on one body "
+                    "are not supported.",
+                    key="robot_model",
+                )
+            body_nonfree_joints += 1
             qpos_joint_order.append((jname, jtype))
             raw_axis = (
                 _floats(j_attrs.get("axis"), 3)
