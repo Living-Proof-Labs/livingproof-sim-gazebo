@@ -155,9 +155,12 @@ with the same shape of example. Gazebo is not started in that case either.
   (all step centres, sizes, and offsets must remain finite, all step sizes must
   remain positive, consecutive step centres along the ramp axis and vertically
   must remain distinct with strictly increasing step tops, adjacent step bounds
-  and overall horizontal span must match the declared ramp bounds within
-  `1e-6 * run`, and step bases and top must match the declared vertical bounds
-  within `1e-6 * rise`).
+  (`lo` vs previous `hi` for `uphill: "+"`, `hi` vs previous `lo` for
+  `uphill: "-"`) and overall horizontal span must match the declared ramp bounds
+  within `1e-6 * run`, each step base and the overall top (`max_z_hi`) must
+  match the declared vertical bounds within `1e-6 * rise`, the declared base and
+  realized step bases (`min_z_lo` and `max_z_lo`) must lie within `1e-6` m of
+  `z = 0`, and `max(decl_top, max_z_hi)` must be below `wall_height - 1e-9` m).
 - Places become marker links in a static, collision-free `places` model. A
   pose or a segment reference keeps the place name (with `/` replaced by `--`).
   Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes
@@ -214,7 +217,7 @@ points inside a walkable flat box within the `1e-3` m top band, and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops
-as well as points below a walkable flat box's bottom;
+as well as walkable flat boxes whose bottom lies above the point;
 perpendicular to the nearest pitched ramp top face (requiring positive local
 height above the ramp midplane, `rel.z > 0`, evaluated with exact rationals
 near `rel.z == 0` so thin-ramp undersides do not match) when the pose is closer
