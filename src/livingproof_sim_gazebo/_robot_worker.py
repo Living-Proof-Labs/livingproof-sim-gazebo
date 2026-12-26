@@ -292,6 +292,54 @@ def _ray_box_distance_exact_from_fractions(
     return _ray_box_distance_fraction(origin_f, direction_f, cf, sf, qf_exact)
 
 
+def _ray_box_might_overflow(
+    origin: tuple[float, float, float],
+    direction: tuple[float, float, float],
+    box: dict[str, Any],
+) -> bool:
+    """Return True if a ray-box hit could overflow float64 given finite ``origin``."""
+    c_vals = _safe_vec(box.get("centre"), 3)
+    s_vals = _safe_vec(box.get("size"), 3)
+    if c_vals is None or s_vals is None or any(s < 0.0 for s in s_vals):
+        return False
+    if not _all_finite(direction):
+        return True
+    d_sq = (
+        direction[0] * direction[0]
+        + direction[1] * direction[1]
+        + direction[2] * direction[2]
+    )
+    if not math.isfinite(d_sq) or d_sq < 0.5:
+        return True
+    for i in range(3):
+        diff = origin[i] - c_vals[i]
+        half = 0.5 * s_vals[i]
+        if not (math.isfinite(diff) and math.isfinite(half)):
+            return True
+        extent = abs(diff) + half
+        if not math.isfinite(extent) or extent > 1e307:
+            return True
+    return False
+
+
+def _eval_exact_rangefinder(
+    lpos: tuple[float, float, float],
+    lquat_raw: tuple[float, float, float, float],
+    local_pos: tuple[float, float, float],
+    local_quat: tuple[float, float, float, float],
+    boxes: Sequence[dict[str, Any]],
+) -> Fraction | None:
+    pos_f = _frame_pos_exact(lpos, _frame_off_exact(lquat_raw, local_pos))
+    q_f = _frame_quat_exact(lquat_raw, local_quat)
+    direction_f = _quat_rotate_rational(q_f, (Fraction(0), Fraction(0), Fraction(1)))
+    best_f: Fraction | None = None
+    for box in boxes:
+        hit_f = _ray_box_distance_exact_from_fractions(pos_f, direction_f, box)
+        if hit_f is not None and (best_f is None or hit_f < best_f):
+            best_f = hit_f
+    return best_f
+
+
 def compute_sensor_values(
     sensors: list[dict[str, Any]],
     link_states: dict[str, dict[str, Any]],
@@ -582,18 +630,9 @@ def compute_sensor_values(
             if not _all_finite(pos) and _all_finite(
                 lpos, lquat_raw, local_pos, local_quat
             ):
-                pos_f = _frame_pos_exact(lpos, _frame_off_exact(lquat_raw, local_pos))
-                q_f = _frame_quat_exact(lquat_raw, local_quat)
-                direction_f = _quat_rotate_rational(
-                    q_f, (Fraction(0), Fraction(0), Fraction(1))
+                best_f = _eval_exact_rangefinder(
+                    lpos, lquat_raw, local_pos, local_quat, primitives
                 )
-                best_f: Fraction | None = None
-                for box in primitives:
-                    hit_f = _ray_box_distance_exact_from_fractions(
-                        pos_f, direction_f, box
-                    )
-                    if hit_f is not None and (best_f is None or hit_f < best_f):
-                        best_f = hit_f
                 if best_f is None:
                     out[spec["name"]] = [-1.0]
                 elif (
@@ -608,10 +647,35 @@ def compute_sensor_values(
             else:
                 direction = quat_rotate(quat, (0.0, 0.0, 1.0))
                 best: float | None = None
+                overflow_candidates: list[dict[str, Any]] = []
                 for box in primitives:
                     hit = ray_box_distance(pos, direction, box)
-                    if hit is not None and (best is None or hit < best):
-                        best = hit
+                    if hit is not None:
+                        if best is None or hit < best:
+                            best = hit
+                    elif (
+                        cutoff_f is not None
+                        and cutoff_f > 0.0
+                        and _ray_box_might_overflow(pos, direction, box)
+                    ):
+                        overflow_candidates.append(box)
+                if (
+                    best is None
+                    and overflow_candidates
+                    and cutoff_f is not None
+                    and cutoff_f > 0.0
+                    and _all_finite(lpos, lquat_raw, local_pos, local_quat)
+                ):
+                    best_f = _eval_exact_rangefinder(
+                        lpos, lquat_raw, local_pos, local_quat, overflow_candidates
+                    )
+                    if best_f is not None:
+                        if best_f > Fraction(cutoff_f):
+                            best = cutoff_f
+                        else:
+                            hit_val = _fraction_to_float(best_f)
+                            if math.isfinite(hit_val):
+                                best = hit_val
                 if best is None:
                     out[spec["name"]] = [-1.0]
                 elif cutoff_f is not None and cutoff_f > 0.0 and best > cutoff_f:

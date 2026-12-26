@@ -14249,19 +14249,33 @@ def test_world_04_cutoff_repr_subnormal_bounds_and_pose_yaw():
     assert "must stand on the floor" in raised_err
     assert "rounded from exact extent" in raised_err
 
-    # Raised box at wall_height - _BOUND_EPS is rejected consistently for odd/even subnormals.
+    # Raised box just above exact wall_height - _BOUND_EPS is rejected consistently for odd/even subnormals,
+    # while float-rounded 1e-6 - 1e-9 (strictly below exact limit) is accepted.
     for sz in (5e-324, 1e-323):
         top_err = realization._world_04_geometry_problem(
             {
                 "name": "st-top",
                 "type": "box",
                 "role": "step",
-                "centre": [0.0, 0.0, 1e-6 - 1e-9],
+                "centre": [0.0, 0.0, math.nextafter(1e-6 - 1e-9, math.inf)],
                 "size": [1.0, 1.0, sz],
             },
             1e-6,
         )
         assert top_err is not None and "must be below wall_height" in top_err
+        assert (
+            realization._world_04_geometry_problem(
+                {
+                    "name": "st-below",
+                    "type": "box",
+                    "role": "step",
+                    "centre": [0.0, 0.0, 1e-6 - 1e-9],
+                    "size": [1.0, 1.0, sz],
+                },
+                1e-6,
+            )
+            is None
+        )
 
     # Mixed sys.float_info.max + odd subnormal pitched ramps report corner overflow cleanly.
     import sys
@@ -14601,3 +14615,139 @@ def test_pitched_ramp_corners_exact_cancellation_and_zero_quat() -> None:
             tuple(realization._fraction_to_float(coord) for coord in corner)
             for corner in exact_e
         ]
+
+
+def test_world_04_exact_wall_limit_bounds():
+    """Exact wall_height - _BOUND_EPS avoids float64 rounding false rejects and accepts."""
+    # At wh = 1e7 and 2**24, nextafter(wh, 0.0) is 1.86e-9 below wh (> 1e-9),
+    # yet float64 wh - 1e-9 rounds down to nextafter(wh, 0.0).
+    for wh in (10_000_000.0, float(2**24)):
+        top = math.nextafter(wh, 0.0)
+        assert realization._at_or_above_wall_limit(top, wh) is False
+        assert realization._at_or_above_wall_limit(wh, wh) is True
+        assert (
+            realization._world_04_geometry_problem(
+                {
+                    "name": "obs-ok",
+                    "type": "box",
+                    "role": "obstacle",
+                    "centre": [0.0, 0.0, 0.5 * top],
+                    "size": [1.0, 1.0, top],
+                },
+                wh,
+            )
+            is None
+        )
+        assert (
+            realization._world_04_geometry_problem(
+                {
+                    "name": "steps-ok",
+                    "type": "steps",
+                    "role": "ramp",
+                    "centre": [0.0, 0.0, 0.5 * top],
+                    "size": [2.0, 1.0, top],
+                    "axis": "x",
+                    "steps": 2,
+                    "uphill": "+",
+                },
+                wh,
+            )
+            is None
+        )
+        assert realization._place_z_problem(top, "pose 'p'", wh) is None
+        assert (
+            realization._world_04_places_problem(
+                [
+                    {
+                        "name": "reg",
+                        "type": "region",
+                        "x": [0.0, 1.0],
+                        "y": [0.0, 1.0],
+                        "z": top,
+                    }
+                ],
+                wh,
+            )
+            is None
+        )
+
+    # At wh = 1.0, float64 1.0 - 1e-9 rounds UP by +2.83e-17 above exact limit.
+    # Reject at exact round-up value and accept one ULP below.
+    round_up = 1.0 - 1e-9
+    one_below = math.nextafter(round_up, 0.0)
+    assert realization._at_or_above_wall_limit(round_up, 1.0) is True
+    assert realization._at_or_above_wall_limit(one_below, 1.0) is False
+    assert realization._place_z_problem(round_up, "pose 'p'", 1.0) is not None
+    assert realization._place_z_problem(one_below, "pose 'p'", 1.0) is None
+    assert (
+        realization._world_04_places_problem(
+            [
+                {
+                    "name": "reg",
+                    "type": "region",
+                    "x": [0.0, 1.0],
+                    "y": [0.0, 1.0],
+                    "z": round_up,
+                }
+            ],
+            1.0,
+        )
+        is not None
+    )
+    assert (
+        realization._world_04_places_problem(
+            [
+                {
+                    "name": "reg",
+                    "type": "region",
+                    "x": [0.0, 1.0],
+                    "y": [0.0, 1.0],
+                    "z": one_below,
+                }
+            ],
+            1.0,
+        )
+        is None
+    )
+
+    # Pitched ramp max_z uses the exact limit in both directions:
+    # - At wh = 10_000_000.0, float64 rejects max_z (clearance 1.78e-9 > 1e-9), exact accepts.
+    # - At wh = 1.0, float64 accepts max_z (2.83e-17 above exact 1.0 - 1e-9), exact rejects.
+    top_10m = math.nextafter(10_000_000.0, 0.0)
+    ramp_ok = {
+        "name": "ramp-exact-ok",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, top_10m - 0.5],
+        "size": [1.0, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": 1e-8,
+    }
+    assert realization._world_04_geometry_problem(ramp_ok, 10_000_000.0) is None
+    ramp_high = {
+        "name": "ramp-exact-high",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, round_up - 0.5],
+        "size": [1e-16, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": 1e-8,
+    }
+    high_err = realization._world_04_geometry_problem(ramp_high, 1.0)
+    assert high_err is not None and "must be below wall_height" in high_err
+
+    # Omitted region z against exact boundary: wh == 1e-9 is rejected, nextafter(1e-9, inf) is accepted.
+    assert (
+        realization._world_04_places_problem(
+            [{"name": "reg", "type": "region", "x": [0.0, 1.0], "y": [0.0, 1.0]}],
+            1e-9,
+        )
+        == "place 'reg' z 0.0"
+    )
+    assert (
+        realization._world_04_places_problem(
+            [{"name": "reg", "type": "region", "x": [0.0, 1.0], "y": [0.0, 1.0]}],
+            math.nextafter(1e-9, math.inf),
+        )
+        is None
+    )

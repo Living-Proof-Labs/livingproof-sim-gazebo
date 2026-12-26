@@ -3909,6 +3909,129 @@ def test_sensor_exact_unnormalized_quat_and_rangefinder_origin_overflow():
     assert rf_huge_out["rf_cut"] == [5.0]
     assert rf_huge_out["rf_zero_cut"] == [-1.0]
 
+    # Finite origin whose hit distance overflows float64 (e.g. 1e308 -> -1e308)
+    # matches overflowing-origin behavior: clamp to cutoff when cutoff > 0, else -1.0.
+    neg_z_quat = [0.0, 1.0, 0.0, 0.0]  # 180 deg around x -> +z becomes -z
+    fin_states = {
+        "rf_link": {
+            "pos": [0.0, 0.0, 1.0e308],
+            "quat": id_q,
+            "linvel": zero,
+            "angvel": zero,
+            "linacc": zero,
+        }
+    }
+    fin_far_ramp = [
+        {
+            "name": "far_ramp",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, -1.0e308],
+            "size": [10.0, 10.0, 10.0],
+            "axis": "x",
+            "pitch_deg": 10.0,
+        }
+    ]
+    fin_sensors = [
+        {
+            "name": "rf_fin_cut",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": zero,
+            "local_quat": neg_z_quat,
+            "cutoff": 5.0,
+        },
+        {
+            "name": "rf_fin_zero_cut",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": zero,
+            "local_quat": neg_z_quat,
+            "cutoff": 0.0,
+        },
+        {
+            "name": "rf_fin_no_cut",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": zero,
+            "local_quat": neg_z_quat,
+        },
+        {
+            "name": "rf_fin_miss",
+            "type": "rangefinder",
+            "link": "rf_link",
+            "local_pos": zero,
+            "local_quat": id_q,
+            "cutoff": 5.0,
+        },
+    ]
+    fin_out = compute_sensor_values(fin_sensors, fin_states, zero, fin_far_ramp)
+    assert fin_out["rf_fin_cut"] == [5.0]
+    assert fin_out["rf_fin_zero_cut"] == [-1.0]
+    assert fin_out["rf_fin_no_cut"] == [-1.0]
+    assert fin_out["rf_fin_miss"] == [-1.0]
+
+    # Nearer finite hit still wins over an overflowing far box.
+    near_z = 0.99e308
+    near_and_far = [
+        *fin_far_ramp,
+        {
+            "name": "near_wall",
+            "type": "box",
+            "role": "wall",
+            "centre": [0.0, 0.0, near_z],
+            "size": [10.0, 10.0, 10.0],
+        },
+    ]
+    near_sensor = [{**fin_sensors[0], "cutoff": 1.0e307}]
+    fin_near_out = compute_sensor_values(near_sensor, fin_states, zero, near_and_far)
+    assert fin_near_out["rf_fin_cut"] == pytest.approx([1.0e308 - near_z], rel=1e-12)
+
+    # Diagonal finite axis deltas (each < float_max, Euclidean distance > float_max).
+    # Quaternion rotating (0, 0, 1) to (-1, -1, -1) / sqrt(3).
+    cos_half = math.sqrt((1.0 - 1.0 / math.sqrt(3.0)) / 2.0)
+    sin_half = math.sqrt((1.0 + 1.0 / math.sqrt(3.0)) / 2.0)
+    diag_q = [
+        cos_half,
+        sin_half / math.sqrt(2.0),
+        -sin_half / math.sqrt(2.0),
+        0.0,
+    ]
+    diag_states = {
+        "rf_link": {
+            "pos": [1.0e308, 1.0e308, 1.0e308],
+            "quat": id_q,
+            "linvel": zero,
+            "angvel": zero,
+            "linacc": zero,
+        }
+    }
+    diag_box = [
+        {
+            "name": "diag_wall",
+            "type": "box",
+            "role": "wall",
+            "centre": [-0.5e308, -0.5e308, -0.5e308],
+            "size": [1.0e307, 1.0e307, 1.0e307],
+        }
+    ]
+    diag_out = compute_sensor_values(
+        [
+            {
+                "name": "rf_diag",
+                "type": "rangefinder",
+                "link": "rf_link",
+                "local_pos": zero,
+                "local_quat": diag_q,
+                "cutoff": 5.0,
+            }
+        ],
+        diag_states,
+        zero,
+        diag_box,
+    )
+    assert diag_out["rf_diag"] == [5.0]
+
     # Invalid cutoff still raises ValueError even on overflow fallback.
     with pytest.raises(ValueError, match="cutoff"):
         compute_sensor_values(

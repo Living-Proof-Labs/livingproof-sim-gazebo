@@ -1643,6 +1643,23 @@ def _fmt_bound(value: float | Fraction) -> str:
     return repr(fv)
 
 
+def _at_or_above_wall_limit(value: float | Fraction, wall_height: float) -> bool:
+    """Return True iff ``value >= wall_height - _BOUND_EPS`` without float64 rounding loss."""
+    if isinstance(value, Fraction):
+        return value >= Fraction(wall_height) - Fraction(_BOUND_EPS)
+    wall_limit = wall_height - _BOUND_EPS
+    err = abs(_two_sum_err(wall_height, -_BOUND_EPS))
+    diff = value - wall_limit
+    if (
+        math.isfinite(wall_limit)
+        and math.isfinite(err)
+        and math.isfinite(diff)
+        and (err == 0.0 or abs(diff) > 2.0 * err + math.ulp(diff))
+    ):
+        return value >= wall_limit
+    return Fraction(value) >= Fraction(wall_height) - Fraction(_BOUND_EPS)
+
+
 def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None:
     name = geometry.get("name")
     if type(name) is not str or not name:
@@ -1682,13 +1699,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                     f"geometry {name!r} ({role}) must stand on the floor "
                     f"(bottom at z = 0, got {_fmt_bound(bottom)})"
                 )
-            wall_limit = wall_height - _BOUND_EPS
-            too_high = (
-                top >= Fraction(wall_limit)
-                if isinstance(top, Fraction)
-                else top >= wall_limit
-            )
-            if too_high:
+            if _at_or_above_wall_limit(top, wall_height):
                 return (
                     f"geometry {name!r} ({role}) top z = {_fmt_bound(top)} must be below "
                     f"wall_height {wall_height!r}"
@@ -1737,8 +1748,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 f"geometry {name!r} (ramp) extends below floor "
                 f"(min z = {_fmt_bound(min_z)})"
             )
-        wall_limit = wall_height - _BOUND_EPS
-        if max_z >= Fraction(wall_limit):
+        if _at_or_above_wall_limit(max_z, wall_height):
             return (
                 f"geometry {name!r} (ramp) top z = {_fmt_bound(max_z)} must be below "
                 f"wall_height {wall_height!r}"
@@ -1860,13 +1870,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 f"geometry {name!r} (ramp) must stand on the floor "
                 f"(bottom at z = 0, got {_fmt_bound(bottom)})"
             )
-        wall_limit = wall_height - _BOUND_EPS
-        too_high = (
-            top >= Fraction(wall_limit)
-            if isinstance(top, Fraction)
-            else top >= wall_limit
-        )
-        if too_high:
+        if _at_or_above_wall_limit(top, wall_height):
             return (
                 f"geometry {name!r} (ramp) top z = {_fmt_bound(top)} must be below "
                 f"wall_height {wall_height!r}"
@@ -1893,7 +1897,7 @@ def _interval_problem(value, label: str) -> str | None:
 def _place_z_problem(value: float, label: str, wall_height: float) -> str | None:
     if value < 0.0:
         return f"{label} z must be >= 0"
-    if value >= wall_height - _BOUND_EPS:
+    if _at_or_above_wall_limit(value, wall_height):
         return f"{label} z {value!r} must be below wall_height {wall_height!r}"
     return None
 
@@ -1940,10 +1944,10 @@ def _places_problem(
                     if (
                         not _finite_number(z_val)
                         or float(z_val) < 0.0
-                        or float(z_val) >= wall_height - _BOUND_EPS
+                        or _at_or_above_wall_limit(float(z_val), wall_height)
                     ):
                         return f"place {name!r} z {_safe_repr(z_val)}"
-                elif 0.0 >= wall_height - _BOUND_EPS:
+                elif _at_or_above_wall_limit(0.0, wall_height):
                     return f"place {name!r} z 0.0"
         elif kind == "pose":
             problem = _vec3_problem(place.get("position"), f"place {name!r} position")
