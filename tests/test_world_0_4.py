@@ -16494,6 +16494,7 @@ def test_world_worker_transport_isolation_and_run_guards(
     from livingproof_sim_gazebo import realization
 
     # 1. realization._worker() isolates GZ_IP/GZ_PARTITION and preserves caller overrides.
+    real_subprocess_run = subprocess.run
     captured_envs: list[dict[str, str]] = []
 
     def _fake_run(_cmd, **kwargs):
@@ -16510,12 +16511,55 @@ def test_world_worker_transport_isolation_and_run_guards(
     assert captured_envs[0]["GZ_IP"] == "127.0.0.1"
     assert captured_envs[0]["GZ_PARTITION"].startswith("livingproof_world_")
     assert captured_envs[0]["GZ_PARTITION"] != captured_envs[1]["GZ_PARTITION"]
+    assert "GZ_IP" not in os.environ
+    assert "GZ_PARTITION" not in os.environ
 
     monkeypatch.setenv("GZ_IP", "10.0.0.9")
     monkeypatch.setenv("GZ_PARTITION", "custom_partition")
     realization._worker("<sdf/>", {"models": [], "markers": []})
     assert captured_envs[2]["GZ_IP"] == "10.0.0.9"
     assert captured_envs[2]["GZ_PARTITION"] == "custom_partition"
+
+    # 1b. __main__ sets GZ_IP/GZ_PARTITION before importing gz.transport13.
+    fake_gz_dir = tmp_path / "fake_gz"
+    (fake_gz_dir / "gz" / "msgs10").mkdir(parents=True)
+    (fake_gz_dir / "gz" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_gz_dir / "gz" / "msgs10" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_gz_dir / "gz" / "math7.py").write_text("", encoding="utf-8")
+    (fake_gz_dir / "gz" / "msgs10" / "contacts_pb2.py").write_text(
+        "Contacts = object\n", encoding="utf-8"
+    )
+    (fake_gz_dir / "gz" / "sim8.py").write_text(
+        "Joint = Link = Model = TestFixture = World = object\n"
+        "world_entity = lambda _ecm: None\n",
+        encoding="utf-8",
+    )
+    (fake_gz_dir / "gz" / "transport13.py").write_text(
+        "import json, os\n"
+        "print(json.dumps({'GZ_IP': os.environ.get('GZ_IP'), "
+        "'GZ_PARTITION': os.environ.get('GZ_PARTITION')}))\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    import livingproof_sim_gazebo as pkg
+
+    src_dir = str(Path(pkg.__file__).resolve().parents[1])
+    sub_env = os.environ.copy()
+    sub_env.pop("GZ_IP", None)
+    sub_env.pop("GZ_PARTITION", None)
+    sub_env["PYTHONPATH"] = os.pathsep.join(
+        [src_dir, str(fake_gz_dir), sub_env.get("PYTHONPATH", "")]
+    ).strip(os.pathsep)
+    sub = real_subprocess_run(
+        [sys.executable, "-m", "livingproof_sim_gazebo._world_worker"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=sub_env,
+    )
+    seen_env = json.loads(sub.stdout.strip().splitlines()[-1])
+    assert seen_env["GZ_IP"] == "127.0.0.1"
+    assert seen_env["GZ_PARTITION"].startswith("livingproof_world_")
 
     # 2. _world_worker guards transport env, empty contact names, swallowed callback errors,
     # and server.run() returning False in both main() and reset_main().
@@ -16662,9 +16706,12 @@ def test_world_worker_transport_isolation_and_run_guards(
 
     sdf_path = tmp_path / "world.sdf"
     sdf_path.write_text("<sdf/>", encoding="utf-8")
-    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    worker_name = "livingproof_sim_gazebo._world_worker"
+    prev_worker = sys.modules.pop(worker_name, None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
     try:
-        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        worker = importlib.import_module(worker_name)
 
         monkeypatch.delenv("GZ_IP", raising=False)
         monkeypatch.delenv("GZ_PARTITION", raising=False)
@@ -16732,6 +16779,36 @@ def test_world_worker_transport_isolation_and_run_guards(
                 },
             )
 
+        # pre() error beats server.run() returning False and short-circuits post().
+        post_called = False
+        orig_read_back_fn = worker.read_back
+
+        def _track_post(*_args, **_kwargs):
+            nonlocal post_called
+            post_called = True
+            return {"boxes": {}, "probe": [0.0, 0.0, 0.1]}
+
+        def _boom_model(_self, _ecm, _name):
+            raise RuntimeError("boom in pre")
+
+        monkeypatch.setattr(worker, "read_back", _track_post)
+        monkeypatch.setattr(_World, "model_by_name", _boom_model)
+        callbacks.clear()
+        server_cfg.update({"return_value": False, "swallow": True})
+        with pytest.raises(RuntimeError, match="boom in pre"):
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": 0.02, "speed": 0.25},
+                },
+            )
+        assert not post_called
+        monkeypatch.setattr(_World, "model_by_name", lambda _self, _ecm, name: name)
+        monkeypatch.setattr(worker, "read_back", orig_read_back_fn)
+
         # reset_main() fails loudly when readback or drive server.run() returns False.
         monkeypatch.setattr(
             worker,
@@ -16764,6 +16841,10 @@ def test_world_worker_transport_isolation_and_run_guards(
             )
     finally:
         if prev_worker is None:
-            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+            sys.modules.pop(worker_name, None)
         else:
-            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker
+            sys.modules[worker_name] = prev_worker
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")

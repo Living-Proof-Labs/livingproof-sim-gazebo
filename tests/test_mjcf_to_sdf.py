@@ -4572,7 +4572,7 @@ def test_quat_to_rpy_gimbal_lock_and_non_finite(tmp_path):
         return 2.0 * math.atan2(math.hypot(x, y, z), abs(w))
 
     # Exact and near-singular pitch = ±90 deg across roll/yaw and negated -q.
-    for eps in (0.0, 1e-12, 1e-9, 1e-7):
+    for eps in (0.0, 1e-12, 1e-9, 1e-7, 1e-5):
         for sign in (1.0, -1.0):
             pitch = sign * (0.5 * math.pi - eps)
             for roll in (0.0, 0.3, -1.2, math.pi):
@@ -4592,20 +4592,22 @@ def test_quat_to_rpy_gimbal_lock_and_non_finite(tmp_path):
                             1e-12 if eps == 0.0 else 1e-6
                         )
 
-    # Non-finite input must stay NaN instead of clamping to ±pi/2.
+    # Zero quaternion maps to identity; non-finite input stays NaN instead of clamping.
+    assert quat_to_rpy((0.0, 0.0, 0.0, 0.0)) == (0.0, 0.0, 0.0)
     assert all(math.isnan(a) for a in quat_to_rpy((math.nan, 0.0, 0.0, 0.0)))
     assert all(math.isnan(a) for a in quat_to_rpy((1.0, math.inf, 0.0, 0.0)))
 
-    # End-to-end MJCF translation preserves Rz(30°) * Ry(90°) pose in SDF.
-    xml = (
-        '<mujoco><compiler angle="degree" eulerseq="XYZ"/><worldbody>'
-        '<body name="base" pos="0 0 0.5" euler="0 90 30"><freejoint/>'
-        '<geom name="g" type="sphere" size="0.05"/></body>'
-        "</worldbody></mujoco>"
-    )
-    tr = _translate_xml(tmp_path, xml)
-    match = re.search(r'<model name="[^"]+">\s*<pose>([^<]+)</pose>', tr.sdf)
-    assert match is not None
-    pose = [float(v) for v in match.group(1).split()]
-    expected = _quat_from_rpy(0.0, math.radians(90.0), math.radians(30.0))
-    assert _rot_err(expected, _quat_from_rpy(pose[3], pose[4], pose[5])) < 1e-12
+    # End-to-end MJCF translation preserves Rz(30°) * Ry(±90°) pose in SDF.
+    for pitch_deg in (90.0, -90.0):
+        xml = (
+            '<mujoco><compiler angle="degree" eulerseq="XYZ"/><worldbody>'
+            f'<body name="base" pos="0 0 0.5" euler="0 {pitch_deg} 30"><freejoint/>'
+            '<geom name="g" type="sphere" size="0.05"/></body>'
+            "</worldbody></mujoco>"
+        )
+        tr = _translate_xml(tmp_path, xml)
+        match = re.search(r'<model name="[^"]+">\s*<pose>([^<]+)</pose>', tr.sdf)
+        assert match is not None
+        pose = [float(v) for v in match.group(1).split()]
+        expected = _quat_from_rpy(0.0, math.radians(pitch_deg), math.radians(30.0))
+        assert _rot_err(expected, _quat_from_rpy(pose[3], pose[4], pose[5])) < 1e-12

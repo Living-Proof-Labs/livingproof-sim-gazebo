@@ -251,7 +251,8 @@ def reset_main(path, scenario):
             ArithmeticError,
             AttributeError,
         ) as exc:
-            state["error"] = exc
+            if state["error"] is None:
+                state["error"] = exc
 
     def post(info, ecm):
         if state["error"] is not None:
@@ -284,7 +285,8 @@ def reset_main(path, scenario):
             ArithmeticError,
             AttributeError,
         ) as exc:
-            state["error"] = exc
+            if state["error"] is None:
+                state["error"] = exc
 
     fixture.on_pre_update(pre)
     fixture.on_post_update(post)
@@ -434,7 +436,8 @@ def main():
             ArithmeticError,
             AttributeError,
         ) as exc:
-            state["error"] = exc
+            if state["error"] is None:
+                state["error"] = exc
 
     def post(info, ecm):
         if state["error"] is not None:
@@ -480,7 +483,8 @@ def main():
             ArithmeticError,
             AttributeError,
         ) as exc:
-            state["error"] = exc
+            if state["error"] is None:
+                state["error"] = exc
 
     fixture.on_pre_update(pre)
     fixture.on_post_update(post)
