@@ -12557,8 +12557,9 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
         == []
     )
 
-    # 3. Composed link+collider rotations on upright cylinder escalate in both
-    #    disjoint and penetrating Z-overlapping cases and match the exact helper.
+    # 3. Composed link+collider rotations on upright cylinder still escalate in the
+    #    disjoint Z-overlapping case (is_disjoint + not exact_quats), while the
+    #    clearly penetrating case is now soundly bounded on S^1_xy in float64.
     ang = math.radians(45.0)
     q_pos = [math.cos(ang / 2), 0.0, 0.0, math.sin(ang / 2)]
     q_neg = [math.cos(ang / 2), 0.0, 0.0, -math.sin(ang / 2)]
@@ -12630,7 +12631,7 @@ def test_collider_pose_err_propagation_and_yaw_deg(monkeypatch):
             {"base": {"pos": [0.0, 0.0, 0.0], "quat": q_pos}},
             side_box_pen,
         )
-        assert comp_calls == 1
+        assert comp_calls == 0
         assert len(pen_hits) == 1
         assert pen_hits[0]["depth"] == pytest.approx(0.01, rel=1e-12)
 
@@ -14750,4 +14751,91 @@ def test_world_04_exact_wall_limit_bounds():
             math.nextafter(1e-9, math.inf),
         )
         is None
+    )
+
+
+def test_near_parallel_wheel_xy_circle_and_exact_cone_filter() -> None:
+    from unittest.mock import patch
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    s = math.sin(math.pi / 4.0)
+    c = math.cos(math.pi / 4.0)
+    sp_c, sp_s = math.cos(0.37 / 2.0), math.sin(0.37 / 2.0)
+    floor = [
+        {
+            "name": "floor",
+            "type": "box",
+            "role": "floor",
+            "centre": [0.0, 0.0, -0.05],
+            "size": [10.0, 10.0, 0.1],
+        }
+    ]
+    wheel_col = [
+        {
+            "name": "w",
+            "link": "l",
+            "shape": "cylinder",
+            "params": {"radius": 0.1, "length": 0.05},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [c, s, 0.0, 0.0],
+        }
+    ]
+
+    # 1. Horizontal and spinning wheels at 10 mm depth stay on the float64 fast path.
+    for lquat in ([1.0, 0.0, 0.0, 0.0], [sp_c, 0.0, sp_s, 0.0]):
+        lstate = {"l": {"pos": [0.0, 0.0, 0.090], "quat": lquat}}
+        with patch.object(
+            worker_mod,
+            "_cylinder_box_contact_depth_from_fractions",
+            side_effect=AssertionError("unexpected exact fallback"),
+        ):
+            got = worker_mod.compute_collider_contacts(wheel_col, lstate, floor)
+        assert len(got) == 1
+        assert got[0]["geom_a"] == "floor" and got[0]["geom_b"] == "w"
+        assert got[0]["depth"] == pytest.approx(0.01, rel=1e-11, abs=1e-12)
+
+    # 2. At 1 mm depth on a 10x10 floor (circle_err > 1e-10 * 0.001), exact SAT runs
+    #    with zero Sturm root-isolation calls thanks to the exact quadratic cone filter.
+    for lquat in ([1.0, 0.0, 0.0, 0.0], [sp_c, 0.0, sp_s, 0.0]):
+        lstate = {"l": {"pos": [0.0, 0.0, 0.099], "quat": lquat}}
+        with patch.object(
+            worker_mod,
+            "_sturm_count_open",
+            side_effect=AssertionError("unexpected Sturm call"),
+        ):
+            got = worker_mod.compute_collider_contacts(wheel_col, lstate, floor)
+        assert len(got) == 1
+        assert got[0]["depth"] == pytest.approx(0.001, rel=1e-11, abs=1e-12)
+
+    # 3. Near-parallel cross_norm <= 1e-9 wheel cleanly separates, escalates on grazing,
+    #    and escalates when circle_err dominates best depth.
+    ang = math.pi / 2.0 + 2e-12
+    q_near = (math.cos(ang / 2.0), math.sin(ang / 2.0), 0.0, 0.0)
+    gn = worker_mod._normalize_quat_float(q_near)
+    baxes = tuple(
+        worker_mod.quat_rotate(worker_mod.quat_conj(gn), a)
+        for a in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    )
+    sep_bc = worker_mod.quat_rotate(worker_mod.quat_conj(gn), (0.0, 0.0, 0.20))
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            0.1, 0.025, sep_bc, (1.0, 1.0, 0.05), baxes, 1e-6, exact_quats=False
+        )
+        is None
+    )
+    # Place along cylinder-frame y including half_len * sin(2e-12) so baxes[2] grazes -1e-6.
+    graze_bc = (0.0, 0.150001 + 5e-14, 0.0)
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            0.1, 0.025, graze_bc, (1.0, 1.0, 0.05), baxes, 1e-6, exact_quats=False
+        )
+        is worker_mod._CYL_OVERFLOW
+    )
+    shallow_bc = worker_mod.quat_rotate(worker_mod.quat_conj(gn), (0.0, 0.0, 0.149))
+    assert (
+        worker_mod._cylinder_box_contact_depth_scaled(
+            0.1, 0.025, shallow_bc, (5.0, 5.0, 0.05), baxes, 1e-6, exact_quats=False
+        )
+        is worker_mod._CYL_OVERFLOW
     )
