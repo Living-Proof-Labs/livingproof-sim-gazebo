@@ -4802,7 +4802,7 @@ class ScreencastRecorder:
             encoder_dir = getattr(self._encoder, "_directory", None)
             promoted_path = (
                 encoder_dir / reference["path"]
-                if encoder_dir is not None
+                if isinstance(encoder_dir, Path)
                 and isinstance(reference, dict)
                 and isinstance(reference.get("path"), str)
                 else None

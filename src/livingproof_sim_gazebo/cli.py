@@ -196,25 +196,35 @@ def main():
                     stream.close()
 
     old = {}
+    block_sigs = (
+        {signal.SIGINT, signal.SIGTERM} if hasattr(signal, "pthread_sigmask") else None
+    )
     try:
         for number in (signal.SIGINT, signal.SIGTERM):
             old[number] = signal.signal(number, stop)
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "livingproof_sim_gazebo._worker",
-                str(world),
-                str(args.steps),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            start_new_session=True,
-        )
+        prev_mask = None
+        if block_sigs is not None:
+            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
+        try:
+            process = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "livingproof_sim_gazebo._worker",
+                    str(world),
+                    str(args.steps),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                start_new_session=True,
+            )
+        finally:
+            if prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
         stdout, stderr = process.communicate(timeout=remaining)
     except BaseException as exc:
         _ignore_signals()

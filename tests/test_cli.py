@@ -820,11 +820,10 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
         def _fail_fchmod(_fd, _mode):
             raise OSError("fchmod failed")
 
-        monkeypatch.setattr(os, "fchmod", _fail_fchmod)
-        with pytest.raises(OSError, match="fchmod failed"):
-            _worker_errors.write_atomic_bytes(target, b"updated")
-        monkeypatch.undo()
-        monkeypatch.setattr(_worker_errors, "_current_umask", lambda: 0o022)
+        with monkeypatch.context() as m:
+            m.setattr(os, "fchmod", _fail_fchmod)
+            with pytest.raises(OSError, match="fchmod failed"):
+                _worker_errors.write_atomic_bytes(target, b"updated")
         assert target.read_bytes() == b"original"
         assert list(tmp_path.glob("*.tmp")) == []
 
@@ -888,6 +887,8 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
 
     events = []
     real_signal = signal.signal
+    prior_sigint = signal.getsignal(signal.SIGINT)
+    prior_sigterm = signal.getsignal(signal.SIGTERM)
 
     def _spy_signal(num, handler):
         if num in (signal.SIGINT, signal.SIGTERM):
@@ -917,3 +918,5 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
     sig_events_before = [e[1] for e in events[:popen_idx] if e[0] == "signal"]
     assert signal.SIGINT in sig_events_before
     assert signal.SIGTERM in sig_events_before
+    assert signal.getsignal(signal.SIGINT) is prior_sigint
+    assert signal.getsignal(signal.SIGTERM) is prior_sigterm

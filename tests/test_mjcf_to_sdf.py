@@ -4903,9 +4903,7 @@ def test_mjcf_fromto_defaults_class_and_axisangle_hardening(tmp_path):
         )
 
 
-def test_mjcf_include_limits_toctou_default_cycle_and_worldbody_qpos(
-    tmp_path, monkeypatch
-):
+def test_mjcf_include_limits_toctou_and_worldbody_qpos(tmp_path, monkeypatch):
     import xml.etree.ElementTree as ET
 
     from livingproof_sim_gazebo import mjcf_to_sdf
@@ -5034,3 +5032,35 @@ def test_mjcf_include_limits_toctou_default_cycle_and_worldbody_qpos(
                 "keyframe": "home",
             }
         )
+
+    # 9. Child <body> declared before parent <joint> and base <freejoint/> still maps in
+    # MuJoCo joints-before-child-bodies qpos order.
+    reordered_xml = (
+        '<mujoco><compiler angle="radian"/><worldbody>'
+        '<body name="base" pos="0 0 0.1">'
+        '<body name="parent_link">'
+        '<body name="child_link"><joint name="j_child" type="hinge" axis="0 1 0"/></body>'
+        '<joint name="j_parent" type="hinge" axis="0 1 0"/>'
+        "</body>"
+        "<freejoint/>"
+        "</body></worldbody>"
+        '<keyframe><key name="home" qpos="2.0 3.0 4.0 1 0 0 0 0.25 0.75"/></keyframe>'
+        "</mujoco>"
+    )
+    reord_path = tmp_path / "reordered.xml"
+    reord_path.write_text(reordered_xml, encoding="utf-8")
+    t_reord = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(reord_path),
+            "sha256": hashlib.sha256(reord_path.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+            "keyframe": "home",
+        }
+    )
+    assert t_reord.base_pose[:3] == pytest.approx((2.0, 3.0, 4.0))
+    assert t_reord.initial_joint_positions == pytest.approx(
+        {"j_parent": 0.25, "j_child": 0.75}
+    )

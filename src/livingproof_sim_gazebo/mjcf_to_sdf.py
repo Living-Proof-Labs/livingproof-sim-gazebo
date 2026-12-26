@@ -375,7 +375,7 @@ def _expand_includes(
             if not inc_path.is_file():
                 raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
             inc_root = ET.fromstring(inc_path.read_bytes())
-            _state["elements"] += sum(1 for _ in inc_root.iter()) - 1
+            _state["elements"] += sum(1 for _ in inc_root.iter()) - 2
             if _state["elements"] > _MAX_EXPANDED_ELEMENTS:
                 raise ValueError(
                     "MJCF expanded XML element count exceeds limit "
@@ -1621,6 +1621,7 @@ def translate_robot(
         ) -> None:
             active_class = body_el.get("childclass") or inherited_class
             inside = in_base or (body_el is base_el)
+            # MuJoCo orders all joints of a body before any joints of its child bodies.
             for child in body_el:
                 if child.tag == "freejoint":
                     jname = child.get("name") or ""
@@ -1639,8 +1640,8 @@ def translate_robot(
                         world_qpos_slots.append((jname, jtype, width))
                     else:
                         world_qpos_slots.append((None, jtype, width))
-                elif child.tag == "body":
-                    _collect_world_qpos(child, active_class, inside)
+            for child in body_el.findall("body"):
+                _collect_world_qpos(child, active_class, inside)
 
         if worldbody_el is not None:
             for top_body in worldbody_el.findall("body"):
