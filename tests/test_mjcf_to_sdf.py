@@ -4496,3 +4496,37 @@ def test_translate_robot_normalizes_start_pose_yaw(tmp_path):
     spec_sub = translate_robot(model, start_pose=(0.0, 0.0, -5e-324))
     qz = spec_sub.initial_link_states["base"]["quat"][3]
     assert qz == 0.0 and math.copysign(1.0, qz) == 1.0
+
+
+def test_fromto_midpoint_avoids_overflow_on_huge_finite_endpoints(tmp_path):
+    xml = (
+        "<mujoco><worldbody>"
+        '<body name="base" pos="0 0 0"><freejoint/>'
+        '<geom name="c" type="capsule" fromto="1e308 0 0 1e308 0 1" size="0.1" mass="1"/>'
+        "</body></worldbody></mujoco>"
+    )
+    path = tmp_path / "robot.xml"
+    path.write_text(xml, encoding="utf-8")
+    model = {
+        "format": "mjcf",
+        "path": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": [],
+        "sensors": [],
+        "control_dt_s": 0.02,
+    }
+    spec = translate_robot(model)
+    assert len(spec.colliders) == 1
+    assert spec.colliders[0]["local_pos"] == [1e308, 0.0, 0.5]
+
+
+def test_quat_rotate_avoids_premature_underflow():
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_rotate
+
+    assert quat_rotate((1.0, 2.0**-53, 0.0, 0.0), (0.0, 0.0, 2.0**-1022)) == (
+        0.0,
+        -5e-324,
+        2.0**-1022,
+    )

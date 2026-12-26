@@ -92,9 +92,9 @@ def quat_rotate(
 ) -> tuple[float, float, float]:
     w, x, y, z = quat_normalize(q)
     vx, vy, vz = v
-    tx = 2.0 * (y * vz - z * vy)
-    ty = 2.0 * (z * vx - x * vz)
-    tz = 2.0 * (x * vy - y * vx)
+    tx = (2.0 * y) * vz - (2.0 * z) * vy
+    ty = (2.0 * z) * vx - (2.0 * x) * vz
+    tz = (2.0 * x) * vy - (2.0 * y) * vx
     return (
         vx + w * tx + (y * tz - z * ty),
         vy + w * ty + (z * tx - x * tz),
@@ -483,7 +483,11 @@ def _geom_spec(
         if gtype not in ("capsule", "cylinder"):
             return False, "", None
         x1, y1, z1, x2, y2, z2 = _floats(attrs["fromto"], 6)
-        pos = ((x1 + x2) * 0.5, (y1 + y2) * 0.5, (z1 + z2) * 0.5)
+        pos = (
+            x1 + 0.5 * (x2 - x1) if (x1 < 0.0) == (x2 < 0.0) else 0.5 * (x1 + x2),
+            y1 + 0.5 * (y2 - y1) if (y1 < 0.0) == (y2 < 0.0) else 0.5 * (y1 + y2),
+            z1 + 0.5 * (z2 - z1) if (z1 < 0.0) == (z2 < 0.0) else 0.5 * (z1 + z2),
+        )
         if not all(math.isfinite(v) for v in pos):
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} has non-finite fromto midpoint {pos!r}."

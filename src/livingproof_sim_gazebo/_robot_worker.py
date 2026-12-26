@@ -166,6 +166,123 @@ def _frame_quat_exact(
     return _quat_mul_exact(_quat_exact(lquat_raw), _quat_exact(local_quat_raw))
 
 
+def _add_up(a: float, b: float) -> float:
+    """Return an upper bound on the exact sum of two non-negative finite floats."""
+    s = a + b
+    if not math.isfinite(s):
+        return math.inf
+    if a == 0.0 or b == 0.0:
+        return s
+    return math.nextafter(s, math.inf)
+
+
+def _mul_up(a: float, b: float) -> float:
+    """Return an upper bound on the exact product of two non-negative finite floats."""
+    p = a * b
+    if not math.isfinite(p):
+        return math.inf
+    if a == 0.0 or b == 0.0:
+        return 0.0
+    return math.nextafter(p, math.inf)
+
+
+def _cmp_sq_shifted(a_sq: int, s: int, shift2: int) -> int:
+    if shift2 >= 0:
+        lhs, rhs = a_sq, s << shift2
+    else:
+        lhs, rhs = a_sq << (-shift2), s
+    return (lhs > rhs) - (lhs < rhs)
+
+
+def _normalize_quat_exact(
+    q_f: tuple[Fraction, Fraction, Fraction, Fraction],
+) -> list[float]:
+    """Normalize an exact rational quaternion to correctly rounded float64 components."""
+    if not any(v != 0 for v in q_f):
+        return [1.0, 0.0, 0.0, 0.0]
+    den = math.lcm(*(v.denominator for v in q_f))
+    nums = [v.numerator * (den // v.denominator) for v in q_f]
+    s = sum(n * n for n in nums)
+    out: list[float] = []
+    for n in nums:
+        if n == 0:
+            out.append(0.0)
+            continue
+        sign = -1.0 if n < 0 else 1.0
+        a = abs(n)
+        a_sq = a * a
+        if (a_sq << 2150) <= s:
+            out.append(0.0)
+            continue
+        e = max(-1075, (a_sq.bit_length() - s.bit_length()) // 2)
+        while _cmp_sq_shifted(a_sq, s, 2 * (e + 1)) >= 0:
+            e += 1
+        while _cmp_sq_shifted(a_sq, s, 2 * e) < 0:
+            e -= 1
+        ulp_exp = max(-1074, e - 52)
+        scaled = a << (-ulp_exp)
+        scaled_sq = scaled * scaled
+        q = math.isqrt(scaled_sq // s)
+        lhs = scaled_sq << 2
+        odd = (q << 1) + 1
+        rhs = s * odd * odd
+        if lhs > rhs or (lhs == rhs and (q & 1)):
+            q += 1
+        out.append(math.copysign(math.ldexp(float(q), ulp_exp), sign))
+    return out
+
+
+def _quat_mul_cancelled(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    res: tuple[float, float, float, float],
+) -> bool:
+    """Return True when float quaternion multiplication suffers cancellation, subnormals, or premature underflow."""
+    aw, ax, ay, az = a
+    bw, bx, by, bz = b
+    rows = (
+        (
+            (aw, bw, aw * bw),
+            (ax, bx, -ax * bx),
+            (ay, by, -ay * by),
+            (az, bz, -az * bz),
+        ),
+        (
+            (aw, bx, aw * bx),
+            (ax, bw, ax * bw),
+            (ay, bz, ay * bz),
+            (az, by, -az * by),
+        ),
+        (
+            (aw, by, aw * by),
+            (ax, bz, -ax * bz),
+            (ay, bw, ay * bw),
+            (az, bx, az * bx),
+        ),
+        (
+            (aw, bz, aw * bz),
+            (ax, by, ax * by),
+            (ay, bx, -ay * bx),
+            (az, bw, az * bw),
+        ),
+    )
+    for comp, row in zip(res, rows):
+        term_sum = 0.0
+        for f1, f2, term in row:
+            if not math.isfinite(term) or _has_subnormal((term,)):
+                return True
+            if term == 0.0 and f1 != 0.0 and f2 != 0.0:
+                return True
+            term_sum = _add_up(term_sum, abs(term))
+        if not math.isfinite(term_sum):
+            return True
+        if term_sum > 0.0 and (
+            comp == 0.0 or _has_subnormal((comp,)) or abs(comp) < 0.125 * term_sum
+        ):
+            return True
+    return False
+
+
 def _frame_off_exact(
     lquat_raw: tuple[float, float, float, float],
     local_pos: tuple[float, float, float],
@@ -433,7 +550,7 @@ def compute_sensor_values(
         if not any(v != 0.0 for v in lquat_raw[1:]):
             return 0.0
         off_scale = max((abs(v) for v in (*local_pos, *off)), default=0.0)
-        return 64.0 * _FLOAT64_EPS * off_scale
+        return _mul_up(64.0 * _FLOAT64_EPS, off_scale)
 
     def _frame_off_needs_exact(
         lquat_raw: tuple[float, float, float, float],
@@ -459,6 +576,8 @@ def compute_sensor_values(
         spec_lquat: tuple[float, float, float, float],
         gquat_raw: tuple[float, float, float, float],
         quat: tuple[float, float, float, float],
+        *,
+        check_cancel: bool = True,
     ) -> bool:
         if not _all_finite(lquat_raw, local_quat):
             return False
@@ -468,6 +587,7 @@ def compute_sensor_values(
             _quat_needs_exact(lquat_raw, lquat)
             or _quat_needs_exact(local_quat, spec_lquat)
             or _quat_needs_exact(gquat_raw, quat)
+            or (check_cancel and _quat_mul_cancelled(lquat, spec_lquat, gquat_raw))
         )
 
     def _vec_sum_err(
@@ -479,11 +599,51 @@ def compute_sensor_values(
         a: tuple[float, float, float],
         b: tuple[float, float, float],
         res: tuple[float, float, float],
+        a_err: float = 0.0,
+        b_err: float = 0.0,
     ) -> bool:
-        if not _all_finite(a, b, res) or _has_subnormal((*a, *b, *res)):
+        if (
+            not _all_finite(a, b, res)
+            or not (math.isfinite(a_err) and math.isfinite(b_err))
+            or _has_subnormal((*a, *b, *res))
+        ):
             return True
         sum_err = _vec_sum_err(a, b)
-        return not math.isfinite(sum_err) or sum_err > _POSE_ERR_TOL
+        total_err = _add_up(_add_up(a_err, b_err), sum_err)
+        return not math.isfinite(total_err) or total_err > _POSE_ERR_TOL
+
+    def _cross_err(
+        a: tuple[float, float, float],
+        b: tuple[float, float, float],
+        res: tuple[float, float, float],
+        a_err: float = 0.0,
+        b_err: float = 0.0,
+    ) -> float | None:
+        if not _all_finite(a, b, res) or _has_subnormal((*a, *b, *res)):
+            return None
+        if not (math.isfinite(a_err) and math.isfinite(b_err)):
+            return None
+        max_err = 0.0
+        for j, k in ((1, 2), (2, 0), (0, 1)):
+            p1 = a[j] * b[k]
+            p2 = a[k] * b[j]
+            if (
+                not (math.isfinite(p1) and math.isfinite(p2))
+                or _has_subnormal((p1, p2))
+                or (p1 == 0.0 and a[j] != 0.0 and b[k] != 0.0)
+                or (p2 == 0.0 and a[k] != 0.0 and b[j] != 0.0)
+            ):
+                return None
+            t1 = _mul_up(2.0 * _FLOAT64_EPS, _add_up(abs(p1), abs(p2)))
+            t2 = abs(_two_sum_err(p1, -p2))
+            t3 = _mul_up(a_err, _add_up(abs(b[j]), abs(b[k])))
+            t4 = _mul_up(b_err, _add_up(abs(a[j]), abs(a[k])))
+            t5 = _mul_up(_mul_up(2.0, a_err), b_err)
+            err = _add_up(_add_up(_add_up(t1, t2), _add_up(t3, t4)), t5)
+            if not math.isfinite(err) or err > _POSE_ERR_TOL:
+                return None
+            max_err = max(max_err, err)
+        return max_err
 
     def _cross_needs_exact(
         a: tuple[float, float, float],
@@ -492,41 +652,26 @@ def compute_sensor_values(
         a_err: float = 0.0,
         b_err: float = 0.0,
     ) -> bool:
-        if not _all_finite(a, b, res) or _has_subnormal((*a, *b, *res)):
-            return True
-        if not (math.isfinite(a_err) and math.isfinite(b_err)):
-            return True
-        for j, k in ((1, 2), (2, 0), (0, 1)):
-            p1 = a[j] * b[k]
-            p2 = a[k] * b[j]
-            if not (math.isfinite(p1) and math.isfinite(p2)) or _has_subnormal(
-                (p1, p2)
-            ):
-                return True
-            err = (
-                2.0 * _FLOAT64_EPS * (abs(p1) + abs(p2))
-                + abs(_two_sum_err(p1, -p2))
-                + a_err * (abs(b[j]) + abs(b[k]))
-                + b_err * (abs(a[j]) + abs(a[k]))
-                + 2.0 * a_err * b_err
-            )
-            if not math.isfinite(err) or err > _POSE_ERR_TOL:
-                return True
-        return False
+        return _cross_err(a, b, res, a_err=a_err, b_err=b_err) is None
 
     def _rot_needs_exact(
         has_rot: bool,
         vec: tuple[float, float, float],
         res: tuple[float, float, float],
+        vec_err: float = 0.0,
     ) -> bool:
-        if not _all_finite(vec, res) or _has_subnormal((*vec, *res)):
+        if (
+            not _all_finite(vec, res)
+            or not math.isfinite(vec_err)
+            or _has_subnormal((*vec, *res))
+        ):
             return True
+        rot_err = 0.0
         if has_rot:
             scale = max((abs(v) for v in (*vec, *res)), default=0.0)
-            rot_err = 64.0 * _FLOAT64_EPS * scale
-            if not math.isfinite(rot_err) or rot_err > _POSE_ERR_TOL:
-                return True
-        return False
+            rot_err = _mul_up(64.0 * _FLOAT64_EPS, scale)
+        total_err = _add_up(_mul_up(2.0, vec_err), rot_err)
+        return not math.isfinite(total_err) or total_err > _POSE_ERR_TOL
 
     def _format_exact_rangefinder_hit(
         best_f: Fraction | None, cutoff_f: float | None
@@ -555,9 +700,28 @@ def compute_sensor_values(
         lpos, lquat_raw, lquat, _lvel, _lang, _lacc, local_pos, _local_quat = raw
         if not _all_finite(lpos, lquat_raw, local_pos):
             return False
-        return _frame_off_needs_exact(
-            lquat_raw, lquat, local_pos, off
-        ) or _vec_sum_needs_exact(lpos, off, pos)
+        if _frame_off_needs_exact(lquat_raw, lquat, local_pos, off):
+            return True
+        off_err = _frame_off_err(lquat_raw, local_pos, off)
+        return _vec_sum_needs_exact(lpos, off, pos, b_err=off_err)
+
+    def _frame_pos_err(
+        raw: tuple[
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+        ],
+        off: tuple[float, float, float],
+    ) -> float:
+        lpos, lquat_raw, _lquat, _lvel, _lang, _lacc, local_pos, _local_quat = raw
+        return _add_up(
+            _frame_off_err(lquat_raw, local_pos, off), _vec_sum_err(lpos, off)
+        )
 
     def _frame_linvel_needs_exact(
         raw: tuple[
@@ -585,9 +749,36 @@ def compute_sensor_values(
         if _frame_off_needs_exact(lquat_raw, lquat, local_pos, off):
             return True
         off_err = _frame_off_err(lquat_raw, local_pos, off)
-        return _cross_needs_exact(
-            lang, off, vel_off, b_err=off_err
-        ) or _vec_sum_needs_exact(lvel, vel_off, linvel)
+        vel_off_err = _cross_err(lang, off, vel_off, b_err=off_err)
+        if vel_off_err is None:
+            return True
+        return _vec_sum_needs_exact(lvel, vel_off, linvel, b_err=vel_off_err)
+
+    def _frame_linvel_err(
+        raw: tuple[
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+        ],
+        aux: tuple[
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+        ],
+    ) -> float:
+        _lpos, lquat_raw, _lquat, lvel, lang, _lacc, local_pos, _local_quat = raw
+        off, _spec_lquat, _gquat_raw, vel_off = aux
+        off_err = _frame_off_err(lquat_raw, local_pos, off)
+        vel_off_err = _cross_err(lang, off, vel_off, b_err=off_err)
+        if vel_off_err is None:
+            return math.inf
+        return _add_up(vel_off_err, _vec_sum_err(lvel, vel_off))
 
     def _rangefinder_box_uncertain(
         origin: tuple[float, float, float],
@@ -665,14 +856,23 @@ def compute_sensor_values(
         stype = spec["type"]
         if stype == "velocimeter":
             rot = quat_rotate(quat_conj(quat), linvel)
-            if (
+            needs_exact = (
                 not (_all_finite(linvel) and _all_finite(rot))
                 or _frame_linvel_needs_exact(raw, aux, linvel)
                 or _frame_quat_needs_exact(
                     lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
                 )
-                or _rot_needs_exact(has_rot, linvel, rot)
-            ) and _all_finite(lvel, lang, lquat_raw, local_pos, local_quat):
+            )
+            if not needs_exact:
+                linvel_err = (
+                    _frame_linvel_err(raw, aux)
+                    if _all_finite(lvel, lang, lquat_raw, local_pos)
+                    else 0.0
+                )
+                needs_exact = _rot_needs_exact(has_rot, linvel, rot, vec_err=linvel_err)
+            if needs_exact and _all_finite(
+                lvel, lang, lquat_raw, local_pos, local_quat
+            ):
                 off_f = _frame_off_exact(lquat_raw, local_pos)
                 linvel_f = _frame_linvel_exact(lvel, lang, off_f)
                 q_f = _frame_quat_exact(lquat_raw, local_quat)
@@ -702,14 +902,21 @@ def compute_sensor_values(
                 linacc[2] - gravity[2],
             )
             rot = quat_rotate(quat_conj(quat), proper)
-            if (
+            needs_exact = (
                 not (_all_finite(proper) and _all_finite(rot))
                 or _vec_sum_needs_exact(linacc, neg_gravity, proper)
                 or _frame_quat_needs_exact(
                     lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
                 )
-                or _rot_needs_exact(has_rot, proper, rot)
-            ) and _all_finite(linacc, gravity, lquat_raw, local_quat):
+            )
+            if not needs_exact:
+                proper_err = (
+                    _vec_sum_err(linacc, neg_gravity)
+                    if _all_finite(linacc, gravity, proper)
+                    else 0.0
+                )
+                needs_exact = _rot_needs_exact(has_rot, proper, rot, vec_err=proper_err)
+            if needs_exact and _all_finite(linacc, gravity, lquat_raw, local_quat):
                 proper_f = (
                     Fraction(linacc[0]) - Fraction(gravity[0]),
                     Fraction(linacc[1]) - Fraction(gravity[1]),
@@ -722,10 +929,39 @@ def compute_sensor_values(
         elif stype == "framequat":
             ref = spec.get("ref")
             if ref is not None:
-                _, _, _, rquat, _, _, _ = _frame_state(ref)
-                out[spec["name"]] = list(
-                    _normalize_quat_float(quat_mul(quat_conj(rquat), quat))
+                rraw, raux, _, rquat, _, _, _ = _frame_state(ref)
+                _, rlquat_raw, rlquat, _, _, _, _, rlocal_quat = rraw
+                _, rspec_lquat, rgquat_raw, _ = raux
+                inv_rquat = quat_conj(rquat)
+                rel_raw = quat_mul(inv_rquat, quat)
+                rel_norm = _normalize_quat_float(rel_raw)
+                if (
+                    not _all_finite(quat, rquat, rel_raw, rel_norm)
+                    or _frame_quat_needs_exact(
+                        lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
+                    )
+                    or _frame_quat_needs_exact(
+                        rlquat_raw, rlquat, rlocal_quat, rspec_lquat, rgquat_raw, rquat
+                    )
+                    or _quat_needs_exact(rel_raw, rel_norm)
+                    or _quat_mul_cancelled(inv_rquat, quat, rel_raw)
+                ) and _all_finite(lquat_raw, local_quat, rlquat_raw, rlocal_quat):
+                    q_f = _frame_quat_exact(lquat_raw, local_quat)
+                    rq_f = _frame_quat_exact(rlquat_raw, rlocal_quat)
+                    inv_rq_f = (rq_f[0], -rq_f[1], -rq_f[2], -rq_f[3])
+                    out[spec["name"]] = _normalize_quat_exact(
+                        _quat_mul_exact(inv_rq_f, q_f)
+                    )
+                else:
+                    out[spec["name"]] = list(rel_norm)
+            elif (
+                not _all_finite(quat)
+                or _frame_quat_needs_exact(
+                    lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
                 )
+            ) and _all_finite(lquat_raw, local_quat):
+                q_f = _frame_quat_exact(lquat_raw, local_quat)
+                out[spec["name"]] = _normalize_quat_exact(q_f)
             else:
                 out[spec["name"]] = [quat[0], quat[1], quat[2], quat[3]]
         elif stype == "framepos":
@@ -740,16 +976,35 @@ def compute_sensor_values(
                 neg_rpos = (-rpos[0], -rpos[1], -rpos[2])
                 diff = (pos[0] - rpos[0], pos[1] - rpos[1], pos[2] - rpos[2])
                 rot = quat_rotate(quat_conj(rquat), diff)
-                if (
+                needs_exact = (
                     not _all_finite(pos, rpos, diff, rot)
                     or _frame_pos_needs_exact(raw, off, pos)
                     or _frame_pos_needs_exact(rraw, roff, rpos)
                     or _frame_quat_needs_exact(
                         rlquat_raw, rlquat, rlocal_quat, rspec_lquat, rgquat_raw, rquat
                     )
-                    or _vec_sum_needs_exact(pos, neg_rpos, diff)
-                    or _rot_needs_exact(has_rrot, diff, rot)
-                ) and _all_finite(
+                )
+                if not needs_exact:
+                    if _all_finite(
+                        lpos,
+                        lquat_raw,
+                        local_pos,
+                        rlpos,
+                        rlquat_raw,
+                        rlocal_pos,
+                    ):
+                        pos_err = _frame_pos_err(raw, off)
+                        rpos_err = _frame_pos_err(rraw, roff)
+                    else:
+                        pos_err = 0.0
+                        rpos_err = 0.0
+                    diff_err = _add_up(
+                        _add_up(pos_err, rpos_err), _vec_sum_err(pos, neg_rpos)
+                    )
+                    needs_exact = _vec_sum_needs_exact(
+                        pos, neg_rpos, diff, a_err=pos_err, b_err=rpos_err
+                    ) or _rot_needs_exact(has_rrot, diff, rot, vec_err=diff_err)
+                if needs_exact and _all_finite(
                     lpos,
                     lquat_raw,
                     local_pos,
@@ -788,12 +1043,62 @@ def compute_sensor_values(
                 if stype == "frameyaxis"
                 else (0.0, 0.0, 1.0)
             )
-            axis = quat_rotate(quat, local_axis)
             ref = spec.get("ref")
             if ref is not None:
-                _, _, _, rquat, _, _, _ = _frame_state(ref)
-                axis = quat_rotate(quat_conj(rquat), axis)
-            out[spec["name"]] = list(axis)
+                rraw, raux, _, rquat, _, _, _ = _frame_state(ref)
+                _, rlquat_raw, rlquat, _, _, _, _, rlocal_quat = rraw
+                _, rspec_lquat, rgquat_raw, _ = raux
+                has_rrot = any(v != 0.0 for v in rlquat_raw[1:]) or any(
+                    v != 0.0 for v in rlocal_quat[1:]
+                )
+                inv_rquat = quat_conj(rquat)
+                rel_raw = quat_mul(inv_rquat, quat)
+                rel_quat = _normalize_quat_float(rel_raw)
+                axis = quat_rotate(rel_quat, local_axis)
+                if (
+                    not _all_finite(quat, rquat, rel_raw, rel_quat, axis)
+                    or _frame_quat_needs_exact(
+                        lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
+                    )
+                    or _frame_quat_needs_exact(
+                        rlquat_raw, rlquat, rlocal_quat, rspec_lquat, rgquat_raw, rquat
+                    )
+                    or _quat_needs_exact(rel_raw, rel_quat)
+                    or _quat_mul_cancelled(inv_rquat, quat, rel_raw)
+                    or _rot_needs_exact(has_rot or has_rrot, local_axis, axis)
+                ) and _all_finite(lquat_raw, local_quat, rlquat_raw, rlocal_quat):
+                    q_f = _frame_quat_exact(lquat_raw, local_quat)
+                    rq_f = _frame_quat_exact(rlquat_raw, rlocal_quat)
+                    inv_rq_f = (rq_f[0], -rq_f[1], -rq_f[2], -rq_f[3])
+                    rel_f = _quat_mul_exact(inv_rq_f, q_f)
+                    axis_f = _vec_to_fraction(local_axis)
+                    rot_f = (
+                        _quat_rotate_rational(rel_f, axis_f)
+                        if any(v != 0 for v in rel_f)
+                        else axis_f
+                    )
+                    out[spec["name"]] = [_fraction_to_float(v) for v in rot_f]
+                else:
+                    out[spec["name"]] = list(axis)
+            else:
+                axis = quat_rotate(quat, local_axis)
+                if (
+                    not _all_finite(axis)
+                    or _frame_quat_needs_exact(
+                        lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
+                    )
+                    or _rot_needs_exact(has_rot, local_axis, axis)
+                ) and _all_finite(lquat_raw, local_quat):
+                    q_f = _frame_quat_exact(lquat_raw, local_quat)
+                    axis_f = _vec_to_fraction(local_axis)
+                    rot_f = (
+                        _quat_rotate_rational(q_f, axis_f)
+                        if any(v != 0 for v in q_f)
+                        else axis_f
+                    )
+                    out[spec["name"]] = [_fraction_to_float(v) for v in rot_f]
+                else:
+                    out[spec["name"]] = list(axis)
         elif stype == "framelinvel":
             ref = spec.get("ref")
             if ref is not None:
@@ -834,19 +1139,62 @@ def compute_sensor_values(
                     or _vec_sum_needs_exact(pos, neg_rpos, rvec)
                 )
                 if not needs_exact:
-                    pos_err = _frame_off_err(lquat_raw, local_pos, off) + _vec_sum_err(
-                        lpos, off
+                    all_src_finite = _all_finite(
+                        lpos,
+                        lquat_raw,
+                        lvel,
+                        lang,
+                        local_pos,
+                        rlpos,
+                        rlquat_raw,
+                        rlvel,
+                        rlang,
+                        rlocal_pos,
                     )
-                    rpos_err = _frame_off_err(
-                        rlquat_raw, rlocal_pos, roff
-                    ) + _vec_sum_err(rlpos, roff)
-                    rvec_err = pos_err + rpos_err + _vec_sum_err(pos, neg_rpos)
-                    needs_exact = (
-                        _cross_needs_exact(rvec, rangvel, cor, a_err=rvec_err)
-                        or _vec_sum_needs_exact(linvel, neg_rlinvel, lv_diff)
-                        or _vec_sum_needs_exact(lv_diff, cor, rel_linvel)
-                        or _rot_needs_exact(has_rrot, rel_linvel, rot)
+                    if all_src_finite:
+                        pos_err = _frame_pos_err(raw, off)
+                        rpos_err = _frame_pos_err(rraw, roff)
+                        linvel_err = _frame_linvel_err(raw, aux)
+                        rlinvel_err = _frame_linvel_err(rraw, raux)
+                    else:
+                        pos_err = 0.0
+                        rpos_err = 0.0
+                        linvel_err = 0.0
+                        rlinvel_err = 0.0
+                    rvec_err = _add_up(
+                        _add_up(pos_err, rpos_err), _vec_sum_err(pos, neg_rpos)
                     )
+                    cor_err = _cross_err(rvec, rangvel, cor, a_err=rvec_err)
+                    if cor_err is None:
+                        needs_exact = True
+                    else:
+                        lv_diff_err = _add_up(
+                            _add_up(linvel_err, rlinvel_err),
+                            _vec_sum_err(linvel, neg_rlinvel),
+                        )
+                        rel_err = _add_up(
+                            _add_up(lv_diff_err, cor_err),
+                            _vec_sum_err(lv_diff, cor),
+                        )
+                        needs_exact = (
+                            _vec_sum_needs_exact(
+                                linvel,
+                                neg_rlinvel,
+                                lv_diff,
+                                a_err=linvel_err,
+                                b_err=rlinvel_err,
+                            )
+                            or _vec_sum_needs_exact(
+                                lv_diff,
+                                cor,
+                                rel_linvel,
+                                a_err=lv_diff_err,
+                                b_err=cor_err,
+                            )
+                            or _rot_needs_exact(
+                                has_rrot, rel_linvel, rot, vec_err=rel_err
+                            )
+                        )
                 if needs_exact and _all_finite(
                     lpos,
                     lquat_raw,
@@ -905,14 +1253,25 @@ def compute_sensor_values(
                     angvel[2] - rangvel[2],
                 )
                 rot = quat_rotate(quat_conj(rquat), rel_angvel)
-                if (
+                needs_exact = (
                     not (_all_finite(rel_angvel) and _all_finite(rot))
                     or _frame_quat_needs_exact(
                         rlquat_raw, rlquat, rlocal_quat, rspec_lquat, rgquat_raw, rquat
                     )
                     or _vec_sum_needs_exact(angvel, neg_rangvel, rel_angvel)
-                    or _rot_needs_exact(has_rrot, rel_angvel, rot)
-                ) and _all_finite(angvel, rangvel, rlquat_raw, rlocal_quat):
+                )
+                if not needs_exact:
+                    rel_angvel_err = (
+                        _vec_sum_err(angvel, neg_rangvel)
+                        if _all_finite(angvel, rangvel, rel_angvel)
+                        else 0.0
+                    )
+                    needs_exact = _rot_needs_exact(
+                        has_rrot, rel_angvel, rot, vec_err=rel_angvel_err
+                    )
+                if needs_exact and _all_finite(
+                    angvel, rangvel, rlquat_raw, rlocal_quat
+                ):
                     rel_f = (
                         Fraction(angvel[0]) - Fraction(rangvel[0]),
                         Fraction(angvel[1]) - Fraction(rangvel[1]),
@@ -940,8 +1299,16 @@ def compute_sensor_values(
             if (
                 not _all_finite(pos)
                 or _frame_pos_needs_exact(raw, off, pos)
+                # dir_err = 256 * eps already bounds unit-scale quat_mul rounding,
+                # so keep non-grazing/best_hi-skipped rays on the float fast path.
                 or _frame_quat_needs_exact(
-                    lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
+                    lquat_raw,
+                    lquat,
+                    local_quat,
+                    spec_lquat,
+                    gquat_raw,
+                    quat,
+                    check_cancel=False,
                 )
             ) and _all_finite(lpos, lquat_raw, local_pos, local_quat):
                 best_f = _eval_exact_rangefinder(
@@ -960,7 +1327,10 @@ def compute_sensor_values(
                     continue
                 sum_err = _vec_sum_err(lpos, off) if _all_finite(lpos, off) else 0.0
                 o_err = (
-                    2.0 * (_frame_off_err(lquat_raw, local_pos, off) + sum_err)
+                    _mul_up(
+                        2.0,
+                        _add_up(_frame_off_err(lquat_raw, local_pos, off), sum_err),
+                    )
                     if _all_finite(lpos, lquat_raw, local_pos, off)
                     else 0.0
                 )
@@ -3889,11 +4259,9 @@ def compute_collider_contacts(
         exact_col_quats = True
         qaf_exact_cyl: tuple[float, float, float, float] | None = None
         if inputs_finite and not needs_exact:
-            pose_err = (
-                off_err
-                + sum_err
-                + rot_err
-                + (cap_sum_err if shape == "capsule" else 0.0)
+            pose_err = _add_up(
+                _add_up(off_err, sum_err),
+                _add_up(rot_err, cap_sum_err if shape == "capsule" else 0.0),
             )
             if not math.isfinite(pose_err):
                 needs_exact = True
