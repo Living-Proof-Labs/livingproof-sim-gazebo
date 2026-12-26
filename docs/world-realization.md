@@ -141,9 +141,9 @@ when no single valid realization matches:
 - When the selected (matched or sole) `*.gazebo.json` file has a missing,
   empty, or non-string `world_format`, it reports the invalid `world_format`
   and instructs setting it to a non-empty string.
-- When a `livingproof-world/0.4` spec matches no explicit realization in the
-  built-in directory and has invalid identity tokens, it reports the allowed
-  ASCII token format.
+- When a `livingproof-world/0.4` spec has matching requested and received world
+  id and version, matches no explicit realization in the built-in directory, and
+  has invalid identity tokens, it reports the allowed ASCII token format.
 
 Gazebo is not started in any of these cases.
 
@@ -232,7 +232,8 @@ copied from. The package does not import those fixtures.
 The probe is a sliding sphere: three prismatic joints and no rotation. Its
 radius, density, friction, and speed limit come from the realization. It starts
 at the requested `start` pose place (or `spawn-centre`, falling back to the
-first `pose` place when `start` is omitted), offset by one radius along the
+first `pose` place, or `[0.0, 0.0, 0.0]` when the spec has no `pose` place, when
+`start` is omitted), offset by one radius along the
 supporting surface normal (straight up on flat floors, steps, stepped ramps,
 points inside a walkable flat box within the `1e-3` m top band, and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or

@@ -3419,15 +3419,18 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
     # Non-string, unhashable, and huge-int identities are refused cleanly without
     # TypeError or Python's 4300-digit integer repr ValueError.
     huge_id = 10**10000
+    nan_id = float("nan")
     for bad_id, bad_ver in (
         (None, "0.1.0"),
         (123, "0.1.0"),
         (huge_id, "0.1.0"),
+        (nan_id, "0.1.0"),
         (["phase-c-future-world"], "0.1.0"),
         ({"id": "phase-c-future-world"}, "0.1.0"),
         ("phase-c-future-world", None),
         ("phase-c-future-world", 1),
         ("phase-c-future-world", huge_id),
+        ("phase-c-future-world", nan_id),
         ("phase-c-future-world", ["0.1.0"]),
         ("phase-c-future-world", {"v": "0.1.0"}),
     ):
@@ -3443,11 +3446,22 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
             )
         bad_msg = str(raised_bad.value)
         assert bad_msg
-        if not isinstance(bad_id, (list, dict)) and not isinstance(
-            bad_ver, (list, dict)
-        ):
-            assert "ASCII world_id and content_version tokens" in bad_msg
-            assert "format None" not in bad_msg
+        assert "ASCII world_id and content_version tokens" in bad_msg
+        assert "format None" not in bad_msg
+        assert raised_bad.value.reason == "invalid_identity"
+
+    # Mismatched non-scalar and NaN identities stay unregistered.
+    for req_id, doc_id in ((["a"], ["b"]), (float("nan"), "other-world")):
+        bad_doc = copy.deepcopy(future)
+        bad_doc["id"] = doc_id
+        with pytest.raises(realization.SpecMismatch) as raised_mismatch:
+            realization.accept(
+                bad_doc,
+                sha256=digest,
+                world_id=req_id,
+                content_version="0.1.0",
+            )
+        assert raised_mismatch.value.reason == "unregistered"
 
     # Empty custom root with mismatched undeclared identities also preserves doc identity.
     with pytest.raises(realization.SpecMismatch) as raised_empty:
@@ -11338,7 +11352,7 @@ def test_contact_validation_sphere_precision_and_subnormal_capsule(monkeypatch) 
     unit_box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0], "quat": ident}
 
     # 1. _safe_vec rejects strings, bytes, ranges, bool elements, and wrong lengths
-    #    while preserving _safe_float's numeric-string scalar contract (line 4605).
+    #    while preserving _safe_float's numeric-string scalar contract (lines 4678-4685).
     assert realization._safe_float(True) is None
     assert realization._safe_float(1) == 1.0
     assert realization._safe_float("1.0") == 1.0
@@ -15119,14 +15133,26 @@ def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
     theta = math.radians(20.0)
     pt = [-0.0013 * math.sin(theta), 0.0, 0.001 + 0.0013 * math.cos(theta)]
     expected_normal = (-math.sin(theta), 0.0, math.cos(theta))
-    for role in ("step", "floor"):
-        thin_slab_above = {
-            "name": f"thin-slab-above-{role}",
-            "type": "box",
-            "role": role,
-            "centre": [0.0, 0.0, pt[2] + 0.0004],
-            "size": [2.0, 2.0, 0.0004],
-        }
+    for role in ("step", "floor", "ramp"):
+        if role == "ramp":
+            thin_slab_above = {
+                "name": "thin-slab-above-ramp",
+                "type": "steps",
+                "role": "ramp",
+                "centre": [0.0, 0.0, pt[2] + 0.0004],
+                "size": [2.0, 2.0, 0.0004],
+                "axis": "x",
+                "uphill": "+",
+                "steps": 1,
+            }
+        else:
+            thin_slab_above = {
+                "name": f"thin-slab-above-{role}",
+                "type": "box",
+                "role": role,
+                "centre": [0.0, 0.0, pt[2] + 0.0004],
+                "size": [2.0, 2.0, 0.0004],
+            }
         normal = realization._surface_normal_at(pt, [ramp, thin_slab_above], 0.1)
         assert all(
             math.isclose(a, b, abs_tol=1e-12) for a, b in zip(normal, expected_normal)
@@ -15149,7 +15175,14 @@ def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
 
 
 def test_start_pose_rejects_invalid_direct_caller_inputs(tmp_path):
+    from collections import UserString
+    from decimal import Decimal
+    from fractions import Fraction
+
     class _FloatSub(float):
+        pass
+
+    class _IntSub(int):
         pass
 
     xml = """<mujoco model="sp-check">
@@ -15174,10 +15207,20 @@ def test_start_pose_rejects_invalid_direct_caller_inputs(tmp_path):
     }
     for bad_pose in (
         "123",
+        UserString("123"),
+        b"123",
+        bytearray(b"123"),
+        memoryview(b"123"),
+        range(3),
+        {"x": 0.0, "y": 0.0, "z": 0.0},
+        {0.0, 1.0, 2.0},
         (1.0, 2.0),
         (1.0, 2.0, 0.0, 0.0, 0.0),
         (True, 0.0, 0.0),
         ("1.0", 0.0, 0.0),
+        (Decimal("1.0"), 0.0, 0.0),
+        (Fraction(1, 2), 0.0, 0.0),
+        (_IntSub(1), 0.0, 0.0),
         (_FloatSub(1.0), 0.0, 0.0),
         (10**5000, 0.0, 0.0),
     ):
@@ -17064,6 +17107,343 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
         worker.configure_transport_env()
         assert os.environ["GZ_IP"] == "127.0.0.1"
         assert os.environ["GZ_PARTITION"].startswith("livingproof_world_")
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")
+
+
+def test_realization_loader_duplicates_xml_version_and_worker_stderr(tmp_path):
+    from unittest.mock import patch
+
+    # 1. load_realizations accepts str root and wraps invalid UTF-8 / oversized JSON ints.
+    assert realization.load_realizations(str(tmp_path / "missing")) == []
+    bad_utf8 = tmp_path / "bad-utf8"
+    bad_utf8.mkdir()
+    (bad_utf8 / "bad.gazebo.json").write_bytes(b"\xff\xfe")
+    with pytest.raises(realization.SpecError, match="bad.gazebo.json.*UTF-8"):
+        realization.load_realizations(bad_utf8)
+
+    bad_int = tmp_path / "bad-int"
+    bad_int.mkdir()
+    (bad_int / "huge.gazebo.json").write_text(
+        '{"world_id": ' + ("9" * 5000) + "}", encoding="utf-8"
+    )
+    with pytest.raises(realization.SpecError, match="huge.gazebo.json.*not valid JSON"):
+        realization.load_realizations(bad_int)
+
+    # 2. accept() refuses duplicate (world_id, world_version) files even when
+    #    world_format differs or is empty/corrupt.
+    def _minimal_04_world(world_id: str, version: str) -> dict:
+        return {
+            "id": world_id,
+            "content_version": version,
+            "format": realization.FORMAT_04,
+            "units": "m",
+            "dimensions": {
+                "wall_height": 2.0,
+                "clear_width": 2.0,
+                "wall_thickness": 0.2,
+                "floor_thickness": 0.2,
+            },
+            "geometry": [
+                {
+                    "name": "floor",
+                    "type": "box",
+                    "role": "floor",
+                    "centre": [0.0, 0.0, -0.1],
+                    "size": [4.0, 4.0, 0.2],
+                }
+            ],
+            "places": [],
+        }
+
+    def _write_realization(folder, filename, wid, ver, fmt):
+        folder.mkdir(parents=True, exist_ok=True)
+        payload = {
+            **realization.default_realization(wid, ver, world_format=fmt),
+        }
+        (folder / filename).write_text(json.dumps(payload), encoding="utf-8")
+
+    doc_04 = _minimal_04_world(world_id="dup-world", version="0.1.0")
+    digest = hashlib.sha256(json.dumps(doc_04).encode("utf-8")).hexdigest()
+    dup_fmt_root = tmp_path / "dup-fmt"
+    _write_realization(dup_fmt_root, "a.gazebo.json", "dup-world", "0.1.0", "")
+    _write_realization(
+        dup_fmt_root, "b.gazebo.json", "dup-world", "0.1.0", realization.FORMAT_04
+    )
+    with pytest.raises(realization.SpecMismatch) as raised_req:
+        realization.accept(
+            doc_04,
+            sha256=digest,
+            world_id="dup-world",
+            content_version="0.1.0",
+            root=dup_fmt_root,
+        )
+    assert raised_req.value.reason == "duplicate_request"
+
+    with pytest.raises(realization.SpecMismatch) as raised_doc:
+        realization.accept(
+            doc_04,
+            sha256=digest,
+            world_id="other-world",
+            content_version="0.1.0",
+            root=dup_fmt_root,
+        )
+    assert raised_doc.value.reason == "duplicate_document"
+
+    # 3. supported() / to_sdf() rejects invalid XML 1.0 chars in content_version.
+    bad_ver_doc = _minimal_04_world(world_id="xml-check", version="0.1.0\x00")
+    bad_ver_ext = realization.default_realization(
+        "xml-check", "0.1.0\x00", world_format=realization.FORMAT_04
+    )
+    with pytest.raises(
+        realization.Unsupported, match="world content_version .*invalid XML characters"
+    ):
+        realization.supported(bad_ver_doc, bad_ver_ext)
+
+    # 4. _worker() falls back to stdout when stderr is whitespace-only.
+    class _FakeProc:
+        def __init__(self, returncode, stdout, stderr):
+            self.returncode = returncode
+            self._stdout = stdout
+            self._stderr = stderr
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def communicate(self, timeout=None):
+            return self._stdout, self._stderr
+
+    for returncode, stdout, stderr, expected in (
+        (1, "fallback-exit-detail\n", "  \n", "fallback-exit-detail"),
+        (0, "   \n", " \t ", "Gazebo worker returned no output: "),
+        (0, "not-json-detail\n", "\n  ", "not-json-detail"),
+    ):
+        fake = _FakeProc(returncode, stdout, stderr)
+        with (
+            patch.object(realization.subprocess, "Popen", return_value=fake),
+            pytest.raises(RuntimeError) as raised_worker,
+        ):
+            realization._worker("<sdf/>", {"models": [], "markers": []})
+        if returncode == 0 and stdout.strip() == "":
+            assert str(raised_worker.value) == expected
+        else:
+            assert expected in str(raised_worker.value)
+
+    # 5. region-visual--<place> keeps '/' unchanged while marker links replace '/'.
+    slash_world, _ = _load_fixture("obstacles.json")
+    slash_world = copy.deepcopy(slash_world)
+    slash_world["places"].append(
+        {
+            "name": "zone/bay",
+            "type": "region",
+            "x": [0.0, 1.0],
+            "y": [0.0, 1.0],
+        }
+    )
+    slash_ext = realization.default_realization(
+        slash_world["id"],
+        slash_world["content_version"],
+        world_format=realization.FORMAT_04,
+    )
+    sdf = realization.to_sdf(slash_world, slash_ext)
+    assert '<link name="zone--bay--min">' in sdf
+    assert '<link name="zone--bay--max">' in sdf
+    assert '<link name="region-visual--zone/bay">' in sdf
+
+
+def test_same_unvalidated_value_and_accept_edge_cases():
+    from decimal import Decimal
+
+    class _ListSub(list):
+        pass
+
+    class _RaiseEq:
+        def __eq__(self, other):
+            raise RuntimeError("eq exploded")
+
+    # Deep non-cyclic nesting (lists and tuple dict keys) does not recurse.
+    deep_a: object = 0
+    deep_b: object = 0
+    deep_key_a: object = 0
+    deep_key_b: object = 0
+    for _ in range(1200):
+        deep_a = [deep_a]
+        deep_b = [deep_b]
+        deep_key_a = (deep_key_a,)
+        deep_key_b = (deep_key_b,)
+    assert realization._same_unvalidated_value(deep_a, deep_b) is True
+    assert realization._same_unvalidated_value({deep_key_a: 1}, {deep_key_b: 1}) is True
+
+    # Cyclic exact containers compare without RecursionError.
+    cyc_a: list = []
+    cyc_a.append(cyc_a)
+    cyc_b: list = []
+    cyc_b.append(cyc_b)
+    assert realization._same_unvalidated_value(cyc_a, cyc_b) is True
+    cyc_dict_a: dict = {}
+    cyc_dict_a["self"] = cyc_dict_a
+    cyc_dict_b: dict = {}
+    cyc_dict_b["self"] = cyc_dict_b
+    assert realization._same_unvalidated_value(cyc_dict_a, cyc_dict_b) is True
+
+    # Unsupported types, subclasses, Decimal("sNaN"), and raising __eq__ return False.
+    sub_a = _ListSub()
+    sub_a.append(sub_a)
+    sub_b = _ListSub()
+    sub_b.append(sub_b)
+    for left, right in (
+        (sub_a, sub_b),
+        (Decimal("sNaN"), Decimal("sNaN")),
+        (_RaiseEq(), _RaiseEq()),
+        ({True}, {1}),
+        (frozenset({float("nan")}), frozenset({float("nan")})),
+        ({True: 1}, {1: 1}),
+        ({1: 1}, {1.0: 1}),
+        ({0: 1}, {-0.0: 1}),
+        ({False: 1}, {0: 1}),
+        ({(True,): 1}, {(1,): 1}),
+        ({(float("nan"),): 1}, {("nan",): 1}),
+        ({float("nan"): 1}, {float("nan"): 2}),
+    ):
+        assert realization._same_unvalidated_value(left, right) is False
+
+    # NaN dict keys (and tuple keys containing NaN) match reflexively.
+    assert (
+        realization._same_unvalidated_value({float("nan"): 1}, {float("nan"): 1})
+        is True
+    )
+    assert (
+        realization._same_unvalidated_value({(float("nan"),): 1}, {(float("nan"),): 1})
+        is True
+    )
+
+    # accept() reports invalid_identity for matching deep/cyclic/NaN-key 0.4 identities
+    # and stays unregistered without crashing on unsupported direct-caller objects.
+    doc_04, digest = _load_fixture("obstacles.json")
+    for bad_id in (deep_a, cyc_a, {float("nan"): 1}):
+        bad_doc = copy.deepcopy(doc_04)
+        bad_doc["id"] = bad_id
+        with pytest.raises(realization.SpecMismatch) as raised:
+            realization.accept(
+                bad_doc,
+                sha256=digest,
+                world_id=bad_id,
+                content_version=bad_doc["content_version"],
+            )
+        assert raised.value.reason == "invalid_identity"
+
+    for bad_id in (sub_a, Decimal("sNaN"), _RaiseEq()):
+        bad_doc = copy.deepcopy(doc_04)
+        bad_doc["id"] = bad_id
+        with pytest.raises(realization.SpecMismatch) as raised:
+            realization.accept(
+                bad_doc,
+                sha256=digest,
+                world_id=bad_id,
+                content_version=bad_doc["content_version"],
+            )
+        assert raised.value.reason == "unregistered"
+
+
+def test_world_worker_validates_required_run_and_reset_keys(tmp_path, monkeypatch):
+    import types
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_msgs10 = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    for name in ("Joint", "Link", "Model", "TestFixture", "World", "world_entity"):
+        setattr(gz_sim8, name, object)
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = object
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.msgs10", gz_msgs10)
+    monkeypatch.setitem(sys.modules, "gz.msgs10.contacts_pb2", gz_contacts)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    monkeypatch.setitem(sys.modules, "gz.transport13", gz_transport)
+
+    import importlib
+
+    import livingproof_sim_gazebo as pkg
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        for bad, match in (
+            ('{"models": [], "markers": [], "run": {"settle": 0.0}}', r"scenario\.dt"),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "run": {}}',
+                r"scenario\.run\.settle",
+            ),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "run": {"seconds": 0.1}}',
+                r"scenario\.run\.settle",
+            ),
+            (
+                '{"models": [], "markers": [], "reset": {"seconds": 0.1, "speed": 0.25}}',
+                r"scenario\.dt",
+            ),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "reset": {"speed": 0.25}}',
+                r"scenario\.reset\.seconds",
+            ),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "reset": {"seconds": 0.1}}',
+                r"scenario\.reset\.speed",
+            ),
+        ):
+            with pytest.raises(SystemExit, match=match):
+                worker._load_scenario(bad)
+
+        # Direct reset_main() calls bypassing _load_scenario also reject missing keys.
+        for bad_scenario, match in (
+            (
+                {
+                    "models": [],
+                    "markers": [],
+                    "reset": {"seconds": 0.1, "speed": 0.25},
+                },
+                r"scenario\.dt",
+            ),
+            (
+                {"models": [], "markers": [], "dt": 0.001, "reset": {"speed": 0.25}},
+                r"scenario\.reset\.seconds",
+            ),
+            (
+                {"models": [], "markers": [], "dt": 0.001, "reset": {"seconds": 0.1}},
+                r"scenario\.reset\.speed",
+            ),
+        ):
+            with pytest.raises(SystemExit, match=match):
+                worker.reset_main(tmp_path / "w.sdf", bad_scenario)
+
+        # Direct main() call with empty run {} does not enter readback mode.
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(tmp_path / "w.sdf"),
+                '{"models": [], "markers": [], "dt": 0.001, "run": {}}',
+            ],
+        )
+        with pytest.raises(SystemExit, match=r"scenario\.run\.settle"):
+            worker.main()
     finally:
         if prev is None:
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
