@@ -13,7 +13,6 @@ import math
 import os
 import sys
 import time
-import traceback
 import uuid
 from collections.abc import Sequence
 from contextlib import suppress
@@ -4449,6 +4448,20 @@ def _sim_time_seconds(info: Any) -> float | None:
     return float(sim_time)
 
 
+class _CategorizedWorkerError(RuntimeError):
+    """RuntimeError carrying a safe diagnostic category for IPC replies."""
+
+    def __init__(self, message: str, *, category: str) -> None:
+        super().__init__(message)
+        self.category = category
+
+
+def _report_local_stderr(message: str) -> None:
+    with suppress(OSError):
+        sys.stderr.write(f"{message}\n")
+        sys.stderr.flush()
+
+
 def step_control_period(
     server: Any,
     state: dict[str, Any],
@@ -4469,6 +4482,7 @@ def step_control_period(
     if targets:
         state["targets"] = {k: float(v) for k, v in targets.items()}
     state["error"] = None
+    state["error_category"] = None
     state["snapshot"] = None
     state["step_updates"] = 0
     state["target_updates"] = period_steps
@@ -4481,15 +4495,18 @@ def step_control_period(
         state["target_updates"] = None
 
     if state["error"] is not None:
-        raise RuntimeError(str(state["error"]))
+        category = str(state.get("error_category") or "worker_callback_error")
+        raise _CategorizedWorkerError(str(state["error"]), category=category)
     if ran is False:
-        raise RuntimeError(
-            "Gazebo server.run() returned False before completing the control period"
+        raise _CategorizedWorkerError(
+            "Gazebo server.run() returned False before completing the control period",
+            category="server_run_failed",
         )
     step_updates = int(state.get("step_updates", 0))
     if step_updates < period_steps:
-        raise RuntimeError(
-            f"Gazebo step recorded {step_updates} updates, expected {period_steps}"
+        raise _CategorizedWorkerError(
+            f"Gazebo step recorded {step_updates} updates, expected {period_steps}",
+            category="step_incomplete",
         )
     end_iterations = int(state.get("iterations", 0))
     advanced_iterations = end_iterations - start_iterations
@@ -4635,12 +4652,12 @@ class ScreencastRecorder:
                     if saved is not None:
                         break
                 if saved is not None:
-                    self._transport_missed = True
                     break
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
         if latest is not None:
+            self._transport_missed = False
             self._encoder.encode(latest[1], time_s)
             return
         self._transport_missed = True
@@ -4657,7 +4674,9 @@ class ScreencastRecorder:
                 self._first_frame_wait_s += time.monotonic() - started
                 if self._first_frame_wait_s < self._sc.FIRST_FRAME_TOTAL_WAIT_S:
                     return
-            raise RuntimeError(self._missing_image_error())
+            raise _CategorizedWorkerError(
+                self._missing_image_error(), category="screencast_no_image"
+            )
         self._encoder.encode(saved, time_s)
 
     def _missing_image_error(self) -> str:
@@ -4704,7 +4723,9 @@ class ScreencastRecorder:
                     if saved is not None:
                         self._encoder.encode(saved, 0.0)
             if not self._encoder.frames:
-                raise RuntimeError(self._missing_image_error())
+                raise _CategorizedWorkerError(
+                    self._missing_image_error(), category="screencast_no_image"
+                )
             reference = self._encoder.finish()
             self._result_path.write_text(json.dumps(reference), encoding="utf-8")
             return paused_server_started
@@ -4740,9 +4761,14 @@ def run_command_loop(
         if msg.get("cmd") == "stop":
             break
         if msg.get("cmd") != "step":
+            _report_local_stderr(f"unknown command {msg.get('cmd')!r}")
             stdout.write(
                 json.dumps(
-                    {"ok": False, "error": f"unknown command {msg.get('cmd')!r}"}
+                    {
+                        "ok": False,
+                        "category": "unknown_command",
+                        "error": "unknown_command",
+                    }
                 )
                 + "\n"
             )
@@ -4755,7 +4781,16 @@ def run_command_loop(
             if cast is not None:
                 cast.after_step(snapshot, state.get("sim_time_s"))
         except RuntimeError as exc:
-            stdout.write(json.dumps({"ok": False, "error": str(exc)}) + "\n")
+            _report_local_stderr(f"{type(exc).__name__}: {exc}")
+            category = (
+                exc.category
+                if isinstance(exc, _CategorizedWorkerError)
+                else f"worker_error:{type(exc).__name__}"
+            )
+            stdout.write(
+                json.dumps({"ok": False, "category": category, "error": category})
+                + "\n"
+            )
             stdout.flush()
             raise SystemExit(1) from exc
         stdout.write(json.dumps({"ok": True, "values": snapshot}) + "\n")
@@ -4769,8 +4804,10 @@ def configure_transport_env() -> None:
     GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
     """
 
-    os.environ.setdefault("GZ_IP", "127.0.0.1")
-    os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{uuid.uuid4().hex}")
+    if not os.environ.get("GZ_IP"):
+        os.environ["GZ_IP"] = "127.0.0.1"
+    if not os.environ.get("GZ_PARTITION"):
+        os.environ["GZ_PARTITION"] = f"livingproof_screencast_{uuid.uuid4().hex}"
 
 
 def make_post_update(
@@ -4863,9 +4900,10 @@ def make_post_update(
             sim_time_s = _sim_time_seconds(info)
             if sim_time_s is not None:
                 state["sim_time_s"] = sim_time_s
-        except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = f"{type(exc).__name__}: {exc}"
+                state["error_category"] = f"worker_callback_error:{type(exc).__name__}"
 
     return post
 
@@ -4994,9 +5032,10 @@ def main() -> None:
             )
             for jname, total_tau in tau_by_joint.items():
                 state["joints"][jname].set_force(ecm, [total_tau])
-        except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = f"{type(exc).__name__}: {exc}"
+                state["error_category"] = f"worker_callback_error:{type(exc).__name__}"
 
     post = make_post_update(
         resolve_entities=_resolve_entities,
@@ -5052,10 +5091,12 @@ def main() -> None:
     if cast is not None:
         try:
             paused_started = cast.finish(fixture.server())
-        except BaseException:
+        except BaseException as exc:
             if cast.paused_server_started:
                 with suppress(OSError):
-                    traceback.print_exc(file=sys.stderr)
+                    sys.stderr.write(
+                        f"screencast_finish_failed: {type(exc).__name__}\n"
+                    )
                     sys.stdout.flush()
                     sys.stderr.flush()
                 os._exit(1)

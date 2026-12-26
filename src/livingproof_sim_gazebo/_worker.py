@@ -2,28 +2,73 @@
 
 import hashlib
 import json
+import math
+import os
 import sys
+import uuid
 from pathlib import Path
+
+
+def configure_transport_env() -> None:
+    """Keep Gazebo Transport discovery on loopback in this run's own partition.
+
+    Call before gz.transport or gz.sim is imported, because discovery reads
+    GZ_IP and GZ_PARTITION when it starts. Explicit non-empty caller values are kept.
+    """
+
+    if not os.environ.get("GZ_IP"):
+        os.environ["GZ_IP"] = "127.0.0.1"
+    if not os.environ.get("GZ_PARTITION"):
+        os.environ["GZ_PARTITION"] = f"livingproof_demo_{uuid.uuid4().hex}"
+
+
+if __name__ == "__main__":
+    configure_transport_env()
 
 import gz.math7  # noqa: F401 -- registers Pose3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
 
 def main():
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: _worker <world.sdf> <positive-steps>")
     path = Path(sys.argv[1])
-    steps = int(sys.argv[2])
+    try:
+        steps = int(sys.argv[2])
+    except ValueError as exc:
+        raise SystemExit("steps must be a positive integer") from exc
+    if steps < 1:
+        raise SystemExit("steps must be a positive integer")
     fixture = TestFixture(str(path))
     samples = []
+    state = {"error": None}
 
     def post(info, ecm):
-        model = Model(World(world_entity(ecm)).model_by_name(ecm, "ball"))
-        pose = Link(model.link_by_name(ecm, "body")).world_pose(ecm)
-        if pose is not None:
-            samples.append({"step": info.iterations, "z_m": pose.pos().z()})
+        if state["error"] is not None or getattr(info, "paused", False):
+            return
+        try:
+            model = Model(World(world_entity(ecm)).model_by_name(ecm, "ball"))
+            pose = Link(model.link_by_name(ecm, "body")).world_pose(ecm)
+            if pose is not None:
+                z = pose.pos().z()
+                if not math.isfinite(z):
+                    raise RuntimeError(
+                        f"non-finite ball z position at iteration {info.iterations}"
+                    )
+                samples.append({"step": info.iterations, "z_m": z})
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
+            if state["error"] is None:
+                state["error"] = exc
 
     fixture.on_post_update(post)
     fixture.finalize()
-    fixture.server().run(True, steps, False)
+    ran = fixture.server().run(True, steps, False)
+    if state["error"] is not None:
+        raise state["error"]
+    if ran is False:
+        raise RuntimeError(
+            "Gazebo server.run() returned False before completing demo steps"
+        )
     if len(samples) != steps:
         raise RuntimeError(f"expected {steps} samples, got {len(samples)}")
     print(
@@ -34,7 +79,8 @@ def main():
                 "timestep_seconds": 0.001,
                 "simulation_time_seconds": steps * 0.001,
                 "trajectory": samples,
-            }
+            },
+            allow_nan=False,
         )
     )
 

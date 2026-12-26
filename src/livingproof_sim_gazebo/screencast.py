@@ -151,10 +151,9 @@ def add_camera(
 
 def _rpy(w: float, x: float, y: float, z: float) -> tuple[float, float, float]:
     """Roll, pitch, yaw of a quaternion (SDF pose angles)."""
-    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
-    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
-    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
-    return roll, pitch, yaw
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_to_rpy
+
+    return quat_to_rpy((w, x, y, z))
 
 
 def tracking_pose(
@@ -344,15 +343,16 @@ class CameraMover:
 
 def saved_frames(directory: Path) -> list[Path]:
     """PNG frames the screencast camera has written, oldest first."""
-    frames: list[Path] = []
+    frames: list[tuple[int, Path]] = []
     for path in directory.glob("*.png"):
         try:
-            if path.stat().st_size > 0:
-                frames.append(path)
+            st = path.stat()
         except OSError:
             continue
-    frames.sort(key=lambda item: item.stat().st_mtime_ns)
-    return frames
+        if st.st_size > 0:
+            frames.append((st.st_mtime_ns, path))
+    frames.sort(key=lambda item: item[0])
+    return [path for _, path in frames]
 
 
 def read_saved_frame(path: Path) -> bytes | None:

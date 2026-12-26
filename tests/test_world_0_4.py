@@ -3631,6 +3631,7 @@ def test_accept_spec_mismatch_identity_cases(tmp_path: Path):
     f_msg = str(raised_f.value)
     assert "duplicate realization files" in f_msg
     assert "received world spec" in f_msg
+    assert "requested id 'requested-world'" in f_msg
     assert "no registered realization" not in f_msg
     assert "add a matching" not in f_msg
     assert str(dup_doc_root) in f_msg
@@ -12356,12 +12357,16 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
             )
 
     # 6. realization._worker guards empty stdout cleanly.
-    def _empty_run(*args, **kwargs):
-        return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="empty")
+    class _EmptyPopen:
+        returncode = 0
 
-    monkeypatch.setattr(subprocess, "run", _empty_run)
-    with pytest.raises(RuntimeError, match="no output"):
-        realization._worker("<sdf/>", {"models": [], "markers": []})
+        def communicate(self, timeout=None):
+            return "", "empty"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", lambda *args, **kwargs: _EmptyPopen())
+        with pytest.raises(RuntimeError, match="no output"):
+            realization._worker("<sdf/>", {"models": [], "markers": []})
 
     # 7. _world_worker normalizes non-unit/subnormal/huge quaternions, rejects NaN/Inf, and formats axis safely.
     import livingproof_sim_gazebo as pkg
@@ -12544,7 +12549,7 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
         monkeypatch.setattr(
             _json,
             "loads",
-            lambda _s: {
+            lambda _s, **_kw: {
                 "models": [],
                 "markers": [],
                 "dt": 0.001,
@@ -16497,28 +16502,37 @@ def test_world_worker_transport_isolation_and_run_guards(
     real_subprocess_run = subprocess.run
     captured_envs: list[dict[str, str]] = []
 
-    def _fake_run(_cmd, **kwargs):
+    class _FakePopen:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return '{"ok": true}\n', ""
+
+    def _fake_popen(_cmd, **kwargs):
         captured_envs.append(kwargs["env"])
-        return subprocess.CompletedProcess(
-            args=_cmd, returncode=0, stdout='{"ok": true}\n', stderr=""
-        )
+        return _FakePopen()
 
-    monkeypatch.setattr(subprocess, "run", _fake_run)
-    monkeypatch.delenv("GZ_IP", raising=False)
-    monkeypatch.delenv("GZ_PARTITION", raising=False)
-    assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {"ok": True}
-    assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {"ok": True}
-    assert captured_envs[0]["GZ_IP"] == "127.0.0.1"
-    assert captured_envs[0]["GZ_PARTITION"].startswith("livingproof_world_")
-    assert captured_envs[0]["GZ_PARTITION"] != captured_envs[1]["GZ_PARTITION"]
-    assert "GZ_IP" not in os.environ
-    assert "GZ_PARTITION" not in os.environ
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "Popen", _fake_popen)
+        mp.delenv("GZ_IP", raising=False)
+        mp.delenv("GZ_PARTITION", raising=False)
+        assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {
+            "ok": True
+        }
+        assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {
+            "ok": True
+        }
+        assert captured_envs[0]["GZ_IP"] == "127.0.0.1"
+        assert captured_envs[0]["GZ_PARTITION"].startswith("livingproof_world_")
+        assert captured_envs[0]["GZ_PARTITION"] != captured_envs[1]["GZ_PARTITION"]
+        assert "GZ_IP" not in os.environ
+        assert "GZ_PARTITION" not in os.environ
 
-    monkeypatch.setenv("GZ_IP", "10.0.0.9")
-    monkeypatch.setenv("GZ_PARTITION", "custom_partition")
-    realization._worker("<sdf/>", {"models": [], "markers": []})
-    assert captured_envs[2]["GZ_IP"] == "10.0.0.9"
-    assert captured_envs[2]["GZ_PARTITION"] == "custom_partition"
+        mp.setenv("GZ_IP", "10.0.0.9")
+        mp.setenv("GZ_PARTITION", "custom_partition")
+        realization._worker("<sdf/>", {"models": [], "markers": []})
+        assert captured_envs[2]["GZ_IP"] == "10.0.0.9"
+        assert captured_envs[2]["GZ_PARTITION"] == "custom_partition"
 
     # 1b. __main__ sets GZ_IP/GZ_PARTITION before importing gz.transport13.
     fake_gz_dir = tmp_path / "fake_gz"
@@ -16862,6 +16876,199 @@ def test_world_worker_transport_isolation_and_run_guards(
             sys.modules.pop(worker_name, None)
         else:
             sys.modules[worker_name] = prev_worker
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")
+
+
+def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
+    import json
+    import os
+    import subprocess
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import realization
+
+    # Malformed realization JSON names the offending file.
+    bad_root = tmp_path / "bad-realizations"
+    bad_root.mkdir()
+    (bad_root / "broken.gazebo.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(realization.SpecError, match="broken\\.gazebo\\.json"):
+        realization.load_realizations(bad_root)
+
+    # _worker passes scenario via @scenario.json, guards empty GZ_IP/GZ_PARTITION,
+    # rejects NaN/non-object JSON, falls back to stdout on nonzero exit, and kills
+    # the process group on timeout.
+    calls = []
+
+    class _FakePopen:
+        pid = 999997
+
+        def __init__(
+            self,
+            cmd,
+            stdout_val="",
+            stderr_val="",
+            rc=0,
+            timeout_once=False,
+            interrupt_once=False,
+        ):
+            calls.append((cmd, self._last_kwargs))
+            self._stdout = stdout_val
+            self._stderr = stderr_val
+            self.returncode = rc
+            self._timeout_once = timeout_once
+            self._interrupt_once = interrupt_once
+            self._timed_out = False
+            self.killed = False
+            # Verify @scenario.json exists and holds valid JSON while worker runs.
+            assert cmd[-1].startswith("@")
+            self.scenario_data = json.loads(
+                Path(cmd[-1][1:]).read_text(encoding="utf-8")
+            )
+
+        def communicate(self, timeout=None):
+            if self._timeout_once and not self._timed_out:
+                self._timed_out = True
+                raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
+            if self._interrupt_once and not self._timed_out:
+                self._timed_out = True
+                raise KeyboardInterrupt
+            return self._stdout, self._stderr
+
+        def kill(self):
+            self.killed = True
+
+    created_procs = []
+
+    def _make_popen(**resp):
+        def _factory(cmd, **kwargs):
+            _FakePopen._last_kwargs = kwargs
+            proc = _FakePopen(cmd, **resp)
+            created_procs.append(proc)
+            return proc
+
+        return _factory
+
+    monkeypatch.setenv("GZ_IP", "")
+    monkeypatch.setenv("GZ_PARTITION", "")
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        _make_popen(stdout_val='{"ok": true}\n', stderr_val="", rc=0),
+    )
+    assert realization._worker("<sdf/>", {"models": ["m"], "markers": []}) == {
+        "ok": True
+    }
+    assert created_procs[-1].scenario_data == {"models": ["m"], "markers": []}
+    _cmd, popen_kw = calls[-1]
+    assert popen_kw["start_new_session"] is True
+    assert popen_kw["encoding"] == "utf-8"
+    assert popen_kw["errors"] == "replace"
+    assert popen_kw["env"]["GZ_IP"] == "127.0.0.1"
+    assert popen_kw["env"]["GZ_PARTITION"].startswith("livingproof_world_")
+
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        _make_popen(stdout_val="stdout failure detail\n", stderr_val="", rc=3),
+    )
+    with pytest.raises(RuntimeError, match="stdout failure detail"):
+        realization._worker("<sdf/>", {"models": [], "markers": []})
+
+    for bad_stdout in ('{"x": NaN}\n', "[1, 2]\n"):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "Popen",
+            _make_popen(stdout_val=bad_stdout, stderr_val="", rc=0),
+        )
+        with pytest.raises(RuntimeError, match="JSON"):
+            realization._worker("<sdf/>", {"models": [], "markers": []})
+
+    killed_pg = []
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        _make_popen(timeout_once=True),
+    )
+    monkeypatch.setattr(realization.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(
+        realization.os, "killpg", lambda pid, sig: killed_pg.append((pid, sig))
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=0.1)
+    assert killed_pg
+
+    killed_pg.clear()
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        _make_popen(interrupt_once=True),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=0.1)
+    assert killed_pg
+
+    # _world_worker._load_scenario() and _require_entity() validate inputs cleanly.
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_msgs10 = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    for name in ("Joint", "Link", "Model", "TestFixture", "World", "world_entity"):
+        setattr(gz_sim8, name, object)
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = object
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.msgs10", gz_msgs10)
+    monkeypatch.setitem(sys.modules, "gz.msgs10.contacts_pb2", gz_contacts)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    monkeypatch.setitem(sys.modules, "gz.transport13", gz_transport)
+
+    import importlib
+
+    import livingproof_sim_gazebo as pkg
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        scen_file = tmp_path / "scen.json"
+        scen_file.write_text(
+            json.dumps({"models": ["a"], "markers": []}), encoding="utf-8"
+        )
+        assert worker._load_scenario(f"@{scen_file}") == {
+            "models": ["a"],
+            "markers": [],
+        }
+        for bad in (
+            "@",
+            "{bad",
+            '["models", "markers"]',
+            '{"models": "not-a-list", "markers": []}',
+            '{"models": [], "markers": [1]}',
+            '{"models": [], "markers": [], "run": "bad"}',
+            '{"models": [], "markers": [], "reset": 123}',
+        ):
+            with pytest.raises(SystemExit):
+                worker._load_scenario(bad)
+        with pytest.raises(RuntimeError, match="missing model 'ghost'"):
+            worker._require_entity(0, "model", "ghost")
+        monkeypatch.setenv("GZ_IP", "")
+        monkeypatch.setenv("GZ_PARTITION", "")
+        worker.configure_transport_env()
+        assert os.environ["GZ_IP"] == "127.0.0.1"
+        assert os.environ["GZ_PARTITION"].startswith("livingproof_world_")
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev
         if had_attr:
             pkg._world_worker = prev_attr
         elif hasattr(pkg, "_world_worker"):

@@ -737,8 +737,11 @@ def test_robot_loop_surfaces_screencast_worker_exit_failure(
             raise EndTrial(EndRequest(reason="stopped", tick=stop_at))
 
     robot = _StopRobot() if stop_at is not None else None
-    with pytest.raises(RuntimeError, match="rc=1.*screencast produced no image"):
+    with pytest.raises(
+        RuntimeError, match=r"rc=1 while finishing screencast \(category=worker_exit\)"
+    ) as exc_info:
         sim._robot_loop("<sdf/>", meta, steps, {}, robot)
+    assert "screencast produced no image" not in str(exc_info.value)
 
 
 def test_robot_loop_preserves_original_exception_when_screencast_worker_also_fails(
@@ -1111,8 +1114,11 @@ def test_robot_worker_session_pipe_cleanup_and_broken_pipe(tmp_path):
 
     proc = _DeadProc()
     session = _RobotWorkerSession(proc, stderr_path)
-    with pytest.raises(RuntimeError, match="rc=1.*worker crashed"):
+    with pytest.raises(
+        RuntimeError, match=r"category=worker_pipe_closed, rc=1"
+    ) as exc_info:
         session.step({})
+    assert "worker crashed" not in str(exc_info.value)
     session.close()
     assert proc.stdin.closed is True
     assert proc.stdout.closed is True
@@ -1394,3 +1400,193 @@ def test_kill_process_group_and_close_timeout_and_subprocess_env(monkeypatch, tm
     assert simulator._worker("<sdf/>", 0, 1) == []
     assert run_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
     assert run_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_trial_")
+
+
+def test_screencast_rpy_gimbal_lock_and_saved_frames_single_stat(tmp_path, monkeypatch):
+    import math
+    from pathlib import Path
+
+    from livingproof_sim_gazebo import screencast
+
+    for az in (30.0, 60.0, 120.0):
+        _, _, _, qw, qx, qy, qz = screencast.tracking_pose(
+            (1.0, 2.0, 0.5), azimuth_deg=az, elevation_deg=-90.0
+        )
+        roll, pitch, yaw = screencast._rpy(qw, qx, qy, qz)
+        assert roll == pytest.approx(0.0, abs=1e-12)
+        assert pitch == pytest.approx(math.pi / 2, abs=1e-12)
+        assert yaw == pytest.approx(math.radians(az), abs=1e-12)
+    assert screencast._rpy(2.0, 0.0, 0.0, 2.0) == pytest.approx(
+        (0.0, 0.0, math.pi / 2), abs=1e-12
+    )
+    assert all(math.isnan(v) for v in screencast._rpy(math.nan, 0.0, 0.0, 0.0))
+
+    png = tmp_path / "a.png"
+    png.write_bytes(b"png")
+    orig_stat = Path.stat
+    calls = 0
+
+    def counting_stat(self, *args, **kwargs):
+        nonlocal calls
+        if self == png:
+            calls += 1
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", counting_stat)
+    assert screencast.saved_frames(tmp_path) == [png]
+    assert calls == 1
+
+
+def test_capture_resets_transport_missed_and_post_update_catches_exception(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    # _capture resets _transport_missed when Transport delivers a frame later.
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    encoded = []
+
+    class _FakeEncoder:
+        frames = 0
+
+        def due(self, _t):
+            return True
+
+        def encode(self, img, _t):
+            encoded.append(img)
+            self.frames += 1
+
+    class _FakeFeed:
+        def __init__(self):
+            self._n = 0
+            self._latest = None
+
+        def count(self):
+            return self._n
+
+        def latest(self):
+            return self._latest
+
+    feed = _FakeFeed()
+    rec = rw.ScreencastRecorder.__new__(rw.ScreencastRecorder)
+    rec._sc = SimpleNamespace(
+        frame_wait_timeout=lambda **_kw: 0.05,
+        saved_frames=lambda _d: [frames_dir / "f1.png"],
+        read_saved_frame=lambda _p: b"saved",
+        tracking_pose=lambda p: (p[0], p[1], p[2], 1.0, 0.0, 0.0, 0.0),
+        FIRST_FRAME_TOTAL_WAIT_S=1.0,
+    )
+    rec._feed = feed
+    rec._encoder = _FakeEncoder()
+    rec._frames_dir = frames_dir
+    rec._transport_missed = True
+    rec._first_frame_wait_s = 0.0
+    rec._mover_ok = 0
+    rec._mover_failed = 0
+    rec._mover = SimpleNamespace(move=lambda _p: True)
+    feed._n = 1
+    feed._latest = (0.0, b"transport")
+    monkeypatch.setattr(rec, "_missing_image_error", lambda: "missing")
+    # Simulate a fresh frame count arriving during _capture().
+    orig_count = feed.count
+    seen_calls = 0
+
+    def advancing_count():
+        nonlocal seen_calls
+        seen_calls += 1
+        return orig_count() + (1 if seen_calls > 1 else 0)
+
+    feed.count = advancing_count
+    rec._capture({"base_pose": {"position": [0.0, 0.0, 0.0]}}, 0.1)
+    assert rec._transport_missed is False
+    assert encoded == [b"transport"]
+
+    # make_post_update captures arbitrary Exception subclasses and records safe category.
+    secret = "SYNTHETIC_RW_SECRET_91a4"
+    state = {"error": None, "error_category": None, "step_updates": 0}
+    post = rw.make_post_update(
+        resolve_entities=lambda _ecm: (_ for _ in ()).throw(
+            AssertionError(f"boom {secret}")
+        ),
+        state=state,
+        base_body="base",
+        joints_meta=[],
+        sensors_meta=[],
+        colliders_meta=[],
+        geometry=[],
+        gravity=(0.0, 0.0, -9.81),
+        initial_joint_positions={},
+    )
+    post(SimpleNamespace(iterations=1), object())
+    assert state["error"] == f"AssertionError: boom {secret}"
+    assert state["error_category"] == "worker_callback_error:AssertionError"
+
+    # run_command_loop emits only safe categories to stdout IPC and logs details to stderr.
+    class _ErrServer:
+        def run(self, _blocking, _steps, _paused):
+            state["error"] = f"AssertionError: boom {secret}"
+            state["error_category"] = "worker_callback_error:AssertionError"
+            return True
+
+    out_cb = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "step"}\n'), out_cb, _ErrServer(), state, 1
+        )
+    reply_cb = json.loads(out_cb.getvalue().strip())
+    assert reply_cb == {
+        "ok": False,
+        "category": "worker_callback_error:AssertionError",
+        "error": "worker_callback_error:AssertionError",
+    }
+    assert secret not in out_cb.getvalue()
+    assert secret in capsys.readouterr().err
+
+    out_cmd = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO(json.dumps({"cmd": f"bad-{secret}"}) + "\n"),
+            out_cmd,
+            _ErrServer(),
+            state,
+            1,
+        )
+    assert json.loads(out_cmd.getvalue().strip()) == {
+        "ok": False,
+        "category": "unknown_command",
+        "error": "unknown_command",
+    }
+    assert secret not in out_cmd.getvalue()
+    assert secret in capsys.readouterr().err
+
+    class _NoImgCast:
+        def after_step(self, _snap, _sim_t):
+            raise rw._CategorizedWorkerError(
+                f"log excerpt {secret}", category="screencast_no_image"
+            )
+
+    monkeypatch.setattr(
+        rw, "step_control_period", lambda *_a, **_kw: {"sensors": {}, "joints": {}}
+    )
+    out_img = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "step"}\n'),
+            out_img,
+            _ErrServer(),
+            state,
+            1,
+            _NoImgCast(),
+        )
+    assert json.loads(out_img.getvalue().strip()) == {
+        "ok": False,
+        "category": "screencast_no_image",
+        "error": "screencast_no_image",
+    }
+    assert secret not in out_img.getvalue()
+    assert secret in capsys.readouterr().err

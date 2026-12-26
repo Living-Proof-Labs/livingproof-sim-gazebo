@@ -27,6 +27,8 @@ def identity(timeout=10):
         ["gz", "sim", "--version"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=True,
     ).stdout.splitlines()[0]
@@ -140,6 +142,13 @@ def main():
             file=sys.stderr,
         )
         return 124
+    env = dict(os.environ)
+    if not env.get("GZ_IP"):
+        env["GZ_IP"] = "127.0.0.1"
+    if not env.get("GZ_PARTITION"):
+        import uuid
+
+        env["GZ_PARTITION"] = f"livingproof_demo_{uuid.uuid4().hex}"
     process = subprocess.Popen(
         [
             sys.executable,
@@ -151,6 +160,9 @@ def main():
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
         start_new_session=True,
     )
 
@@ -168,11 +180,17 @@ def main():
     try:
         stdout, stderr = process.communicate(timeout=remaining)
     except (subprocess.TimeoutExpired, Stopped) as exc:
-        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except OSError:
+            pass
         try:
             process.communicate(timeout=2)
         except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
             process.communicate()
         if isinstance(exc, Stopped):
             return 128 + exc.number
@@ -187,9 +205,20 @@ def main():
             file=sys.stderr,
         )
         return 2
+    lines = stdout.strip().splitlines()
+    if not lines:
+        print("Gazebo returned invalid evidence.", file=sys.stderr)
+        return 2
+
+    def _reject_constant(token: str) -> None:
+        raise ValueError(f"non-finite JSON constant: {token}")
+
     try:
-        evidence = json.loads(stdout)
-    except json.JSONDecodeError:
+        evidence = json.loads(lines[-1], parse_constant=_reject_constant)
+    except ValueError:
+        print("Gazebo returned invalid evidence.", file=sys.stderr)
+        return 2
+    if not isinstance(evidence, dict):
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
     evidence.update(metadata)

@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import os
+import re
 import select
 import signal
 import subprocess
@@ -61,14 +62,18 @@ def _transport_env(
 ) -> dict[str, str]:
     """Build a subprocess env isolated to loopback and a unique Gazebo partition."""
     env = dict(os.environ)
-    env.setdefault("GZ_IP", "127.0.0.1")
-    env.setdefault("GZ_PARTITION", f"livingproof_{prefix}_{uuid.uuid4().hex}")
+    if not env.get("GZ_IP"):
+        env["GZ_IP"] = "127.0.0.1"
+    if not env.get("GZ_PARTITION"):
+        env["GZ_PARTITION"] = f"livingproof_{prefix}_{uuid.uuid4().hex}"
     if extra:
         env.update(extra)
     return env
 
 
-def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+def _kill_process_group(
+    proc: subprocess.Popen[str], *, fallback_kill: bool = True
+) -> None:
     """Kill a worker's dedicated process group (including child helpers like gz topic)."""
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
@@ -78,7 +83,8 @@ def _kill_process_group(proc: subprocess.Popen[str]) -> None:
                 return
         except OSError:
             pass
-    proc.kill()
+    if fallback_kill:
+        proc.kill()
 
 
 class UnsupportedSetup(ValueError):
@@ -92,12 +98,28 @@ class UnsupportedSetup(ValueError):
         super().__init__(f"UNSUPPORTED: gazebo: {key}: {message}")
 
 
+_SAFE_ERROR_CATEGORY_RE = re.compile(r"^[a-z0-9_]+(?::[A-Za-z_][A-Za-z0-9_]*)?$")
+
+
+def _safe_worker_error_category(payload: Mapping[str, Any]) -> str:
+    for field in ("category", "error"):
+        val = payload.get(field)
+        if (
+            isinstance(val, str)
+            and len(val) <= 80
+            and _SAFE_ERROR_CATEGORY_RE.fullmatch(val)
+        ):
+            return val
+    return "worker_error"
+
+
 class _RobotWorkerSession:
     """Line-delimited JSON session talking to ``_robot_worker``."""
 
     def __init__(self, proc: subprocess.Popen[str], stderr_path: Path) -> None:
         self._proc = proc
         self._stderr_path = stderr_path
+        self._killed = False
         self.returncode: int | None = None
         self.last_stderr: str = ""
 
@@ -114,32 +136,51 @@ class _RobotWorkerSession:
         ready, _, _ = select.select([self._proc.stdout], [], [], STEP_TIMEOUT_S)
         if not ready:
             _kill_process_group(self._proc)
-            self._proc.wait(timeout=5)
+            self._killed = True
+            with suppress(subprocess.TimeoutExpired, OSError):
+                self.returncode = self._proc.wait(timeout=5)
+            self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
-                f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s: "
-                f"{self._stderr_tail()}"
+                f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s "
+                "(category=worker_timeout)"
             )
         line = self._proc.stdout.readline()
         if not line:
-            rc = self._proc.wait(timeout=5)
+            _kill_process_group(self._proc, fallback_kill=False)
+            rc: int | None = None
+            try:
+                rc = self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._killed = True
+            except OSError:
+                pass
+            self.returncode = rc
+            self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
-                f"Gazebo robot worker exited unexpectedly (rc={rc}): "
-                f"{self._stderr_tail()}"
+                f"Gazebo robot worker exited unexpectedly "
+                f"(category=worker_exit, rc={rc})"
             )
         try:
             payload = json.loads(line)
         except json.JSONDecodeError as exc:
-            tail = self._stderr_tail().strip()
-            suffix = f"; worker stderr: {tail[-800:]}" if tail else ""
+            self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
-                f"Gazebo robot worker emitted invalid JSON: {line[:200]!r}{suffix}"
+                "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             ) from exc
+        if not isinstance(payload, dict):
+            self.last_stderr = self._stderr_tail().strip()
+            raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+                "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
+            )
         if not payload.get("ok"):
-            detail = str(payload.get("error"))
             tail = self._stderr_tail().strip()
-            if tail:
-                detail = f"{detail}; worker stderr: {tail[-800:]}"
-            raise RuntimeError(f"Gazebo robot worker error: {detail}")
+            raw_error = str(payload.get("error") or "").strip()
+            if tail and raw_error:
+                self.last_stderr = f"{tail}\n{raw_error}"
+            else:
+                self.last_stderr = tail or raw_error
+            category = _safe_worker_error_category(payload)
+            raise RuntimeError(f"Gazebo robot worker error (category={category})")
         return payload["values"]
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
@@ -153,9 +194,11 @@ class _RobotWorkerSession:
             rc: int | None = None
             with suppress(subprocess.TimeoutExpired, OSError):
                 rc = self._proc.wait(timeout=5)
+            self.returncode = rc
+            self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
-                f"Gazebo robot worker exited unexpectedly (rc={rc}): "
-                f"{self._stderr_tail()}"
+                f"Gazebo robot worker exited unexpectedly "
+                f"(category=worker_pipe_closed, rc={rc})"
             ) from exc
         return self.read_observation()
 
@@ -168,11 +211,17 @@ class _RobotWorkerSession:
                     stdin.flush()
                 with suppress(OSError):
                     stdin.close()
-            try:
-                self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                _kill_process_group(self._proc)
-                self.returncode = self._proc.wait(timeout=5)
+            if self._killed:
+                if self.returncode is None:
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        self.returncode = self._proc.wait(timeout=1)
+            else:
+                try:
+                    self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    _kill_process_group(self._proc)
+                    self._killed = True
+                    self.returncode = self._proc.wait(timeout=5)
             if self.returncode != 0:
                 self.last_stderr = self._stderr_tail().strip()
         finally:
@@ -495,11 +544,10 @@ class GazeboSimulator:
                 )
         rc = getattr(session, "returncode", None)
         if rc not in (None, 0):
-            detail = getattr(session, "last_stderr", "")
-            suffix = f"; worker stderr: {detail[-800:]}" if detail else ""
             context = " while finishing screencast" if meta.get("screencast") else ""
             raise RuntimeError(
-                f"Gazebo robot worker exited with rc={rc}{context}{suffix}"
+                f"Gazebo robot worker exited with rc={rc}{context} "
+                "(category=worker_exit)"
             )
         return observations
 
@@ -863,18 +911,35 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=WORKER_TIMEOUT_S,
             env=_transport_env("trial"),
         )
     if done.returncode != 0:
-        detail = (done.stderr or done.stdout).strip()[-500:]
-        raise RuntimeError(f"Gazebo trial worker failed: {detail}")
+        raise RuntimeError(
+            f"Gazebo trial worker failed "
+            f"(category=trial_worker_exit, rc={done.returncode})"
+        )
     lines = done.stdout.strip().splitlines()
     if not lines:
-        detail = (done.stderr or done.stdout).strip()[-500:]
-        raise RuntimeError(f"Gazebo trial worker returned no output: {detail}")
-    data = json.loads(lines[-1])
+        raise RuntimeError(
+            f"Gazebo trial worker returned no output "
+            f"(category=trial_worker_no_output, rc={done.returncode})"
+        )
+
+    def _reject_constant(token: str) -> None:
+        raise ValueError(f"non-finite JSON constant: {token}")
+
+    try:
+        data = json.loads(lines[-1], parse_constant=_reject_constant)
+    except ValueError as exc:
+        raise RuntimeError("Gazebo trial worker returned invalid JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("samples"), list):
+        raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+            "Gazebo trial worker returned invalid JSON payload"
+        )
     samples = data["samples"]
     if len(samples) != periods:
         raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
