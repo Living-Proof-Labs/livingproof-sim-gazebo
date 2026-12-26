@@ -259,21 +259,27 @@ def _open_robot_session(
         else:
             env = _transport_env("robot")
         with stderr_path.open("w", encoding="utf-8") as stderr_file:
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "livingproof_sim_gazebo._robot_worker",
-                    str(sdf_path),
-                    str(meta_path),
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=stderr_file,
-                text=True,
-                env=env,
-                start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "livingproof_sim_gazebo._robot_worker",
+                        str(sdf_path),
+                        str(meta_path),
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file,
+                    text=True,
+                    env=env,
+                    start_new_session=True,
+                )
+            except OSError:
+                raise RuntimeError(
+                    "Gazebo robot worker could not be started "
+                    "(category=worker_launch_error)"
+                ) from None
             session = _RobotWorkerSession(proc, stderr_path)
             try:
                 yield session
@@ -923,24 +929,39 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         request = json.dumps(
             {"periods": periods, "period_steps": period_steps}, allow_nan=False
         )
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "livingproof_sim_gazebo._trial_worker",
-                str(path),
-                request,
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=_transport_env("trial"),
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "livingproof_sim_gazebo._trial_worker",
+                    str(path),
+                    request,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_transport_env("trial"),
+                start_new_session=True,
+            )
+        except OSError:
+            raise RuntimeError(
+                "Gazebo trial worker could not be started "
+                "(category=trial_worker_launch_error)"
+            ) from None
         try:
             stdout, _stderr = proc.communicate(timeout=WORKER_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                _kill_process_group(proc)
+            with suppress(subprocess.TimeoutExpired, OSError):
+                proc.communicate(timeout=5)
+            raise RuntimeError(
+                f"Gazebo trial worker timed out after {WORKER_TIMEOUT_S:.0f}s "
+                "(category=trial_worker_timeout)"
+            ) from None
         except BaseException:
             _kill_process_group(proc)
             with suppress(subprocess.TimeoutExpired, OSError):
