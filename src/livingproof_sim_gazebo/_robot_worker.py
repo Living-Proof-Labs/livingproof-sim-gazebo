@@ -4485,8 +4485,36 @@ def step_control_period(
             f"period_steps must be an integer in [1, {MAX_UINT64}], "
             f"got {_safe_repr(period_steps)}"
         )
-    if targets:
-        state["targets"] = {k: float(v) for k, v in targets.items()}
+    if targets is not None:
+        if not isinstance(targets, dict):
+            raise _CategorizedWorkerError(
+                f"targets must be a mapping, got {type(targets).__name__}",
+                category="worker_error:TypeError",
+            )
+        if targets:
+            validated_targets: dict[str, float] = {}
+            for k, v in targets.items():
+                if not isinstance(k, str):
+                    raise _CategorizedWorkerError(
+                        f"target name must be a string, got {type(k).__name__}",
+                        category="worker_error:TypeError",
+                    )
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    raise _CategorizedWorkerError(
+                        f"target {k!r} must be a finite number, got {_safe_repr(v)}",
+                        category="worker_error:ValueError",
+                    )
+                try:
+                    fv = float(v)
+                except OverflowError:
+                    fv = math.inf
+                if not math.isfinite(fv):
+                    raise _CategorizedWorkerError(
+                        f"target {k!r} must be a finite number, got {_safe_repr(v)}",
+                        category="worker_error:ValueError",
+                    )
+                validated_targets[k] = fv
+            state["targets"] = validated_targets
     state["error"] = None
     state["error_category"] = None
     state["snapshot"] = None
@@ -4743,13 +4771,27 @@ class ScreencastRecorder:
                 paused_server_started = bool(server.run(False, 0, True))
                 self._paused_server_started = paused_server_started
             if not self._encoder.frames:
-                latest = self._feed.wait_after(-1.0)
+                deadline = time.monotonic() + self._sc.FRAME_WAIT_S
+                latest = None
+                saved = None
+                while True:
+                    latest = self._feed.latest()
+                    if latest is not None:
+                        break
+                    if self._frames_dir is not None:
+                        for path in reversed(self._sc.saved_frames(self._frames_dir)):
+                            saved = self._sc.read_saved_frame(path)
+                            if saved is not None:
+                                break
+                        if saved is not None:
+                            break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
                 if latest is not None:
                     self._encoder.encode(latest[1], 0.0)
-                elif self._frames_dir is not None:
-                    saved = self._sc.wait_saved_frame(self._frames_dir, set())
-                    if saved is not None:
-                        self._encoder.encode(saved, 0.0)
+                elif saved is not None:
+                    self._encoder.encode(saved, 0.0)
             if not self._encoder.frames:
                 raise _CategorizedWorkerError(
                     self._missing_image_error(), category="screencast_no_image"
@@ -4783,6 +4825,9 @@ def _emit_worker_error(stdout: Any, category: str) -> None:
     stdout.flush()
 
 
+_MAX_IPC_LINE_BYTES = 16 * 1024 * 1024
+
+
 def run_command_loop(
     stdin: Any,
     stdout: Any,
@@ -4790,9 +4835,21 @@ def run_command_loop(
     state: dict[str, Any],
     period_steps: int,
     cast: ScreencastRecorder | None = None,
-) -> None:
-    """Process line-delimited JSON step/stop commands against a Gazebo server."""
-    for raw_line in stdin:
+) -> bool:
+    """Process line-delimited JSON step/stop/abort commands against a Gazebo server.
+
+    Returns True only when an explicit ``stop`` command is received; returns False
+    on ``abort`` or unexpected EOF so callers abort screencast recording instead of
+    finalizing a video or starting a paused renderer.
+    """
+    while True:
+        raw_line = stdin.readline(_MAX_IPC_LINE_BYTES + 1)
+        if not raw_line:
+            return False
+        if len(raw_line) > _MAX_IPC_LINE_BYTES:
+            _report_local_stderr(f"command line exceeded {_MAX_IPC_LINE_BYTES} bytes")
+            _emit_worker_error(stdout, "worker_command_too_large")
+            raise SystemExit(1)
         line = raw_line.strip()
         if not line:
             continue
@@ -4808,15 +4865,18 @@ def run_command_loop(
             )
             _emit_worker_error(stdout, "worker_error:TypeError")
             raise SystemExit(1)
-        if msg.get("cmd") == "stop":
-            break
-        if msg.get("cmd") != "step":
-            _report_local_stderr(f"unknown command {msg.get('cmd')!r}")
+        cmd = msg.get("cmd")
+        if cmd == "stop":
+            return True
+        if cmd == "abort":
+            return False
+        if cmd != "step":
+            _report_local_stderr(f"unknown command {cmd!r}")
             _emit_worker_error(stdout, "unknown_command")
             raise SystemExit(1)
         try:
             snapshot = step_control_period(
-                server, state, period_steps, msg.get("targets") or {}
+                server, state, period_steps, msg.get("targets")
             )
             if cast is not None:
                 cast.after_step(snapshot, state.get("sim_time_s"))
@@ -4891,9 +4951,14 @@ def make_post_update(
                 if not all(math.isfinite(v) for v in (*pos, *quat)):
                     raise RuntimeError(f"non-finite pose on link {lname!r}")
                 if capture:
-                    linvel = _vec3(link.world_linear_velocity(ecm))
-                    angvel = _vec3(link.world_angular_velocity(ecm))
-                    linacc = _vec3(link.world_linear_acceleration(ecm))
+                    raw_linvel = link.world_linear_velocity(ecm)
+                    raw_angvel = link.world_angular_velocity(ecm)
+                    raw_linacc = link.world_linear_acceleration(ecm)
+                    if raw_linvel is None or raw_angvel is None or raw_linacc is None:
+                        raise RuntimeError(f"link kinematics unavailable for {lname!r}")
+                    linvel = _vec3(raw_linvel)
+                    angvel = _vec3(raw_angvel)
+                    linacc = _vec3(raw_linacc)
                     if not all(math.isfinite(v) for v in (*linvel, *angvel, *linacc)):
                         raise RuntimeError(f"non-finite kinematics on link {lname!r}")
                     link_states[lname] = {
@@ -4909,6 +4974,8 @@ def make_post_update(
                 joint = state["joints"][jname]
                 pos_list = joint.position(ecm)
                 vel_list = joint.velocity(ecm)
+                if capture and (not pos_list or not vel_list):
+                    raise RuntimeError(f"joint state unavailable for {jname!r}")
                 q = (
                     float(pos_list[0])
                     if pos_list
@@ -5027,6 +5094,10 @@ def make_pre_update(
                     joint = state["joints"][jname]
                     pos_list = joint.position(ecm)
                     vel_list = joint.velocity(ecm)
+                    if state.get("iterations", 0) > 0 and (
+                        not pos_list or not vel_list
+                    ):
+                        raise RuntimeError(f"joint state unavailable for {jname!r}")
                     q = (
                         float(pos_list[0])
                         if pos_list
@@ -5166,7 +5237,27 @@ def main() -> None:
     sensors_meta: list[dict[str, Any]] = meta["sensors"]
     colliders_meta: list[dict[str, Any]] = meta["colliders"]
     geometry: list[dict[str, Any]] = meta["geometry"]
-    gravity = tuple(float(g) for g in meta["gravity"])
+    raw_gravity = meta["gravity"]
+    if not isinstance(raw_gravity, (list, tuple)) or len(raw_gravity) != 3:
+        raise ValueError(
+            f"gravity must be a 3-element sequence of finite numbers, got {_safe_repr(raw_gravity)}"
+        )
+    gravity_vals: list[float] = []
+    for g in raw_gravity:
+        if isinstance(g, bool) or not isinstance(g, (int, float)):
+            raise TypeError(
+                f"gravity must be a 3-element sequence of finite numbers, got {_safe_repr(raw_gravity)}"
+            )
+        try:
+            fg = float(g)
+        except OverflowError:
+            fg = math.inf
+        if not math.isfinite(fg):
+            raise ValueError(
+                f"gravity must be a 3-element sequence of finite numbers, got {_safe_repr(raw_gravity)}"
+            )
+        gravity_vals.append(fg)
+    gravity = (gravity_vals[0], gravity_vals[1], gravity_vals[2])
     period_steps = meta["period_steps"]
     if (
         isinstance(period_steps, bool)
@@ -5261,7 +5352,7 @@ def main() -> None:
     if meta.get("screencast"):
         cast = ScreencastRecorder(sdf_path, meta["screencast"])
     try:
-        run_command_loop(
+        stopped_cleanly = run_command_loop(
             sys.stdin, sys.stdout, fixture.server(), state, period_steps, cast
         )
     except BaseException:
@@ -5269,7 +5360,10 @@ def main() -> None:
             cast.abort()
         raise
     if cast is not None:
-        _finish_with_screencast(cast, fixture.server())
+        if stopped_cleanly:
+            _finish_with_screencast(cast, fixture.server())
+        else:
+            cast.abort()
 
 
 if __name__ == "__main__":

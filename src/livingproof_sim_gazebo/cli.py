@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
@@ -76,7 +77,12 @@ def parser():
     parser = argparse.ArgumentParser(
         prog="livingproof-sim-gazebo",
         description="Run the built-in falling-sphere world in Gazebo Harmonic without a display.",
-        epilog="Example: livingproof-sim-gazebo --steps 1000 --output artifacts/trajectory.json. Engine execution does not prove robot capability.",
+        epilog=(
+            "Exit codes: 0 success, 2 invalid input or Gazebo failure, "
+            "124 timeout, 130 interrupted, 143 terminated. "
+            "Example: livingproof-sim-gazebo --steps 1000 --output artifacts/trajectory.json. "
+            "Engine execution does not prove robot capability."
+        ),
     )
     parser.add_argument(
         "--version",
@@ -88,7 +94,12 @@ def parser():
         action="store_true",
         help="run without a viewer (the default and only mode)",
     )
-    parser.add_argument("--steps", type=positive_int, default=1000)
+    parser.add_argument(
+        "--steps",
+        type=positive_int,
+        default=1000,
+        help="positive integer from 1 to 100000",
+    )
     parser.add_argument(
         "--timeout", type=positive_time, default=60.0, help="wall deadline in seconds"
     )
@@ -227,8 +238,9 @@ def main():
             for number, handler in old.items():
                 signal.signal(number, handler)
     if process.returncode:
+        stderr_tail = stderr.strip()[-2000:]
         print(
-            f"Gazebo worker failed (exit {process.returncode}): {stderr.strip()}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
+            f"Gazebo worker failed (exit {process.returncode}): {stderr_tail}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
             file=sys.stderr,
         )
         return 2
@@ -286,12 +298,28 @@ def main():
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
     if args.output and full_json is not None:
+        tmp_path = None
         try:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(full_json, encoding="utf-8")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=args.output.parent,
+                prefix=f".{args.output.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(full_json)
+            os.replace(tmp_path, args.output)
+            tmp_path = None
         except OSError as exc:
             print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
             return 2
+        finally:
+            if tmp_path is not None:
+                with suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
     print(summary_json)
     return 0
 

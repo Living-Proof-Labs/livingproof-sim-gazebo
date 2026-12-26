@@ -13,12 +13,14 @@ options:
   -h, --help            show this help message and exit
   --version             show package, provenance, and native engine versions
   --headless            run without a viewer (the default and only mode)
-  --steps STEPS
+  --steps STEPS         positive integer from 1 to 100000
   --timeout TIMEOUT     wall deadline in seconds
   --output OUTPUT       write trajectory JSON to this path
   --render-output RENDER_OUTPUT
                         capture a finite headless OGRE2 PNG at this path
 
-Example: livingproof-sim-gazebo --steps 1000 --output
-artifacts/trajectory.json. Engine execution does not prove robot capability.
+Exit codes: 0 success, 2 invalid input or Gazebo failure, 124 timeout, 130
+interrupted, 143 terminated. Example: livingproof-sim-gazebo --steps 1000
+--output artifacts/trajectory.json. Engine execution does not prove robot
+capability.
 ```

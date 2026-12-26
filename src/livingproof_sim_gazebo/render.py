@@ -108,7 +108,22 @@ def capture(output: Path, deadline: float):
                                 raise RuntimeError("camera output was not a PNG")
                             if frame_bytes.endswith(_PNG_IEND):
                                 output.parent.mkdir(parents=True, exist_ok=True)
-                                output.write_bytes(frame_bytes)
+                                tmp_path = None
+                                try:
+                                    with tempfile.NamedTemporaryFile(
+                                        dir=output.parent,
+                                        prefix=f".{output.name}.",
+                                        suffix=".tmp",
+                                        delete=False,
+                                    ) as tmp_file:
+                                        tmp_path = Path(tmp_file.name)
+                                        tmp_file.write(frame_bytes)
+                                    os.replace(tmp_path, output)
+                                    tmp_path = None
+                                finally:
+                                    if tmp_path is not None:
+                                        with suppress(OSError):
+                                            tmp_path.unlink(missing_ok=True)
                                 return
                     if processes[0].poll() is not None:
                         log.flush()

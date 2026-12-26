@@ -310,6 +310,8 @@ def _quat_from_attrs(
         ax, ay, az, ang = _floats(attrs["axisangle"], 4)
         if not all(math.isfinite(v) for v in (ax, ay, az, ang)):
             return (math.nan, math.nan, math.nan, math.nan)
+        if ax == 0.0 and ay == 0.0 and az == 0.0:
+            raise ValueError("MJCF axisangle axis cannot be zero.")
         if angle_deg:
             ang = math.radians(ang)
         return quat_from_axis_angle((ax, ay, az), ang)
@@ -359,6 +361,9 @@ def _expand_includes(
             i += 1
 
 
+_GEOM_NO_FROMTO_TAG = "#geom_no_fromto"
+
+
 def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
     """Update attributes, letting child range and orientation modes override inherited ones."""
     has_ctrl = "ctrlrange" in src
@@ -374,6 +379,10 @@ def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
             f"{', '.join(src_orients)}."
         )
     if "fromto" in src:
+        if "pos" in src or src_orients:
+            raise ValueError(
+                "MJCF element cannot combine fromto with pos or orientation attributes."
+            )
         dst.pop("pos", None)
         for key in _ORIENTATION_ATTRS:
             dst.pop(key, None)
@@ -396,6 +405,10 @@ def _collect_defaults(
 
     def walk(node: ET.Element, parent_cls: str | None) -> None:
         cls = node.get("class", "")
+        if parent_cls is not None and not cls:
+            raise ValueError(
+                "Nested MJCF <default> element must specify a non-empty class attribute."
+            )
         if cls != "" and cls not in parents and parent_cls is not None:
             parents[cls] = parent_cls
         own = own_by_class.setdefault(cls, {})
@@ -403,6 +416,9 @@ def _collect_defaults(
             if child.tag == "default":
                 continue
             _update_attrs(own.setdefault(child.tag, {}), child.attrib)
+            if child.tag == "geom":
+                non_fromto = {k: v for k, v in child.attrib.items() if k != "fromto"}
+                _update_attrs(own.setdefault(_GEOM_NO_FROMTO_TAG, {}), non_fromto)
         for child in node:
             if child.tag == "default":
                 walk(child, cls)
@@ -441,9 +457,9 @@ def _merged_attrs(
     active_class: str,
 ) -> dict[str, str]:
     cls = element.get("class") or active_class
-    base = dict(defaults.get("", {}).get(tag, {}))
-    if cls and cls in defaults:
-        _update_attrs(base, defaults[cls].get(tag, {}))
+    if cls and cls not in defaults:
+        raise ValueError(f"Unknown MJCF default class {cls!r}.")
+    base = dict(defaults.get(cls or "", {}).get(tag, {}))
     _update_attrs(base, element.attrib)
     return base
 
@@ -531,6 +547,8 @@ def _geom_spec(
     gtype = attrs.get("type", "sphere")
     if gtype == "mesh":
         return False, "", None
+    if gtype not in ("capsule", "cylinder") and "fromto" not in geom_el.attrib:
+        attrs = _merged_attrs(geom_el, _GEOM_NO_FROMTO_TAG, defaults, active_class)
     contype = int(attrs.get("contype", "1"))
     conaffinity = int(attrs.get("conaffinity", "1"))
     # Match livingproof-sim-mujoco (#406 / PR #412): world geoms carry bits 0 and 1

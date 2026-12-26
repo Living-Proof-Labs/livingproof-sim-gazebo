@@ -256,10 +256,15 @@ class Encoder:
     def abort(self) -> None:
         """Close after a failure, keeping any frames already recorded."""
         # Best effort: the trial's own error is the one to report.
+        closed = False
         with suppress(Exception):
             self._close()
-            if self.frames and self._partial.exists():
-                os.replace(self._partial, self._directory / self.name)
+            closed = True
+        if closed and self.frames:
+            with suppress(Exception):
+                if self._partial.exists():
+                    os.replace(self._partial, self._directory / self.name)
+        with suppress(Exception):
             self._partial.unlink(missing_ok=True)
 
 
@@ -364,10 +369,23 @@ def read_saved_frame(path: Path) -> bytes | None:
     try:
         with av.open(str(path)) as container:
             frame = next(container.decode(video=0))
-            rgb = frame.to_ndarray(format="rgb24")
-    except (OSError, ValueError, StopIteration, RuntimeError):
+            rf = frame.reformat(format="rgb24")
+            if rf.width != WIDTH or rf.height != HEIGHT:
+                return None
+            plane = rf.planes[0]
+            row_bytes = WIDTH * 3
+            raw = bytes(plane)
+            if plane.line_size == row_bytes:
+                data = raw
+            elif plane.line_size > row_bytes and len(raw) >= plane.line_size * HEIGHT:
+                data = b"".join(
+                    raw[y * plane.line_size : y * plane.line_size + row_bytes]
+                    for y in range(HEIGHT)
+                )
+            else:
+                return None
+    except (OSError, ValueError, StopIteration, RuntimeError, av.error.FFmpegError):
         return None
-    data = rgb.tobytes()
     if len(data) != WIDTH * HEIGHT * 3:
         return None
     return data

@@ -30,6 +30,7 @@ import gz.math7  # noqa: F401 -- registers Pose3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
 from livingproof_sim_gazebo._worker_errors import is_valid_entity
+from livingproof_sim_gazebo.realization import MAX_UINT64
 
 
 def _require_entity(entity, kind: str, name: str):
@@ -46,8 +47,8 @@ def main():
         steps = int(sys.argv[2])
     except ValueError as exc:
         raise SystemExit("steps must be a positive integer") from exc
-    if steps < 1:
-        raise SystemExit("steps must be a positive integer")
+    if steps < 1 or steps > MAX_UINT64:
+        raise SystemExit(f"steps must be a positive integer from 1 to {MAX_UINT64}")
     fixture = TestFixture(str(path))
     samples = []
     state = {"error": None}
