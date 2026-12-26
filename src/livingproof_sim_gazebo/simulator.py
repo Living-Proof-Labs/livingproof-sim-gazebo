@@ -14,7 +14,6 @@ import copy
 import json
 import math
 import os
-import re
 import select
 import signal
 import subprocess
@@ -43,6 +42,9 @@ from livingproof_sim.contract import (
 )
 
 from livingproof_sim_gazebo import mjcf_to_sdf, realization, screencast
+from livingproof_sim_gazebo._worker_errors import (
+    safe_worker_error_category as _safe_worker_error_category,
+)
 
 PROBE = "probe"
 """Name reported for the realization's probe sphere, the body a run without a robot observes."""
@@ -96,21 +98,6 @@ class UnsupportedSetup(ValueError):
     def __init__(self, key: str, message: str) -> None:
         self.key = key
         super().__init__(f"UNSUPPORTED: gazebo: {key}: {message}")
-
-
-_SAFE_ERROR_CATEGORY_RE = re.compile(r"^[a-z0-9_]+(?::[A-Za-z_][A-Za-z0-9_]*)?$")
-
-
-def _safe_worker_error_category(payload: Mapping[str, Any]) -> str:
-    for field in ("category", "error"):
-        val = payload.get(field)
-        if (
-            isinstance(val, str)
-            and len(val) <= 80
-            and _SAFE_ERROR_CATEGORY_RE.fullmatch(val)
-        ):
-            return val
-    return "worker_error"
 
 
 class _RobotWorkerSession:

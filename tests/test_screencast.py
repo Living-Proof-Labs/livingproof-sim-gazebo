@@ -1590,3 +1590,96 @@ def test_capture_resets_transport_missed_and_post_update_catches_exception(
     }
     assert secret not in out_img.getvalue()
     assert secret in capsys.readouterr().err
+
+
+def test_robot_worker_error_categories_fail_closed(monkeypatch, capsys):
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    # Unrecognized or token-shaped exception class names must collapse to generic categories.
+    token_marker = "synthetic_rw_token_91a4"
+    custom_cb_exc = type(f"Err_{token_marker}", (Exception,), {})
+    shadow_value_err = type("ValueError", (Exception,), {})
+
+    for exc_cls in (custom_cb_exc, shadow_value_err):
+        cb_state = {"error": None, "error_category": None, "step_updates": 0}
+        cb_post = rw.make_post_update(
+            resolve_entities=lambda _ecm, _c=exc_cls: (_ for _ in ()).throw(
+                _c(f"boom {token_marker}")
+            ),
+            state=cb_state,
+            base_body="base",
+            joints_meta=[],
+            sensors_meta=[],
+            colliders_meta=[],
+            geometry=[],
+            gravity=(0.0, 0.0, -9.81),
+            initial_joint_positions={},
+        )
+        cb_post(SimpleNamespace(iterations=1), object())
+        assert cb_state["error_category"] == "worker_callback_error"
+        assert exc_cls.__name__ in cb_state["error"]
+        assert token_marker in cb_state["error"]
+
+    # Mutated state["error_category"] must be normalized by step_control_period.
+    mut_state = {"error": None, "error_category": None, "step_updates": 0}
+
+    class _MutatedCatServer:
+        def run(self, _blocking, _steps, _paused):
+            mut_state["error"] = f"detail {token_marker}"
+            mut_state["error_category"] = token_marker
+            return True
+
+    out_mut = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "step"}\n'),
+            out_mut,
+            _MutatedCatServer(),
+            mut_state,
+            1,
+        )
+    assert json.loads(out_mut.getvalue().strip()) == {
+        "ok": False,
+        "category": "worker_callback_error",
+        "error": "worker_callback_error",
+    }
+    assert token_marker not in out_mut.getvalue()
+    assert token_marker in capsys.readouterr().err
+
+    # Unrecognized _CategorizedWorkerError category and custom RuntimeError subclasses fail closed.
+    bad_cat_err = rw._CategorizedWorkerError(
+        f"log {token_marker}", category=token_marker
+    )
+    assert bad_cat_err.category == "worker_error"
+
+    custom_rt_exc = type(f"Rt_{token_marker}", (RuntimeError,), {})
+    for raise_exc, expected_cat in (
+        (bad_cat_err, "worker_error"),
+        (custom_rt_exc(f"rt {token_marker}"), "worker_error"),
+        (RuntimeError(f"std {token_marker}"), "worker_error:RuntimeError"),
+    ):
+        monkeypatch.setattr(
+            rw,
+            "step_control_period",
+            lambda *_a, _e=raise_exc, **_kw: (_ for _ in ()).throw(_e),
+        )
+        out_rt = io.StringIO()
+        with pytest.raises(SystemExit):
+            rw.run_command_loop(
+                io.StringIO('{"cmd": "step"}\n'),
+                out_rt,
+                _MutatedCatServer(),
+                mut_state,
+                1,
+            )
+        assert json.loads(out_rt.getvalue().strip()) == {
+            "ok": False,
+            "category": expected_cat,
+            "error": expected_cat,
+        }
+        assert token_marker not in out_rt.getvalue()
+        assert token_marker in capsys.readouterr().err
