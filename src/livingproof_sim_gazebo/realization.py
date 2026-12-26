@@ -220,8 +220,7 @@ class SpecMismatch(Exception):
             message = (
                 "world spec identity is not valid for default Gazebo realization, so "
                 f"Gazebo was not started: expected id {_safe_repr(expected['id'])}, "
-                f"version {_safe_repr(expected['version'])}, "
-                f"format {_safe_repr(expected['format'])}; "
+                f"version {_safe_repr(expected['version'])}; "
                 f"received id {_safe_repr(received['id'])}, "
                 f"version {_safe_repr(received['version'])}, "
                 f"format {_safe_repr(received['format'])}. "
@@ -239,7 +238,7 @@ class SpecMismatch(Exception):
             else:
                 remediation = (
                     f"Use a {FORMAT_04} world spec with matching valid world_id and "
-                    f"content_version in {location}, or add a matching *.gazebo.json "
+                    f"content_version with {location}, or add a matching *.gazebo.json "
                     "realization file."
                 )
             message = (

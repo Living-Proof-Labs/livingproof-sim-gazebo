@@ -3385,13 +3385,16 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
         bad_doc = copy.deepcopy(future)
         bad_doc["id"] = bad_id
         bad_doc["content_version"] = bad_ver
-        with pytest.raises(realization.SpecMismatch):
+        with pytest.raises(realization.SpecMismatch) as raised_bad_tok:
             realization.accept(
                 bad_doc,
                 sha256=digest,
                 world_id=bad_id,
                 content_version=bad_ver,
             )
+        bad_tok_msg = str(raised_bad_tok.value)
+        assert "ASCII world_id and content_version tokens" in bad_tok_msg
+        assert "format None" not in bad_tok_msg
 
     # Valid ASCII slugs, semver prerelease/build tags, and length bounds (1 and 128)
     # succeed.
@@ -3438,9 +3441,13 @@ def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
                 world_id=bad_id,
                 content_version=bad_ver,
             )
-        assert str(raised_bad.value)
-        if isinstance(bad_id, str) and isinstance(bad_ver, str):
-            assert "ASCII world_id and content_version tokens" in str(raised_bad.value)
+        bad_msg = str(raised_bad.value)
+        assert bad_msg
+        if not isinstance(bad_id, (list, dict)) and not isinstance(
+            bad_ver, (list, dict)
+        ):
+            assert "ASCII world_id and content_version tokens" in bad_msg
+            assert "format None" not in bad_msg
 
     # Empty custom root with mismatched undeclared identities also preserves doc identity.
     with pytest.raises(realization.SpecMismatch) as raised_empty:

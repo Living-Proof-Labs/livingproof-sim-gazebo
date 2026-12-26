@@ -138,9 +138,9 @@ when no single valid realization matches:
   (naming the custom directory when one was passed).
 - When multiple `*.gazebo.json` files match the same world id and version, it
   reports `(duplicate realization files)` and instructs keeping only one.
-- When a matched `*.gazebo.json` file has a missing, empty, or non-string
-  `world_format`, it reports the invalid `world_format` and instructs setting it
-  to a non-empty string.
+- When the selected (matched or sole) `*.gazebo.json` file has a missing,
+  empty, or non-string `world_format`, it reports the invalid `world_format`
+  and instructs setting it to a non-empty string.
 - When a `livingproof-world/0.4` spec matches no explicit realization in the
   built-in directory and has invalid identity tokens, it reports the allowed
   ASCII token format.
