@@ -405,6 +405,8 @@ def _load_scenario(raw: str) -> dict:
                 raise SystemExit(
                     f"expected scenario.reset.{key} when scenario.reset is provided"
                 )
+        if scenario.get("run") is not None:
+            raise SystemExit("scenario cannot specify both 'reset' and 'run'")
     return scenario
 
 

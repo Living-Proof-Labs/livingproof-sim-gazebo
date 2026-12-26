@@ -9,7 +9,6 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
@@ -20,6 +19,7 @@ from livingproof_common.versioning import Consumer, current_version
 from livingproof_sim_gazebo._worker_errors import (
     signal_process_group,
     strict_json_loads,
+    write_atomic_bytes,
 )
 
 
@@ -298,28 +298,11 @@ def main():
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
     if args.output and full_json is not None:
-        tmp_path = None
         try:
-            args.output.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=args.output.parent,
-                prefix=f".{args.output.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp_file:
-                tmp_path = Path(tmp_file.name)
-                tmp_file.write(full_json)
-            os.replace(tmp_path, args.output)
-            tmp_path = None
+            write_atomic_bytes(args.output, full_json.encode("utf-8"))
         except OSError as exc:
             print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
             return 2
-        finally:
-            if tmp_path is not None:
-                with suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
     print(summary_json)
     return 0
 

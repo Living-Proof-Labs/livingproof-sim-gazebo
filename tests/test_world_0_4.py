@@ -17821,3 +17821,63 @@ def test_realization_and_world_worker_hardening(tmp_path, monkeypatch):
             pkg._world_worker = prev_attr
         elif hasattr(pkg, "_world_worker"):
             delattr(pkg, "_world_worker")
+
+
+def test_world_worker_rejects_reset_and_run_and_rounds_settle_steps(monkeypatch):
+    import importlib
+    import sys
+    import types
+
+    import livingproof_sim_gazebo as pkg
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_msgs10 = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    for name in ("Joint", "Link", "Model", "TestFixture", "World"):
+        setattr(gz_sim8, name, object)
+    gz_sim8.world_entity = lambda _ecm: 1
+    gz_transport13 = types.ModuleType("gz.transport13")
+    gz_transport13.Node = type(
+        "_Node", (), {"subscribe": lambda self, *_a, **_kw: True}
+    )
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math7),
+        ("gz.msgs10", gz_msgs10),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim8),
+        ("gz.transport13", gz_transport13),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        with pytest.raises(SystemExit, match="both 'reset' and 'run'"):
+            worker._load_scenario(
+                '{"models": [], "markers": [], "dt": 0.001, '
+                '"reset": {"seconds": 0.1, "speed": 0.25}, '
+                '"run": {"settle": 0.0}}'
+            )
+        parsed = worker._load_scenario(
+            '{"models": [], "markers": [], "dt": 0.001, '
+            '"reset": {"seconds": 0.1, "speed": 0.25}, "run": null}'
+        )
+        assert parsed["run"] is None
+        assert worker._step_count(0.29, 0.001, label="settle") == 290
+        assert worker._step_count(0.3, 0.001, label="settle") == 300
+        assert worker._step_count(0.003, 0.001, label="settle") == 3
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")

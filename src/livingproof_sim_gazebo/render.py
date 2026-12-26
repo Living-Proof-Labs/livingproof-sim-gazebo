@@ -11,7 +11,11 @@ from contextlib import suppress
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from livingproof_sim_gazebo._worker_errors import read_tail_text, signal_process_group
+from livingproof_sim_gazebo._worker_errors import (
+    read_tail_text,
+    signal_process_group,
+    write_atomic_bytes,
+)
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
@@ -107,23 +111,7 @@ def capture(output: Path, deadline: float):
                             if frame_bytes[:8] != _PNG_SIGNATURE:
                                 raise RuntimeError("camera output was not a PNG")
                             if frame_bytes.endswith(_PNG_IEND):
-                                output.parent.mkdir(parents=True, exist_ok=True)
-                                tmp_path = None
-                                try:
-                                    with tempfile.NamedTemporaryFile(
-                                        dir=output.parent,
-                                        prefix=f".{output.name}.",
-                                        suffix=".tmp",
-                                        delete=False,
-                                    ) as tmp_file:
-                                        tmp_path = Path(tmp_file.name)
-                                        tmp_file.write(frame_bytes)
-                                    os.replace(tmp_path, output)
-                                    tmp_path = None
-                                finally:
-                                    if tmp_path is not None:
-                                        with suppress(OSError):
-                                            tmp_path.unlink(missing_ok=True)
+                                write_atomic_bytes(output, frame_bytes)
                                 return
                     if processes[0].poll() is not None:
                         log.flush()

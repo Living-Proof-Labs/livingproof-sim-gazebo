@@ -191,6 +191,7 @@ class Encoder:
         self._partial = directory / f".{name}.partial"
         self._container = None
         self._stream = None
+        self._close_failed = False
         try:
             self._container = av.open(str(self._partial), mode="w", format="webm")
             stream = self._container.add_stream(_ENCODER, rate=FPS)
@@ -228,8 +229,15 @@ class Encoder:
             if self._stream is not None:
                 for packet in self._stream.encode():
                     container.mux(packet)
+        except BaseException:
+            self._close_failed = True
+            raise
         finally:
-            container.close()
+            try:
+                container.close()
+            except BaseException:
+                self._close_failed = True
+                raise
 
     def finish(self) -> dict[str, Any] | None:
         """Close the file; return its media reference, or None when no frame was encoded."""
@@ -260,7 +268,7 @@ class Encoder:
         with suppress(Exception):
             self._close()
             closed = True
-        if closed and self.frames:
+        if closed and self.frames and not getattr(self, "_close_failed", False):
             with suppress(Exception):
                 if self._partial.exists():
                     os.replace(self._partial, self._directory / self.name)
@@ -368,7 +376,11 @@ def read_saved_frame(path: Path) -> bytes | None:
 
     try:
         with av.open(str(path)) as container:
+            if not container.streams.video:
+                return None
             frame = next(container.decode(video=0))
+            if frame.width != WIDTH or frame.height != HEIGHT:
+                return None
             rf = frame.reformat(format="rgb24")
             if rf.width != WIDTH or rf.height != HEIGHT:
                 return None
@@ -384,7 +396,14 @@ def read_saved_frame(path: Path) -> bytes | None:
                 )
             else:
                 return None
-    except (OSError, ValueError, StopIteration, RuntimeError, av.error.FFmpegError):
+    except (
+        IndexError,
+        OSError,
+        ValueError,
+        StopIteration,
+        RuntimeError,
+        av.error.FFmpegError,
+    ):
         return None
     if len(data) != WIDTH * HEIGHT * 3:
         return None

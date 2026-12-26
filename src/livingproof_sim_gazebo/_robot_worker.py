@@ -4502,7 +4502,7 @@ def step_control_period(
                 if isinstance(v, bool) or not isinstance(v, (int, float)):
                     raise _CategorizedWorkerError(
                         f"target {k!r} must be a finite number, got {_safe_repr(v)}",
-                        category="worker_error:ValueError",
+                        category="worker_error:TypeError",
                     )
                 try:
                     fv = float(v)
@@ -4846,14 +4846,19 @@ def run_command_loop(
         raw_line = stdin.readline(_MAX_IPC_LINE_BYTES + 1)
         if not raw_line:
             return False
-        if len(raw_line) > _MAX_IPC_LINE_BYTES:
+        is_bytes = isinstance(raw_line, (bytes, bytearray))
+        if len(raw_line) > _MAX_IPC_LINE_BYTES or (
+            not is_bytes
+            and len(raw_line.encode("utf-8", errors="replace")) > _MAX_IPC_LINE_BYTES
+        ):
             _report_local_stderr(f"command line exceeded {_MAX_IPC_LINE_BYTES} bytes")
             _emit_worker_error(stdout, "worker_command_too_large")
             raise SystemExit(1)
-        line = raw_line.strip()
-        if not line:
+        stripped = raw_line.strip()
+        if not stripped:
             continue
         try:
+            line = stripped.decode("utf-8") if is_bytes else stripped
             msg = strict_json_loads(line)
         except ValueError as exc:
             _report_local_stderr(f"invalid command JSON: {type(exc).__name__}: {exc}")
@@ -4974,7 +4979,9 @@ def make_post_update(
                 joint = state["joints"][jname]
                 pos_list = joint.position(ecm)
                 vel_list = joint.velocity(ecm)
-                if capture and (not pos_list or not vel_list):
+                if (capture or state.get("iterations", 0) > 0) and (
+                    not pos_list or not vel_list
+                ):
                     raise RuntimeError(f"joint state unavailable for {jname!r}")
                 q = (
                     float(pos_list[0])
@@ -5201,7 +5208,10 @@ def _parse_finite_mapping(
     for k, v in raw.items():
         if isinstance(v, bool) or not isinstance(v, (int, float)):
             raise TypeError(f"{key}[{k!r}] must be a real number, got {_safe_repr(v)}")
-        val = float(v)
+        try:
+            val = float(v)
+        except OverflowError:
+            val = math.inf
         if not math.isfinite(val):
             raise ValueError(f"{key}[{k!r}] must be finite, got {_safe_repr(v)}")
         parsed[str(k)] = val
@@ -5353,7 +5363,7 @@ def main() -> None:
         cast = ScreencastRecorder(sdf_path, meta["screencast"])
     try:
         stopped_cleanly = run_command_loop(
-            sys.stdin, sys.stdout, fixture.server(), state, period_steps, cast
+            sys.stdin.buffer, sys.stdout, fixture.server(), state, period_steps, cast
         )
     except BaseException:
         if cast is not None:
