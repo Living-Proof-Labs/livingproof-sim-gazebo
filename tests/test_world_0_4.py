@@ -16839,6 +16839,24 @@ def test_world_worker_transport_isolation_and_run_guards(
                     "reset": {"seconds": 0.02, "speed": 0.25},
                 },
             )
+
+        # Exceptions outside the original 7-tuple are captured and re-raised.
+        def _boom_read_back(*_args, **_kwargs):
+            raise AssertionError("callback assertion boom")
+
+        monkeypatch.setattr(worker, "read_back", _boom_read_back)
+        callbacks.clear()
+        server_cfg.update({"return_value": True, "swallow": True})
+        with pytest.raises(AssertionError, match="callback assertion boom"):
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": 0.02, "speed": 0.25},
+                },
+            )
     finally:
         if prev_worker is None:
             sys.modules.pop(worker_name, None)

@@ -13,7 +13,10 @@ import math
 import os
 import sys
 import time
+import traceback
+import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -4528,23 +4531,33 @@ class ScreencastRecorder:
         self._encoder = screencast.Encoder(
             Path(config["media_dir"]), config["file_name"]
         )
+        self._topic_echo = None
+        self._paused_server_started = False
         try:
             self._feed = screencast.CameraFeed()
             self._mover = screencast.CameraMover(world_name)
+            frames_dir = config.get("frames_dir")
+            self._frames_dir = Path(frames_dir) if frames_dir else None
+            self._period_s = float(config["period_s"])
+            self._transport_missed = False
+            self._ticks = 0
+            self._first_frame_wait_s = 0.0
+            self._mover_ok = 0
+            self._mover_failed = 0
+            self._result_path = Path(config["result_path"])
+            self._done = False
+            self._topic_echo = self._start_topic_echo()
         except BaseException:
-            self._encoder.abort()
+            if self._topic_echo is not None:
+                with suppress(BaseException):
+                    self._stop_topic_echo()
+            with suppress(BaseException):
+                self._encoder.abort()
             raise
-        frames_dir = config.get("frames_dir")
-        self._frames_dir = Path(frames_dir) if frames_dir else None
-        self._topic_echo = self._start_topic_echo()
-        self._period_s = float(config["period_s"])
-        self._transport_missed = False
-        self._ticks = 0
-        self._first_frame_wait_s = 0.0
-        self._mover_ok = 0
-        self._mover_failed = 0
-        self._result_path = Path(config["result_path"])
-        self._done = False
+
+    @property
+    def paused_server_started(self) -> bool:
+        return bool(getattr(self, "_paused_server_started", False))
 
     def _start_topic_echo(self):
         """Subscribe with gz topic, as the headless camera capture does."""
@@ -4566,15 +4579,17 @@ class ScreencastRecorder:
         proc = getattr(self, "_topic_echo", None)
         if proc is None or proc.poll() is not None:
             return
-        proc.terminate()
+        with suppress(OSError):
+            proc.terminate()
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+        except OSError:
+            pass
 
     def _capture(self, snapshot: dict[str, Any], time_s: float) -> None:
         if not self._encoder.due(time_s):
@@ -4672,26 +4687,33 @@ class ScreencastRecorder:
         if self._done:
             return False
         self._done = True
-        self._stop_topic_echo()
+        self._paused_server_started = False
         paused_server_started = False
-        if not self._encoder.frames and self._ticks == 0 and server is not None:
-            # No control period ran, so the camera has not rendered yet. Running
-            # the server paused renders the start pose without advancing time.
-            paused_server_started = bool(server.run(False, 0, True))
-        if not self._encoder.frames:
-            latest = self._feed.wait_after(-1.0)
-            if latest is not None:
-                self._encoder.encode(latest[1], 0.0)
-            elif self._frames_dir is not None:
-                saved = self._sc.wait_saved_frame(self._frames_dir, set())
-                if saved is not None:
-                    self._encoder.encode(saved, 0.0)
-        if not self._encoder.frames:
-            self._encoder.abort()
-            raise RuntimeError(self._missing_image_error())
-        reference = self._encoder.finish()
-        self._result_path.write_text(json.dumps(reference), encoding="utf-8")
-        return paused_server_started
+        try:
+            if not self._encoder.frames and self._ticks == 0 and server is not None:
+                # No control period ran, so the camera has not rendered yet. Running
+                # the server paused renders the start pose without advancing time.
+                paused_server_started = bool(server.run(False, 0, True))
+                self._paused_server_started = paused_server_started
+            if not self._encoder.frames:
+                latest = self._feed.wait_after(-1.0)
+                if latest is not None:
+                    self._encoder.encode(latest[1], 0.0)
+                elif self._frames_dir is not None:
+                    saved = self._sc.wait_saved_frame(self._frames_dir, set())
+                    if saved is not None:
+                        self._encoder.encode(saved, 0.0)
+            if not self._encoder.frames:
+                raise RuntimeError(self._missing_image_error())
+            reference = self._encoder.finish()
+            self._result_path.write_text(json.dumps(reference), encoding="utf-8")
+            return paused_server_started
+        except BaseException:
+            with suppress(BaseException):
+                self._encoder.abort()
+            raise
+        finally:
+            self._stop_topic_echo()
 
     def abort(self) -> None:
         if self._done:
@@ -4748,7 +4770,7 @@ def configure_transport_env() -> None:
     """
 
     os.environ.setdefault("GZ_IP", "127.0.0.1")
-    os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{os.getpid()}")
+    os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{uuid.uuid4().hex}")
 
 
 def make_post_update(
@@ -4851,8 +4873,7 @@ def make_post_update(
 def main() -> None:
     sdf_path = Path(sys.argv[1])
     meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-    if meta.get("screencast"):
-        configure_transport_env()
+    configure_transport_env()
     import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
     from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
 
@@ -5028,13 +5049,24 @@ def main() -> None:
         if cast is not None:
             cast.abort()
         raise
-    if cast is not None and cast.finish(fixture.server()):
-        # The paused rendering thread started above cannot be stopped through the
-        # Python bindings and would keep this process alive until the parent kills
-        # it. The video and its reference are already written, so exit directly.
-        sys.stdout.flush()
-        sys.stderr.flush()
-        os._exit(0)
+    if cast is not None:
+        try:
+            paused_started = cast.finish(fixture.server())
+        except BaseException:
+            if cast.paused_server_started:
+                with suppress(OSError):
+                    traceback.print_exc(file=sys.stderr)
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                os._exit(1)
+            raise
+        if paused_started:
+            # The paused rendering thread started above cannot be stopped through the
+            # Python bindings and would keep this process alive until the parent kills
+            # it. The video and its reference are already written, so exit directly.
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
 
 
 if __name__ == "__main__":

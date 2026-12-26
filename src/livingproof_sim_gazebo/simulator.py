@@ -15,11 +15,13 @@ import json
 import math
 import os
 import select
+import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,34 @@ WORKER_TIMEOUT_S = 600.0
 
 STEP_TIMEOUT_S = 120.0
 """Wall-clock limit for one robot control step response from the worker."""
+
+CLOSE_WAIT_TIMEOUT_S = 20.0
+"""Graceful exit timeout on close(), exceeding screencast finish() fallback waits."""
+
+
+def _transport_env(
+    prefix: str, extra: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Build a subprocess env isolated to loopback and a unique Gazebo partition."""
+    env = dict(os.environ)
+    env.setdefault("GZ_IP", "127.0.0.1")
+    env.setdefault("GZ_PARTITION", f"livingproof_{prefix}_{uuid.uuid4().hex}")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+    """Kill a worker's dedicated process group (including child helpers like gz topic)."""
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, signal.SIGKILL)
+                return
+        except OSError:
+            pass
+    proc.kill()
 
 
 class UnsupportedSetup(ValueError):
@@ -83,7 +113,7 @@ class _RobotWorkerSession:
         assert self._proc.stdout is not None
         ready, _, _ = select.select([self._proc.stdout], [], [], STEP_TIMEOUT_S)
         if not ready:
-            self._proc.kill()
+            _kill_process_group(self._proc)
             self._proc.wait(timeout=5)
             raise RuntimeError(
                 f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s: "
@@ -114,25 +144,43 @@ class _RobotWorkerSession:
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
         assert self._proc.stdin is not None
-        self._proc.stdin.write(json.dumps({"cmd": "step", "targets": targets}) + "\n")
-        self._proc.stdin.flush()
+        try:
+            self._proc.stdin.write(
+                json.dumps({"cmd": "step", "targets": targets}) + "\n"
+            )
+            self._proc.stdin.flush()
+        except OSError as exc:
+            rc: int | None = None
+            with suppress(subprocess.TimeoutExpired, OSError):
+                rc = self._proc.wait(timeout=5)
+            raise RuntimeError(
+                f"Gazebo robot worker exited unexpectedly (rc={rc}): "
+                f"{self._stderr_tail()}"
+            ) from exc
         return self.read_observation()
 
     def close(self) -> None:
         try:
-            if self._proc.stdin and not self._proc.stdin.closed:
-                self._proc.stdin.write(json.dumps({"cmd": "stop"}) + "\n")
-                self._proc.stdin.flush()
-                self._proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            self.returncode = self._proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self.returncode = self._proc.wait(timeout=5)
-        if self.returncode != 0:
-            self.last_stderr = self._stderr_tail().strip()
+            stdin = getattr(self._proc, "stdin", None)
+            if stdin is not None and not stdin.closed:
+                with suppress(OSError):
+                    stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                    stdin.flush()
+                with suppress(OSError):
+                    stdin.close()
+            try:
+                self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                _kill_process_group(self._proc)
+                self.returncode = self._proc.wait(timeout=5)
+            if self.returncode != 0:
+                self.last_stderr = self._stderr_tail().strip()
+        finally:
+            for stream_name in ("stdin", "stdout", "stderr"):
+                stream = getattr(self._proc, stream_name, None)
+                if stream is not None and not stream.closed:
+                    with suppress(OSError):
+                        stream.close()
 
 
 @contextmanager
@@ -146,6 +194,13 @@ def _open_robot_session(
         sdf_path.write_text(sdf, encoding="utf-8")
         meta_path.write_text(json.dumps(meta), encoding="utf-8")
         stderr_path = tmp_path / "worker.log"
+        if meta.get("screencast"):
+            env = _transport_env(
+                "screencast",
+                {"LIBGL_ALWAYS_SOFTWARE": "1", "DISPLAY": ""},
+            )
+        else:
+            env = _transport_env("robot")
         with stderr_path.open("w", encoding="utf-8") as stderr_file:
             proc = subprocess.Popen(
                 [
@@ -159,13 +214,8 @@ def _open_robot_session(
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
                 text=True,
-                env={
-                    **os.environ,
-                    "LIBGL_ALWAYS_SOFTWARE": "1",
-                    "DISPLAY": "",
-                }
-                if meta.get("screencast")
-                else None,
+                env=env,
+                start_new_session=True,
             )
             session = _RobotWorkerSession(proc, stderr_path)
             try:
@@ -815,6 +865,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             text=True,
             check=False,
             timeout=WORKER_TIMEOUT_S,
+            env=_transport_env("trial"),
         )
     if done.returncode != 0:
         detail = (done.stderr or done.stdout).strip()[-500:]

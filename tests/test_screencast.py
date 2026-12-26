@@ -953,3 +953,444 @@ def test_stop_topic_echo_waits_after_kill():
     rec._topic_echo = _StubbornProc()
     rec._stop_topic_echo()
     assert events == ["terminate", ("wait", 2), "kill", ("wait", 2)]
+
+
+def test_screencast_recorder_init_and_finish_cleanup(tmp_path, monkeypatch):
+    from livingproof_sim_gazebo import screencast as sc_mod
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text('<sdf version="1.9"><world name="w"/></sdf>', encoding="utf-8")
+    events: list[str] = []
+
+    class _FakeEncoder:
+        frames = 0
+
+        def __init__(self, _media_dir, _file_name):
+            events.append("encoder_init")
+
+        def encode(self, _frame, _time_s):
+            self.frames += 1
+
+        def finish(self):
+            events.append("encoder_finish")
+            return {"path": "x.webm"}
+
+        def abort(self):
+            events.append("encoder_abort")
+
+    class _FakeFeed:
+        def count(self):
+            return 0
+
+        def wait_after(self, _marker):
+            events.append("wait_after")
+
+    class _FakeMover:
+        def __init__(self, _world):
+            pass
+
+    monkeypatch.setattr(sc_mod, "Encoder", _FakeEncoder)
+    monkeypatch.setattr(sc_mod, "CameraFeed", _FakeFeed)
+    monkeypatch.setattr(sc_mod, "CameraMover", _FakeMover)
+    monkeypatch.setattr(
+        ScreencastRecorder,
+        "_start_topic_echo",
+        lambda self: events.append("echo_start") or object(),
+    )
+    monkeypatch.setattr(
+        ScreencastRecorder,
+        "_stop_topic_echo",
+        lambda self: events.append("echo_stop"),
+    )
+
+    # Invalid period_s in __init__ aborts encoder without spawning topic echo.
+    with pytest.raises(ValueError):
+        ScreencastRecorder(
+            sdf,
+            {
+                "media_dir": str(tmp_path),
+                "file_name": "bad.webm",
+                "result_path": str(tmp_path / "media.json"),
+                "period_s": "not-a-float",
+            },
+        )
+    assert events == ["encoder_init", "encoder_abort"]
+
+    # Paused server run failure in finish() aborts encoder and stops echo afterward.
+    events.clear()
+    rec = ScreencastRecorder(
+        sdf,
+        {
+            "media_dir": str(tmp_path),
+            "file_name": "boom.webm",
+            "result_path": str(tmp_path / "media.json"),
+            "period_s": 0.02,
+        },
+    )
+    assert events == ["encoder_init", "echo_start"]
+    events.clear()
+
+    class _ExplodingServer:
+        def run(self, _blocking, _iters, _paused):
+            events.append("paused_run")
+            raise RuntimeError("paused render boom")
+
+    with pytest.raises(RuntimeError, match="paused render boom"):
+        rec.finish(_ExplodingServer())
+    assert rec.paused_server_started is False
+    assert events == ["paused_run", "encoder_abort", "echo_stop"]
+
+    # Error after server.run(False, 0, True) returns True marks paused_server_started.
+    events.clear()
+    rec2 = ScreencastRecorder(
+        sdf,
+        {
+            "media_dir": str(tmp_path),
+            "file_name": "no_frame.webm",
+            "result_path": str(tmp_path / "media.json"),
+            "period_s": 0.02,
+        },
+    )
+    events.clear()
+
+    class _NoFrameServer:
+        def run(self, _blocking, _iters, _paused):
+            events.append("paused_run")
+            return True
+
+    with pytest.raises(RuntimeError, match="produced no image"):
+        rec2.finish(_NoFrameServer())
+    assert rec2.paused_server_started is True
+    assert events == ["paused_run", "wait_after", "encoder_abort", "echo_stop"]
+
+
+def test_robot_worker_session_pipe_cleanup_and_broken_pipe(tmp_path):
+    from livingproof_sim_gazebo.simulator import (
+        CLOSE_WAIT_TIMEOUT_S,
+        _RobotWorkerSession,
+    )
+
+    assert CLOSE_WAIT_TIMEOUT_S >= 20.0
+    stderr_path = tmp_path / "worker.log"
+    stderr_path.write_text("worker crashed\n", encoding="utf-8")
+
+    class _BrokenStream:
+        def __init__(self, fail_write=False, fail_close=False):
+            self.closed = False
+            self._fail_write = fail_write
+            self._fail_close = fail_close
+
+        def write(self, _data):
+            if self._fail_write:
+                raise BrokenPipeError("broken pipe")
+            return 0
+
+        def flush(self):
+            if self._fail_write:
+                raise BrokenPipeError("broken pipe")
+
+        def close(self):
+            self.closed = True
+            if self._fail_close:
+                raise BrokenPipeError("flush failed on close")
+
+    class _DeadProc:
+        def __init__(self):
+            self.stdin = _BrokenStream(fail_write=True, fail_close=True)
+            self.stdout = _BrokenStream()
+            self.stderr = _BrokenStream()
+            self.wait_timeouts = []
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            return 1
+
+        def kill(self):
+            raise AssertionError("kill should not be called")
+
+    proc = _DeadProc()
+    session = _RobotWorkerSession(proc, stderr_path)
+    with pytest.raises(RuntimeError, match="rc=1.*worker crashed"):
+        session.step({})
+    session.close()
+    assert proc.stdin.closed is True
+    assert proc.stdout.closed is True
+    assert proc.stderr.closed is True
+    assert proc.wait_timeouts[-1] == CLOSE_WAIT_TIMEOUT_S
+    assert session.returncode == 1
+    assert "worker crashed" in session.last_stderr
+
+
+def test_transport_env_uses_unique_partitions(monkeypatch):
+    import os
+
+    from livingproof_sim_gazebo._robot_worker import configure_transport_env
+    from livingproof_sim_gazebo.simulator import _transport_env
+
+    monkeypatch.delenv("GZ_IP", raising=False)
+    monkeypatch.delenv("GZ_PARTITION", raising=False)
+    configure_transport_env()
+    first = os.environ["GZ_PARTITION"]
+    monkeypatch.delenv("GZ_PARTITION", raising=False)
+    configure_transport_env()
+    second = os.environ["GZ_PARTITION"]
+    assert first.startswith("livingproof_screencast_")
+    assert second.startswith("livingproof_screencast_")
+    assert first != second
+
+    monkeypatch.delenv("GZ_IP", raising=False)
+    monkeypatch.delenv("GZ_PARTITION", raising=False)
+    robot_env = _transport_env("robot")
+    trial_env = _transport_env("trial")
+    assert robot_env["GZ_IP"] == "127.0.0.1"
+    assert robot_env["GZ_PARTITION"].startswith("livingproof_robot_")
+    assert trial_env["GZ_PARTITION"].startswith("livingproof_trial_")
+    assert robot_env["GZ_PARTITION"] != trial_env["GZ_PARTITION"]
+
+    monkeypatch.setenv("GZ_IP", "10.0.0.9")
+    monkeypatch.setenv("GZ_PARTITION", "custom_part")
+    kept = _transport_env("robot", {"DISPLAY": ""})
+    assert kept["GZ_IP"] == "10.0.0.9"
+    assert kept["GZ_PARTITION"] == "custom_part"
+    assert kept["DISPLAY"] == ""
+
+    # Confirm _robot_worker.py calls configure_transport_env() unconditionally before
+    # importing gz.*, and _trial_worker.py calls it under __main__ before gz.*.
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src" / "livingproof_sim_gazebo"
+    rw_tree = ast.parse((src / "_robot_worker.py").read_text(encoding="utf-8"))
+    main_fn = next(
+        node
+        for node in rw_tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+    direct_call_lines = [
+        node.lineno
+        for node in main_fn.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "configure_transport_env"
+    ]
+    gz_import_lines = [
+        node.lineno
+        for node in ast.walk(main_fn)
+        if isinstance(node, ast.Import)
+        and any(alias.name.startswith("gz.") for alias in node.names)
+        or isinstance(node, ast.ImportFrom)
+        and (node.module or "").startswith("gz.")
+    ]
+    assert direct_call_lines
+    assert min(direct_call_lines) < min(gz_import_lines)
+
+    tw_tree = ast.parse((src / "_trial_worker.py").read_text(encoding="utf-8"))
+    main_guard = next(
+        node
+        for node in tw_tree.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "__name__"
+    )
+    tw_call_lines = [
+        node.lineno
+        for node in main_guard.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "configure_transport_env"
+    ]
+    tw_gz_import_lines = [
+        node.lineno
+        for node in tw_tree.body
+        if (
+            isinstance(node, ast.Import)
+            and any(alias.name.startswith("gz.") for alias in node.names)
+        )
+        or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("gz."))
+    ]
+    assert tw_call_lines
+    assert min(tw_call_lines) < min(tw_gz_import_lines)
+
+
+def test_stop_topic_echo_suppresses_oserror_races():
+    import subprocess
+
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    class _ExitingProc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            raise ProcessLookupError("already exited")
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout)
+
+        def kill(self):
+            raise ProcessLookupError("already exited")
+
+    rec = object.__new__(ScreencastRecorder)
+    rec._topic_echo = _ExitingProc()
+    rec._stop_topic_echo()
+
+
+def test_screencast_recorder_aborts_when_encoder_finish_fails(tmp_path, monkeypatch):
+    from livingproof_sim_gazebo import screencast as sc_mod
+    from livingproof_sim_gazebo._robot_worker import ScreencastRecorder
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text('<sdf version="1.9"><world name="w"/></sdf>', encoding="utf-8")
+    events: list[str] = []
+
+    class _FailingFinishEncoder:
+        frames = 1
+
+        def __init__(self, _media_dir, _file_name):
+            pass
+
+        def finish(self):
+            events.append("encoder_finish")
+            raise RuntimeError("mux failed")
+
+        def abort(self):
+            events.append("encoder_abort")
+
+    monkeypatch.setattr(sc_mod, "Encoder", _FailingFinishEncoder)
+    monkeypatch.setattr(sc_mod, "CameraFeed", lambda: object())
+    monkeypatch.setattr(sc_mod, "CameraMover", lambda _world: object())
+    monkeypatch.setattr(ScreencastRecorder, "_start_topic_echo", lambda _self: None)
+    monkeypatch.setattr(
+        ScreencastRecorder, "_stop_topic_echo", lambda _self: events.append("echo_stop")
+    )
+    rec = ScreencastRecorder(
+        sdf,
+        {
+            "media_dir": str(tmp_path),
+            "file_name": "mux.webm",
+            "result_path": str(tmp_path / "media.json"),
+            "period_s": 0.02,
+        },
+    )
+    with pytest.raises(RuntimeError, match="mux failed"):
+        rec.finish()
+    assert events == ["encoder_finish", "encoder_abort", "echo_stop"]
+
+
+def test_kill_process_group_and_close_timeout_and_subprocess_env(monkeypatch, tmp_path):
+    import os
+    import signal
+    import subprocess
+
+    from livingproof_sim_gazebo import simulator
+
+    killed_groups = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid if pid == 42 else 999)
+    monkeypatch.setattr(
+        os, "killpg", lambda pgid, sig: killed_groups.append((pgid, sig))
+    )
+
+    class _Proc:
+        def __init__(self, pid):
+            self.pid = pid
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+    p_leader = _Proc(42)
+    simulator._kill_process_group(p_leader)
+    assert killed_groups == [(42, signal.SIGKILL)]
+    assert p_leader.killed is False
+
+    p_other = _Proc(77)
+    simulator._kill_process_group(p_other)
+    assert p_other.killed is True
+
+    # Bool pid must not call getpgid/killpg.
+    p_bool = _Proc(True)
+    simulator._kill_process_group(p_bool)
+    assert p_bool.killed is True
+
+    # close() still closes stdout/stdin/stderr when post-kill wait() raises TimeoutExpired.
+    class _Stream:
+        def __init__(self):
+            self.closed = False
+
+        def write(self, _data):
+            return 0
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _HungProc:
+        pid = 77
+
+        def __init__(self):
+            self.stdin = _Stream()
+            self.stdout = _Stream()
+            self.stderr = _Stream()
+            self.killed = False
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout)
+
+        def kill(self):
+            self.killed = True
+
+    hung = _HungProc()
+    session = simulator._RobotWorkerSession(hung, tmp_path / "worker.log")
+    with pytest.raises(subprocess.TimeoutExpired):
+        session.close()
+    assert hung.killed is True
+    assert hung.stdin.closed and hung.stdout.closed and hung.stderr.closed
+
+    # _open_robot_session() and _worker() pass isolated transport env.
+    monkeypatch.delenv("GZ_IP", raising=False)
+    monkeypatch.delenv("GZ_PARTITION", raising=False)
+    popen_calls = []
+
+    class _QuickProc:
+        stdin = _Stream()
+        stdout = _Stream()
+        stderr = None
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(_cmd, **kwargs):
+        popen_calls.append(kwargs)
+        return _QuickProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    with simulator._open_robot_session("<sdf/>", {"screencast": {"a": 1}}):
+        pass
+    with simulator._open_robot_session("<sdf/>", {}):
+        pass
+    assert popen_calls[0]["start_new_session"] is True
+    assert popen_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
+    assert popen_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_screencast_")
+    assert popen_calls[0]["env"]["DISPLAY"] == ""
+    assert popen_calls[1]["start_new_session"] is True
+    assert popen_calls[1]["env"]["GZ_IP"] == "127.0.0.1"
+    assert popen_calls[1]["env"]["GZ_PARTITION"].startswith("livingproof_robot_")
+
+    run_calls = []
+
+    def fake_run(_cmd, **kwargs):
+        run_calls.append(kwargs)
+        return subprocess.CompletedProcess(
+            args=_cmd, returncode=0, stdout='{"samples": []}\n', stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert simulator._worker("<sdf/>", 0, 1) == []
+    assert run_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
+    assert run_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_trial_")

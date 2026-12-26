@@ -242,15 +242,7 @@ def reset_main(path, scenario):
                 return  # keep the driven pose until the reset
             Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [v])
             Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [0.0])
-        except (
-            RuntimeError,
-            KeyError,
-            TypeError,
-            ValueError,
-            IndexError,
-            ArithmeticError,
-            AttributeError,
-        ) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = exc
 
@@ -276,15 +268,7 @@ def reset_main(path, scenario):
                 state["drive_left"] -= 1
                 if state["drive_left"] <= 0:
                     state["phase"] = "hold"
-        except (
-            RuntimeError,
-            KeyError,
-            TypeError,
-            ValueError,
-            IndexError,
-            ArithmeticError,
-            AttributeError,
-        ) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = exc
 
@@ -427,15 +411,7 @@ def main():
                 vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
             Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [vx])
             Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [vy])
-        except (
-            RuntimeError,
-            KeyError,
-            TypeError,
-            ValueError,
-            IndexError,
-            ArithmeticError,
-            AttributeError,
-        ) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = exc
 
@@ -474,15 +450,7 @@ def main():
                     "vy": v[1],
                 }
             )
-        except (
-            RuntimeError,
-            KeyError,
-            TypeError,
-            ValueError,
-            IndexError,
-            ArithmeticError,
-            AttributeError,
-        ) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = exc
 
