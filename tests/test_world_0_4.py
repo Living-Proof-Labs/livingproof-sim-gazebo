@@ -7,7 +7,9 @@ import copy
 import hashlib
 import json
 import math
+import sys
 import xml.etree.ElementTree as ET
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -14339,4 +14341,140 @@ def test_world_04_cutoff_repr_subnormal_bounds_and_pose_yaw():
     assert -math.pi <= huge_pose_yaw <= math.pi
     assert huge_pose_yaw == pytest.approx(
         math.radians(math.remainder(1e308, 360.0)), abs=0.0
+    )
+
+
+def test_world_04_exact_pitched_ramp_and_span_bounds() -> None:
+    # 1. Pitched ramp max_z with subnormal thickness strictly below wall_height - 1e-9 passes.
+    assert (
+        realization._world_04_geometry_problem(
+            {
+                "name": "r-sub-top",
+                "type": "box",
+                "role": "ramp",
+                "centre": [0.0, 0.0, 1.749999999],
+                "size": [1.0, 1.0, 5e-324],
+                "axis": "x",
+                "pitch_deg": 30.0,
+            },
+            2.0,
+        )
+        is None
+    )
+
+    # Normal-dimension pitched ramps whose exact min_z >= -1e-6 pass on both axes.
+    for axis, centre in (
+        ("x", [0.0, 0.0, 0.999999]),
+        ("y", [0.0, 0.999999, 0.999999]),
+    ):
+        assert (
+            realization._world_04_geometry_problem(
+                {
+                    "name": f"r-min-ok-{axis}",
+                    "type": "box",
+                    "role": "ramp",
+                    "centre": centre,
+                    "size": [2.80842712474619, 1.0, 0.02],
+                    "axis": axis,
+                    "pitch_deg": 45.0,
+                },
+                10.0,
+            )
+            is None
+        )
+
+    # Normal-dimension pitched ramp whose exact min_z < -1e-6 is rejected even if float rounds up.
+    min_err = realization._world_04_geometry_problem(
+        {
+            "name": "r-min-bad",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 9.999998999999997],
+            "size": [28.264271247461895, 1.0, 0.02],
+            "axis": "x",
+            "pitch_deg": 45.0,
+        },
+        100.0,
+    )
+    assert min_err is not None
+    assert "extends below floor" in min_err
+    assert "rounded from exact extent" in min_err
+
+    # Pitched ramp whose exact max_z >= wall_height - 1e-9 is rejected.
+    max_err = realization._world_04_geometry_problem(
+        {
+            "name": "r-max-bad",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 1.749999999],
+            "size": [1.0, 1.0, 1e-15],
+            "axis": "x",
+            "pitch_deg": 30.0,
+        },
+        2.0,
+    )
+    assert max_err is not None
+    assert "must be below wall_height" in max_err
+
+    # 2. _span_exact_if_needed falls back to Fraction when centre +/- half rounds or overflows.
+    lo_round, hi_round = realization._span_exact_if_needed(1e7, 1e-4)
+    assert isinstance(lo_round, Fraction) and isinstance(hi_round, Fraction)
+    assert lo_round == Fraction(1e7) - Fraction(1e-4) / 2
+    assert hi_round == Fraction(1e7) + Fraction(1e-4) / 2
+
+    lo_ovf, hi_ovf = realization._span_exact_if_needed(sys.float_info.max, 1e295)
+    assert isinstance(lo_ovf, Fraction) and isinstance(hi_ovf, Fraction)
+    assert not math.isfinite(realization._fraction_to_float(hi_ovf))
+
+    # Stepped ramps whose float-rounded SDF boxes have gaps exceeding 1e-6 * run are rejected.
+    for cx, sx in ((1e7, 1e-4), (1e5, 1e-6)):
+        gap_err = realization._world_04_geometry_problem(
+            {
+                "name": "sr-gap",
+                "type": "steps",
+                "role": "ramp",
+                "centre": [cx, 0.0, 0.1],
+                "size": [sx, 1.0, 0.2],
+                "axis": "x",
+                "steps": 2,
+                "uphill": "+",
+            },
+            1.0,
+        )
+        assert gap_err is not None
+        assert (
+            "steps overlap or separate" in gap_err
+            or "exceed declared bounds" in gap_err
+        )
+
+    # Raised box and stepped ramp whose exact top is strictly below wall_height - 1e-9 pass.
+    for role in ("threshold", "coaming", "obstacle", "step"):
+        assert (
+            realization._world_04_geometry_problem(
+                {
+                    "name": f"box-{role}",
+                    "type": "box",
+                    "role": role,
+                    "centre": [0.0, 0.0, 0.999999999500001],
+                    "size": [1.0, 1.0, 1.9999999989999977],
+                },
+                2.0,
+            )
+            is None
+        )
+    assert (
+        realization._world_04_geometry_problem(
+            {
+                "name": "sr-top-ok",
+                "type": "steps",
+                "role": "ramp",
+                "centre": [0.0, 0.0, 0.999999999500001],
+                "size": [1.0, 1.0, 1.9999999989999977],
+                "axis": "x",
+                "steps": 2,
+                "uphill": "+",
+            },
+            2.0,
+        )
+        is None
     )
