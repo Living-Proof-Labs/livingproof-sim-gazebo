@@ -4819,3 +4819,85 @@ def test_defaults_orientation_override_fromto_zero_quat_and_include_paths(tmp_pa
             '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
         )
     assert str(tmp_path) not in str(exc_inc.value)
+
+
+def test_mjcf_fromto_defaults_class_and_axisangle_hardening(tmp_path):
+    s = math.sqrt(0.5)
+
+    def _run(xml: str):
+        p = tmp_path / "case.xml"
+        p.write_text(xml, encoding="utf-8")
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(p),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": None,
+                "actuators": [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    # 1. Same-element fromto + pos/orientation is rejected on geoms and defaults.
+    with pytest.raises(ValueError, match="cannot combine fromto"):
+        _run(
+            '<mujoco><worldbody><body name="base"><freejoint/>'
+            '<geom name="g1" type="capsule" fromto="0 0 0 1 0 0" pos="1 2 3" size="0.05"/>'
+            "</body></worldbody></mujoco>"
+        )
+    with pytest.raises(ValueError, match="cannot combine fromto"):
+        _run(
+            '<mujoco><default><geom fromto="0 0 0 1 0 0" quat="1 0 0 0"/></default>'
+            '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+        )
+
+    # 2. Child default fromto preserves parent pos/orientation for non-capsule/cylinder geoms,
+    #    while capsule children still use fromto and grandchild fromto keeps child pos for boxes.
+    t = _run(
+        "<mujoco>"
+        '<default class="parent"><geom pos="1 2 3" euler="0 0 90"/>'
+        '<default class="child"><geom fromto="0 0 0 1 0 0"/></default>'
+        '<default class="p_ft"><geom fromto="0 0 0 1 0 0"/>'
+        '<default class="c_pos"><geom pos="4 5 6"/>'
+        '<default class="gc_ft"><geom fromto="0 0 0 2 0 0"/></default>'
+        "</default></default></default>"
+        '<worldbody><body name="base"><freejoint/>'
+        '<geom name="b_keep" class="child" type="box" size="0.1 0.1 0.1"/>'
+        '<geom name="b_euler" class="child" type="box" euler="0 0 0" size="0.1 0.1 0.1"/>'
+        '<geom name="c_ft" class="child" type="capsule" size="0.05"/>'
+        '<geom name="gc_box" class="gc_ft" type="box" size="0.1 0.1 0.1"/>'
+        '<geom name="gc_cap" class="gc_ft" type="capsule" size="0.05"/>'
+        "</body></worldbody></mujoco>"
+    )
+    by_name = {c["name"]: c for c in t.colliders}
+    assert by_name["b_keep"]["local_pos"] == pytest.approx([1.0, 2.0, 3.0])
+    assert by_name["b_keep"]["local_quat"] == pytest.approx([s, 0.0, 0.0, s])
+    assert by_name["b_euler"]["local_pos"] == pytest.approx([1.0, 2.0, 3.0])
+    assert by_name["b_euler"]["local_quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
+    assert by_name["c_ft"]["local_pos"] == pytest.approx([0.5, 0.0, 0.0])
+    assert by_name["gc_box"]["local_pos"] == pytest.approx([4.0, 5.0, 6.0])
+    assert by_name["gc_cap"]["local_pos"] == pytest.approx([1.0, 0.0, 0.0])
+
+    # 3. Nested unnamed <default> is rejected.
+    with pytest.raises(ValueError, match="non-empty class"):
+        _run(
+            '<mujoco><default class="special"><default><geom size="0.1"/></default></default>'
+            '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+        )
+
+    # 4. Unknown default class / childclass is rejected.
+    with pytest.raises(ValueError, match="Unknown MJCF default class 'missing'"):
+        _run(
+            '<mujoco><worldbody><body name="base" childclass="missing"><freejoint/>'
+            '<geom name="g1" type="sphere" size="0.1"/></body></worldbody></mujoco>'
+        )
+
+    # 5. Zero-axis axisangle is rejected.
+    with pytest.raises(ValueError, match="axisangle axis cannot be zero"):
+        _run(
+            '<mujoco><worldbody><body name="base" axisangle="0 0 0 45">'
+            "<freejoint/></body></worldbody></mujoco>"
+        )

@@ -20,6 +20,7 @@ STATIC_WORKER_ERROR_CATEGORIES: frozenset[str] = frozenset(
         "step_incomplete",
         "unknown_command",
         "worker_callback_error",
+        "worker_command_too_large",
         DEFAULT_WORKER_ERROR_CATEGORY,
     }
 )

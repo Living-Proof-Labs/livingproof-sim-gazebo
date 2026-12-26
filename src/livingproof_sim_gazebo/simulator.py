@@ -267,13 +267,24 @@ class _RobotWorkerSession:
             ) from exc
         return self.read_observation()
 
+    def abort(self) -> None:
+        self._aborted = True
+        stdin = getattr(self._proc, "stdin", None)
+        if stdin is not None and not stdin.closed:
+            with suppress(OSError):
+                stdin.write(b'{"cmd": "abort"}\n')
+                stdin.flush()
+            with suppress(OSError):
+                stdin.close()
+
     def close(self) -> None:
         try:
             stdin = getattr(self._proc, "stdin", None)
             if stdin is not None and not stdin.closed:
-                with suppress(OSError):
-                    stdin.write(b'{"cmd": "stop"}\n')
-                    stdin.flush()
+                if not getattr(self, "_aborted", False):
+                    with suppress(OSError):
+                        stdin.write(b'{"cmd": "stop"}\n')
+                        stdin.flush()
                 with suppress(OSError):
                     stdin.close()
             if self._killed:
@@ -284,6 +295,7 @@ class _RobotWorkerSession:
                 try:
                     self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
                 except subprocess.TimeoutExpired:
+                    self._close_timed_out = True
                     killed = False
                     with suppress(OSError):
                         killed = _kill_process_group(self._proc)
@@ -355,6 +367,9 @@ def _open_robot_session(
         session = _RobotWorkerSession(proc, stderr_path)
         try:
             yield session
+        except BaseException:
+            session.abort()
+            raise
         finally:
             session.close()
     finally:
@@ -654,8 +669,9 @@ class GazeboSimulator:
                 )
         rc = getattr(session, "returncode", None)
         killed = bool(getattr(session, "_killed", False))
+        close_timed_out = bool(getattr(session, "_close_timed_out", False))
         context = " while finishing screencast" if meta.get("screencast") else ""
-        if killed:
+        if killed or close_timed_out:
             detail = f" (rc={rc})" if rc is not None else ""
             raise RuntimeError(
                 f"Gazebo robot worker was force-killed after timeout{detail}{context} "

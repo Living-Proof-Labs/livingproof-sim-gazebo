@@ -642,3 +642,89 @@ def test_cli_normal_exit_ignores_signals_while_closing_and_render_retries_sig_ig
     assert killed == [(711, signal.SIGTERM), (712, signal.SIGTERM)]
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+
+
+def test_cli_help_stderr_cap_atomic_output_and_worker_steps_cap(
+    tmp_path, monkeypatch, capsys
+):
+    import importlib
+    import types
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli
+    from livingproof_sim_gazebo.realization import MAX_UINT64
+
+    help_text = " ".join(cli.parser().format_help().split())
+    assert "1 to 100000" in help_text
+    for token in ("0 success", "2 invalid", "124 timeout", "130 interrupted", "143"):
+        assert token in help_text
+
+    monkeypatch.setattr(cli, "identity", lambda _t=10: {"gazebo": "8.0.0"})
+
+    class _FailProc:
+        returncode = 1
+
+        def communicate(self, timeout=None):
+            return ("", "X" * 3500)
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _FailProc())
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    assert cli.main() == 2
+    err = capsys.readouterr().err
+    assert "X" * 2000 in err
+    assert "X" * 2001 not in err
+
+    # Atomic --output write leaves no .tmp file on success and preserves prior file on replace error.
+    out_file = tmp_path / "traj.json"
+    out_file.write_text('{"old": true}\n', encoding="utf-8")
+
+    class _OkProc:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return ('{"steps": 1}\n', "")
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _OkProc())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--output", str(out_file)],
+    )
+    assert cli.main() == 0
+    assert json.loads(out_file.read_text(encoding="utf-8"))["steps"] == 1
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    out_file.write_text('{"keep": true}\n', encoding="utf-8")
+
+    def _fail_replace(_src, _dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(cli.os, "replace", _fail_replace)
+    assert cli.main() == 2
+    assert json.loads(out_file.read_text(encoding="utf-8")) == {"keep": True}
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # _worker.main rejects steps > MAX_UINT64.
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    for name in ("Link", "Model", "TestFixture", "World"):
+        setattr(gz_sim8, name, object)
+    gz_sim8.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    prev = sys.modules.pop("livingproof_sim_gazebo._worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._worker")
+        monkeypatch.setattr(
+            sys, "argv", ["_worker", str(tmp_path / "f.sdf"), str(MAX_UINT64 + 1)]
+        )
+        with pytest.raises(SystemExit, match=str(MAX_UINT64)):
+            worker.main()
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._worker"] = prev

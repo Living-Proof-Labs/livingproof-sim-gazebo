@@ -983,16 +983,22 @@ def test_screencast_recorder_init_and_finish_cleanup(tmp_path, monkeypatch):
             events.append("encoder_abort")
 
     class _FakeFeed:
+        def __init__(self):
+            self._polled = False
+
         def count(self):
             return 0
 
-        def wait_after(self, _marker):
-            events.append("wait_after")
+        def latest(self):
+            if not self._polled:
+                self._polled = True
+                events.append("wait_frame")
 
     class _FakeMover:
         def __init__(self, _world):
             pass
 
+    monkeypatch.setattr(sc_mod, "FRAME_WAIT_S", 0.05)
     monkeypatch.setattr(sc_mod, "Encoder", _FakeEncoder)
     monkeypatch.setattr(sc_mod, "CameraFeed", _FakeFeed)
     monkeypatch.setattr(sc_mod, "CameraMover", _FakeMover)
@@ -1065,7 +1071,7 @@ def test_screencast_recorder_init_and_finish_cleanup(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="produced no image"):
         rec2.finish(_NoFrameServer())
     assert rec2.paused_server_started is True
-    assert events == ["paused_run", "wait_after", "encoder_abort", "echo_stop"]
+    assert events == ["paused_run", "wait_frame", "encoder_abort", "echo_stop"]
 
 
 def test_robot_worker_session_pipe_cleanup_and_broken_pipe(tmp_path):
@@ -2813,3 +2819,476 @@ def test_encoder_abort_suppresses_unlink_oserror_and_render_waits_for_iend(
     monkeypatch.setattr(render.time, "sleep", _fast_sleep)
     render.capture(out_ok, time.monotonic() + 5.0)
     assert out_ok.read_bytes() == valid_png
+
+    # Atomic render.capture() write preserves existing file and leaves no .tmp if os.replace fails.
+    state["frame_path"] = None
+    state["sleeps"] = 0
+    out_ok.write_bytes(b"original-frame")
+
+    def _boom_replace(_src, _dst):
+        raise OSError("replace boom")
+
+    monkeypatch.setattr(render.os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="replace boom"):
+        render.capture(out_ok, time.monotonic() + 5.0)
+    assert out_ok.read_bytes() == b"original-frame"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_read_saved_frame_without_numpy_stride_dims_and_ffmpeg_error(
+    tmp_path, monkeypatch, av_module
+):
+    import sys
+
+    # Confirm numpy is never imported by read_saved_frame().
+    monkeypatch.setitem(sys.modules, "numpy", None)
+
+    def _write_png(path, w, h, rgb):
+        frame = av_module.VideoFrame(w, h, "rgb24")
+        row_bytes = w * 3
+        line_size = frame.planes[0].line_size
+        if line_size == row_bytes:
+            frame.planes[0].update(rgb * (w * h))
+        else:
+            row = rgb * w + bytes(line_size - row_bytes)
+            frame.planes[0].update(row * h)
+        with av_module.open(str(path), mode="w") as container:
+            stream = container.add_stream("png", rate=1)
+            stream.width = w
+            stream.height = h
+            stream.pix_fmt = "rgb24"
+            for packet in stream.encode(frame):
+                container.mux(packet)
+            for packet in stream.encode():
+                container.mux(packet)
+
+    good = tmp_path / "good.png"
+    _write_png(good, screencast.WIDTH, screencast.HEIGHT, bytes([12, 34, 56]))
+    decoded = screencast.read_saved_frame(good)
+    assert decoded is not None
+    assert len(decoded) == screencast.WIDTH * screencast.HEIGHT * 3
+    assert decoded[:3] == bytes([12, 34, 56])
+
+    # Transposed 480x640 has the same byte count but wrong dimensions -> rejected.
+    transposed = tmp_path / "transposed.png"
+    _write_png(transposed, screencast.HEIGHT, screencast.WIDTH, bytes([1, 2, 3]))
+    assert screencast.read_saved_frame(transposed) is None
+
+    # Padded line_size > WIDTH * 3 unpacks cleanly to WIDTH * HEIGHT * 3 bytes.
+    class _FakePlane:
+        line_size = screencast.WIDTH * 3 + 16
+
+        def __bytes__(self):
+            row = bytes([7, 8, 9]) * screencast.WIDTH + b"\xaa" * 16
+            return row * screencast.HEIGHT
+
+    class _FakeReformatted:
+        width = screencast.WIDTH
+        height = screencast.HEIGHT
+
+        def __init__(self):
+            self.planes = [_FakePlane()]
+
+    class _FakeFrame:
+        def reformat(self, format):
+            assert format == "rgb24"
+            return _FakeReformatted()
+
+    class _FakeContainer:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def decode(self, video=0):
+            return iter([_FakeFrame()])
+
+    monkeypatch.setattr(av_module, "open", lambda _p: _FakeContainer())
+    padded = screencast.read_saved_frame(good)
+    assert padded == bytes([7, 8, 9]) * (screencast.WIDTH * screencast.HEIGHT)
+
+    # Non-ValueError av.error.FFmpegError (e.g. EOFError) returns None.
+    def _raise_eof(_p):
+        raise av_module.error.EOFError(0, "eof")
+
+    monkeypatch.setattr(av_module, "open", _raise_eof)
+    assert screencast.read_saved_frame(good) is None
+
+
+def test_encoder_abort_unlinks_partial_when_close_fails(tmp_path):
+    enc = object.__new__(screencast.Encoder)
+    enc._directory = tmp_path
+    enc.name = "trial.webm"
+    enc._partial = tmp_path / ".trial.webm.partial"
+    enc._partial.write_bytes(b"partial-bytes")
+    enc.frames = 3
+
+    def _boom_close():
+        raise RuntimeError("flush boom")
+
+    enc._close = _boom_close
+    enc.abort()
+    assert not enc._partial.exists()
+    assert not (tmp_path / "trial.webm").exists()
+
+
+def test_screencast_finish_polls_saved_png_without_full_transport_wait(
+    tmp_path, monkeypatch
+):
+    import time
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    png = frames_dir / "01.png"
+    png.write_bytes(b"stub")
+    encoded = []
+
+    class _Enc:
+        frames = 0
+
+        def encode(self, data, time_s):
+            encoded.append((data, time_s))
+            self.frames += 1
+
+        def finish(self):
+            return {"path": "x.webm"}
+
+        def abort(self):
+            pass
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._paused_server_started = False
+    rec._ticks = 0
+    rec._encoder = _Enc()
+    rec._frames_dir = frames_dir
+    rec._result_path = tmp_path / "media.json"
+    rec._feed = SimpleNamespace(latest=lambda: None, count=lambda: 0)
+    rec._sc = SimpleNamespace(
+        FRAME_WAIT_S=5.0,
+        saved_frames=lambda _d: [png],
+        read_saved_frame=lambda _p: b"saved-rgb",
+    )
+    rec._stop_topic_echo = lambda: None
+    started = time.monotonic()
+    rec.finish(None)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0
+    assert encoded == [(b"saved-rgb", 0.0)]
+
+
+def test_command_loop_stop_abort_eof_line_cap_and_target_validation():
+    import io
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    assert (
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "stop"}\n'), io.StringIO(), object(), {}, 1
+        )
+        is True
+    )
+    assert (
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "abort"}\n'), io.StringIO(), object(), {}, 1
+        )
+        is False
+    )
+    assert rw.run_command_loop(io.StringIO(""), io.StringIO(), object(), {}, 1) is False
+
+    # Oversized command line fails cleanly with worker_command_too_large.
+    out_big = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO("x" * (rw._MAX_IPC_LINE_BYTES + 1)), out_big, object(), {}, 1
+        )
+    assert json.loads(out_big.getvalue())["category"] == "worker_command_too_large"
+
+    # step_control_period rejects non-dict / bool / huge-int targets without mutating state.
+    for bad in ([], False, {1: 0.0}, {"j": True}, {"j": "1.0"}, {"j": 10**400}):
+        state = {"targets": {"j": 0.5}}
+        with pytest.raises(rw._CategorizedWorkerError):
+            rw.step_control_period(SimpleNamespace(run=lambda *a: True), state, 1, bad)
+        assert state["targets"] == {"j": 0.5}
+
+    # run_command_loop passes non-dict targets through instead of turning []/False into {}.
+    out_bad = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "step", "targets": []}\n'),
+            out_bad,
+            SimpleNamespace(run=lambda *a: True),
+            {"targets": {}},
+            1,
+        )
+    assert json.loads(out_bad.getvalue())["category"] == "worker_error:TypeError"
+
+
+def test_post_and_pre_update_reject_missing_kinematics_and_joint_state():
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    class _Vec:
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Rot:
+        def w(self):
+            return 1.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Pose:
+        def pos(self):
+            return _Vec()
+
+        def rot(self):
+            return _Rot()
+
+    class _Link:
+        def __init__(self, missing=None):
+            self.missing = missing
+
+        def world_pose(self, _ecm):
+            return _Pose()
+
+        def world_linear_velocity(self, _ecm):
+            return None if self.missing == "linvel" else _Vec()
+
+        def world_angular_velocity(self, _ecm):
+            return None if self.missing == "angvel" else _Vec()
+
+        def world_linear_acceleration(self, _ecm):
+            return None if self.missing == "linacc" else _Vec()
+
+    class _Joint:
+        def __init__(self, pos, vel):
+            self._pos = pos
+            self._vel = vel
+
+        def reset_position(self, _ecm, _v):
+            pass
+
+        def position(self, _ecm):
+            return self._pos
+
+        def velocity(self, _ecm):
+            return self._vel
+
+        def set_force(self, _ecm, _v):
+            pass
+
+    for field in ("linvel", "angvel", "linacc"):
+        state = {
+            "error": None,
+            "error_category": None,
+            "step_updates": 0,
+            "target_updates": 1,
+            "links": {"base": _Link(missing=field)},
+            "joints": {"j1": _Joint([0.0], [0.0])},
+        }
+        post = rw.make_post_update(
+            resolve_entities=lambda _ecm: None,
+            state=state,
+            base_body="base",
+            joints_meta=[{"name": "j1"}],
+            sensors_meta=[],
+            colliders_meta=[],
+            geometry=[],
+            gravity=(0.0, 0.0, -9.81),
+            initial_joint_positions={"j1": 0.0},
+        )
+        post(SimpleNamespace(paused=False, iterations=1, sim_time=0.002), None)
+        assert state["error"] is not None
+        assert "kinematics unavailable" in state["error"]
+
+    # Empty joint position on capture raises RuntimeError.
+    state_j = {
+        "error": None,
+        "error_category": None,
+        "step_updates": 0,
+        "target_updates": 1,
+        "links": {"base": _Link()},
+        "joints": {"j1": _Joint([], [0.0])},
+    }
+    post_j = rw.make_post_update(
+        resolve_entities=lambda _ecm: None,
+        state=state_j,
+        base_body="base",
+        joints_meta=[{"name": "j1"}],
+        sensors_meta=[],
+        colliders_meta=[],
+        geometry=[],
+        gravity=(0.0, 0.0, -9.81),
+        initial_joint_positions={"j1": 0.0},
+    )
+    post_j(SimpleNamespace(paused=False, iterations=1, sim_time=0.002), None)
+    assert state_j["error"] is not None
+    assert "joint state unavailable" in state_j["error"]
+
+    # make_pre_update allows empty joint reads before iteration 1, rejects after iterations > 0.
+    act = [
+        {
+            "name": "a1",
+            "joint": "j1",
+            "kind": "position",
+            "kp": 1.0,
+            "kv": 0.0,
+            "gear": 1.0,
+            "ctrllimited": False,
+            "ctrlrange": None,
+            "forcelimited": False,
+            "forcerange": None,
+        }
+    ]
+    pre_state = {
+        "initialized": False,
+        "iterations": 0,
+        "targets": {},
+        "error": None,
+        "error_category": None,
+        "links": {"base": _Link()},
+        "joints": {"j1": _Joint([], [])},
+    }
+    pre = rw.make_pre_update(
+        resolve_entities=lambda _ecm: None,
+        state=pre_state,
+        actuators_meta=act,
+        initial_joint_positions={"j1": 0.25},
+    )
+    pre(SimpleNamespace(paused=False), None)
+    assert pre_state["error"] is None
+    pre_state["iterations"] = 1
+    pre(SimpleNamespace(paused=False), None)
+    assert pre_state["error"] is not None
+    assert "joint state unavailable" in pre_state["error"]
+
+
+def test_session_abort_on_exception_and_close_timeout_without_kill(monkeypatch):
+    import io
+    from contextlib import contextmanager
+
+    from livingproof_sim_gazebo import simulator
+
+    sent = []
+
+    class _FakeStdin(io.BytesIO):
+        def write(self, b):
+            sent.append(b)
+            return super().write(b)
+
+    class _FakeProc:
+        def __init__(self, *_a, **_kw):
+            self.stdin = _FakeStdin()
+            self.stdout = io.BytesIO()
+            self.stderr = io.BytesIO()
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(simulator.subprocess, "Popen", _FakeProc)
+    with (
+        pytest.raises(RuntimeError, match="caller boom"),
+        simulator._open_robot_session("<sdf/>", {"a": 1}),
+    ):
+        raise RuntimeError("caller boom")
+    assert sent == [b'{"cmd": "abort"}\n']
+
+    # _robot_loop raises worker_timeout when _close_timed_out is True even if _killed is False and rc is None.
+    sim = simulator.GazeboSimulator()
+    sim._period_steps = 1
+    sim._timestep = 0.002
+
+    class _TimedOutSession:
+        returncode = None
+        _killed = False
+        _close_timed_out = True
+
+        def read_observation(self):
+            return {
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.0],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                }
+            }
+
+    @contextmanager
+    def _fake_open(_sdf, _meta):
+        yield _TimedOutSession()
+
+    monkeypatch.setattr(simulator, "_open_robot_session", _fake_open)
+    monkeypatch.setattr(simulator, "validate_values", lambda _v: None)
+    with pytest.raises(RuntimeError, match="category=worker_timeout"):
+        sim._robot_loop("<sdf/>", {}, 0, {}, None)
+
+
+def test_robot_worker_main_validates_gravity(tmp_path, monkeypatch):
+    import importlib
+    import sys
+    import types
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    for name in ("Joint", "Link", "Model", "TestFixture", "World"):
+        setattr(gz_sim8, name, object)
+    gz_sim8.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+
+    sdf_path = tmp_path / "w.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    meta_path = tmp_path / "m.json"
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    importlib.reload(rw)
+    for bad_gravity, exc_type in (
+        ([0.0, -9.81], ValueError),
+        ([0.0, False, -9.81], TypeError),
+        ([0.0, "bad", -9.81], TypeError),
+        ([0.0, 0.0, 10**400], ValueError),
+    ):
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "model_name": "m",
+                    "base_body": "base",
+                    "joints": [],
+                    "actuators": [],
+                    "sensors": [],
+                    "colliders": [],
+                    "geometry": [],
+                    "gravity": bad_gravity,
+                    "period_steps": 1,
+                    "initial_joint_positions": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_robot_worker", str(sdf_path), str(meta_path)]
+        )
+        with pytest.raises(exc_type, match="gravity must be a 3-element"):
+            rw.main()

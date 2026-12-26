@@ -498,9 +498,18 @@ def main():
                 world.model_by_name(ecm, "probe"), "model", "probe"
             )
             probe = Model(probe_ent)
-            t = info.iterations * scenario["dt"]
+            dt = scenario["dt"]
+            try:
+                ratio = run["settle"] / dt
+            except OverflowError:
+                ratio = math.inf
+            adjusted = ratio + 1e-12 * max(1.0, ratio)
             vx = vy = 0.0
-            if t > run["settle"] and coord is not None:
+            if (
+                coord is not None
+                and math.isfinite(adjusted)
+                and info.iterations > math.floor(adjusted)
+            ):
                 if run_target is None:
                     v = run_speed
                 else:
