@@ -896,11 +896,14 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
         return real_signal(num, handler)
 
     real_popen = cli.subprocess.Popen
+    observed_blocked = []
 
     def _spy_popen(*args, **kwargs):
         cmd = args[0] if args else kwargs.get("args", ())
         if isinstance(cmd, (list, tuple)) and "livingproof_sim_gazebo._worker" in cmd:
             events.append(("popen",))
+            if hasattr(signal, "pthread_sigmask"):
+                observed_blocked.append(set(signal.pthread_sigmask(signal.SIG_BLOCK, ())))
             raise OSError("boom")
         return real_popen(*args, **kwargs)
 
@@ -918,5 +921,43 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
     sig_events_before = [e[1] for e in events[:popen_idx] if e[0] == "signal"]
     assert signal.SIGINT in sig_events_before
     assert signal.SIGTERM in sig_events_before
+    if hasattr(signal, "pthread_sigmask"):
+        assert observed_blocked == [
+            set(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+            - {signal.SIGINT, signal.SIGTERM}
+        ]
+    assert signal.getsignal(signal.SIGINT) is prior_sigint
+    assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+    # A SIGTERM delivered during Popen is deferred until assignment, then terminates the child.
+    terminated = []
+
+    class _FakeChild:
+        pid = 12345
+        returncode = None
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            terminated.append(("communicate", timeout))
+            self.returncode = -signal.SIGTERM
+            return ("", "")
+
+    def _deferred_popen(*args, **kwargs):
+        cmd = args[0] if args else kwargs.get("args", ())
+        if isinstance(cmd, (list, tuple)) and "livingproof_sim_gazebo._worker" in cmd:
+            handler = signal.getsignal(signal.SIGTERM)
+            handler(signal.SIGTERM, None)
+            return _FakeChild()
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _deferred_popen)
+    monkeypatch.setattr(
+        cli,
+        "signal_process_group",
+        lambda proc, sig: terminated.append((proc.pid, sig)) or True,
+    )
+    assert cli.main() == 128 + signal.SIGTERM
+    assert terminated[0] == (12345, signal.SIGTERM)
     assert signal.getsignal(signal.SIGINT) is prior_sigint
     assert signal.getsignal(signal.SIGTERM) is prior_sigterm

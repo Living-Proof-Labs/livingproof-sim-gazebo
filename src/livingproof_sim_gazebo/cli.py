@@ -172,7 +172,15 @@ def main():
         def __init__(self, number):
             self.number = number
 
+    spawning = False
+    stopped_signal = None
+
     def stop(number, _frame):
+        nonlocal stopped_signal
+        if spawning:
+            if stopped_signal is None:
+                stopped_signal = number
+            return
         raise Stopped(number)
 
     def _ignore_signals():
@@ -196,15 +204,10 @@ def main():
                     stream.close()
 
     old = {}
-    block_sigs = (
-        {signal.SIGINT, signal.SIGTERM} if hasattr(signal, "pthread_sigmask") else None
-    )
     try:
         for number in (signal.SIGINT, signal.SIGTERM):
             old[number] = signal.signal(number, stop)
-        prev_mask = None
-        if block_sigs is not None:
-            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
+        spawning = True
         try:
             process = subprocess.Popen(
                 [
@@ -223,8 +226,9 @@ def main():
                 start_new_session=True,
             )
         finally:
-            if prev_mask is not None:
-                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+            spawning = False
+        if stopped_signal is not None:
+            raise Stopped(stopped_signal)
         stdout, stderr = process.communicate(timeout=remaining)
     except BaseException as exc:
         _ignore_signals()
