@@ -281,11 +281,25 @@ def _quat_from_xyaxes(values: list[float]) -> tuple[float, float, float, float]:
     return quat_normalize(q)
 
 
+_ORIENTATION_ATTRS = ("quat", "euler", "axisangle", "xyaxes", "zaxis")
+
+
 def _quat_from_attrs(
     attrs: dict[str, str], angle_deg: bool, eulerseq: str = "xyz"
 ) -> tuple[float, float, float, float]:
+    present = [key for key in _ORIENTATION_ATTRS if key in attrs]
+    if len(present) > 1:
+        raise ValueError(
+            f"MJCF element specifies conflicting orientation attributes: "
+            f"{', '.join(present)}."
+        )
     if "quat" in attrs:
         w, x, y, z = _floats(attrs["quat"], 4)
+        if (
+            all(math.isfinite(v) for v in (w, x, y, z))
+            and max(abs(w), abs(x), abs(y), abs(z)) == 0.0
+        ):
+            raise ValueError("MJCF quat cannot be all zeros.")
         return quat_normalize((w, x, y, z))
     if "euler" in attrs:
         ex, ey, ez = _floats(attrs["euler"], 3)
@@ -303,6 +317,10 @@ def _quat_from_attrs(
         return _quat_from_xyaxes(_floats(attrs["xyaxes"], 6))
     if "zaxis" in attrs:
         zx, zy, zz = _floats(attrs["zaxis"], 3)
+        if all(math.isfinite(v) for v in (zx, zy, zz)) and (
+            zx == 0.0 and zy == 0.0 and zz == 0.0
+        ):
+            raise ValueError("MJCF zaxis cannot be zero.")
         return _quat_from_z_to((zx, zy, zz))
     return (1.0, 0.0, 0.0, 0.0)
 
@@ -327,9 +345,9 @@ def _expand_includes(
                 raise ValueError("<include> element missing file attribute.")
             inc_path = (base_dir / rel).resolve()
             if inc_path in _active:
-                raise ValueError(f"MJCF include cycle detected: {inc_path}")
+                raise ValueError(f"MJCF include cycle detected: {rel!r}")
             if not inc_path.is_file():
-                raise FileNotFoundError(f"MJCF include file not found: {inc_path}")
+                raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
             inc_root = ET.parse(inc_path).getroot()
             _expand_includes(inc_root, inc_path.parent, _active | {inc_path})
             element.remove(child)
@@ -342,13 +360,23 @@ def _expand_includes(
 
 
 def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
-    """Update attributes, letting a single range mode override an inherited one."""
+    """Update attributes, letting child range and orientation modes override inherited ones."""
     has_ctrl = "ctrlrange" in src
     has_inh = "inheritrange" in src
     if has_ctrl and not has_inh:
         dst.pop("inheritrange", None)
     elif has_inh and not has_ctrl:
         dst.pop("ctrlrange", None)
+    src_orients = [key for key in _ORIENTATION_ATTRS if key in src]
+    if len(src_orients) > 1:
+        raise ValueError(
+            f"MJCF element specifies conflicting orientation attributes: "
+            f"{', '.join(src_orients)}."
+        )
+    if len(src_orients) == 1:
+        for key in _ORIENTATION_ATTRS:
+            if key != src_orients[0]:
+                dst.pop(key, None)
     dst.update(src)
 
 
@@ -356,31 +384,49 @@ def _collect_defaults(
     root: ET.Element,
 ) -> dict[str, dict[str, dict[str, str]]]:
     """Build class_name -> tag -> merged attributes from all <default> trees."""
-    defaults: dict[str, dict[str, dict[str, str]]] = {"": {}}
+    own_by_class: dict[str, dict[str, dict[str, str]]] = {"": {}}
+    parents: dict[str, str] = {}
 
-    def walk(node: ET.Element, inherited: dict[str, dict[str, str]]) -> None:
-        current = {tag: dict(attrs) for tag, attrs in inherited.items()}
-        own: dict[str, dict[str, str]] = {}
+    def walk(node: ET.Element, parent_cls: str | None) -> None:
+        cls = node.get("class", "")
+        if cls != "" and cls not in parents and parent_cls is not None:
+            parents[cls] = parent_cls
+        own = own_by_class.setdefault(cls, {})
         for child in node:
             if child.tag == "default":
                 continue
-            merged = dict(current.get(child.tag, {}))
-            _update_attrs(merged, child.attrib)
-            current[child.tag] = merged
+            if child.tag == "geom" and "fromto" in child.attrib:
+                raise ValueError("MJCF <default><geom> cannot specify fromto.")
             _update_attrs(own.setdefault(child.tag, {}), child.attrib)
-        cls = node.get("class", "")
-        if cls in defaults:
-            for tag, attrs in own.items():
-                _update_attrs(defaults[cls].setdefault(tag, {}), attrs)
-        else:
-            defaults[cls] = current
         for child in node:
             if child.tag == "default":
-                walk(child, defaults[cls])
+                walk(child, cls)
 
     for node in root.findall("default"):
-        walk(node, defaults[""])
-    return defaults
+        walk(node, None if node.get("class", "") == "" else "")
+
+    resolved: dict[str, dict[str, dict[str, str]]] = {}
+
+    def resolve(cls: str, active: set[str]) -> dict[str, dict[str, str]]:
+        if cls in resolved:
+            return resolved[cls]
+        merged: dict[str, dict[str, str]] = {}
+        parent = parents.get(cls)
+        if parent is not None and parent not in active:
+            active.add(cls)
+            parent_attrs = resolve(parent, active)
+            active.remove(cls)
+            merged = {tag: dict(attrs) for tag, attrs in parent_attrs.items()}
+        elif cls != "":
+            merged = {tag: dict(attrs) for tag, attrs in resolve("", active).items()}
+        for tag, attrs in own_by_class.get(cls, {}).items():
+            _update_attrs(merged.setdefault(tag, {}), attrs)
+        resolved[cls] = merged
+        return merged
+
+    for cls in own_by_class:
+        resolve(cls, set())
+    return resolved
 
 
 def _merged_attrs(
@@ -1524,14 +1570,17 @@ def translate_robot(
                         f"MJCF keyframe {keyframe_name!r} has non-finite base pose from free joint "
                         f"qpos: {tuple(free_qpos)!r}."
                     )
-                base_quat = quat_normalize(
-                    (
-                        qpos_vals[cursor + 3],
-                        qpos_vals[cursor + 4],
-                        qpos_vals[cursor + 5],
-                        qpos_vals[cursor + 6],
-                    )
+                raw_quat = (
+                    qpos_vals[cursor + 3],
+                    qpos_vals[cursor + 4],
+                    qpos_vals[cursor + 5],
+                    qpos_vals[cursor + 6],
                 )
+                if max(abs(v) for v in raw_quat) == 0.0:
+                    raise ValueError(
+                        f"MJCF keyframe {keyframe_name!r} has zero quaternion in free joint qpos."
+                    )
+                base_quat = quat_normalize(raw_quat)
                 cursor += 7
             else:
                 if cursor >= len(qpos_vals):

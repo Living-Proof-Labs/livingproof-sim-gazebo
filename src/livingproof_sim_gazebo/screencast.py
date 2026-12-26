@@ -258,7 +258,7 @@ class Encoder:
             self._close()
             if self.frames and self._partial.exists():
                 os.replace(self._partial, self._directory / self.name)
-        self._partial.unlink(missing_ok=True)
+            self._partial.unlink(missing_ok=True)
 
 
 class CameraFeed:
@@ -435,9 +435,10 @@ def diagnostics(
         logs.extend(sorted(Path(home).glob(".gz/rendering/*.log")))
         logs.extend(sorted(Path(home).glob(".gz/*.log")))
     for log in logs[:3]:
-        try:
-            text = log.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        from livingproof_sim_gazebo._worker_errors import read_tail_text
+
+        text = read_tail_text(log, max_bytes=65536, limit=65536)
+        if not text:
             continue
         excerpt = _log_excerpt(text)
         if excerpt:

@@ -14,11 +14,12 @@ import copy
 import json
 import math
 import os
-import select
+import selectors
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -43,11 +44,20 @@ from livingproof_sim.contract import (
 
 from livingproof_sim_gazebo import mjcf_to_sdf, realization, screencast
 from livingproof_sim_gazebo._worker_errors import (
+    read_tail_text as _read_tail_text,
+)
+from livingproof_sim_gazebo._worker_errors import (
     safe_worker_error_category as _safe_worker_error_category,
+)
+from livingproof_sim_gazebo._worker_errors import (
+    signal_process_group as _signal_process_group,
 )
 from livingproof_sim_gazebo._worker_errors import (
     strict_json_loads as _strict_json_loads,
 )
+
+MAX_IPC_LINE_BYTES = 16 * 1024 * 1024
+"""Maximum size in bytes of one line-delimited JSON IPC message from _robot_worker."""
 
 PROBE = "probe"
 """Name reported for the realization's probe sphere, the body a run without a robot observes."""
@@ -77,29 +87,13 @@ def _transport_env(
 
 
 def _kill_process_group(
-    proc: subprocess.Popen[str], *, fallback_kill: bool = True
+    proc: subprocess.Popen[bytes], *, fallback_kill: bool = True
 ) -> bool:
     """Kill a worker's dedicated process group (including child helpers like gz topic).
 
     Returns True when a SIGKILL signal was sent (via ``killpg`` or ``proc.kill``).
     """
-    if getattr(proc, "returncode", None) is not None:
-        return False
-    pid = getattr(proc, "pid", None)
-    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-        try:
-            if os.getpgid(pid) == pid:
-                os.killpg(pid, signal.SIGKILL)
-                return True
-        except OSError:
-            pass
-    if fallback_kill:
-        try:
-            proc.kill()
-        except OSError:
-            return False
-        return True
-    return False
+    return _signal_process_group(proc, signal.SIGKILL, fallback_kill=fallback_kill)
 
 
 class UnsupportedSetup(ValueError):
@@ -113,89 +107,118 @@ class UnsupportedSetup(ValueError):
         super().__init__(f"UNSUPPORTED: gazebo: {key}: {message}")
 
 
+class _ReadTimeout(Exception):
+    pass
+
+
+class _ReadIOError(Exception):
+    pass
+
+
 class _RobotWorkerSession:
     """Line-delimited JSON session talking to ``_robot_worker``."""
 
-    def __init__(self, proc: subprocess.Popen[str], stderr_path: Path) -> None:
+    def __init__(self, proc: subprocess.Popen[bytes], stderr_path: Path) -> None:
         self._proc = proc
         self._stderr_path = stderr_path
         self._killed = False
+        self._stdout_buf = bytearray()
         self.returncode: int | None = None
         self.last_stderr: str = ""
 
     def _stderr_tail(self) -> str:
+        return _read_tail_text(self._stderr_path)
+
+    def _abort_and_wait(self) -> int | None:
+        killed = False
+        with suppress(OSError):
+            killed = _kill_process_group(self._proc, fallback_kill=False)
+        rc = self.returncode
         try:
-            return self._stderr_path.read_text(encoding="utf-8", errors="replace")[
-                -1000:
-            ]
-        except OSError:
-            return ""
+            rc = self._proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, OSError):
+            if killed:
+                self._killed = True
+        self.returncode = rc
+        self.last_stderr = self._stderr_tail().strip()
+        return rc
+
+    def _read_stdout_line(self) -> str | None:
+        nl = self._stdout_buf.find(b"\n")
+        if nl != -1:
+            if nl >= MAX_IPC_LINE_BYTES:
+                raise _ReadIOError("line too large")
+            raw_line = bytes(self._stdout_buf[: nl + 1])
+            del self._stdout_buf[: nl + 1]
+            return raw_line.decode("utf-8", errors="replace")
+        if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
+            raise _ReadIOError("line too large")
+
+        stdout = self._proc.stdout
+        assert stdout is not None
+        try:
+            fd = stdout.fileno()
+        except (AttributeError, OSError, ValueError) as exc:
+            raise _ReadIOError("stdout has no valid fd") from exc
+
+        deadline = time.monotonic() + STEP_TIMEOUT_S
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(fd, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise _ReadTimeout
+                    events = selector.select(timeout=remaining)
+                    if not events:
+                        raise _ReadTimeout
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        if not self._stdout_buf:
+                            return None
+                        raw_line = bytes(self._stdout_buf)
+                        self._stdout_buf.clear()
+                        return raw_line.decode("utf-8", errors="replace")
+                    self._stdout_buf.extend(chunk)
+                    nl = self._stdout_buf.find(b"\n")
+                    if nl != -1:
+                        if nl >= MAX_IPC_LINE_BYTES:
+                            raise _ReadIOError("line too large")
+                        raw_line = bytes(self._stdout_buf[: nl + 1])
+                        del self._stdout_buf[: nl + 1]
+                        return raw_line.decode("utf-8", errors="replace")
+                    if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
+                        raise _ReadIOError("line too large")
+        except (OSError, ValueError) as exc:
+            raise _ReadIOError("stdout read failed") from exc
 
     def read_observation(self) -> dict[str, Any]:
         assert self._proc.stdout is not None
         try:
-            ready, _, _ = select.select([self._proc.stdout], [], [], STEP_TIMEOUT_S)
-        except (OSError, ValueError):
+            line = self._read_stdout_line()
+        except _ReadTimeout:
             killed = False
             with suppress(OSError):
-                killed = _kill_process_group(self._proc, fallback_kill=False)
-            rc: int | None = None
-            try:
-                rc = self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if killed:
-                    self._killed = True
-            except OSError:
-                pass
-            self.returncode = rc
-            self.last_stderr = self._stderr_tail().strip()
-            raise RuntimeError(
-                f"Gazebo robot worker I/O failed (category=worker_io_error, rc={rc})"
-            ) from None
-        if not ready:
-            with suppress(OSError):
-                _kill_process_group(self._proc)
-            self._killed = True
+                killed = _kill_process_group(self._proc)
+            if killed:
+                self._killed = True
             with suppress(subprocess.TimeoutExpired, OSError):
                 self.returncode = self._proc.wait(timeout=5)
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
                 f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s "
                 "(category=worker_timeout)"
-            )
-        try:
-            line = self._proc.stdout.readline()
-        except (OSError, ValueError):
-            killed = False
-            with suppress(OSError):
-                killed = _kill_process_group(self._proc, fallback_kill=False)
-            rc = None
-            try:
-                rc = self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if killed:
-                    self._killed = True
-            except OSError:
-                pass
-            self.returncode = rc
-            self.last_stderr = self._stderr_tail().strip()
+            ) from None
+        except _ReadIOError:
+            rc = self._abort_and_wait()
             raise RuntimeError(
                 f"Gazebo robot worker I/O failed (category=worker_io_error, rc={rc})"
             ) from None
-        if not line:
-            killed = False
-            with suppress(OSError):
-                killed = _kill_process_group(self._proc, fallback_kill=False)
-            rc = None
-            try:
-                rc = self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if killed:
-                    self._killed = True
-            except OSError:
-                pass
-            self.returncode = rc
-            self.last_stderr = self._stderr_tail().strip()
+        if line is None:
+            rc = self._abort_and_wait()
             raise RuntimeError(
                 f"Gazebo robot worker exited unexpectedly "
                 f"(category=worker_exit, rc={rc})"
@@ -215,7 +238,7 @@ class _RobotWorkerSession:
             )
         if payload.get("ok") is not True:
             tail = self._stderr_tail().strip()
-            raw_error = str(payload.get("error") or "").strip()
+            raw_error = str(payload.get("error") or "").strip()[-1000:]
             if tail and raw_error:
                 self.last_stderr = f"{tail}\n{raw_error}"
             else:
@@ -233,22 +256,10 @@ class _RobotWorkerSession:
         assert self._proc.stdin is not None
         encoded = json.dumps({"cmd": "step", "targets": targets}, allow_nan=False)
         try:
-            self._proc.stdin.write(encoded + "\n")
+            self._proc.stdin.write((encoded + "\n").encode("utf-8"))
             self._proc.stdin.flush()
         except OSError as exc:
-            killed = False
-            with suppress(OSError):
-                killed = _kill_process_group(self._proc, fallback_kill=False)
-            rc: int | None = None
-            try:
-                rc = self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                if killed:
-                    self._killed = True
-            except OSError:
-                pass
-            self.returncode = rc
-            self.last_stderr = self._stderr_tail().strip()
+            rc = self._abort_and_wait()
             raise RuntimeError(
                 f"Gazebo robot worker exited unexpectedly "
                 f"(category=worker_pipe_closed, rc={rc})"
@@ -260,7 +271,7 @@ class _RobotWorkerSession:
             stdin = getattr(self._proc, "stdin", None)
             if stdin is not None and not stdin.closed:
                 with suppress(OSError):
-                    stdin.write(json.dumps({"cmd": "stop"}) + "\n")
+                    stdin.write(b'{"cmd": "stop"}\n')
                     stdin.flush()
                 with suppress(OSError):
                     stdin.close()
@@ -272,11 +283,15 @@ class _RobotWorkerSession:
                 try:
                     self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
                 except subprocess.TimeoutExpired:
+                    killed = False
                     with suppress(OSError):
-                        _kill_process_group(self._proc)
-                    self._killed = True
+                        killed = _kill_process_group(self._proc)
+                    if killed:
+                        self._killed = True
                     with suppress(subprocess.TimeoutExpired, OSError):
                         self.returncode = self._proc.wait(timeout=5)
+                except OSError:
+                    pass
             if self.returncode != 0:
                 self.last_stderr = self._stderr_tail().strip()
         finally:
@@ -327,7 +342,7 @@ def _open_robot_session(
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
-                text=True,
+                text=False,
                 env=env,
                 start_new_session=True,
             )
@@ -1007,6 +1022,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-trial-")
             path = Path(tmp_dir.name) / "world.sdf"
             path.write_text(sdf, encoding="utf-8")
+            env = _transport_env("trial")
         except OSError:
             raise RuntimeError(
                 "Gazebo trial worker setup failed (category=trial_worker_setup_error)"
@@ -1021,11 +1037,11 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                     request,
                 ],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env=_transport_env("trial"),
+                env=env,
                 start_new_session=True,
             )
         except (OSError, ValueError, TypeError):
@@ -1093,5 +1109,23 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         )
     samples = data["samples"]
     if len(samples) != periods:
-        raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
+        raise RuntimeError(
+            f"expected {periods} samples, got {len(samples)} "
+            "(category=trial_worker_invalid_json)"
+        )
+    for sample in samples:
+        if (
+            not isinstance(sample, list)
+            or len(sample) != 3
+            or not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                for v in sample
+            )
+        ):
+            raise RuntimeError(
+                "Gazebo trial worker returned invalid sample entry "
+                "(category=trial_worker_invalid_json)"
+            )
     return samples
