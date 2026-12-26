@@ -83,6 +83,8 @@ def _kill_process_group(
 
     Returns True when a SIGKILL signal was sent (via ``killpg`` or ``proc.kill``).
     """
+    if getattr(proc, "returncode", None) is not None:
+        return False
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
@@ -92,7 +94,10 @@ def _kill_process_group(
         except OSError:
             pass
     if fallback_kill:
-        proc.kill()
+        try:
+            proc.kill()
+        except OSError:
+            return False
         return True
     return False
 
@@ -128,9 +133,28 @@ class _RobotWorkerSession:
 
     def read_observation(self) -> dict[str, Any]:
         assert self._proc.stdout is not None
-        ready, _, _ = select.select([self._proc.stdout], [], [], STEP_TIMEOUT_S)
+        try:
+            ready, _, _ = select.select([self._proc.stdout], [], [], STEP_TIMEOUT_S)
+        except (OSError, ValueError):
+            killed = False
+            with suppress(OSError):
+                killed = _kill_process_group(self._proc, fallback_kill=False)
+            rc: int | None = None
+            try:
+                rc = self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if killed:
+                    self._killed = True
+            except OSError:
+                pass
+            self.returncode = rc
+            self.last_stderr = self._stderr_tail().strip()
+            raise RuntimeError(
+                f"Gazebo robot worker I/O failed (category=worker_io_error, rc={rc})"
+            ) from None
         if not ready:
-            _kill_process_group(self._proc)
+            with suppress(OSError):
+                _kill_process_group(self._proc)
             self._killed = True
             with suppress(subprocess.TimeoutExpired, OSError):
                 self.returncode = self._proc.wait(timeout=5)
@@ -139,10 +163,30 @@ class _RobotWorkerSession:
                 f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s "
                 "(category=worker_timeout)"
             )
-        line = self._proc.stdout.readline()
+        try:
+            line = self._proc.stdout.readline()
+        except (OSError, ValueError):
+            killed = False
+            with suppress(OSError):
+                killed = _kill_process_group(self._proc, fallback_kill=False)
+            rc = None
+            try:
+                rc = self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if killed:
+                    self._killed = True
+            except OSError:
+                pass
+            self.returncode = rc
+            self.last_stderr = self._stderr_tail().strip()
+            raise RuntimeError(
+                f"Gazebo robot worker I/O failed (category=worker_io_error, rc={rc})"
+            ) from None
         if not line:
-            killed = _kill_process_group(self._proc, fallback_kill=False)
-            rc: int | None = None
+            killed = False
+            with suppress(OSError):
+                killed = _kill_process_group(self._proc, fallback_kill=False)
+            rc = None
             try:
                 rc = self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -169,7 +213,7 @@ class _RobotWorkerSession:
             raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             )
-        if not payload.get("ok"):
+        if payload.get("ok") is not True:
             tail = self._stderr_tail().strip()
             raw_error = str(payload.get("error") or "").strip()
             if tail and raw_error:
@@ -178,7 +222,7 @@ class _RobotWorkerSession:
                 self.last_stderr = tail or raw_error
             category = _safe_worker_error_category(payload)
             raise RuntimeError(f"Gazebo robot worker error (category={category})")
-        if "values" not in payload:
+        if "values" not in payload or not isinstance(payload["values"], dict):
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
@@ -192,7 +236,9 @@ class _RobotWorkerSession:
             self._proc.stdin.write(encoded + "\n")
             self._proc.stdin.flush()
         except OSError as exc:
-            killed = _kill_process_group(self._proc, fallback_kill=False)
+            killed = False
+            with suppress(OSError):
+                killed = _kill_process_group(self._proc, fallback_kill=False)
             rc: int | None = None
             try:
                 rc = self._proc.wait(timeout=5)
@@ -226,7 +272,8 @@ class _RobotWorkerSession:
                 try:
                     self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
                 except subprocess.TimeoutExpired:
-                    _kill_process_group(self._proc)
+                    with suppress(OSError):
+                        _kill_process_group(self._proc)
                     self._killed = True
                     with suppress(subprocess.TimeoutExpired, OSError):
                         self.returncode = self._proc.wait(timeout=5)
@@ -244,47 +291,63 @@ class _RobotWorkerSession:
 def _open_robot_session(
     sdf: str, meta: dict[str, Any]
 ) -> Iterator[_RobotWorkerSession]:
-    with tempfile.TemporaryDirectory(prefix="gazebo-robot-trial-") as tmp:
-        tmp_path = Path(tmp)
-        sdf_path = tmp_path / "world.sdf"
-        meta_path = tmp_path / "meta.json"
-        sdf_path.write_text(sdf, encoding="utf-8")
-        meta_path.write_text(json.dumps(meta, allow_nan=False), encoding="utf-8")
-        stderr_path = tmp_path / "worker.log"
-        if meta.get("screencast"):
-            env = _transport_env(
-                "screencast",
-                {"LIBGL_ALWAYS_SOFTWARE": "1", "DISPLAY": ""},
-            )
-        else:
-            env = _transport_env("robot")
-        with stderr_path.open("w", encoding="utf-8") as stderr_file:
-            try:
-                proc = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-m",
-                        "livingproof_sim_gazebo._robot_worker",
-                        str(sdf_path),
-                        str(meta_path),
-                    ],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=stderr_file,
-                    text=True,
-                    env=env,
-                    start_new_session=True,
+    encoded_meta = json.dumps(meta, allow_nan=False)
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    stderr_file = None
+    try:
+        try:
+            tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-robot-trial-")
+            tmp_path = Path(tmp_dir.name)
+            sdf_path = tmp_path / "world.sdf"
+            meta_path = tmp_path / "meta.json"
+            sdf_path.write_text(sdf, encoding="utf-8")
+            meta_path.write_text(encoded_meta, encoding="utf-8")
+            stderr_path = tmp_path / "worker.log"
+            if meta.get("screencast"):
+                env = _transport_env(
+                    "screencast",
+                    {"LIBGL_ALWAYS_SOFTWARE": "1", "DISPLAY": ""},
                 )
-            except OSError:
-                raise RuntimeError(
-                    "Gazebo robot worker could not be started "
-                    "(category=worker_launch_error)"
-                ) from None
-            session = _RobotWorkerSession(proc, stderr_path)
-            try:
-                yield session
-            finally:
-                session.close()
+            else:
+                env = _transport_env("robot")
+            stderr_file = stderr_path.open("w", encoding="utf-8")
+        except OSError:
+            raise RuntimeError(
+                "Gazebo robot worker setup failed (category=worker_setup_error)"
+            ) from None
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "livingproof_sim_gazebo._robot_worker",
+                    str(sdf_path),
+                    str(meta_path),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                text=True,
+                env=env,
+                start_new_session=True,
+            )
+        except (OSError, ValueError, TypeError):
+            raise RuntimeError(
+                "Gazebo robot worker could not be started "
+                "(category=worker_launch_error)"
+            ) from None
+        session = _RobotWorkerSession(proc, stderr_path)
+        try:
+            yield session
+        finally:
+            session.close()
+    finally:
+        if stderr_file is not None:
+            with suppress(OSError):
+                stderr_file.close()
+        if tmp_dir is not None:
+            with suppress(OSError):
+                tmp_dir.cleanup()
 
 
 class GazeboSimulator:
@@ -483,14 +546,23 @@ class GazeboSimulator:
         )
         sdf = self._sdf
         result_path: Path | None = None
-        session_tmp = tempfile.TemporaryDirectory(prefix="gazebo-screencast-")
+        session_tmp: tempfile.TemporaryDirectory[str] | None = None
         try:
             if cast_name is not None:
-                base0 = self._translated.initial_link_states[
-                    self._translated.base_body
-                ]["pos"]
-                frames_dir = Path(session_tmp.name) / "frames"
-                frames_dir.mkdir()
+                try:
+                    session_tmp = tempfile.TemporaryDirectory(
+                        prefix="gazebo-screencast-"
+                    )
+                    base0 = self._translated.initial_link_states[
+                        self._translated.base_body
+                    ]["pos"]
+                    frames_dir = Path(session_tmp.name) / "frames"
+                    frames_dir.mkdir()
+                except OSError:
+                    raise RuntimeError(
+                        "Gazebo screencast setup failed "
+                        "(category=screencast_setup_error)"
+                    ) from None
                 sdf = screencast.add_camera(
                     sdf,
                     (float(base0[0]), float(base0[1]), float(base0[2])),
@@ -522,7 +594,9 @@ class GazeboSimulator:
                     values=updated_values,
                 )
         finally:
-            session_tmp.cleanup()
+            if session_tmp is not None:
+                with suppress(OSError):
+                    session_tmp.cleanup()
         return observations
 
     def _robot_loop(
@@ -565,15 +639,16 @@ class GazeboSimulator:
         rc = getattr(session, "returncode", None)
         killed = bool(getattr(session, "_killed", False))
         context = " while finishing screencast" if meta.get("screencast") else ""
+        if killed:
+            detail = f" (rc={rc})" if rc is not None else ""
+            raise RuntimeError(
+                f"Gazebo robot worker was force-killed after timeout{detail}{context} "
+                "(category=worker_timeout)"
+            )
         if rc not in (None, 0):
             raise RuntimeError(
                 f"Gazebo robot worker exited with rc={rc}{context} "
                 "(category=worker_exit)"
-            )
-        if killed:
-            raise RuntimeError(
-                f"Gazebo robot worker was force-killed after timeout{context} "
-                "(category=worker_timeout)"
             )
         return observations
 
@@ -923,12 +998,19 @@ def _contacts(
 
 
 def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
-    with tempfile.TemporaryDirectory(prefix="gazebo-trial-") as tmp:
-        path = Path(tmp) / "world.sdf"
-        path.write_text(sdf, encoding="utf-8")
-        request = json.dumps(
-            {"periods": periods, "period_steps": period_steps}, allow_nan=False
-        )
+    request = json.dumps(
+        {"periods": periods, "period_steps": period_steps}, allow_nan=False
+    )
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        try:
+            tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-trial-")
+            path = Path(tmp_dir.name) / "world.sdf"
+            path.write_text(sdf, encoding="utf-8")
+        except OSError:
+            raise RuntimeError(
+                "Gazebo trial worker setup failed (category=trial_worker_setup_error)"
+            ) from None
         try:
             proc = subprocess.Popen(
                 [
@@ -946,7 +1028,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 env=_transport_env("trial"),
                 start_new_session=True,
             )
-        except OSError:
+        except (OSError, ValueError, TypeError):
             raise RuntimeError(
                 "Gazebo trial worker could not be started "
                 "(category=trial_worker_launch_error)"
@@ -956,15 +1038,24 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         except subprocess.TimeoutExpired:
             with suppress(OSError):
                 _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError):
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise RuntimeError(
                 f"Gazebo trial worker timed out after {WORKER_TIMEOUT_S:.0f}s "
                 "(category=trial_worker_timeout)"
             ) from None
+        except (OSError, ValueError, UnicodeError):
+            with suppress(OSError):
+                _kill_process_group(proc)
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
+                proc.communicate(timeout=5)
+            raise RuntimeError(
+                "Gazebo trial worker I/O failed (category=trial_worker_io_error)"
+            ) from None
         except BaseException:
-            _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError):
+            with suppress(OSError):
+                _kill_process_group(proc)
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise
         finally:
@@ -973,6 +1064,10 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 if stream is not None and not getattr(stream, "closed", True):
                     with suppress(OSError):
                         stream.close()
+    finally:
+        if tmp_dir is not None:
+            with suppress(OSError):
+                tmp_dir.cleanup()
     if proc.returncode != 0:
         raise RuntimeError(
             f"Gazebo trial worker failed "
@@ -987,10 +1082,14 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
     try:
         data = _strict_json_loads(lines[-1])
     except ValueError as exc:
-        raise RuntimeError("Gazebo trial worker returned invalid JSON") from exc
+        raise RuntimeError(
+            "Gazebo trial worker returned invalid JSON "
+            "(category=trial_worker_invalid_json)"
+        ) from exc
     if not isinstance(data, dict) or not isinstance(data.get("samples"), list):
         raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
-            "Gazebo trial worker returned invalid JSON payload"
+            "Gazebo trial worker returned invalid JSON payload "
+            "(category=trial_worker_invalid_json)"
         )
     samples = data["samples"]
     if len(samples) != periods:

@@ -43,15 +43,25 @@ def capture(output: Path, deadline: float):
         def interrupt(number, _frame):
             raise RenderInterrupted(number)
 
-        previous = {
-            number: signal.signal(number, interrupt)
-            for number in (signal.SIGINT, signal.SIGTERM)
-        }
-        with (
-            (root / "server.log").open("w+", encoding="utf-8", errors="replace") as log,
-            open(os.devnull, "w", encoding="utf-8") as null,
-        ):
-            try:
+        def _signal_process_group(process, sig):
+            if getattr(process, "returncode", None) is not None:
+                return
+            pid = getattr(process, "pid", None)
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                with suppress(OSError):
+                    if os.getpgid(pid) == pid:
+                        os.killpg(pid, sig)
+
+        previous = {}
+        try:
+            for number in (signal.SIGINT, signal.SIGTERM):
+                previous[number] = signal.signal(number, interrupt)
+            with (
+                (root / "server.log").open(
+                    "w+", encoding="utf-8", errors="replace"
+                ) as log,
+                open(os.devnull, "w", encoding="utf-8") as null,
+            ):
                 processes.append(
                     subprocess.Popen(
                         [
@@ -114,23 +124,21 @@ def capture(output: Path, deadline: float):
                 raise TimeoutError(
                     "Gazebo camera did not produce a frame before the deadline"
                 )
+        finally:
+            for number in previous:
+                signal.signal(number, signal.SIG_IGN)
+            try:
+                for process in processes:
+                    _signal_process_group(process, signal.SIGTERM)
+                for process in processes:
+                    try:
+                        process.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        _signal_process_group(process, signal.SIGKILL)
+                        with suppress(subprocess.TimeoutExpired, OSError):
+                            process.wait(timeout=5)
+                    except OSError:
+                        pass
             finally:
-                for number in previous:
-                    signal.signal(number, signal.SIG_IGN)
-                try:
-                    for process in processes:
-                        if getattr(process, "returncode", None) is None:
-                            with suppress(OSError):
-                                os.killpg(process.pid, signal.SIGTERM)
-                    for process in processes:
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            if getattr(process, "returncode", None) is None:
-                                with suppress(OSError):
-                                    os.killpg(process.pid, signal.SIGKILL)
-                            with suppress(subprocess.TimeoutExpired, OSError):
-                                process.wait(timeout=5)
-                finally:
-                    for number, handler in previous.items():
-                        signal.signal(number, handler)
+                for number, handler in previous.items():
+                    signal.signal(number, handler)

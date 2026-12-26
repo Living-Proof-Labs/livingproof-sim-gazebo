@@ -17136,7 +17136,7 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
     monkeypatch.setattr(
         realization.subprocess,
         "Popen",
-        _make_popen(timeout_once=True),
+        _make_popen(timeout_once=True, rc=None),
     )
     monkeypatch.setattr(realization.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(
@@ -17150,7 +17150,7 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
     monkeypatch.setattr(
         realization.subprocess,
         "Popen",
-        _make_popen(interrupt_once=True),
+        _make_popen(interrupt_once=True, rc=None),
     )
     with pytest.raises(KeyboardInterrupt):
         realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=0.1)

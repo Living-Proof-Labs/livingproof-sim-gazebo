@@ -2201,14 +2201,18 @@ def test_render_capture_env_encoding_deadline_and_killpg_race(tmp_path, monkeypa
         def wait(self, timeout=None):
             return 0
 
+    killpg_calls = []
+
+    def _race_killpg(pid, sig):
+        killpg_calls.append((pid, sig))
+        raise ProcessLookupError("already gone")
+
     monkeypatch.setattr(render.subprocess, "Popen", _FakeGz)
-    monkeypatch.setattr(
-        render.os,
-        "killpg",
-        lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError("already gone")),
-    )
+    monkeypatch.setattr(render.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(render.os, "killpg", _race_killpg)
     with pytest.raises(RuntimeError, match="ogre2 .* non-utf8 log"):
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
+    assert killpg_calls == [(4242, signal.SIGTERM), (4243, signal.SIGTERM)]
     assert envs[0]["GZ_IP"] == "127.0.0.1"
     assert signal.getsignal(signal.SIGINT) is prev_sigint
 
@@ -2653,6 +2657,7 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
 
     monkeypatch.setattr(render.signal, "signal", _track_render_sig)
     monkeypatch.setattr(render.subprocess, "Popen", _BadPngGz)
+    monkeypatch.setattr(render.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(
         render.os, "killpg", lambda pid, sig: render_kills.append((pid, sig))
     )

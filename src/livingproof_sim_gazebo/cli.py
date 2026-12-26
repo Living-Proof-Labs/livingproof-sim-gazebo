@@ -176,40 +176,49 @@ def main():
     def stop(number, _frame):
         raise Stopped(number)
 
-    old = {
-        number: signal.signal(number, stop)
-        for number in (signal.SIGINT, signal.SIGTERM)
-    }
+    def _signal_process_group(sig):
+        if getattr(process, "returncode", None) is not None:
+            return
+        pid = getattr(process, "pid", None)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            with suppress(OSError):
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, sig)
+
+    old = {}
     try:
+        for number in (signal.SIGINT, signal.SIGTERM):
+            old[number] = signal.signal(number, stop)
         stdout, stderr = process.communicate(timeout=remaining)
-    except (subprocess.TimeoutExpired, Stopped) as exc:
+    except BaseException as exc:
         for number in old:
             signal.signal(number, signal.SIG_IGN)
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except OSError:
-            pass
+        _signal_process_group(signal.SIGTERM)
         try:
             process.communicate(timeout=2)
-        except (subprocess.TimeoutExpired, OSError):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            with suppress(subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            _signal_process_group(signal.SIGKILL)
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError):
                 process.communicate(timeout=5)
         if isinstance(exc, Stopped):
             return 128 + exc.number
-        print(f"Gazebo exceeded {args.timeout:g}s. Try --timeout 120.", file=sys.stderr)
-        return 124
+        if isinstance(exc, subprocess.TimeoutExpired):
+            print(
+                f"Gazebo exceeded {args.timeout:g}s. Try --timeout 120.",
+                file=sys.stderr,
+            )
+            return 124
+        raise
     finally:
-        for stream_name in ("stdout", "stderr"):
-            stream = getattr(process, stream_name, None)
-            if stream is not None and not getattr(stream, "closed", True):
-                with suppress(OSError):
-                    stream.close()
-        for number, handler in old.items():
-            signal.signal(number, handler)
+        try:
+            for stream_name in ("stdout", "stderr"):
+                stream = getattr(process, stream_name, None)
+                if stream is not None and not getattr(stream, "closed", True):
+                    with suppress(OSError):
+                        stream.close()
+        finally:
+            for number, handler in old.items():
+                signal.signal(number, handler)
     if process.returncode:
         print(
             f"Gazebo worker failed (exit {process.returncode}): {stderr.strip()}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
