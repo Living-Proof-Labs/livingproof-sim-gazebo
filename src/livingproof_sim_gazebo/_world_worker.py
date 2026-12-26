@@ -385,6 +385,8 @@ def _load_scenario(raw: str) -> dict:
         run = scenario["run"]
         if not isinstance(run, dict):
             raise SystemExit("expected scenario.run to be an object")
+        if "dt" not in scenario:
+            raise SystemExit("expected scenario.dt when scenario.run is provided")
         if "settle" not in run:
             raise SystemExit(
                 "expected scenario.run.settle when scenario.run is provided"

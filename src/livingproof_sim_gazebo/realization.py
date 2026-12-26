@@ -354,40 +354,83 @@ def _same_identity(left: tuple, right: tuple) -> bool:
     )
 
 
-def _same_unvalidated_value(
-    left, right, _seen: set[tuple[int, int]] | None = None
-) -> bool:
-    """Compare identity values with exact types, treating NaN as equal to NaN."""
-    if type(left) is not type(right):
-        return False
-    if type(left) is float:
-        return (math.isnan(left) and math.isnan(right)) or left == right
-    if type(left) in _EXACT_SCALAR_TYPES:
-        return left == right
-    if type(left) in (list, tuple):
-        if len(left) != len(right):
+def _unvalidated_key_sig(key) -> tuple | None:
+    """Return an unambiguous exact-type, NaN-reflexive hashable signature for a dict key."""
+    tokens: list = []
+    stack = [key]
+    while stack:
+        item = stack.pop()
+        item_type = type(item)
+        if item_type is float:
+            tokens.append((float, "nan" if math.isnan(item) else item))
+        elif item_type in _EXACT_SCALAR_TYPES:
+            tokens.append((item_type, item))
+        elif item_type is tuple:
+            tokens.append(("tuple", len(item)))
+            stack.extend(reversed(item))
+        else:
+            return None
+    return tuple(tokens)
+
+
+def _same_unvalidated_value(left, right) -> bool:
+    """Compare identity values iteratively with exact types, treating NaN as equal to NaN."""
+    seen: set[tuple[int, int]] = set()
+    stack = [(left, right)]
+    while stack:
+        a, b = stack.pop()
+        a_type = type(a)
+        if a_type is not type(b):
             return False
-        seen = set() if _seen is None else _seen
-        pair = (id(left), id(right))
-        if pair in seen:
-            return True
-        seen.add(pair)
-        return all(_same_unvalidated_value(a, b, seen) for a, b in zip(left, right))
-    if type(left) is dict:
-        if len(left) != len(right):
+        if a_type is float:
+            if not ((math.isnan(a) and math.isnan(b)) or a == b):
+                return False
+        elif a_type in _EXACT_SCALAR_TYPES:
+            if a != b:
+                return False
+        elif a_type in (list, tuple):
+            if len(a) != len(b):
+                return False
+            pair = (id(a), id(b))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            stack.extend(zip(a, b))
+        elif a_type is dict:
+            if len(a) != len(b):
+                return False
+            pair = (id(a), id(b))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            if all(type(k) is str for k in a) and all(type(k) is str for k in b):
+                for key, value in a.items():
+                    if key not in b:
+                        return False
+                    stack.append((value, b[key]))
+            else:
+                a_groups: dict[tuple, list] = {}
+                b_groups: dict[tuple, list] = {}
+                for key, value in a.items():
+                    sig = _unvalidated_key_sig(key)
+                    if sig is None:
+                        return False
+                    a_groups.setdefault(sig, []).append(value)
+                for key, value in b.items():
+                    sig = _unvalidated_key_sig(key)
+                    if sig is None:
+                        return False
+                    b_groups.setdefault(sig, []).append(value)
+                if len(a_groups) != len(b_groups):
+                    return False
+                for sig, a_vals in a_groups.items():
+                    b_vals = b_groups.get(sig)
+                    if b_vals is None or len(a_vals) != len(b_vals):
+                        return False
+                    stack.extend(zip(a_vals, b_vals))
+        else:
             return False
-        seen = set() if _seen is None else _seen
-        pair = (id(left), id(right))
-        if pair in seen:
-            return True
-        seen.add(pair)
-        for key, value in left.items():
-            if key not in right:
-                return False
-            if not _same_unvalidated_value(value, right[key], seen):
-                return False
-        return True
-    return left == right
+    return True
 
 
 def _same_unvalidated_identity(left: tuple, right: tuple) -> bool:

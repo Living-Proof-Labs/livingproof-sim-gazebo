@@ -11352,7 +11352,7 @@ def test_contact_validation_sphere_precision_and_subnormal_capsule(monkeypatch) 
     unit_box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0], "quat": ident}
 
     # 1. _safe_vec rejects strings, bytes, ranges, bool elements, and wrong lengths
-    #    while preserving _safe_float's numeric-string scalar contract (lines 4664-4671).
+    #    while preserving _safe_float's numeric-string scalar contract (lines 4678-4685).
     assert realization._safe_float(True) is None
     assert realization._safe_float(1) == 1.0
     assert realization._safe_float("1.0") == 1.0
@@ -17118,9 +17118,7 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
             delattr(pkg, "_world_worker")
 
 
-def test_realization_loader_duplicates_xml_version_and_worker_stderr(
-    tmp_path, monkeypatch
-):
+def test_realization_loader_duplicates_xml_version_and_worker_stderr(tmp_path):
     from unittest.mock import patch
 
     # 1. load_realizations accepts str root and wraps invalid UTF-8 / oversized JSON ints.
@@ -17227,7 +17225,7 @@ def test_realization_loader_duplicates_xml_version_and_worker_stderr(
 
     for returncode, stdout, stderr, expected in (
         (1, "fallback-exit-detail\n", "  \n", "fallback-exit-detail"),
-        (0, "   \n", " \t ", ""),
+        (0, "   \n", " \t ", "Gazebo worker returned no output: "),
         (0, "not-json-detail\n", "\n  ", "not-json-detail"),
     ):
         fake = _FakeProc(returncode, stdout, stderr)
@@ -17236,7 +17234,9 @@ def test_realization_loader_duplicates_xml_version_and_worker_stderr(
             pytest.raises(RuntimeError) as raised_worker,
         ):
             realization._worker("<sdf/>", {"models": [], "markers": []})
-        if expected:
+        if returncode == 0 and stdout.strip() == "":
+            assert str(raised_worker.value) == expected
+        else:
             assert expected in str(raised_worker.value)
 
     # 5. region-visual--<place> keeps '/' unchanged while marker links replace '/'.
@@ -17259,6 +17259,100 @@ def test_realization_loader_duplicates_xml_version_and_worker_stderr(
     assert '<link name="zone--bay--min">' in sdf
     assert '<link name="zone--bay--max">' in sdf
     assert '<link name="region-visual--zone/bay">' in sdf
+
+
+def test_same_unvalidated_value_and_accept_edge_cases():
+    from decimal import Decimal
+
+    class _ListSub(list):
+        pass
+
+    class _RaiseEq:
+        def __eq__(self, other):
+            raise RuntimeError("eq exploded")
+
+    # Deep non-cyclic nesting (lists and tuple dict keys) does not recurse.
+    deep_a: object = 0
+    deep_b: object = 0
+    deep_key_a: object = 0
+    deep_key_b: object = 0
+    for _ in range(1200):
+        deep_a = [deep_a]
+        deep_b = [deep_b]
+        deep_key_a = (deep_key_a,)
+        deep_key_b = (deep_key_b,)
+    assert realization._same_unvalidated_value(deep_a, deep_b) is True
+    assert realization._same_unvalidated_value({deep_key_a: 1}, {deep_key_b: 1}) is True
+
+    # Cyclic exact containers compare without RecursionError.
+    cyc_a: list = []
+    cyc_a.append(cyc_a)
+    cyc_b: list = []
+    cyc_b.append(cyc_b)
+    assert realization._same_unvalidated_value(cyc_a, cyc_b) is True
+    cyc_dict_a: dict = {}
+    cyc_dict_a["self"] = cyc_dict_a
+    cyc_dict_b: dict = {}
+    cyc_dict_b["self"] = cyc_dict_b
+    assert realization._same_unvalidated_value(cyc_dict_a, cyc_dict_b) is True
+
+    # Unsupported types, subclasses, Decimal("sNaN"), and raising __eq__ return False.
+    sub_a = _ListSub()
+    sub_a.append(sub_a)
+    sub_b = _ListSub()
+    sub_b.append(sub_b)
+    for left, right in (
+        (sub_a, sub_b),
+        (Decimal("sNaN"), Decimal("sNaN")),
+        (_RaiseEq(), _RaiseEq()),
+        ({True}, {1}),
+        (frozenset({float("nan")}), frozenset({float("nan")})),
+        ({True: 1}, {1: 1}),
+        ({1: 1}, {1.0: 1}),
+        ({0: 1}, {-0.0: 1}),
+        ({False: 1}, {0: 1}),
+        ({(True,): 1}, {(1,): 1}),
+        ({(float("nan"),): 1}, {("nan",): 1}),
+        ({float("nan"): 1}, {float("nan"): 2}),
+    ):
+        assert realization._same_unvalidated_value(left, right) is False
+
+    # NaN dict keys (and tuple keys containing NaN) match reflexively.
+    assert (
+        realization._same_unvalidated_value({float("nan"): 1}, {float("nan"): 1})
+        is True
+    )
+    assert (
+        realization._same_unvalidated_value({(float("nan"),): 1}, {(float("nan"),): 1})
+        is True
+    )
+
+    # accept() reports invalid_identity for matching deep/cyclic/NaN-key 0.4 identities
+    # and stays unregistered without crashing on unsupported direct-caller objects.
+    doc_04, digest = _load_fixture("obstacles.json")
+    for bad_id in (deep_a, cyc_a, {float("nan"): 1}):
+        bad_doc = copy.deepcopy(doc_04)
+        bad_doc["id"] = bad_id
+        with pytest.raises(realization.SpecMismatch) as raised:
+            realization.accept(
+                bad_doc,
+                sha256=digest,
+                world_id=bad_id,
+                content_version=bad_doc["content_version"],
+            )
+        assert raised.value.reason == "invalid_identity"
+
+    for bad_id in (sub_a, Decimal("sNaN"), _RaiseEq()):
+        bad_doc = copy.deepcopy(doc_04)
+        bad_doc["id"] = bad_id
+        with pytest.raises(realization.SpecMismatch) as raised:
+            realization.accept(
+                bad_doc,
+                sha256=digest,
+                world_id=bad_id,
+                content_version=bad_doc["content_version"],
+            )
+        assert raised.value.reason == "unregistered"
 
 
 def test_world_worker_validates_required_run_and_reset_keys(tmp_path, monkeypatch):
@@ -17290,14 +17384,30 @@ def test_world_worker_validates_required_run_and_reset_keys(tmp_path, monkeypatc
     prev_attr = getattr(pkg, "_world_worker", None)
     try:
         worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
-        for bad in (
-            '{"models": [], "markers": [], "dt": 0.001, "run": {}}',
-            '{"models": [], "markers": [], "dt": 0.001, "run": {"seconds": 0.1}}',
-            '{"models": [], "markers": [], "reset": {"seconds": 0.1, "speed": 0.25}}',
-            '{"models": [], "markers": [], "dt": 0.001, "reset": {"speed": 0.25}}',
-            '{"models": [], "markers": [], "dt": 0.001, "reset": {"seconds": 0.1}}',
+        for bad, match in (
+            ('{"models": [], "markers": [], "run": {"settle": 0.0}}', r"scenario\.dt"),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "run": {}}',
+                r"scenario\.run\.settle",
+            ),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "run": {"seconds": 0.1}}',
+                r"scenario\.run\.settle",
+            ),
+            (
+                '{"models": [], "markers": [], "reset": {"seconds": 0.1, "speed": 0.25}}',
+                r"scenario\.dt",
+            ),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "reset": {"speed": 0.25}}',
+                r"scenario\.reset\.seconds",
+            ),
+            (
+                '{"models": [], "markers": [], "dt": 0.001, "reset": {"seconds": 0.1}}',
+                r"scenario\.reset\.speed",
+            ),
         ):
-            with pytest.raises(SystemExit):
+            with pytest.raises(SystemExit, match=match):
                 worker._load_scenario(bad)
 
         # Direct reset_main() calls bypassing _load_scenario also reject missing keys.
