@@ -7311,7 +7311,6 @@ def test_cylinder_tilted_tolerance_and_odd_half_extents():
 
 
 def test_capsule_odd_half_endpoints_and_dbl_min_minus_sub():
-
     import livingproof_sim_gazebo._robot_worker as worker_mod
 
     sub = math.nextafter(0.0, 1.0)
@@ -14327,7 +14326,7 @@ def test_world_04_cutoff_repr_subnormal_bounds_and_pose_yaw():
         },
         2.0,
     )
-    assert step_err is not None and "exceed declared bounds" in step_err
+    assert step_err is not None and "deviate from declared bounds" in step_err
 
     # 3. realization._pose normalizes finite yaw_deg into [-pi, pi] without -0.0.
     assert realization._pose([0.0, 0.0, 0.0], 450.0) == (
@@ -14460,7 +14459,7 @@ def test_world_04_exact_pitched_ramp_and_span_bounds() -> None:
             assert gap_err is not None
             assert (
                 "steps overlap or separate" in gap_err
-                or "exceed declared bounds" in gap_err
+                or "deviate from declared bounds" in gap_err
             )
 
     # Raised box and stepped ramp whose exact top is strictly below wall_height - 1e-9 pass.
@@ -14911,7 +14910,10 @@ def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
         "uphill": "+",
     }
     err_top = realization._world_04_geometry_problem(top_ramp, 7.000000001)
-    assert err_top is not None and "must be below wall_height" in err_top
+    assert err_top == (
+        "geometry 'sr-top' (ramp) top z = 7.000000000000001 must be below "
+        "wall_height 7.000000001"
+    )
     assert realization._world_04_geometry_problem(top_ramp, 7.000000002) is None
 
     # 2. Realized step bottom rounding outside +/-_EPS when decl_base passes.
@@ -14926,7 +14928,10 @@ def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
         "uphill": "+",
     }
     err_neg = realization._world_04_geometry_problem(neg_bottom_ramp, 10.0)
-    assert err_neg is not None and "must stand on the floor" in err_neg
+    assert err_neg == (
+        "geometry 'sr-neg-floor' (ramp) must stand on the floor "
+        "(bottom at z = 0, got -1e-06 (rounded from exact extent))"
+    )
 
     pos_bottom_ramp = {
         "name": "sr-pos-floor",
@@ -14939,7 +14944,26 @@ def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
         "uphill": "+",
     }
     err_pos = realization._world_04_geometry_problem(pos_bottom_ramp, 10.0)
-    assert err_pos is not None and "must stand on the floor" in err_pos
+    assert err_pos == (
+        "geometry 'sr-pos-floor' (ramp) must stand on the floor "
+        "(bottom at z = 0, got 1.0000000000000002e-06)"
+    )
+
+    # Horizontal under-reach (realized steps shrink strictly inside declared bounds).
+    shrink_ramp = {
+        "name": "sr-shrink",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [1e8, 0.0, 0.5],
+        "size": [0.01, 1.0, 1.0],
+        "axis": "x",
+        "steps": 4,
+        "uphill": "+",
+    }
+    assert (
+        realization._world_04_geometry_problem(shrink_ramp, 2.0)
+        == "geometry 'sr-shrink' (ramp) steps deviate from declared bounds in floating point"
+    )
 
     valid_ramp = {**top_ramp, "name": "sr-ok"}
     assert realization._world_04_geometry_problem(valid_ramp, 10.0) is None
@@ -14957,34 +14981,70 @@ def test_stepped_ramp_realized_z_bounds_and_flat_underside_normal():
     theta = math.radians(20.0)
     pt = [-0.0013 * math.sin(theta), 0.0, 0.001 + 0.0013 * math.cos(theta)]
     expected_normal = (-math.sin(theta), 0.0, math.cos(theta))
-    thin_slab_above = {
-        "name": "thin-slab-above",
-        "type": "box",
-        "role": "step",
-        "centre": [0.0, 0.0, pt[2] + 0.0004],
-        "size": [2.0, 2.0, 0.0004],
-    }
-    normal = realization._surface_normal_at(pt, [ramp, thin_slab_above], 0.1)
-    assert all(
-        math.isclose(a, b, abs_tol=1e-12) for a, b in zip(normal, expected_normal)
-    )
-    # Point at or above the flat slab top still lifts vertically.
-    top_pt = [0.0, 0.0, thin_slab_above["centre"][2] + 0.0002 + 0.0001]
-    assert realization._surface_normal_at(top_pt, [ramp, thin_slab_above], 0.1) == (
-        0.0,
-        0.0,
-        1.0,
-    )
-    # Point inside the flat slab top band still lifts vertically.
-    inside_pt = [0.0, 0.0, thin_slab_above["centre"][2]]
-    assert realization._surface_normal_at(inside_pt, [ramp, thin_slab_above], 0.1) == (
-        0.0,
-        0.0,
-        1.0,
-    )
+    for role in ("step", "floor"):
+        thin_slab_above = {
+            "name": f"thin-slab-above-{role}",
+            "type": "box",
+            "role": role,
+            "centre": [0.0, 0.0, pt[2] + 0.0004],
+            "size": [2.0, 2.0, 0.0004],
+        }
+        normal = realization._surface_normal_at(pt, [ramp, thin_slab_above], 0.1)
+        assert all(
+            math.isclose(a, b, abs_tol=1e-12) for a, b in zip(normal, expected_normal)
+        )
+        # Exact bottom and top boundaries still return +z.
+        slab_bottom = thin_slab_above["centre"][2] - 0.0002
+        slab_top = thin_slab_above["centre"][2] + 0.0002
+        for boundary_z in (slab_bottom, slab_top, slab_top + 0.0001):
+            assert realization._surface_normal_at(
+                [0.0, 0.0, boundary_z], [ramp, thin_slab_above], 0.1
+            ) == (0.0, 0.0, 1.0)
+        # Point inside the flat slab top band still lifts vertically.
+        inside_pt = [0.0, 0.0, thin_slab_above["centre"][2]]
+        assert realization._surface_normal_at(
+            inside_pt, [ramp, thin_slab_above], 0.1
+        ) == (0.0, 0.0, 1.0)
 
     # 4. _robot_worker reuses realization._fraction_to_float.
     assert worker_mod._fraction_to_float is realization._fraction_to_float
+
+
+def test_start_pose_rejects_invalid_direct_caller_inputs(tmp_path):
+    class _FloatSub(float):
+        pass
+
+    xml = """<mujoco model="sp-check">
+      <worldbody>
+        <body name="base" pos="0 0 0.5">
+          <freejoint name="root"/>
+          <geom name="g" type="sphere" size="0.1" mass="1"/>
+        </body>
+      </worldbody>
+    </mujoco>"""
+    xml_path = tmp_path / "bot.xml"
+    xml_bytes = xml.encode("utf-8")
+    xml_path.write_bytes(xml_bytes)
+    model = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": hashlib.sha256(xml_bytes).hexdigest(),
+        "base_body": "base",
+        "control_dt_s": 0.02,
+        "actuators": [],
+        "sensors": [],
+    }
+    for bad_pose in (
+        "123",
+        (1.0, 2.0),
+        (1.0, 2.0, 0.0, 0.0, 0.0),
+        (True, 0.0, 0.0),
+        ("1.0", 0.0, 0.0),
+        (_FloatSub(1.0), 0.0, 0.0),
+        (10**5000, 0.0, 0.0),
+    ):
+        with pytest.raises(ValueError, match="start_pose"):
+            translate_robot(model, start_pose=bad_pose)
 
 
 def test_sensor_exact_fallbacks_and_rangefinder_direction_uncertainty():
@@ -15626,7 +15686,9 @@ def test_sensor_rot_cancel_cross_prop_err_and_rangefinder_branches():
             (0.0, 0.0, -9.81),
             [pitched_ramp],
         )
-    assert got_ramp["rf_ramp"][0] > 4.0
+    ramp_theta = math.radians(15.0)
+    expected_ramp_hit = (5.0 * math.cos(ramp_theta) - 0.5) / math.cos(ramp_theta + 0.1)
+    assert got_ramp["rf_ramp"][0] == pytest.approx(expected_ramp_hit, rel=1e-12)
 
     # Zero-thickness plane: hit escalates to exact and returns exact hit distance.
     plane_box = {

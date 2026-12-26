@@ -12,6 +12,8 @@ from __future__ import annotations
 import hashlib
 import math
 import xml.etree.ElementTree as ET
+from collections import UserString
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,8 @@ from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr
 
 from livingproof_sim import ContractValidationError
+
+from livingproof_sim_gazebo.realization import _number, _safe_repr
 
 ROBOT_MODEL_NAME = "robot"
 _EPS = 1e-12
@@ -1521,17 +1525,40 @@ def translate_robot(
                 "joint to place.",
                 key="start",
             )
-        if not all(math.isfinite(float(v)) for v in start_pose):
-            raise ValueError(f"start_pose requires finite numbers, got {start_pose!r}.")
-        if len(start_pose) == 4:
-            sx, sy, sz, syaw_deg = start_pose
+        if (
+            not isinstance(start_pose, Sequence)
+            or isinstance(
+                start_pose, (str, UserString, bytes, bytearray, memoryview, range)
+            )
+            or len(start_pose) not in (3, 4)
+        ):
+            raise ValueError(
+                "start_pose must be a 3- or 4-element sequence of finite numbers, "
+                f"got {_safe_repr(start_pose)}."
+            )
+        if not all(_number(v) for v in start_pose):
+            raise ValueError(
+                f"start_pose requires finite numbers, got {_safe_repr(start_pose)}."
+            )
+        try:
+            start_vals = tuple(float(v) for v in start_pose)
+        except OverflowError as exc:
+            raise ValueError(
+                f"start_pose requires finite numbers, got {_safe_repr(start_pose)}."
+            ) from exc
+        if not all(math.isfinite(v) for v in start_vals):
+            raise ValueError(
+                f"start_pose requires finite numbers, got {_safe_repr(start_pose)}."
+            )
+        if len(start_vals) == 4:
+            sx, sy, sz, syaw_deg = start_vals
         else:
-            sx, sy, syaw_deg = start_pose
+            sx, sy, syaw_deg = start_vals
             sz = 0.0
-        base_pos = (float(sx), float(sy), base_pos[2] + float(sz))
+        base_pos = (sx, sy, base_pos[2] + sz)
         if not all(math.isfinite(v) for v in base_pos):
             raise ValueError(f"start_pose overflows base pose z: {base_pos!r}.")
-        syaw_rad = math.radians(math.remainder(float(syaw_deg), 360.0))
+        syaw_rad = math.radians(math.remainder(syaw_deg, 360.0))
         if syaw_rad == 0.0:
             syaw_rad = 0.0
         base_quat = quat_normalize(quat_mul(quat_from_yaw(syaw_rad), base_quat))

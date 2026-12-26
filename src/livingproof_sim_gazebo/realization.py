@@ -1849,7 +1849,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 if gap_exceeded:
                     return f"geometry {name!r} (ramp) steps overlap or separate in floating point"
             if _abs_diff_gt(z_lo, decl_base, z_tol):
-                return f"geometry {name!r} (ramp) steps exceed declared bounds in floating point"
+                return f"geometry {name!r} (ramp) steps deviate from declared bounds in floating point"
             prev_lo = lo
             prev_hi = hi
             min_lo = min(min_lo, lo)
@@ -1862,7 +1862,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or _abs_diff_gt(max_hi, decl_hi, tol)
             or _abs_diff_gt(max_z_hi, decl_top, z_tol)
         ):
-            return f"geometry {name!r} (ramp) steps exceed declared bounds in floating point"
+            return f"geometry {name!r} (ramp) steps deviate from declared bounds in floating point"
         for bottom in (decl_base, min_z_lo, max_z_lo):
             off_floor = (
                 abs(bottom) > Fraction(_EPS)
@@ -2804,7 +2804,8 @@ def _surface_normal_at(
     pitched ramp top face (on the upper half, ``rel[2] > 0.0``, checked with
     exact rationals near ``rel[2] == 0.0`` so thin-ramp undersides do not match)
     by more than ``_EPS`` lifts along the ramp normal. Non-walkable roles (wall,
-    threshold, coaming, obstacle) are ignored. When multiple pitched ramps tie
+    threshold, coaming, obstacle) and walkable flat boxes whose bottom lies
+    above ``point`` are ignored. When multiple pitched ramps tie
     within ``_EPS`` of the nearest supporting face, selects the candidate normal
     (including +z) with greatest minimum signed clearance across all world
     geometry.
@@ -2847,7 +2848,7 @@ def _surface_normal_at(
                     if dist <= 1e-3:
                         if bottom <= pz <= top:
                             return (0.0, 0.0, 1.0)
-                        if pz >= bottom and (flat_dist is None or dist < flat_dist):
+                        if pz > top and (flat_dist is None or dist < flat_dist):
                             flat_dist = dist
     if not candidates:
         return (0.0, 0.0, 1.0)
