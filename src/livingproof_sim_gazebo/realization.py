@@ -313,14 +313,21 @@ def _require_document(document) -> dict:
 
 def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
     """Return the Gazebo realization files shipped with this package."""
-    if not root.is_dir():
+    root_path = Path(root)
+    if not root_path.is_dir():
         return []
     loaded = []
-    for path in sorted(root.glob("*.gazebo.json")):
+    for path in sorted(root_path.glob("*.gazebo.json")):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise SpecError(f"{path.name} is not valid UTF-8: {exc.reason}.") from exc
+        try:
+            data = json.loads(text)
         except json.JSONDecodeError as exc:
             raise SpecError(f"{path.name} is not valid JSON: {exc.msg}.") from exc
+        except ValueError as exc:
+            raise SpecError(f"{path.name} is not valid JSON: {exc}.") from exc
         if not isinstance(data, dict):
             raise SpecError(
                 f"{path.name} must contain a JSON object, got {type(data).__name__}."
@@ -344,6 +351,48 @@ def _same_value(left, right) -> bool:
 def _same_identity(left: tuple, right: tuple) -> bool:
     return len(left) == len(right) and all(
         _same_value(a, b) for a, b in zip(left, right)
+    )
+
+
+def _same_unvalidated_value(
+    left, right, _seen: set[tuple[int, int]] | None = None
+) -> bool:
+    """Compare identity values with exact types, treating NaN as equal to NaN."""
+    if type(left) is not type(right):
+        return False
+    if type(left) is float:
+        return (math.isnan(left) and math.isnan(right)) or left == right
+    if type(left) in _EXACT_SCALAR_TYPES:
+        return left == right
+    if type(left) in (list, tuple):
+        if len(left) != len(right):
+            return False
+        seen = set() if _seen is None else _seen
+        pair = (id(left), id(right))
+        if pair in seen:
+            return True
+        seen.add(pair)
+        return all(_same_unvalidated_value(a, b, seen) for a, b in zip(left, right))
+    if type(left) is dict:
+        if len(left) != len(right):
+            return False
+        seen = set() if _seen is None else _seen
+        pair = (id(left), id(right))
+        if pair in seen:
+            return True
+        seen.add(pair)
+        for key, value in left.items():
+            if key not in right:
+                return False
+            if not _same_unvalidated_value(value, right[key], seen):
+                return False
+        return True
+    return left == right
+
+
+def _same_unvalidated_identity(left: tuple, right: tuple) -> bool:
+    return len(left) == len(right) and all(
+        _same_unvalidated_value(a, b) for a, b in zip(left, right)
     )
 
 
@@ -429,27 +478,27 @@ def accept(
     _require_sha256(sha256)
     received = _require_document(document)
     declared = load_realizations(root)
-    matches = [
+    request_declared = [
         item
         for item in declared
+        if _same_value(item.get("world_id"), world_id)
+        and _same_value(item.get("world_version"), content_version)
+    ]
+    matches = [
+        item
+        for item in request_declared
         if all(
             type(item.get(key)) is str and item.get(key)
             for key in ("world_id", "world_version", "world_format")
         )
-        and _same_value(item.get("world_id"), world_id)
-        and _same_value(item.get("world_version"), content_version)
         and _same_value(item.get("world_id"), received["id"])
         and _same_value(item.get("world_version"), received["version"])
         and _same_value(item.get("world_format"), received["format"])
     ]
-    if len(matches) == 1:
+    if len(request_declared) == 1 and len(matches) == 1:
         return matches[0]
-    declared_for_request_or_doc = any(
+    declared_for_request_or_doc = bool(request_declared) or any(
         _same_identity(
-            (item.get("world_id"), item.get("world_version")),
-            (world_id, content_version),
-        )
-        or _same_identity(
             (item.get("world_id"), item.get("world_version")),
             (received["id"], received["version"]),
         )
@@ -474,7 +523,7 @@ def accept(
         and Path(root).resolve() == REALIZATIONS.resolve()
         and not declared_for_request_or_doc
         and _same_value(received["format"], FORMAT_04)
-        and _same_identity(
+        and _same_unvalidated_identity(
             (world_id, content_version), (received["id"], received["version"])
         )
         and not (
@@ -2196,6 +2245,10 @@ def supported(world: dict, extension: dict) -> None:
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
     if type(fid) is str and _INVALID_XML_10_RE.search(fid):
         raise Unsupported(fid, ver, f"world id {fid!r} contains invalid XML characters")
+    if type(ver) is str and _INVALID_XML_10_RE.search(ver):
+        raise Unsupported(
+            fid, ver, f"world content_version {ver!r} contains invalid XML characters"
+        )
     world_format = world.get("format")
     if type(world_format) is not str or world_format not in SUPPORTED_FORMATS:
         raise Unsupported(fid, ver, f"world format {_safe_repr(world_format)}")
@@ -2837,11 +2890,11 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 proc.communicate()
             raise
     if proc.returncode != 0:
-        detail = (stderr or stdout).strip()[-2000:]
+        detail = (stderr.strip() or stdout.strip())[-2000:]
         raise RuntimeError(f"Gazebo worker failed ({proc.returncode}): {detail}")
     lines = stdout.strip().splitlines()
     if not lines:
-        detail = (stderr or stdout).strip()[-2000:]
+        detail = (stderr.strip() or stdout.strip())[-2000:]
         raise RuntimeError(f"Gazebo worker returned no output: {detail}")
 
     def _reject_constant(token: str) -> None:
@@ -2850,7 +2903,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
     try:
         payload = json.loads(lines[-1], parse_constant=_reject_constant)
     except ValueError as exc:
-        detail = (stderr or stdout).strip()[-2000:]
+        detail = (stderr.strip() or stdout.strip())[-2000:]
         suffix = f"; worker output: {detail}" if detail else ""
         raise RuntimeError(f"Gazebo worker returned invalid JSON{suffix}") from exc
     if not isinstance(payload, dict):

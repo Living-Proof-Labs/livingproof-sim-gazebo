@@ -238,8 +238,16 @@ def _finite_float(value, label: str) -> float:
 
 def reset_main(path, scenario):
     """Read the world back, then drive the probe (the reset is a reload; see realization.py)."""
+    if "dt" not in scenario:
+        raise SystemExit("expected scenario.dt when scenario.reset is provided")
+    drive = scenario["reset"]
+    for key in ("seconds", "speed"):
+        if key not in drive:
+            raise SystemExit(
+                f"expected scenario.reset.{key} when scenario.reset is provided"
+            )
     names = scenario["models"]
-    drive, markers = scenario["reset"], scenario["markers"]
+    markers = scenario["markers"]
     drive_steps = _step_count(drive["seconds"], scenario["dt"], "reset drive")
     drive_speed = _finite_float(drive["speed"], "reset drive speed")
     fixture = TestFixture(str(path))
@@ -373,14 +381,25 @@ def _load_scenario(raw: str) -> dict:
         isinstance(name, str) for name in scenario["markers"]
     ):
         raise SystemExit("expected scenario.markers to be a list of strings")
-    if (
-        "run" in scenario
-        and scenario["run"] is not None
-        and not isinstance(scenario["run"], dict)
-    ):
-        raise SystemExit("expected scenario.run to be an object")
-    if "reset" in scenario and not isinstance(scenario["reset"], dict):
-        raise SystemExit("expected scenario.reset to be an object")
+    if "run" in scenario and scenario["run"] is not None:
+        run = scenario["run"]
+        if not isinstance(run, dict):
+            raise SystemExit("expected scenario.run to be an object")
+        if "settle" not in run:
+            raise SystemExit(
+                "expected scenario.run.settle when scenario.run is provided"
+            )
+    if "reset" in scenario:
+        reset = scenario["reset"]
+        if not isinstance(reset, dict):
+            raise SystemExit("expected scenario.reset to be an object")
+        if "dt" not in scenario:
+            raise SystemExit("expected scenario.dt when scenario.reset is provided")
+        for key in ("seconds", "speed"):
+            if key not in reset:
+                raise SystemExit(
+                    f"expected scenario.reset.{key} when scenario.reset is provided"
+                )
     return scenario
 
 
@@ -393,11 +412,16 @@ def main():
         return reset_main(path, scenario)
     names = scenario["models"]
     run = scenario.get("run")
-    if run and "dt" not in scenario:
-        raise SystemExit("expected scenario.dt when scenario.run is provided")
+    if run is not None:
+        if "dt" not in scenario:
+            raise SystemExit("expected scenario.dt when scenario.run is provided")
+        if "settle" not in run:
+            raise SystemExit(
+                "expected scenario.run.settle when scenario.run is provided"
+            )
     steps = (
         5
-        if not run
+        if run is None
         else _step_count(
             run["settle"],
             scenario["dt"],
