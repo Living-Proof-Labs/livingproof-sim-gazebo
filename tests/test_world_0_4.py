@@ -15838,10 +15838,16 @@ def test_framequat_and_frame_axes_exact_fallbacks():
     assert worker_mod._normalize_quat_exact(
         (Fraction(1e-322), Fraction(1.5e-322), Fraction(0), Fraction(0))
     ) == [0.5547001962252291, 0.8320502943378437, 0.0, 0.0]
-    near_one = worker_mod._normalize_quat_exact(
-        (Fraction(1 - 2**-54), Fraction(2**-54), Fraction(0), Fraction(0))
+    near_one_up = worker_mod._normalize_quat_exact(
+        (Fraction(2**27), Fraction(1), Fraction(0), Fraction(0))
     )
-    assert near_one[0] == 1.0
+    assert near_one_up[0] == 1.0
+    assert near_one_up[1] == 7.450580596923828e-09
+    near_one_dn = worker_mod._normalize_quat_exact(
+        (Fraction(2**26), Fraction(1), Fraction(0), Fraction(0))
+    )
+    assert near_one_dn[0] == math.nextafter(1.0, 0.0)
+    assert near_one_dn[1] == 1.4901161193847655e-08
 
     # framequat: O(1) quat_mul cancellation (no ref).
     got = worker_mod.compute_sensor_values(
