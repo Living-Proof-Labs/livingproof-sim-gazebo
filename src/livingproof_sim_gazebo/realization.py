@@ -577,37 +577,55 @@ def _fraction_to_float(val: Fraction) -> float:
         return -math.inf if val < 0 else math.inf
 
 
+def _pitched_ramp_corners_exact(
+    local_size: list[float],
+    quat: tuple[float, float, float, float],
+    centre: tuple[float, float, float],
+) -> list[tuple[Fraction, Fraction, Fraction]] | None:
+    """Exact rational world-frame corners of a pitched ramp box, or None if non-finite."""
+    if not all(math.isfinite(v) for v in (*local_size, *quat, *centre)):
+        return None
+    q_f = (
+        Fraction(quat[0]),
+        Fraction(quat[1]),
+        Fraction(quat[2]),
+        Fraction(quat[3]),
+    )
+    c_f = (Fraction(centre[0]), Fraction(centre[1]), Fraction(centre[2]))
+    hx_f, hy_f, hz_f = (Fraction(v) / 2 for v in local_size)
+    corners_exact: list[tuple[Fraction, Fraction, Fraction]] = []
+    for sx_i in (-1, 1):
+        for sy_i in (-1, 1):
+            for sz_i in (-1, 1):
+                off_f = _quat_rotate_rational(
+                    q_f, (sx_i * hx_f, sy_i * hy_f, sz_i * hz_f)
+                )
+                corners_exact.append(
+                    (
+                        c_f[0] + off_f[0],
+                        c_f[1] + off_f[1],
+                        c_f[2] + off_f[2],
+                    )
+                )
+    return corners_exact
+
+
 def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
     """Eight world-frame corners of a pitched ramp box."""
     local_size, _, quat = pitched_ramp_box(geometry)
     centre = geometry["centre"]
-    c0, c1, c2 = float(centre[0]), float(centre[1]), float(centre[2])
-    if all(math.isfinite(v) for v in (*local_size, *quat, c0, c1, c2)) and any(
-        2.0 * (0.5 * v) != v for v in local_size
-    ):
-        q_f = (
-            Fraction(quat[0]),
-            Fraction(quat[1]),
-            Fraction(quat[2]),
-            Fraction(quat[3]),
-        )
-        c_f = (Fraction(c0), Fraction(c1), Fraction(c2))
-        hx_f, hy_f, hz_f = (Fraction(v) / 2 for v in local_size)
-        corners_exact: list[tuple[float, float, float]] = []
-        for sx_i in (-1, 1):
-            for sy_i in (-1, 1):
-                for sz_i in (-1, 1):
-                    off_f = _quat_rotate_rational(
-                        q_f, (sx_i * hx_f, sy_i * hy_f, sz_i * hz_f)
-                    )
-                    corners_exact.append(
-                        (
-                            _fraction_to_float(c_f[0] + off_f[0]),
-                            _fraction_to_float(c_f[1] + off_f[1]),
-                            _fraction_to_float(c_f[2] + off_f[2]),
-                        )
-                    )
-        return corners_exact
+    c = (float(centre[0]), float(centre[1]), float(centre[2]))
+    if any(2.0 * (0.5 * v) != v for v in local_size):
+        corners_exact = _pitched_ramp_corners_exact(local_size, quat, c)
+        if corners_exact is not None:
+            return [
+                (
+                    _fraction_to_float(corner[0]),
+                    _fraction_to_float(corner[1]),
+                    _fraction_to_float(corner[2]),
+                )
+                for corner in corners_exact
+            ]
     hx, hy, hz = (0.5 * v for v in local_size)
     corners: list[tuple[float, float, float]] = []
     for sx in (-1.0, 1.0):
@@ -616,9 +634,9 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
                 off = _quat_rotate(quat, (sx * hx, sy * hy, sz * hz))
                 corners.append(
                     (
-                        float(centre[0]) + off[0],
-                        float(centre[1]) + off[1],
-                        float(centre[2]) + off[2],
+                        c[0] + off[0],
+                        c[1] + off[1],
+                        c[2] + off[2],
                     )
                 )
     return corners
@@ -1577,7 +1595,15 @@ def _span_exact_if_needed(
 ) -> tuple[float | Fraction, float | Fraction]:
     half = 0.5 * size
     if 2.0 * half == size:
-        return centre - half, centre + half
+        lo = centre - half
+        hi = centre + half
+        if (
+            math.isfinite(lo)
+            and math.isfinite(hi)
+            and _two_sum_err(centre, -half) == 0.0
+            and _two_sum_err(centre, half) == 0.0
+        ):
+            return lo, hi
     cf = Fraction(centre)
     hf = Fraction(size) / 2
     return cf - hf, cf + hf
@@ -1671,15 +1697,31 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or abs(float(pitch_deg)) > 45.0
         ):
             return f"geometry {name!r} pitch_deg {_safe_repr(pitch_deg)}"
-        corners = pitched_ramp_corners(geometry)
-        if not all(math.isfinite(coord) for corner in corners for coord in corner):
+        local_size, _, quat = pitched_ramp_box(geometry)
+        centre_in = geometry["centre"]
+        corners_exact = _pitched_ramp_corners_exact(
+            local_size,
+            quat,
+            (float(centre_in[0]), float(centre_in[1]), float(centre_in[2])),
+        )
+        if corners_exact is None or not all(
+            math.isfinite(_fraction_to_float(coord))
+            for corner in corners_exact
+            for coord in corner
+        ):
             return f"geometry {name!r} (ramp) corners overflow finite floats"
-        zs = [corner[2] for corner in corners]
-        if min(zs) < -_EPS:
-            return f"geometry {name!r} (ramp) extends below floor (min z = {min(zs)!r})"
-        if max(zs) >= wall_height - _BOUND_EPS:
+        zs = [corner[2] for corner in corners_exact]
+        min_z = min(zs)
+        max_z = max(zs)
+        if min_z < -Fraction(_EPS):
             return (
-                f"geometry {name!r} (ramp) top z = {max(zs)!r} must be below "
+                f"geometry {name!r} (ramp) extends below floor "
+                f"(min z = {_fmt_bound(min_z)})"
+            )
+        wall_limit = wall_height - _BOUND_EPS
+        if max_z >= Fraction(wall_limit):
+            return (
+                f"geometry {name!r} (ramp) top z = {_fmt_bound(max_z)} must be below "
                 f"wall_height {wall_height!r}"
             )
         return None
@@ -1727,11 +1769,14 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         prev_centre: float | None = None
         prev_z_centre: float | None = None
         prev_z_hi: float | Fraction | None = None
-        prev_lo: float | Fraction | None = None
-        prev_hi: float | Fraction | None = None
-        min_lo: float | Fraction = math.inf
-        max_hi: float | Fraction = -math.inf
-        max_z_hi: float | Fraction = -math.inf
+        spans: list[
+            tuple[
+                float | Fraction,
+                float | Fraction,
+                float | Fraction,
+                float | Fraction,
+            ]
+        ] = []
         for step in stepped_ramp_steps(geometry):
             offsets = (step["centre"][i] - float(origin[i]) for i in range(3))
             if not all(
@@ -1747,10 +1792,24 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             )
             z_lo, z_hi = _span_exact_if_needed(step["centre"][2], step["size"][2])
             if not all(
-                isinstance(val, Fraction) or math.isfinite(val)
+                math.isfinite(_fraction_to_float(val))
+                if isinstance(val, Fraction)
+                else math.isfinite(val)
                 for val in (lo, hi, z_lo, z_hi)
             ):
                 return f"geometry {name!r} (ramp) steps overflow or underflow floats"
+            if prev_z_hi is not None and z_hi <= prev_z_hi:
+                return f"geometry {name!r} (ramp) steps collapse in floating point"
+            prev_centre = step["centre"][axis_idx]
+            prev_z_centre = step["centre"][2]
+            prev_z_hi = z_hi
+            spans.append((lo, hi, z_lo, z_hi))
+        prev_lo: float | Fraction | None = None
+        prev_hi: float | Fraction | None = None
+        min_lo: float | Fraction = math.inf
+        max_hi: float | Fraction = -math.inf
+        max_z_hi: float | Fraction = -math.inf
+        for lo, hi, z_lo, z_hi in spans:
             if prev_hi is not None and prev_lo is not None:
                 if geometry["uphill"] == "+":
                     gap_exceeded = _abs_diff_gt(lo, prev_hi, tol)
@@ -1758,13 +1817,8 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                     gap_exceeded = _abs_diff_gt(hi, prev_lo, tol)
                 if gap_exceeded:
                     return f"geometry {name!r} (ramp) steps overlap or separate in floating point"
-            if prev_z_hi is not None and z_hi <= prev_z_hi:
-                return f"geometry {name!r} (ramp) steps collapse in floating point"
             if _abs_diff_gt(z_lo, decl_base, z_tol):
                 return f"geometry {name!r} (ramp) steps exceed declared bounds in floating point"
-            prev_centre = step["centre"][axis_idx]
-            prev_z_centre = step["centre"][2]
-            prev_z_hi = z_hi
             prev_lo = lo
             prev_hi = hi
             min_lo = min(min_lo, lo)
