@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -17,20 +18,27 @@ class RenderInterrupted(Exception):
 
 
 def capture(output: Path, deadline: float):
-    template = (Path(__file__).parent / "models/render.sdf").read_text()
+    template = (Path(__file__).parent / "models/render.sdf").read_text(encoding="utf-8")
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"
+    if time.monotonic() >= deadline:
+        raise TimeoutError("Gazebo camera did not produce a frame before the deadline")
     with tempfile.TemporaryDirectory(prefix="gazebo-render-") as temporary:
         root = Path(temporary)
         frames = root / "frames"
         frames.mkdir()
         world = root / "render.sdf"
-        world.write_text(template.replace("__FRAME_DIRECTORY__", escape(str(frames))))
+        world.write_text(
+            template.replace("__FRAME_DIRECTORY__", escape(str(frames))),
+            encoding="utf-8",
+        )
         env = {
             **os.environ,
             "LIBGL_ALWAYS_SOFTWARE": "1",
             "DISPLAY": "",
             "GZ_PARTITION": "livingproof_" + uuid.uuid4().hex,
         }
+        if not env.get("GZ_IP"):
+            env["GZ_IP"] = "127.0.0.1"
         processes = []
 
         def interrupt(number, _frame):
@@ -40,7 +48,10 @@ def capture(output: Path, deadline: float):
             number: signal.signal(number, interrupt)
             for number in (signal.SIGINT, signal.SIGTERM)
         }
-        with (root / "server.log").open("w+") as log, open(os.devnull, "w") as null:
+        with (
+            (root / "server.log").open("w+", encoding="utf-8", errors="replace") as log,
+            open(os.devnull, "w", encoding="utf-8") as null,
+        ):
             try:
                 processes.append(
                     subprocess.Popen(
@@ -75,7 +86,11 @@ def capture(output: Path, deadline: float):
                     if processes[1].poll() is not None:
                         processes[1] = subscribe()
                     images = list(frames.glob("*.png"))
-                    if images and images[0].stat().st_size > 0:
+                    image_ready = False
+                    if images:
+                        with suppress(OSError):
+                            image_ready = images[0].stat().st_size > 0
+                    if image_ready:
                         # ImageSaver writes synchronously; wait briefly for the write to finish.
                         time.sleep(0.2)
                         output.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +102,9 @@ def capture(output: Path, deadline: float):
                         log.flush()
                         raise RuntimeError(
                             "Gazebo stopped before producing a camera image: "
-                            + (root / "server.log").read_text()[-1000:]
+                            + (root / "server.log").read_text(
+                                encoding="utf-8", errors="replace"
+                            )[-1000:]
                         )
                     time.sleep(0.1)
                 raise TimeoutError(
@@ -96,12 +113,15 @@ def capture(output: Path, deadline: float):
             finally:
                 for process in processes:
                     if process.poll() is None:
-                        os.killpg(process.pid, signal.SIGTERM)
+                        with suppress(OSError):
+                            os.killpg(process.pid, signal.SIGTERM)
                 for number, handler in previous.items():
                     signal.signal(number, handler)
                 for process in processes:
                     try:
                         process.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
-                        process.wait()
+                        with suppress(OSError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                        with suppress(OSError):
+                            process.wait()

@@ -1416,6 +1416,13 @@ def test_screencast_rpy_gimbal_lock_and_saved_frames_single_stat(tmp_path, monke
         assert roll == pytest.approx(0.0, abs=1e-12)
         assert pitch == pytest.approx(math.pi / 2, abs=1e-12)
         assert yaw == pytest.approx(math.radians(az), abs=1e-12)
+        _, _, _, qw_up, qx_up, qy_up, qz_up = screencast.tracking_pose(
+            (1.0, 2.0, 0.5), azimuth_deg=az, elevation_deg=90.0
+        )
+        roll_up, pitch_up, yaw_up = screencast._rpy(qw_up, qx_up, qy_up, qz_up)
+        assert roll_up == pytest.approx(0.0, abs=1e-12)
+        assert pitch_up == pytest.approx(-math.pi / 2, abs=1e-12)
+        assert yaw_up == pytest.approx(math.radians(az), abs=1e-12)
     assert screencast._rpy(2.0, 0.0, 0.0, 2.0) == pytest.approx(
         (0.0, 0.0, math.pi / 2), abs=1e-12
     )
@@ -1435,6 +1442,18 @@ def test_screencast_rpy_gimbal_lock_and_saved_frames_single_stat(tmp_path, monke
     monkeypatch.setattr(Path, "stat", counting_stat)
     assert screencast.saved_frames(tmp_path) == [png]
     assert calls == 1
+
+    import os
+
+    tie_dir = tmp_path / "ties"
+    tie_dir.mkdir()
+    p_b = tie_dir / "b.png"
+    p_a = tie_dir / "a.png"
+    p_b.write_bytes(b"b")
+    p_a.write_bytes(b"a")
+    os.utime(p_a, ns=(1_000_000_000, 1_000_000_000))
+    os.utime(p_b, ns=(1_000_000_000, 1_000_000_000))
+    assert screencast.saved_frames(tie_dir) == [p_a, p_b]
 
 
 def test_capture_resets_transport_missed_and_post_update_catches_exception(
@@ -1691,3 +1710,461 @@ def test_robot_worker_error_categories_fail_closed(monkeypatch, capsys):
         }
         assert token_marker not in out_rt.getvalue()
         assert token_marker in capsys.readouterr().err
+
+
+def test_worker_errors_module_exact_str_and_callback_scope():
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import _worker_errors as we
+
+    class _SpoofModuleStr(str):
+        def __eq__(self, other):
+            raise AssertionError("subclass __eq__ must not be called")
+
+    class _FakeBuiltinErr(Exception):
+        __module__ = _SpoofModuleStr("builtins")
+
+    assert (
+        we.worker_exception_category("worker_error", _FakeBuiltinErr("x"))
+        == "worker_error"
+    )
+
+    class _FakeServer:
+        def run(self, *_args):
+            state["error"] = "boom"
+            state["error_category"] = "unknown_command"
+            return True
+
+    state = {
+        "error": None,
+        "error_category": None,
+        "iterations": 0,
+        "step_updates": 1,
+        "snapshot": None,
+        "targets": {},
+    }
+    with pytest.raises(rw._CategorizedWorkerError) as exc_info:
+        rw.step_control_period(_FakeServer(), state, 1, {})
+    assert exc_info.value.category == "worker_callback_error"
+
+
+def test_run_command_loop_rejects_bad_json_non_runtime_and_nan(monkeypatch, capsys):
+    import io
+    import json
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    for raw_input, expected_cat in (
+        ("{not json\n", "worker_error"),
+        ('{"cmd": "step", "targets": {"a": NaN}}\n', "worker_error:ValueError"),
+        ("[1, 2]\n", "worker_error:TypeError"),
+    ):
+        out = io.StringIO()
+        with pytest.raises(SystemExit) as exc:
+            rw.run_command_loop(io.StringIO(raw_input), out, object(), {}, 1)
+        assert exc.value.code == 1
+        assert json.loads(out.getvalue().strip()) == {
+            "ok": False,
+            "category": expected_cat,
+            "error": expected_cat,
+        }
+        assert capsys.readouterr().err
+
+    monkeypatch.setattr(
+        rw,
+        "step_control_period",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("secret_marker_val")),
+    )
+    out = io.StringIO()
+    with pytest.raises(SystemExit) as exc:
+        rw.run_command_loop(io.StringIO('{"cmd": "step"}\n'), out, object(), {}, 1)
+    assert exc.value.code == 1
+    assert json.loads(out.getvalue().strip()) == {
+        "ok": False,
+        "category": "worker_error:ValueError",
+        "error": "worker_error:ValueError",
+    }
+    assert "secret_marker_val" not in out.getvalue()
+    assert "secret_marker_val" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        rw,
+        "step_control_period",
+        lambda *_a, **_kw: {"sensors": {"s": [float("nan")]}},
+    )
+    out_nan = io.StringIO()
+    with pytest.raises(SystemExit) as exc_nan:
+        rw.run_command_loop(io.StringIO('{"cmd": "step"}\n'), out_nan, object(), {}, 1)
+    assert exc_nan.value.code == 1
+    assert json.loads(out_nan.getvalue().strip()) == {
+        "ok": False,
+        "category": "worker_error:ValueError",
+        "error": "worker_error:ValueError",
+    }
+    assert "NaN" not in out_nan.getvalue()
+
+
+def test_entity_resolver_rejects_null_and_pre_update_handles_pause_and_errors():
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    class _FakeEntity:
+        def __init__(self, ent):
+            self.ent = ent
+            self.calls = []
+
+        def enable_velocity_checks(self, _ecm, flag):
+            self.calls.append(("vel_checks", flag))
+
+        def enable_acceleration_checks(self, _ecm, flag):
+            self.calls.append(("acc_checks", flag))
+
+        def enable_position_check(self, _ecm, flag):
+            self.calls.append(("pos_check", flag))
+
+        def enable_velocity_check(self, _ecm, flag):
+            self.calls.append(("vel_check", flag))
+
+        def reset_position(self, _ecm, val):
+            self.calls.append(("reset_position", val))
+
+        def position(self, _ecm):
+            return [0.25]
+
+        def velocity(self, _ecm):
+            return [0.0]
+
+        def set_force(self, _ecm, val):
+            self.calls.append(("set_force", val))
+
+    def make_model_cls(missing_joint: bool = False):
+        class _Model:
+            def __init__(self, _ent):
+                pass
+
+            def link_by_name(self, _ecm, name):
+                return 10 if name == "base" else 11
+
+            def joint_by_name(self, _ecm, _name):
+                return 0 if missing_joint else 20
+
+        return _Model
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return 1
+
+    state_fail = {"links": {}, "joints": {}, "error": None, "error_category": None}
+    resolver_fail = rw.make_entity_resolver(
+        state=state_fail,
+        model_name="bot",
+        needed_links={"base"},
+        joints_meta=[{"name": "j1"}],
+        world_entity_fn=lambda _ecm: 99,
+        world_cls=_World,
+        model_cls=make_model_cls(missing_joint=True),
+        link_cls=_FakeEntity,
+        joint_cls=_FakeEntity,
+    )
+    with pytest.raises(RuntimeError, match="j1"):
+        resolver_fail(object())
+    assert state_fail["links"] == {}
+    assert state_fail["joints"] == {}
+
+    state_ok = {
+        "initialized": False,
+        "targets": {"a1": 0.5},
+        "links": {},
+        "joints": {},
+        "error": None,
+        "error_category": None,
+    }
+    resolver_ok = rw.make_entity_resolver(
+        state=state_ok,
+        model_name="bot",
+        needed_links={"base"},
+        joints_meta=[{"name": "j1"}],
+        world_entity_fn=lambda _ecm: 99,
+        world_cls=_World,
+        model_cls=make_model_cls(missing_joint=False),
+        link_cls=_FakeEntity,
+        joint_cls=_FakeEntity,
+    )
+    pre = rw.make_pre_update(
+        resolve_entities=resolver_ok,
+        state=state_ok,
+        actuators_meta=[
+            {
+                "name": "a1",
+                "joint": "j1",
+                "kind": "position",
+                "kp": 10.0,
+                "kv": 0.0,
+                "gear": 1.0,
+                "ctrllimited": False,
+                "ctrlrange": None,
+                "forcelimited": False,
+                "forcerange": None,
+            }
+        ],
+        initial_joint_positions={"j1": 0.25},
+    )
+    pre(SimpleNamespace(paused=True), object())
+    assert state_ok["initialized"] is True
+    assert state_ok["joints"]["j1"].calls == [
+        ("pos_check", True),
+        ("vel_check", True),
+        ("reset_position", [0.25]),
+    ]
+    pre(SimpleNamespace(), object())
+    assert state_ok["error"] is None
+    assert ("set_force", [2.5]) in state_ok["joints"]["j1"].calls
+
+    state_err = {
+        "initialized": False,
+        "targets": {},
+        "links": {},
+        "joints": {},
+        "error": None,
+        "error_category": None,
+    }
+    pre_err = rw.make_pre_update(
+        resolve_entities=lambda _ecm: (_ for _ in ()).throw(KeyError("missing")),
+        state=state_err,
+        actuators_meta=[],
+        initial_joint_positions={},
+    )
+    pre_err(SimpleNamespace(paused=False), object())
+    assert state_err["error_category"] == "worker_callback_error:KeyError"
+
+
+def test_finish_with_screencast_isolates_broken_pipe_flushes(monkeypatch):
+    import io
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    class _BrokenStdout:
+        def flush(self):
+            raise BrokenPipeError("broken stdout")
+
+    class _StderrCapture(io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.flushed = False
+
+        def flush(self):
+            self.flushed = True
+
+    exits = []
+
+    def fake_exit(code):
+        exits.append(code)
+        raise SystemExit(code)
+
+    monkeypatch.setattr(rw.os, "_exit", fake_exit)
+
+    class _FailingCast:
+        paused_server_started = True
+
+        def finish(self, _server):
+            raise RuntimeError("ogre2 boom")
+
+    stderr_fail = _StderrCapture()
+    monkeypatch.setattr(rw.sys, "stdout", _BrokenStdout())
+    monkeypatch.setattr(rw.sys, "stderr", stderr_fail)
+    with pytest.raises(SystemExit) as exc1:
+        rw._finish_with_screencast(_FailingCast(), object())
+    assert exc1.value.code == 1
+    assert stderr_fail.getvalue() == "screencast_finish_failed: RuntimeError\n"
+    assert stderr_fail.flushed is True
+
+    class _OkPausedCast:
+        paused_server_started = True
+
+        def finish(self, _server):
+            return True
+
+    stderr_ok = _StderrCapture()
+    monkeypatch.setattr(rw.sys, "stdout", _BrokenStdout())
+    monkeypatch.setattr(rw.sys, "stderr", stderr_ok)
+    with pytest.raises(SystemExit) as exc0:
+        rw._finish_with_screencast(_OkPausedCast(), object())
+    assert exc0.value.code == 0
+    assert stderr_ok.flushed is True
+    assert exits == [1, 0]
+
+
+def test_capture_fallback_scans_newest_first_and_early_png(tmp_path, monkeypatch):
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    good = frames_dir / "01_good.png"
+    bad = frames_dir / "02_bad.png"
+    good.write_bytes(b"good")
+    bad.write_bytes(b"bad")
+    encoded = []
+
+    class _FakeEncoder:
+        frames = 1
+
+        def due(self, _t):
+            return True
+
+        def encode(self, img, _t):
+            encoded.append(img)
+            self.frames += 1
+
+    class _SilentFeed:
+        def count(self):
+            return 0
+
+        def latest(self):
+            return None
+
+    class _FakeSc:
+        FIRST_FRAME_TOTAL_WAIT_S = 1.0
+
+        def frame_wait_timeout(self, *, first_frame, transport_missed):
+            return 0.0
+
+        def saved_frames(self, _dir):
+            return [good, bad]
+
+        def read_saved_frame(self, path):
+            return b"ok-rgb" if path == good else None
+
+        def tracking_pose(self, _pos):
+            return (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+    recorder = rw.ScreencastRecorder.__new__(rw.ScreencastRecorder)
+    recorder._sc = _FakeSc()
+    recorder._encoder = _FakeEncoder()
+    recorder._feed = _SilentFeed()
+    recorder._frames_dir = frames_dir
+    recorder._mover = type("_M", (), {"move": lambda _self, _p: None})()
+    recorder._mover_ok = True
+    recorder._mover_failed = False
+    recorder._transport_missed = False
+    recorder._first_frame_wait_s = 0.0
+    recorder._ticks = 1
+    recorder._capture({"base_pose": {"position": [0.0, 0.0, 0.0]}}, 0.02)
+    assert encoded == [b"ok-rgb"]
+    assert recorder._transport_missed is True
+
+    # Early fresh PNG arriving before deadline is picked up and encoded immediately.
+    fresh = frames_dir / "03_fresh.png"
+    calls = 0
+
+    class _EarlySc(_FakeSc):
+        def frame_wait_timeout(self, *, first_frame, transport_missed):
+            return 5.0
+
+        def saved_frames(self, _dir):
+            nonlocal calls
+            calls += 1
+            return [good, bad] if calls == 1 else [good, bad, fresh]
+
+        def read_saved_frame(self, path):
+            return b"fresh-rgb" if path == fresh else None
+
+    recorder._sc = _EarlySc()
+    recorder._transport_missed = False
+    recorder._capture({"base_pose": {"position": [0.0, 0.0, 0.0]}}, 0.04)
+    assert encoded == [b"ok-rgb", b"fresh-rgb"]
+    assert recorder._transport_missed is True
+
+
+def test_simulator_session_rejects_nan_missing_values_and_close_timeout(
+    tmp_path, monkeypatch
+):
+    import io
+    import subprocess
+
+    from livingproof_sim_gazebo import simulator
+
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("diag-detail", encoding="utf-8")
+
+    class _FakeProc:
+        def __init__(self, line: str):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO(line)
+            self.stderr = None
+            self.pid = -1
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(simulator.select, "select", lambda r, _w, _x, _t: (r, [], []))
+    for bad_line in (
+        '{"ok": true, "values": {"x": NaN}}\n',
+        '{"ok": true}\n',
+    ):
+        sess = simulator._RobotWorkerSession(_FakeProc(bad_line), stderr_path)
+        with pytest.raises(RuntimeError, match="category=invalid_json"):
+            sess.read_observation()
+        assert sess.last_stderr == "diag-detail"
+
+    sess_close = simulator._RobotWorkerSession(_FakeProc(""), stderr_path)
+    sess_close.close()
+    assert sess_close._killed is True
+    assert sess_close.returncode is None
+    assert sess_close.last_stderr == "diag-detail"
+
+
+def test_render_capture_env_encoding_deadline_and_killpg_race(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    from livingproof_sim_gazebo import render
+
+    monkeypatch.delenv("GZ_IP", raising=False)
+    spawned = []
+    monkeypatch.setattr(
+        render.subprocess,
+        "Popen",
+        lambda *a, **kw: spawned.append((a, kw)),
+    )
+    with pytest.raises(TimeoutError):
+        render.capture(tmp_path / "out.png", time.monotonic() - 1.0)
+    assert spawned == []
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    envs = []
+
+    class _FakeGz:
+        def __init__(self, cmd, stdout=None, stderr=None, env=None, **_kw):
+            self.cmd = cmd
+            self.pid = 4242 if cmd[1] == "sim" else 4243
+            envs.append(env)
+            self._polls = 0
+            if cmd[1] == "sim" and stderr is not None:
+                stderr.buffer.write(b"ogre2 \xff\xfe non-utf8 log")
+                stderr.buffer.flush()
+
+        def poll(self):
+            self._polls += 1
+            if self.cmd[1] == "sim" and self._polls == 1:
+                return 1
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(render.subprocess, "Popen", _FakeGz)
+    monkeypatch.setattr(
+        render.os,
+        "killpg",
+        lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError("already gone")),
+    )
+    with pytest.raises(RuntimeError, match="ogre2 .* non-utf8 log"):
+        render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
+    assert envs[0]["GZ_IP"] == "127.0.0.1"
+    assert signal.getsignal(signal.SIGINT) is prev_sigint

@@ -147,9 +147,13 @@ class _RobotWorkerSession:
                 f"Gazebo robot worker exited unexpectedly "
                 f"(category=worker_exit, rc={rc})"
             )
+
+        def _reject_constant(token: str) -> None:
+            raise ValueError(f"non-finite JSON constant: {token}")
+
         try:
-            payload = json.loads(line)
-        except json.JSONDecodeError as exc:
+            payload = json.loads(line, parse_constant=_reject_constant)
+        except ValueError as exc:
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
@@ -168,6 +172,11 @@ class _RobotWorkerSession:
                 self.last_stderr = tail or raw_error
             category = _safe_worker_error_category(payload)
             raise RuntimeError(f"Gazebo robot worker error (category={category})")
+        if "values" not in payload:
+            self.last_stderr = self._stderr_tail().strip()
+            raise RuntimeError(
+                "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
+            )
         return payload["values"]
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
@@ -208,7 +217,8 @@ class _RobotWorkerSession:
                 except subprocess.TimeoutExpired:
                     _kill_process_group(self._proc)
                     self._killed = True
-                    self.returncode = self._proc.wait(timeout=5)
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        self.returncode = self._proc.wait(timeout=5)
             if self.returncode != 0:
                 self.last_stderr = self._stderr_tail().strip()
         finally:

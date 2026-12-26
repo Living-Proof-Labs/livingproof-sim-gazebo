@@ -4267,13 +4267,14 @@ def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
     from livingproof_sim_gazebo.simulator import GazeboSimulator
 
-    mjcf = """<mujoco model="drop-bot">
+    def make_robot_cfg(tag: str, geom_xml: str, base_z: float) -> dict:
+        mjcf = f"""<mujoco model="drop-bot-{tag}">
       <compiler angle="radian"/>
       <worldbody>
-        <body name="base" pos="0 0 0.055">
+        <body name="base" pos="0 0 {base_z}">
           <freejoint name="root"/>
           <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
-          <geom name="body" type="sphere" size="0.05" contype="0" conaffinity="1"/>
+          {geom_xml}
           <site name="imu" pos="0 0 0"/>
           <body name="nub" pos="0 0 0.02">
             <inertial pos="0 0 0" mass="0.05" diaginertia="1e-4 1e-4 1e-4"/>
@@ -4288,26 +4289,48 @@ def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):
         <gyro site="imu" name="gyro"/>
       </sensor>
     </mujoco>"""
-    xml_path = tmp_path / "drop_bot.xml"
-    xml_path.write_text(mjcf, encoding="utf-8")
-    robot_cfg = {
-        "format": "mjcf",
-        "path": str(xml_path),
-        "sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
-        "base_body": "base",
-        "keyframe": None,
-        "actuators": ["a"],
-        "sensors": ["gyro"],
-        "control_dt_s": 0.02,
-    }
+        xml_path = tmp_path / f"drop_bot_{tag}.xml"
+        xml_path.write_text(mjcf, encoding="utf-8")
+        return {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": ["a"],
+            "sensors": ["gyro"],
+            "control_dt_s": 0.02,
+        }
+
+    sphere_cfg = make_robot_cfg(
+        "sphere",
+        '<geom name="body" type="sphere" size="0.05" contype="0" conaffinity="1"/>',
+        0.055,
+    )
+    box_cfg = make_robot_cfg(
+        "box",
+        '<geom name="body" type="box" size="0.05 0.05 0.05" contype="0" conaffinity="1"/>',
+        0.055,
+    )
+    capsule_cfg = make_robot_cfg(
+        "capsule",
+        '<geom name="body" type="capsule" size="0.05 0.06" quat="0.7071068 0.7071068 0 0" contype="0" conaffinity="1"/>',
+        0.055,
+    )
 
     class _ModelRef:
+        def __init__(self, cfg: dict) -> None:
+            self._cfg = cfg
+
         def to_config(self):
-            return copy.deepcopy(robot_cfg)
+            return copy.deepcopy(self._cfg)
 
     class _HoldRobot:
+        def __init__(self, cfg: dict) -> None:
+            self._cfg = cfg
+
         def model(self):
-            return _ModelRef()
+            return _ModelRef(self._cfg)
 
         def control(self, sensors, command):
             return {"a": 0.0}
@@ -4324,13 +4347,73 @@ def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):
         )
 
     monkeypatch.setattr(realization, "accept", accept_from_tmp)
+    ramp_doc, _ = _load_fixture("pitched-ramp.json")
+    ramp = next(g for g in ramp_doc["geometry"] if g["name"] == "ramp-1")
+    theta = math.radians(ramp["pitch_deg"])
+    ramp_top_y = ramp["centre"][1] - 0.5 * ramp["size"][2] * math.sin(theta)
+    ramp_top_z = ramp["centre"][2] + 0.5 * ramp["size"][2] * math.cos(theta)
+    decline_doc, _ = _load_fixture("ramp-decline.json")
+    decline = next(g for g in decline_doc["geometry"] if g["name"] == "ramp-down-1")
+    decline_theta = math.radians(decline["pitch_deg"])
+    decline_top_x = decline["centre"][0] - 0.5 * decline["size"][2] * math.sin(
+        decline_theta
+    )
+    decline_top_z = decline["centre"][2] + 0.5 * decline["size"][2] * math.cos(
+        decline_theta
+    )
     cases = [
-        ("stairs-and-landing.json", "spawn-north", None, "landing-1"),
-        ("obstacles.json", "spawn-crate", [-1.8, 0.4, 0.4], "crate-1"),
+        (
+            "coaming-and-thresholds.json",
+            "spawn-coaming",
+            [-2.0, 0.0, 0.3],
+            "coaming-1",
+            sphere_cfg,
+        ),
+        (
+            "coaming-and-thresholds.json",
+            "spawn-threshold",
+            [-1.2, 0.0, 0.05],
+            "threshold-1",
+            sphere_cfg,
+        ),
+        ("obstacles.json", "spawn-crate", [-1.8, 0.4, 0.4], "crate-1", sphere_cfg),
+        ("stairs-and-landing.json", "spawn-north", None, "landing-1", sphere_cfg),
+        (
+            "pitched-ramp.json",
+            "spawn-ramp",
+            [0.0, ramp_top_y, ramp_top_z],
+            "ramp-1",
+            sphere_cfg,
+        ),
+        (
+            "ramp-decline.json",
+            "spawn-decline",
+            [decline_top_x, 0.0, decline_top_z],
+            "ramp-down-1",
+            sphere_cfg,
+        ),
+        (
+            "stepped-ramp.json",
+            "spawn-stepped",
+            [0.0, 1.85, 0.255],
+            "ramp-steps-1",
+            sphere_cfg,
+        ),
+        ("obstacles.json", "spawn-crate-box", [-1.8, 0.4, 0.4], "crate-1", box_cfg),
+        (
+            "stepped-ramp.json",
+            "spawn-stepped-cap",
+            [0.0, 1.85, 0.255],
+            "ramp-steps-1",
+            capsule_cfg,
+        ),
     ]
-    for fixture_name, start_name, custom_pos, expected_geom in cases:
+    for fixture_name, start_name, custom_pos, expected_geom, robot_cfg in cases:
         document, _ = _load_fixture(fixture_name)
         document = copy.deepcopy(document)
+        wall_names = {
+            g["name"] for g in document["geometry"] if g.get("role") == "wall"
+        }
         if custom_pos is not None:
             document["places"].append(
                 {
@@ -4354,17 +4437,20 @@ def test_0_4_run_with_robot_contacts_in_gazebo(tmp_path: Path, monkeypatch):
                 }
             )
             observations = sim.run_with_robot(
-                {"name": "drop-04", "steps": 6}, _HoldRobot()
+                {"name": "drop-04", "steps": 6}, _HoldRobot(robot_cfg)
             )
         finally:
             sim.stop()
         assert len(observations) == 7
+        contacts = [c for obs in observations[1:] for c in obs.values["contacts"]]
         contact_names = {
-            c["geom_a"] if c["geom_b"] == "body" else c["geom_b"]
-            for obs in observations[1:]
-            for c in obs.values["contacts"]
+            c["geom_a"] if c["geom_b"] == "body" else c["geom_b"] for c in contacts
         }
-        assert expected_geom in contact_names, (fixture_name, contact_names)
+        assert expected_geom in contact_names, (fixture_name, start_name, contact_names)
+        assert not any(n.startswith(f"{expected_geom}-step-") for n in contact_names)
+        assert all(c["depth"] >= 0.0 for c in contacts)
+        wall_hits = sorted(contact_names & wall_names)
+        assert wall_hits == [], (fixture_name, start_name, wall_hits)
 
 
 def test_distance_overflow_stepped_ramp_collapse_and_exact_str_checks():
