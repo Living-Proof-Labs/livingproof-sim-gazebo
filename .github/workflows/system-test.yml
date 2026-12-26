@@ -136,7 +136,7 @@ jobs:
       - name: Save the verification results
         id: results
         if: ${{ !cancelled() && steps.verify.outputs.run_id != '' }}
-        uses: Living-Proof-Labs/livingproof-results-github-actions@964e697c8c783de113cd8aa8144c2e8c8c5635ba # v4.8.9
+        uses: Living-Proof-Labs/livingproof-results-github-actions@387dfc7d26673dbf8907bcdf4c02b2a1df229956 # v4.8.10
         with:
           source: ${{ runner.temp }}/livingproof-results
           run-id: ${{ steps.verify.outputs.run_id }}
