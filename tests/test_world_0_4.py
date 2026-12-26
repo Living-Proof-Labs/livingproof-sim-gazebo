@@ -12549,7 +12549,7 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
         monkeypatch.setattr(
             _json,
             "loads",
-            lambda _s: {
+            lambda _s, **_kw: {
                 "models": [],
                 "markers": [],
                 "dt": 0.001,
@@ -16906,31 +16906,49 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
     class _FakePopen:
         pid = 999997
 
-        def __init__(self, cmd, stdout_val="", stderr_val="", rc=0, timeout_once=False):
+        def __init__(
+            self,
+            cmd,
+            stdout_val="",
+            stderr_val="",
+            rc=0,
+            timeout_once=False,
+            interrupt_once=False,
+        ):
             calls.append((cmd, self._last_kwargs))
             self._stdout = stdout_val
             self._stderr = stderr_val
             self.returncode = rc
             self._timeout_once = timeout_once
+            self._interrupt_once = interrupt_once
             self._timed_out = False
             self.killed = False
             # Verify @scenario.json exists and holds valid JSON while worker runs.
             assert cmd[-1].startswith("@")
-            self.scenario_text = Path(cmd[-1][1:]).read_text(encoding="utf-8")
+            self.scenario_data = json.loads(
+                Path(cmd[-1][1:]).read_text(encoding="utf-8")
+            )
 
         def communicate(self, timeout=None):
             if self._timeout_once and not self._timed_out:
                 self._timed_out = True
                 raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
+            if self._interrupt_once and not self._timed_out:
+                self._timed_out = True
+                raise KeyboardInterrupt
             return self._stdout, self._stderr
 
         def kill(self):
             self.killed = True
 
+    created_procs = []
+
     def _make_popen(**resp):
         def _factory(cmd, **kwargs):
             _FakePopen._last_kwargs = kwargs
-            return _FakePopen(cmd, **resp)
+            proc = _FakePopen(cmd, **resp)
+            created_procs.append(proc)
+            return proc
 
         return _factory
 
@@ -16944,6 +16962,7 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
     assert realization._worker("<sdf/>", {"models": ["m"], "markers": []}) == {
         "ok": True
     }
+    assert created_procs[-1].scenario_data == {"models": ["m"], "markers": []}
     _cmd, popen_kw = calls[-1]
     assert popen_kw["start_new_session"] is True
     assert popen_kw["encoding"] == "utf-8"
@@ -16982,6 +17001,16 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
         realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=0.1)
     assert killed_pg
 
+    killed_pg.clear()
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        _make_popen(interrupt_once=True),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=0.1)
+    assert killed_pg
+
     # _world_worker._load_scenario() and _require_entity() validate inputs cleanly.
     gz_mod = types.ModuleType("gz")
     gz_math7 = types.ModuleType("gz.math7")
@@ -17002,7 +17031,11 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
 
     import importlib
 
+    import livingproof_sim_gazebo as pkg
+
     prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
     try:
         worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
         scen_file = tmp_path / "scen.json"
@@ -17014,7 +17047,9 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
             "markers": [],
         }
         for bad in (
+            "@",
             "{bad",
+            '{"models": [], "markers": [], "dt": NaN}',
             '["models", "markers"]',
             '{"models": "not-a-list", "markers": []}',
             '{"models": [], "markers": [1]}',
@@ -17035,3 +17070,7 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
         else:
             sys.modules["livingproof_sim_gazebo._world_worker"] = prev
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")

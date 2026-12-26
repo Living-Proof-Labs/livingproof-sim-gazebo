@@ -1469,7 +1469,35 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
     import sys
     import types
 
+    import livingproof_sim_gazebo as pkg
     from livingproof_sim_gazebo import simulator as sim_mod
+
+    secret = "SYNTHETIC_TRIAL_SECRET_77c1"
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 7, stdout=f"out {secret}\n", stderr=f"err {secret}\n"
+        ),
+    )
+    with pytest.raises(
+        RuntimeError, match=r"category=trial_worker_exit, rc=7"
+    ) as exit_exc:
+        sim_mod._worker("<sdf/>", 1, 1)
+    assert secret not in str(exit_exc.value)
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0, stdout="", stderr=f"err {secret}\n"
+        ),
+    )
+    with pytest.raises(
+        RuntimeError, match=r"category=trial_worker_no_output, rc=0"
+    ) as empty_exc:
+        sim_mod._worker("<sdf/>", 1, 1)
+    assert secret not in str(empty_exc.value)
 
     for bad_out in ('{"samples": [NaN]}\n', "[1, 2]\n", '{"samples": "bad"}\n'):
         monkeypatch.setattr(
@@ -1559,6 +1587,8 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
 
     prev = sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+    had_attr = hasattr(pkg, "_trial_worker")
+    prev_attr = getattr(pkg, "_trial_worker", None)
     try:
         worker = importlib.import_module("livingproof_sim_gazebo._trial_worker")
         monkeypatch.setenv("GZ_IP", "")
@@ -1581,8 +1611,90 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         server_cfg.update({"return_value": True, "boom": True})
         with pytest.raises(AssertionError, match="trial callback boom"):
             worker.main()
+
+        # Happy path skips paused update and emits JSON samples.
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        server_cfg.update({"return_value": True, "boom": False})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            worker.main()
+        assert json.loads(buf.getvalue().strip()) == {"samples": [[0.0, 0.0, 1.0]]}
     finally:
         if prev is None:
             sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
         else:
             sys.modules["livingproof_sim_gazebo._trial_worker"] = prev
+        if had_attr:
+            pkg._trial_worker = prev_attr
+        elif hasattr(pkg, "_trial_worker"):
+            delattr(pkg, "_trial_worker")
+
+
+def test_read_observation_error_payload_and_non_object_json(tmp_path):
+    import json
+    import os
+
+    from livingproof_sim_gazebo.simulator import _RobotWorkerSession
+
+    secret = "SYNTHETIC_PAYLOAD_SECRET_44b2"
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("", encoding="utf-8")
+
+    cases = [
+        (
+            json.dumps({"ok": False, "error": f"/home/alice {secret}"}),
+            "category=worker_error",
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": f"bad category {secret}",
+                    "error": f"detail {secret}",
+                }
+            ),
+            "category=worker_error",
+            True,
+        ),
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": "screencast_no_image",
+                    "error": f"log {secret}",
+                }
+            ),
+            "category=screencast_no_image",
+            True,
+        ),
+        ("[1, 2]", "category=invalid_json", False),
+    ]
+    for line, pattern, expect_local in cases:
+        r_fd, w_fd = os.pipe()
+        os.write(w_fd, (line + "\n").encode("utf-8"))
+        os.close(w_fd)
+        r_file = os.fdopen(r_fd, "r", encoding="utf-8")
+        try:
+
+            class _FakeProc:
+                stdout = r_file
+                stdin = None
+
+                def kill(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 1
+
+            session = _RobotWorkerSession(_FakeProc(), stderr_path)  # type: ignore[arg-type]
+            with pytest.raises(RuntimeError, match=pattern) as exc_info:
+                session.read_observation()
+            assert secret not in str(exc_info.value)
+            if expect_local:
+                assert secret in session.last_stderr
+        finally:
+            r_file.close()

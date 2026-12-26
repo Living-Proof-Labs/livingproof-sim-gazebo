@@ -164,7 +164,10 @@ def read_back(world, ecm, names, markers, *, include_probe: bool = True):
     if include_probe:
         probe = world.model_by_name(ecm, "probe")
         if probe:
-            pose = Link(Model(probe).link_by_name(ecm, "ball")).world_pose(ecm)
+            ball_ent = _require_entity(
+                Model(probe).link_by_name(ecm, "ball"), "link", "probe/ball"
+            )
+            pose = Link(ball_ent).world_pose(ecm)
             if pose is None:
                 return None
             probe_xyz = vec(pose.pos())
@@ -264,8 +267,14 @@ def reset_main(path, scenario):
             v = drive_speed if state["phase"] == "drive" else 0.0
             if state["phase"] == "hold":
                 return  # keep the driven pose until the reset
-            Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [v])
-            Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [0.0])
+            joint_x = _require_entity(
+                probe.joint_by_name(ecm, "probe-x"), "joint", "probe/probe-x"
+            )
+            joint_y = _require_entity(
+                probe.joint_by_name(ecm, "probe-y"), "joint", "probe/probe-y"
+            )
+            Joint(joint_x).set_velocity(ecm, [v])
+            Joint(joint_y).set_velocity(ecm, [0.0])
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = exc
@@ -338,15 +347,21 @@ def reset_main(path, scenario):
     print(json.dumps({"before": state["before"], "moved_x": moved}, allow_nan=False))
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def _load_scenario(raw: str) -> dict:
     if raw.startswith("@"):
+        if len(raw) == 1:
+            raise SystemExit("expected scenario file path after '@'")
         text = Path(raw[1:]).read_text(encoding="utf-8")
     else:
         text = raw
     try:
-        scenario = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"invalid scenario JSON: {exc.msg}") from exc
+        scenario = json.loads(text, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        raise SystemExit(f"invalid scenario JSON: {exc}") from exc
     if not isinstance(scenario, dict):
         raise SystemExit("expected scenario JSON object")
     if "models" not in scenario or "markers" not in scenario:
@@ -486,8 +501,14 @@ def main():
                         )
                     )
                 vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
-            Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [vx])
-            Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [vy])
+            joint_x = _require_entity(
+                probe.joint_by_name(ecm, "probe-x"), "joint", "probe/probe-x"
+            )
+            joint_y = _require_entity(
+                probe.joint_by_name(ecm, "probe-y"), "joint", "probe/probe-y"
+            )
+            Joint(joint_x).set_velocity(ecm, [vx])
+            Joint(joint_y).set_velocity(ecm, [vy])
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = exc

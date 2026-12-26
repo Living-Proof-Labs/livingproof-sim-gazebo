@@ -22,6 +22,7 @@ import tempfile
 import uuid
 from collections import UserString
 from collections.abc import Collection, Sequence
+from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
@@ -2830,9 +2831,10 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        except BaseException:
             _kill_worker_group(proc)
-            proc.communicate()
+            with suppress(OSError):
+                proc.communicate()
             raise
     if proc.returncode != 0:
         detail = (stderr or stdout).strip()[-2000:]

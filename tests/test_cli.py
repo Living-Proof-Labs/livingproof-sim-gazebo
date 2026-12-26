@@ -274,32 +274,60 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
 
     import importlib
+    import io
+    from contextlib import redirect_stdout
 
-    worker = importlib.import_module("livingproof_sim_gazebo._worker")
-    monkeypatch.setenv("GZ_IP", "")
-    monkeypatch.setenv("GZ_PARTITION", "")
-    worker.configure_transport_env()
-    assert os.environ["GZ_IP"] == "127.0.0.1"
-    assert os.environ["GZ_PARTITION"].startswith("livingproof_demo_")
+    import livingproof_sim_gazebo as pkg
 
-    sdf_path = tmp_path / "falling.sdf"
-    sdf_path.write_text("<sdf/>", encoding="utf-8")
-    monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "0"])
-    with pytest.raises(SystemExit, match="positive integer"):
-        worker.main()
+    prev = sys.modules.pop("livingproof_sim_gazebo._worker", None)
+    had_attr = hasattr(pkg, "_worker")
+    prev_attr = getattr(pkg, "_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._worker")
+        monkeypatch.setenv("GZ_IP", "")
+        monkeypatch.setenv("GZ_PARTITION", "")
+        worker.configure_transport_env()
+        assert os.environ["GZ_IP"] == "127.0.0.1"
+        assert os.environ["GZ_PARTITION"].startswith("livingproof_demo_")
 
-    monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "2"])
-    server_cfg.update({"return_value": False, "z": 1.0, "boom": False})
-    with pytest.raises(RuntimeError, match="server.run\\(\\) returned False"):
-        worker.main()
+        sdf_path = tmp_path / "falling.sdf"
+        sdf_path.write_text("<sdf/>", encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "0"])
+        with pytest.raises(SystemExit, match="positive integer"):
+            worker.main()
 
-    server_cfg.update({"return_value": True, "z": float("nan"), "boom": False})
-    with pytest.raises(RuntimeError, match="non-finite ball z"):
-        worker.main()
+        monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "2"])
+        server_cfg.update({"return_value": False, "z": 1.0, "boom": False})
+        with pytest.raises(RuntimeError, match="server.run\\(\\) returned False"):
+            worker.main()
 
-    server_cfg.update({"return_value": True, "z": 1.0, "boom": True})
-    with pytest.raises(AssertionError, match="demo callback boom"):
-        worker.main()
+        server_cfg.update({"return_value": True, "z": float("nan"), "boom": False})
+        with pytest.raises(RuntimeError, match="non-finite ball z"):
+            worker.main()
+
+        server_cfg.update({"return_value": True, "z": 1.0, "boom": True})
+        with pytest.raises(AssertionError, match="demo callback boom"):
+            worker.main()
+
+        server_cfg.update({"return_value": True, "z": 1.5, "boom": False})
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            worker.main()
+        payload = json.loads(buf.getvalue().strip())
+        assert payload["steps"] == 2
+        assert payload["trajectory"] == [
+            {"step": 1, "z_m": 1.5},
+            {"step": 2, "z_m": 1.5},
+        ]
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._worker"] = prev
+        if had_attr:
+            pkg._worker = prev_attr
+        elif hasattr(pkg, "_worker"):
+            delattr(pkg, "_worker")
 
     # cli.main rejects NaN/non-dict JSON evidence and isolates GZ_IP/GZ_PARTITION.
     popen_calls = []

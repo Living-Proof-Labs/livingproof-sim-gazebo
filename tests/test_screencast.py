@@ -1407,13 +1407,15 @@ def test_screencast_rpy_gimbal_lock_and_saved_frames_single_stat(tmp_path, monke
     from pathlib import Path
 
     from livingproof_sim_gazebo import screencast
-    from livingproof_sim_gazebo.mjcf_to_sdf import quat_to_rpy
 
     for az in (30.0, 60.0, 120.0):
         _, _, _, qw, qx, qy, qz = screencast.tracking_pose(
             (1.0, 2.0, 0.5), azimuth_deg=az, elevation_deg=-90.0
         )
-        assert screencast._rpy(qw, qx, qy, qz) == quat_to_rpy((qw, qx, qy, qz))
+        roll, pitch, yaw = screencast._rpy(qw, qx, qy, qz)
+        assert roll == pytest.approx(0.0, abs=1e-12)
+        assert pitch == pytest.approx(math.pi / 2, abs=1e-12)
+        assert yaw == pytest.approx(math.radians(az), abs=1e-12)
     assert screencast._rpy(2.0, 0.0, 0.0, 2.0) == pytest.approx(
         (0.0, 0.0, math.pi / 2), abs=1e-12
     )
@@ -1436,8 +1438,10 @@ def test_screencast_rpy_gimbal_lock_and_saved_frames_single_stat(tmp_path, monke
 
 
 def test_capture_resets_transport_missed_and_post_update_catches_exception(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
+    import io
+    import json
     from types import SimpleNamespace
 
     from livingproof_sim_gazebo import _robot_worker as rw
@@ -1502,10 +1506,13 @@ def test_capture_resets_transport_missed_and_post_update_catches_exception(
     assert rec._transport_missed is False
     assert encoded == [b"transport"]
 
-    # make_post_update captures arbitrary Exception subclasses (not just 5 types).
-    state = {"error": None, "step_updates": 0}
+    # make_post_update captures arbitrary Exception subclasses and records safe category.
+    secret = "SYNTHETIC_RW_SECRET_91a4"
+    state = {"error": None, "error_category": None, "step_updates": 0}
     post = rw.make_post_update(
-        resolve_entities=lambda _ecm: (_ for _ in ()).throw(AssertionError("boom")),
+        resolve_entities=lambda _ecm: (_ for _ in ()).throw(
+            AssertionError(f"boom {secret}")
+        ),
         state=state,
         base_body="base",
         joints_meta=[],
@@ -1516,4 +1523,70 @@ def test_capture_resets_transport_missed_and_post_update_catches_exception(
         initial_joint_positions={},
     )
     post(SimpleNamespace(iterations=1), object())
-    assert state["error"] == "AssertionError: boom"
+    assert state["error"] == f"AssertionError: boom {secret}"
+    assert state["error_category"] == "worker_callback_error:AssertionError"
+
+    # run_command_loop emits only safe categories to stdout IPC and logs details to stderr.
+    class _ErrServer:
+        def run(self, _blocking, _steps, _paused):
+            state["error"] = f"AssertionError: boom {secret}"
+            state["error_category"] = "worker_callback_error:AssertionError"
+            return True
+
+    out_cb = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "step"}\n'), out_cb, _ErrServer(), state, 1
+        )
+    reply_cb = json.loads(out_cb.getvalue().strip())
+    assert reply_cb == {
+        "ok": False,
+        "category": "worker_callback_error:AssertionError",
+        "error": "worker_callback_error:AssertionError",
+    }
+    assert secret not in out_cb.getvalue()
+    assert secret in capsys.readouterr().err
+
+    out_cmd = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO(json.dumps({"cmd": f"bad-{secret}"}) + "\n"),
+            out_cmd,
+            _ErrServer(),
+            state,
+            1,
+        )
+    assert json.loads(out_cmd.getvalue().strip()) == {
+        "ok": False,
+        "category": "unknown_command",
+        "error": "unknown_command",
+    }
+    assert secret not in out_cmd.getvalue()
+    assert secret in capsys.readouterr().err
+
+    class _NoImgCast:
+        def after_step(self, _snap, _sim_t):
+            raise rw._CategorizedWorkerError(
+                f"log excerpt {secret}", category="screencast_no_image"
+            )
+
+    monkeypatch.setattr(
+        rw, "step_control_period", lambda *_a, **_kw: {"sensors": {}, "joints": {}}
+    )
+    out_img = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(
+            io.StringIO('{"cmd": "step"}\n'),
+            out_img,
+            _ErrServer(),
+            state,
+            1,
+            _NoImgCast(),
+        )
+    assert json.loads(out_img.getvalue().strip()) == {
+        "ok": False,
+        "category": "screencast_no_image",
+        "error": "screencast_no_image",
+    }
+    assert secret not in out_img.getvalue()
+    assert secret in capsys.readouterr().err

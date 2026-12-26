@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import os
+import re
 import select
 import signal
 import subprocess
@@ -97,6 +98,21 @@ class UnsupportedSetup(ValueError):
         super().__init__(f"UNSUPPORTED: gazebo: {key}: {message}")
 
 
+_SAFE_ERROR_CATEGORY_RE = re.compile(r"^[a-z0-9_]+(?::[A-Za-z_][A-Za-z0-9_]*)?$")
+
+
+def _safe_worker_error_category(payload: Mapping[str, Any]) -> str:
+    for field in ("category", "error"):
+        val = payload.get(field)
+        if (
+            isinstance(val, str)
+            and len(val) <= 80
+            and _SAFE_ERROR_CATEGORY_RE.fullmatch(val)
+        ):
+            return val
+    return "worker_error"
+
+
 class _RobotWorkerSession:
     """Line-delimited JSON session talking to ``_robot_worker``."""
 
@@ -132,8 +148,12 @@ class _RobotWorkerSession:
         if not line:
             _kill_process_group(self._proc, fallback_kill=False)
             rc: int | None = None
-            with suppress(subprocess.TimeoutExpired, OSError):
+            try:
                 rc = self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._killed = True
+            except OSError:
+                pass
             self.returncode = rc
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
@@ -147,10 +167,20 @@ class _RobotWorkerSession:
             raise RuntimeError(
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             ) from exc
-        if not payload.get("ok"):
+        if not isinstance(payload, dict):
             self.last_stderr = self._stderr_tail().strip()
-            detail = str(payload.get("error"))
-            raise RuntimeError(f"Gazebo robot worker error: {detail}")
+            raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+                "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
+            )
+        if not payload.get("ok"):
+            tail = self._stderr_tail().strip()
+            raw_error = str(payload.get("error") or "").strip()
+            if tail and raw_error:
+                self.last_stderr = f"{tail}\n{raw_error}"
+            else:
+                self.last_stderr = tail or raw_error
+            category = _safe_worker_error_category(payload)
+            raise RuntimeError(f"Gazebo robot worker error (category={category})")
         return payload["values"]
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
@@ -888,12 +918,16 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             env=_transport_env("trial"),
         )
     if done.returncode != 0:
-        detail = (done.stderr or done.stdout).strip()[-500:]
-        raise RuntimeError(f"Gazebo trial worker failed: {detail}")
+        raise RuntimeError(
+            f"Gazebo trial worker failed "
+            f"(category=trial_worker_exit, rc={done.returncode})"
+        )
     lines = done.stdout.strip().splitlines()
     if not lines:
-        detail = (done.stderr or done.stdout).strip()[-500:]
-        raise RuntimeError(f"Gazebo trial worker returned no output: {detail}")
+        raise RuntimeError(
+            f"Gazebo trial worker returned no output "
+            f"(category=trial_worker_no_output, rc={done.returncode})"
+        )
 
     def _reject_constant(token: str) -> None:
         raise ValueError(f"non-finite JSON constant: {token}")
