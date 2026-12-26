@@ -162,22 +162,110 @@ class SpecError(Exception):
 class SpecMismatch(Exception):
     """The world spec does not match the realization. Gazebo has not been started."""
 
-    def __init__(self, expected: dict, received: dict):
+    def __init__(
+        self,
+        expected: dict,
+        received: dict,
+        *,
+        reason: str | None = None,
+        root: Path | None = None,
+    ):
         self.expected = expected
         self.received = received
-        super().__init__(
-            "world spec does not match this Gazebo realization, so Gazebo was not "
-            f"started: expected id {_safe_repr(expected['id'])}, "
-            f"version {_safe_repr(expected['version'])}, "
-            f"format {_safe_repr(expected['format'])}; "
-            f"received id {_safe_repr(received['id'])}, "
-            f"version {_safe_repr(received['version'])}, "
-            f"format {_safe_repr(received['format'])}. "
-            "Pass the parsed world document, the SHA-256 of those bytes, and the same "
-            "world id and content version. Example: translate(document, sha256=digest, "
-            f"world_id={_safe_repr(expected['id'])}, "
-            f"content_version={_safe_repr(expected['version'])})."
+        self.reason = reason
+        location = (
+            "the built-in realizations directory"
+            if root is None or Path(root).resolve() == REALIZATIONS.resolve()
+            else f"realizations directory {_safe_repr(str(root))}"
         )
+        if reason == "duplicate_request":
+            message = (
+                "multiple Gazebo realizations are registered for this world spec, so "
+                f"Gazebo was not started: expected id {_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])} "
+                "(duplicate realization files); "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                "Keep only one matching *.gazebo.json realization file for this world "
+                f"id and version in {location}."
+            )
+        elif reason == "duplicate_document":
+            message = (
+                "multiple Gazebo realizations are registered for the received world "
+                "spec, so Gazebo was not started: expected id "
+                f"{_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])}; "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])} "
+                "(duplicate realization files). "
+                "Keep only one matching *.gazebo.json realization file for the "
+                f"received world id and version in {location}."
+            )
+        elif reason == "invalid_format":
+            message = (
+                "the registered Gazebo realization has a missing or invalid "
+                "world_format, so Gazebo was not started: expected id "
+                f"{_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])}, "
+                f"format {_safe_repr(expected['format'])}; "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                "Set world_format to a non-empty string in that *.gazebo.json "
+                f"realization file in {location}."
+            )
+        elif reason == "invalid_identity":
+            message = (
+                "world spec identity is not valid for default Gazebo realization, so "
+                f"Gazebo was not started: expected id {_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])}; "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                "Pass matching ASCII world_id and content_version tokens (1 to 128 "
+                "characters starting with an ASCII letter or digit, followed by ASCII "
+                "letters, digits, '.', '_', '+', or '-')."
+            )
+        elif reason == "unregistered":
+            if root is not None and Path(root).resolve() != REALIZATIONS.resolve():
+                remediation = (
+                    f"Add a matching *.gazebo.json realization file in {location}, "
+                    f"or pass a {FORMAT_04} world spec with the built-in realizations "
+                    "directory."
+                )
+            else:
+                remediation = (
+                    f"Use a {FORMAT_04} world spec with matching valid world_id and "
+                    f"content_version with {location}, or add a matching *.gazebo.json "
+                    "realization file."
+                )
+            message = (
+                "world spec has no matching Gazebo realization, so Gazebo was not "
+                f"started: expected id {_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])} "
+                "(no registered realization); "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                f"{remediation}"
+            )
+        else:
+            message = (
+                "world spec does not match this Gazebo realization, so Gazebo was not "
+                f"started: expected id {_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])}, "
+                f"format {_safe_repr(expected['format'])}; "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                "Pass the parsed world document, the SHA-256 of those bytes, and the same "
+                "world id and content version. Example: translate(document, sha256=digest, "
+                f"world_id={_safe_repr(expected['id'])}, "
+                f"content_version={_safe_repr(expected['version'])})."
+            )
+        super().__init__(message)
 
 
 class Unsupported(Exception):
@@ -251,17 +339,18 @@ def _same_identity(left: tuple, right: tuple) -> bool:
     )
 
 
-def _declared_expected(
+def _declared_expected_and_reason(
     declared: list[dict],
     world_id: str,
     content_version: str,
     received: dict | None = None,
-) -> dict:
-    """Identity the refusal should name as expected.
+) -> tuple[dict, str | None]:
+    """Identity and refusal reason the SpecMismatch error should report.
 
     The realization declared for the requested id and version, else the one declared for
     the document that arrived, else the only one declared.
     """
+    scope = "request"
     chosen = [
         item
         for item in declared
@@ -269,21 +358,29 @@ def _declared_expected(
         and _same_value(item.get("world_version"), content_version)
     ]
     if not chosen and received is not None:
+        scope = "document"
         chosen = [
             item
             for item in declared
             if _same_value(item.get("world_id"), received["id"])
             and _same_value(item.get("world_version"), received["version"])
         ]
+    if len(chosen) > 1:
+        reason = "duplicate_request" if scope == "request" else "duplicate_document"
+        return _identity(world_id, content_version, None), reason
     if len(chosen) == 1:
         item = chosen[0]
     elif len(declared) == 1:
         item = declared[0]
     else:
-        return _identity(world_id, content_version, None)
-    return _identity(
-        item.get("world_id"), item.get("world_version"), item.get("world_format")
+        return _identity(world_id, content_version, None), "unregistered"
+    world_format = item.get("world_format")
+    reason = (
+        "invalid_format" if type(world_format) is not str or not world_format else None
     )
+    return _identity(
+        item.get("world_id"), item.get("world_version"), world_format
+    ), reason
 
 
 def default_realization(
@@ -361,7 +458,22 @@ def accept(
         )
     ):
         return default_realization(world_id, content_version, world_format=FORMAT_04)
-    expected = _declared_expected(declared, world_id, content_version, received)
+    expected, reason = _declared_expected_and_reason(
+        declared, world_id, content_version, received
+    )
+    if (
+        reason == "unregistered"
+        and Path(root).resolve() == REALIZATIONS.resolve()
+        and not declared_for_request_or_doc
+        and _same_value(received["format"], FORMAT_04)
+        and _same_identity(
+            (world_id, content_version), (received["id"], received["version"])
+        )
+        and not (
+            _valid_identity_token(world_id) and _valid_identity_token(content_version)
+        )
+    ):
+        reason = "invalid_identity"
     # When the request names a spec the document itself does not, and expected
     # resolved to the document's declared realization, report the request.
     # Otherwise report the document, which is the spec that arrived.
@@ -371,7 +483,7 @@ def accept(
         (expected["id"], expected["version"]), (received["id"], received["version"])
     ):
         received = _identity(world_id, content_version, received["format"])
-    raise SpecMismatch(expected, received)
+    raise SpecMismatch(expected, received, reason=reason, root=root)
 
 
 def translate(
@@ -409,13 +521,41 @@ def _finite_number(value) -> bool:
         return False
 
 
-def _safe_repr(value) -> str:
-    """Format ``value`` without hitting Python's integer string-length limit."""
+_SAFE_REPR_MAX_ITEMS = 8
+_SAFE_REPR_MAX_DEPTH = 4
+
+
+def _safe_repr(value, *, _depth: int = 0, _seen: set[int] | None = None) -> str:
+    """Format ``value`` without hitting Python's integer string-length limit.
+
+    On ``ValueError``, exact ``tuple`` and ``list`` containers are summarized
+    recursively with bounded item count, depth, and cycle markers.
+    """
     try:
         return repr(value)
     except ValueError:
         if isinstance(value, int):
             return f"<int with {value.bit_length()} bits>"
+        if type(value) in (tuple, list) and _depth < _SAFE_REPR_MAX_DEPTH:
+            seen = set() if _seen is None else _seen
+            obj_id = id(value)
+            if obj_id in seen:
+                return "(...)" if type(value) is tuple else "[...]"
+            seen.add(obj_id)
+            try:
+                total = len(value)
+                snapshot = list(value[:_SAFE_REPR_MAX_ITEMS])
+                parts = [
+                    _safe_repr(item, _depth=_depth + 1, _seen=seen) for item in snapshot
+                ]
+            finally:
+                seen.discard(obj_id)
+            if total > _SAFE_REPR_MAX_ITEMS:
+                parts.append(f"... ({total} items)")
+            if type(value) is tuple:
+                suffix = "," if total == 1 else ""
+                return f"({', '.join(parts)}{suffix})"
+            return f"[{', '.join(parts)}]"
         return f"<{type(value).__name__}>"
 
 

@@ -2605,6 +2605,8 @@ def test_joint_attributes_and_inertial_signs_validated(tmp_path):
         ('fullinertia="-1 1 1 0 0 0"', "fullinertia"),
         ('fullinertia="1 1 1 2 0 0"', "positive definite"),
         ('fullinertia="1 1 1 1 0 0"', "positive definite"),
+        ('fullinertia="1 1e-200 1 1e-100 0 0"', "positive definite"),
+        ('fullinertia="1 1 1 0.8 0.8 0"', "positive definite"),
     )
     for attr, pat in bad_inertials:
         xml = (
@@ -2615,13 +2617,20 @@ def test_joint_attributes_and_inertial_signs_validated(tmp_path):
         with pytest.raises(ValueError, match=pat):
             _translate_xml(tmp_path, xml)
 
-    # Valid positive-definite fullinertia succeeds.
-    good_xml = (
-        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
-        '<inertial pos="0 0 0" mass="1.0" fullinertia="2 2 2 0.5 0.1 0.2"/>'
-        "</body></worldbody></mujoco>"
-    )
-    assert _translate_xml(tmp_path, good_xml).base_body == "base"
+    # Valid positive-definite fullinertia succeeds, including extreme diagonal ratios
+    # where isotropic float scaling previously underflowed Sylvester minors to 0.0.
+    for fullinertia in (
+        "2 2 2 0.5 0.1 0.2",
+        "1 1e-200 1e-200 0 0 0",
+        "1e308 5e-324 5e-324 0 0 0",
+        "1 1e-200 1e-200 5e-101 0 0",
+    ):
+        good_xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            f'<inertial pos="0 0 0" mass="1.0" fullinertia="{fullinertia}"/>'
+            "</body></worldbody></mujoco>"
+        )
+        assert _translate_xml(tmp_path, good_xml).base_body == "base"
 
 
 def test_duplicate_joint_and_geom_names_rejected(tmp_path):
