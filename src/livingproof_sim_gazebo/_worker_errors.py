@@ -61,8 +61,10 @@ def worker_exception_category(prefix: str, exc: BaseException) -> str:
         return DEFAULT_WORKER_ERROR_CATEGORY
     exc_type = type(exc)
     exc_name = exc_type.__name__
+    exc_module = exc_type.__module__
     if (
-        exc_type.__module__ == "builtins"
+        type(exc_module) is str
+        and exc_module == "builtins"
         and type(exc_name) is str
         and exc_name in SAFE_WORKER_EXCEPTION_NAMES
         and getattr(builtins, exc_name, None) is exc_type

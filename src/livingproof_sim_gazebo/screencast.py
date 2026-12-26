@@ -351,7 +351,7 @@ def saved_frames(directory: Path) -> list[Path]:
             continue
         if st.st_size > 0:
             frames.append((st.st_mtime_ns, path))
-    frames.sort(key=lambda item: item[0])
+    frames.sort(key=lambda item: (item[0], item[1].name))
     return [path for _, path in frames]
 
 

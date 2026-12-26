@@ -4502,6 +4502,10 @@ def step_control_period(
         category = normalize_worker_error_category(
             state.get("error_category"), fallback="worker_callback_error"
         )
+        if category != "worker_callback_error" and not category.startswith(
+            "worker_callback_error:"
+        ):
+            category = "worker_callback_error"
         raise _CategorizedWorkerError(str(state["error"]), category=category)
     if ran is False:
         raise _CategorizedWorkerError(
@@ -4668,9 +4672,10 @@ class ScreencastRecorder:
             return
         self._transport_missed = True
         if saved is None and self._frames_dir is not None:
-            existing = self._sc.saved_frames(self._frames_dir)
-            if existing:
-                saved = self._sc.read_saved_frame(existing[-1])
+            for path in reversed(self._sc.saved_frames(self._frames_dir)):
+                saved = self._sc.read_saved_frame(path)
+                if saved is not None:
+                    break
         if saved is None:
             if not self._encoder.frames:
                 # The Sensors render thread initializes OGRE2 during a step and
@@ -4750,6 +4755,19 @@ class ScreencastRecorder:
         self._encoder.abort()
 
 
+def _emit_worker_error(stdout: Any, category: str) -> None:
+    safe_category = normalize_worker_error_category(category)
+    stdout.write(
+        json.dumps({"ok": False, "category": safe_category, "error": safe_category})
+        + "\n"
+    )
+    stdout.flush()
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
 def run_command_loop(
     stdin: Any,
     stdout: Any,
@@ -4763,22 +4781,23 @@ def run_command_loop(
         line = raw_line.strip()
         if not line:
             continue
-        msg = json.loads(line)
+        try:
+            msg = json.loads(line, parse_constant=_reject_json_constant)
+        except ValueError as exc:
+            _report_local_stderr(f"invalid command JSON: {type(exc).__name__}: {exc}")
+            _emit_worker_error(stdout, worker_exception_category("worker_error", exc))
+            raise SystemExit(1) from exc
+        if not isinstance(msg, dict):
+            _report_local_stderr(
+                f"command JSON must be an object, got {type(msg).__name__}"
+            )
+            _emit_worker_error(stdout, "worker_error:TypeError")
+            raise SystemExit(1)
         if msg.get("cmd") == "stop":
             break
         if msg.get("cmd") != "step":
             _report_local_stderr(f"unknown command {msg.get('cmd')!r}")
-            stdout.write(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "category": "unknown_command",
-                        "error": "unknown_command",
-                    }
-                )
-                + "\n"
-            )
-            stdout.flush()
+            _emit_worker_error(stdout, "unknown_command")
             raise SystemExit(1)
         try:
             snapshot = step_control_period(
@@ -4786,20 +4805,17 @@ def run_command_loop(
             )
             if cast is not None:
                 cast.after_step(snapshot, state.get("sim_time_s"))
-        except RuntimeError as exc:
+            encoded = json.dumps({"ok": True, "values": snapshot}, allow_nan=False)
+        except Exception as exc:
             _report_local_stderr(f"{type(exc).__name__}: {exc}")
             category = (
                 normalize_worker_error_category(exc.category)
                 if isinstance(exc, _CategorizedWorkerError)
                 else worker_exception_category("worker_error", exc)
             )
-            stdout.write(
-                json.dumps({"ok": False, "category": category, "error": category})
-                + "\n"
-            )
-            stdout.flush()
+            _emit_worker_error(stdout, category)
             raise SystemExit(1) from exc
-        stdout.write(json.dumps({"ok": True, "values": snapshot}) + "\n")
+        stdout.write(encoded + "\n")
         stdout.flush()
 
 
@@ -4916,6 +4932,133 @@ def make_post_update(
     return post
 
 
+def make_entity_resolver(
+    *,
+    state: dict[str, Any],
+    model_name: str,
+    needed_links: set[str],
+    joints_meta: list[dict[str, Any]],
+    world_entity_fn: Any,
+    world_cls: Any,
+    model_cls: Any,
+    link_cls: Any,
+    joint_cls: Any,
+) -> Any:
+    """Resolve and cache Gazebo model links and joints atomically, rejecting null IDs."""
+
+    def _require_entity(entity: Any, kind: str, name: str) -> Any:
+        if not entity:
+            raise RuntimeError(f"Gazebo {kind} {name!r} was not found")
+        return entity
+
+    def _resolve_entities(ecm: Any) -> None:
+        if state["links"] or state["joints"]:
+            return
+        world = world_cls(world_entity_fn(ecm))
+        model_entity = _require_entity(
+            world.model_by_name(ecm, model_name), "model", model_name
+        )
+        model = model_cls(model_entity)
+        resolved_links: dict[str, Any] = {}
+        for lname in sorted(needed_links):
+            ent = _require_entity(model.link_by_name(ecm, lname), "link", lname)
+            link = link_cls(ent)
+            link.enable_velocity_checks(ecm, True)
+            link.enable_acceleration_checks(ecm, True)
+            resolved_links[lname] = link
+        resolved_joints: dict[str, Any] = {}
+        for j in joints_meta:
+            jname = j["name"]
+            sdf_jname = j.get("sdf_name", jname)
+            ent = _require_entity(
+                model.joint_by_name(ecm, sdf_jname), "joint", sdf_jname
+            )
+            joint = joint_cls(ent)
+            joint.enable_position_check(ecm, True)
+            joint.enable_velocity_check(ecm, True)
+            resolved_joints[jname] = joint
+        state["links"] = resolved_links
+        state["joints"] = resolved_joints
+
+    return _resolve_entities
+
+
+def make_pre_update(
+    *,
+    resolve_entities: Any,
+    state: dict[str, Any],
+    actuators_meta: list[dict[str, Any]],
+    initial_joint_positions: dict[str, float],
+) -> Any:
+    """Build the Gazebo pre-update callback for initial joint resets and torque application."""
+
+    def pre(info: Any, ecm: Any) -> None:
+        if state["error"] is not None:
+            return
+        try:
+            resolve_entities(ecm)
+            if not state["initialized"]:
+                for jname, q0 in initial_joint_positions.items():
+                    if jname in state["joints"]:
+                        state["joints"][jname].reset_position(ecm, [float(q0)])
+                state["initialized"] = True
+            if getattr(info, "paused", False):
+                return
+            targets = state["targets"]
+            joint_states_cache: dict[str, tuple[float, float]] = {}
+            for act in actuators_meta:
+                jname = act["joint"]
+                if jname not in joint_states_cache:
+                    joint = state["joints"][jname]
+                    pos_list = joint.position(ecm)
+                    vel_list = joint.velocity(ecm)
+                    q = (
+                        float(pos_list[0])
+                        if pos_list
+                        else float(initial_joint_positions.get(jname, 0.0))
+                    )
+                    qd = float(vel_list[0]) if vel_list else 0.0
+                    joint_states_cache[jname] = (q, qd)
+            tau_by_joint = compute_joint_torques(
+                actuators_meta, targets, joint_states_cache
+            )
+            for jname, total_tau in tau_by_joint.items():
+                state["joints"][jname].set_force(ecm, [total_tau])
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
+            if state["error"] is None:
+                state["error"] = f"{type(exc).__name__}: {exc}"
+                state["error_category"] = worker_exception_category(
+                    "worker_callback_error", exc
+                )
+
+    return pre
+
+
+def _finish_with_screencast(cast: ScreencastRecorder, server: Any) -> None:
+    """Finish screencast recording, isolating stdio flushes before os._exit()."""
+    try:
+        paused_started = cast.finish(server)
+    except BaseException as exc:
+        if cast.paused_server_started:
+            with suppress(OSError):
+                sys.stderr.write(f"screencast_finish_failed: {type(exc).__name__}\n")
+            with suppress(OSError):
+                sys.stdout.flush()
+            with suppress(OSError):
+                sys.stderr.flush()
+            os._exit(1)
+        raise
+    if paused_started:
+        # The paused rendering thread started above cannot be stopped through the
+        # Python bindings and would keep this process alive until the parent kills
+        # it. The video and its reference are already written, so exit directly.
+        with suppress(OSError):
+            sys.stdout.flush()
+        with suppress(OSError):
+            sys.stderr.flush()
+        os._exit(0)
+
+
 def main() -> None:
     sdf_path = Path(sys.argv[1])
     meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
@@ -4979,6 +5122,7 @@ def main() -> None:
         "targets": dict(initial_actuator_targets),
         "snapshot": None,
         "error": None,
+        "error_category": None,
         "iterations": 0,
         "sim_time_s": None,
         "step_updates": 0,
@@ -4987,66 +5131,23 @@ def main() -> None:
         "joints": {},
     }
 
-    def _resolve_entities(ecm: Any) -> None:
-        if state["links"]:
-            return
-        world = World(world_entity(ecm))
-        model_entity = world.model_by_name(ecm, model_name)
-        model = Model(model_entity)
-        for lname in sorted(needed_links):
-            ent = model.link_by_name(ecm, lname)
-            link = Link(ent)
-            link.enable_velocity_checks(ecm, True)
-            link.enable_acceleration_checks(ecm, True)
-            state["links"][lname] = link
-        for j in joints_meta:
-            jname = j["name"]
-            sdf_jname = j.get("sdf_name", jname)
-            ent = model.joint_by_name(ecm, sdf_jname)
-            joint = Joint(ent)
-            joint.enable_position_check(ecm, True)
-            joint.enable_velocity_check(ecm, True)
-            state["joints"][jname] = joint
-
-    def pre(info: Any, ecm: Any) -> None:
-        if state["error"] is not None:
-            return
-        try:
-            _resolve_entities(ecm)
-            if not state["initialized"]:
-                for jname, q0 in initial_joint_positions.items():
-                    if jname in state["joints"]:
-                        state["joints"][jname].reset_position(ecm, [float(q0)])
-                state["initialized"] = True
-            if info.paused:
-                return
-            targets = state["targets"]
-            joint_states_cache: dict[str, tuple[float, float]] = {}
-            for act in actuators_meta:
-                jname = act["joint"]
-                if jname not in joint_states_cache:
-                    joint = state["joints"][jname]
-                    pos_list = joint.position(ecm)
-                    vel_list = joint.velocity(ecm)
-                    q = (
-                        float(pos_list[0])
-                        if pos_list
-                        else float(initial_joint_positions.get(jname, 0.0))
-                    )
-                    qd = float(vel_list[0]) if vel_list else 0.0
-                    joint_states_cache[jname] = (q, qd)
-            tau_by_joint = compute_joint_torques(
-                actuators_meta, targets, joint_states_cache
-            )
-            for jname, total_tau in tau_by_joint.items():
-                state["joints"][jname].set_force(ecm, [total_tau])
-        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
-            if state["error"] is None:
-                state["error"] = f"{type(exc).__name__}: {exc}"
-                state["error_category"] = worker_exception_category(
-                    "worker_callback_error", exc
-                )
-
+    _resolve_entities = make_entity_resolver(
+        state=state,
+        model_name=model_name,
+        needed_links=needed_links,
+        joints_meta=joints_meta,
+        world_entity_fn=world_entity,
+        world_cls=World,
+        model_cls=Model,
+        link_cls=Link,
+        joint_cls=Joint,
+    )
+    pre = make_pre_update(
+        resolve_entities=_resolve_entities,
+        state=state,
+        actuators_meta=actuators_meta,
+        initial_joint_positions=initial_joint_positions,
+    )
     post = make_post_update(
         resolve_entities=_resolve_entities,
         state=state,
@@ -5085,7 +5186,7 @@ def main() -> None:
             colliders_meta, initial_link_states, geometry
         ),
     }
-    print(json.dumps({"ok": True, "values": step0_values}), flush=True)
+    print(json.dumps({"ok": True, "values": step0_values}, allow_nan=False), flush=True)
 
     cast = None
     if meta.get("screencast"):
@@ -5099,25 +5200,7 @@ def main() -> None:
             cast.abort()
         raise
     if cast is not None:
-        try:
-            paused_started = cast.finish(fixture.server())
-        except BaseException as exc:
-            if cast.paused_server_started:
-                with suppress(OSError):
-                    sys.stderr.write(
-                        f"screencast_finish_failed: {type(exc).__name__}\n"
-                    )
-                    sys.stdout.flush()
-                    sys.stderr.flush()
-                os._exit(1)
-            raise
-        if paused_started:
-            # The paused rendering thread started above cannot be stopped through the
-            # Python bindings and would keep this process alive until the parent kills
-            # it. The video and its reference are already written, so exit directly.
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(0)
+        _finish_with_screencast(cast, fixture.server())
 
 
 if __name__ == "__main__":
