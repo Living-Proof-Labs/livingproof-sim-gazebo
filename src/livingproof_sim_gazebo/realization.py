@@ -1837,6 +1837,8 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         prev_hi: float | Fraction | None = None
         min_lo: float | Fraction = math.inf
         max_hi: float | Fraction = -math.inf
+        min_z_lo: float | Fraction = math.inf
+        max_z_lo: float | Fraction = -math.inf
         max_z_hi: float | Fraction = -math.inf
         for lo, hi, z_lo, z_hi in spans:
             if prev_hi is not None and prev_lo is not None:
@@ -1852,6 +1854,8 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             prev_hi = hi
             min_lo = min(min_lo, lo)
             max_hi = max(max_hi, hi)
+            min_z_lo = min(min_z_lo, z_lo)
+            max_z_lo = max(max_z_lo, z_lo)
             max_z_hi = max(max_z_hi, z_hi)
         if (
             _abs_diff_gt(min_lo, decl_lo, tol)
@@ -1859,17 +1863,18 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or _abs_diff_gt(max_z_hi, decl_top, z_tol)
         ):
             return f"geometry {name!r} (ramp) steps exceed declared bounds in floating point"
-        bottom, top = decl_base, decl_top
-        off_floor = (
-            abs(bottom) > Fraction(_EPS)
-            if isinstance(bottom, Fraction)
-            else abs(bottom) > _EPS
-        )
-        if off_floor:
-            return (
-                f"geometry {name!r} (ramp) must stand on the floor "
-                f"(bottom at z = 0, got {_fmt_bound(bottom)})"
+        for bottom in (decl_base, min_z_lo, max_z_lo):
+            off_floor = (
+                abs(bottom) > Fraction(_EPS)
+                if isinstance(bottom, Fraction)
+                else abs(bottom) > _EPS
             )
+            if off_floor:
+                return (
+                    f"geometry {name!r} (ramp) must stand on the floor "
+                    f"(bottom at z = 0, got {_fmt_bound(bottom)})"
+                )
+        top = max(decl_top, max_z_hi)
         if _at_or_above_wall_limit(top, wall_height):
             return (
                 f"geometry {name!r} (ramp) top z = {_fmt_bound(top)} must be below "
@@ -2842,7 +2847,7 @@ def _surface_normal_at(
                     if dist <= 1e-3:
                         if bottom <= pz <= top:
                             return (0.0, 0.0, 1.0)
-                        if flat_dist is None or dist < flat_dist:
+                        if pz >= bottom and (flat_dist is None or dist < flat_dist):
                             flat_dist = dist
     if not candidates:
         return (0.0, 0.0, 1.0)

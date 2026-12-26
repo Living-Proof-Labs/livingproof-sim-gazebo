@@ -26,6 +26,7 @@ from livingproof_sim_gazebo.mjcf_to_sdf import (
 from livingproof_sim_gazebo.realization import (
     _IDENTITY_QUAT,
     MAX_UINT64,
+    _fraction_to_float,
     _has_subnormal,
     _normalize_quat_float,
     _point_box_margins_fraction,
@@ -124,13 +125,6 @@ def compute_joint_torques(
 
 def _all_finite(*vectors: Sequence[float]) -> bool:
     return all(math.isfinite(v) for vec in vectors for v in vec)
-
-
-def _fraction_to_float(val: Fraction) -> float:
-    try:
-        return float(val)
-    except OverflowError:
-        return -math.inf if val < 0 else math.inf
 
 
 def _vec_to_fraction(v: Sequence[float]) -> tuple[Fraction, Fraction, Fraction]:
