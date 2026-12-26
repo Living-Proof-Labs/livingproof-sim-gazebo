@@ -3,13 +3,37 @@
 
 import json
 import math
+import os
 import sys
 import threading
+import uuid
 from pathlib import Path
+
+
+def configure_transport_env() -> None:
+    """Keep Gazebo Transport discovery on loopback in this probe's own partition.
+
+    Call before gz.transport or gz.sim is imported, because discovery reads
+    GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
+    """
+
+    os.environ.setdefault("GZ_IP", "127.0.0.1")
+    os.environ.setdefault("GZ_PARTITION", f"livingproof_world_{uuid.uuid4().hex}")
+
+
+if __name__ == "__main__":
+    configure_transport_env()
 
 import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
 from gz.msgs10.contacts_pb2 import Contacts
-from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
+from gz.sim8 import (
+    Joint,
+    Link,
+    Model,
+    TestFixture,
+    World,
+    world_entity,
+)
 from gz.transport13 import Node
 
 from livingproof_sim_gazebo.realization import (
@@ -199,48 +223,80 @@ def reset_main(path, scenario):
     drive_steps = _step_count(drive["seconds"], scenario["dt"], "reset drive")
     drive_speed = _finite_float(drive["speed"], "reset drive speed")
     fixture = TestFixture(str(path))
-    state = {"phase": "before", "enabled": False}
+    state = {"phase": "before", "enabled": False, "error": None}
 
     def pre(info, ecm):
-        world = World(world_entity(ecm))
-        if not state["enabled"]:
-            for n in names:
-                Link(
-                    Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
-                ).enable_bounding_box_checks(ecm, True)
-            state["enabled"] = True
-        probe = Model(world.model_by_name(ecm, "probe"))
-        v = drive_speed if state["phase"] == "drive" else 0.0
-        if state["phase"] == "hold":
-            return  # keep the driven pose until the reset
-        Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [v])
-        Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [0.0])
+        if state["error"] is not None:
+            return
+        try:
+            world = World(world_entity(ecm))
+            if not state["enabled"]:
+                for n in names:
+                    Link(
+                        Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
+                    ).enable_bounding_box_checks(ecm, True)
+                state["enabled"] = True
+            probe = Model(world.model_by_name(ecm, "probe"))
+            v = drive_speed if state["phase"] == "drive" else 0.0
+            if state["phase"] == "hold":
+                return  # keep the driven pose until the reset
+            Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [v])
+            Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [0.0])
+        except (
+            RuntimeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            IndexError,
+            ArithmeticError,
+            AttributeError,
+        ) as exc:
+            state["error"] = exc
 
     def post(info, ecm):
-        world = World(world_entity(ecm))
-        phase = state["phase"]
-        if phase == "before" and phase not in state:
-            read = read_back(world, ecm, names, markers)
-            if read is not None:
-                state[phase] = read  # first complete read of the phase
-        elif phase == "drive":
-            pose = Link(
-                Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
-            ).world_pose(ecm)
-            if pose is not None:
-                x = pose.pos().x()
-                if not math.isfinite(x):
-                    raise RuntimeError("non-finite probe state")
-                state["driven_x"] = x
-            state["drive_left"] -= 1
-            if state["drive_left"] <= 0:
-                state["phase"] = "hold"
+        if state["error"] is not None:
+            return
+        try:
+            world = World(world_entity(ecm))
+            phase = state["phase"]
+            if phase == "before" and phase not in state:
+                read = read_back(world, ecm, names, markers)
+                if read is not None:
+                    state[phase] = read  # first complete read of the phase
+            elif phase == "drive":
+                pose = Link(
+                    Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
+                ).world_pose(ecm)
+                if pose is not None:
+                    x = pose.pos().x()
+                    if not math.isfinite(x):
+                        raise RuntimeError("non-finite probe state")
+                    state["driven_x"] = x
+                state["drive_left"] -= 1
+                if state["drive_left"] <= 0:
+                    state["phase"] = "hold"
+        except (
+            RuntimeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            IndexError,
+            ArithmeticError,
+            AttributeError,
+        ) as exc:
+            state["error"] = exc
 
     fixture.on_pre_update(pre)
     fixture.on_post_update(post)
     fixture.finalize()
     server = fixture.server()
-    server.run(True, 5, False)
+    ran = server.run(True, 5, False)
+    if state["error"] is not None:
+        raise state["error"]
+    if ran is False:
+        raise RuntimeError(
+            "Gazebo server.run() returned False before completing world readback"
+        )
     if "before" not in state:
         raise RuntimeError("loaded world returned no bounding boxes")
     if "probe" not in state["before"]:
@@ -253,7 +309,13 @@ def reset_main(path, scenario):
     if (
         drive_steps
     ):  # run(..., 0, ...) would run forever; a readback-only reload skips it
-        server.run(True, drive_steps, False)
+        ran = server.run(True, drive_steps, False)
+        if state["error"] is not None:
+            raise state["error"]
+        if ran is False:
+            raise RuntimeError(
+                "Gazebo server.run() returned False before completing reset drive"
+            )
         if "driven_x" not in state:
             raise RuntimeError("probe pose unavailable during reset drive")
     moved = state.get("driven_x", before_x) - before_x
@@ -299,7 +361,7 @@ def main():
         if run.get("target") is not None:
             run_target = _finite_float(run["target"], "probe run target")
     fixture = TestFixture(str(path))
-    state = {"enabled": False, "samples": [], "read": None, "step": 0}
+    state = {"enabled": False, "samples": [], "read": None, "step": 0, "error": None}
     contacts, lock = set(), threading.Lock()
     node = Node()
 
@@ -307,92 +369,130 @@ def main():
         with lock:
             for c in msg.contact:
                 for col in (c.collision1.name, c.collision2.name):
+                    if not col:
+                        continue
                     model = col.rsplit("::", 2)[0]
-                    if model != "probe":
+                    if model and model != "probe":
                         contacts.add(model)
 
     if run and not node.subscribe(Contacts, "/probe/contact", on_contacts):
         raise RuntimeError("could not subscribe to /probe/contact")
 
     def pre(info, ecm):
-        world = World(world_entity(ecm))
-        if not state["enabled"]:
-            for n in names:
-                Link(
-                    Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
-                ).enable_bounding_box_checks(ecm, True)
-            if run:
-                Link(
-                    Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
-                ).enable_velocity_checks(ecm, True)
-            state["enabled"] = True
-        if not run:
+        if state["error"] is not None:
             return
-        probe = Model(world.model_by_name(ecm, "probe"))
-        t = info.iterations * scenario["dt"]
-        vx = vy = 0.0
-        if t > run["settle"] and coord is not None:
-            if run_target is None:
-                v = run_speed
-            else:
-                if state["samples"]:
-                    pos = state["samples"][-1][coord]
+        try:
+            world = World(world_entity(ecm))
+            if not state["enabled"]:
+                for n in names:
+                    Link(
+                        Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
+                    ).enable_bounding_box_checks(ecm, True)
+                if run:
+                    Link(
+                        Model(world.model_by_name(ecm, "probe")).link_by_name(
+                            ecm, "ball"
+                        )
+                    ).enable_velocity_checks(ecm, True)
+                state["enabled"] = True
+            if not run:
+                return
+            probe = Model(world.model_by_name(ecm, "probe"))
+            t = info.iterations * scenario["dt"]
+            vx = vy = 0.0
+            if t > run["settle"] and coord is not None:
+                if run_target is None:
+                    v = run_speed
                 else:
-                    pose = Link(probe.link_by_name(ecm, "ball")).world_pose(ecm)
-                    if pose is None:
-                        pos = None
+                    if state["samples"]:
+                        pos = state["samples"][-1][coord]
                     else:
-                        pos = pose.pos().x() if coord == "x" else pose.pos().y()
-                        if not math.isfinite(pos):
-                            raise RuntimeError("non-finite probe state")
-                v = (
-                    0.0
-                    if pos is None
-                    else max(
-                        -abs(run_speed),
-                        min(abs(run_speed), 10.0 * (run_target - pos)),
+                        pose = Link(probe.link_by_name(ecm, "ball")).world_pose(ecm)
+                        if pose is None:
+                            pos = None
+                        else:
+                            pos = pose.pos().x() if coord == "x" else pose.pos().y()
+                            if not math.isfinite(pos):
+                                raise RuntimeError("non-finite probe state")
+                    v = (
+                        0.0
+                        if pos is None
+                        else max(
+                            -abs(run_speed),
+                            min(abs(run_speed), 10.0 * (run_target - pos)),
+                        )
                     )
-                )
-            vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
-        Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [vx])
-        Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [vy])
+                vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
+            Joint(probe.joint_by_name(ecm, "probe-x")).set_velocity(ecm, [vx])
+            Joint(probe.joint_by_name(ecm, "probe-y")).set_velocity(ecm, [vy])
+        except (
+            RuntimeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            IndexError,
+            ArithmeticError,
+            AttributeError,
+        ) as exc:
+            state["error"] = exc
 
     def post(info, ecm):
-        world = World(world_entity(ecm))
-        if not run:
-            if info.iterations < 3:
+        if state["error"] is not None:
+            return
+        try:
+            world = World(world_entity(ecm))
+            if not run:
+                if info.iterations < 3:
+                    return
+                read = read_back(
+                    world, ecm, names, scenario["markers"], include_probe=False
+                )
+                if read is not None:
+                    state["read"] = read
                 return
-            read = read_back(
-                world, ecm, names, scenario["markers"], include_probe=False
+            ball = Link(
+                Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
             )
-            if read is not None:
-                state["read"] = read
-            return
-        ball = Link(Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball"))
-        pose, vel = ball.world_pose(ecm), ball.world_linear_velocity(ecm)
-        if pose is None or vel is None:
-            return
-        p, v = vec(pose.pos()), vec(vel)
-        if not all(math.isfinite(a) for a in p + v):
-            raise RuntimeError("non-finite probe state")
-        if info.iterations % stride:
-            return  # sample at the shared rate: every stride-th physics step
-        state["samples"].append(
-            {
-                "t": info.iterations * scenario["dt"],
-                "x": p[0],
-                "y": p[1],
-                "z": p[2],
-                "vx": v[0],
-                "vy": v[1],
-            }
-        )
+            pose, vel = ball.world_pose(ecm), ball.world_linear_velocity(ecm)
+            if pose is None or vel is None:
+                return
+            p, v = vec(pose.pos()), vec(vel)
+            if not all(math.isfinite(a) for a in p + v):
+                raise RuntimeError("non-finite probe state")
+            if info.iterations % stride:
+                return  # sample at the shared rate: every stride-th physics step
+            state["samples"].append(
+                {
+                    "t": info.iterations * scenario["dt"],
+                    "x": p[0],
+                    "y": p[1],
+                    "z": p[2],
+                    "vx": v[0],
+                    "vy": v[1],
+                }
+            )
+        except (
+            RuntimeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            IndexError,
+            ArithmeticError,
+            AttributeError,
+        ) as exc:
+            state["error"] = exc
 
     fixture.on_pre_update(pre)
     fixture.on_post_update(post)
     fixture.finalize()
     if steps:  # run(..., 0, ...) would run forever
-        fixture.server().run(True, steps, False)
+        ran = fixture.server().run(True, steps, False)
+        if state["error"] is not None:
+            raise state["error"]
+        if ran is False:
+            raise RuntimeError(
+                "Gazebo server.run() returned False before completing the probe run"
+            )
     if not run:
         if state["read"] is None:
             raise RuntimeError("loaded world returned no bounding boxes")

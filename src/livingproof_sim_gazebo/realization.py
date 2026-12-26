@@ -13,10 +13,12 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import re
 import subprocess
 import sys
 import tempfile
+import uuid
 from collections import UserString
 from collections.abc import Collection, Sequence
 from fractions import Fraction
@@ -2774,6 +2776,9 @@ def sdf_check(path: Path) -> dict:
 
 
 def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
+    env = os.environ.copy()
+    env.setdefault("GZ_IP", "127.0.0.1")
+    env.setdefault("GZ_PARTITION", f"livingproof_world_{uuid.uuid4().hex}")
     with tempfile.TemporaryDirectory(prefix="gazebo-world-") as tmp:
         path = Path(tmp) / "world.sdf"
         path.write_text(sdf)
@@ -2789,6 +2794,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             capture_output=True,
             text=True,
             timeout=timeout,
+            env=env,
         )
     if done.returncode != 0:
         raise RuntimeError(

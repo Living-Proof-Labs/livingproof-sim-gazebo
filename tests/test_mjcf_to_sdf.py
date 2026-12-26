@@ -4552,3 +4552,60 @@ def test_quat_rotate_avoids_premature_underflow():
     got2 = quat_rotate((0.0, 0.0, 0.6, 0.8), (0.0, 1.0e308, 1.5e308))
     assert all(math.isfinite(v) for v in got2)
     assert got2 == pytest.approx((0.0, 1.16e308, 1.38e308), rel=1e-12)
+
+
+def test_quat_to_rpy_gimbal_lock_and_non_finite(tmp_path):
+    import re
+
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_conj, quat_mul, quat_to_rpy
+
+    def _quat_from_rpy(r: float, p: float, y: float):
+        cr, sr = math.cos(0.5 * r), math.sin(0.5 * r)
+        cp, sp = math.cos(0.5 * p), math.sin(0.5 * p)
+        cy, sy = math.cos(0.5 * y), math.sin(0.5 * y)
+        return quat_mul(
+            quat_mul((cy, 0.0, 0.0, sy), (cp, 0.0, sp, 0.0)), (cr, sr, 0.0, 0.0)
+        )
+
+    def _rot_err(q1, q2) -> float:
+        w, x, y, z = quat_mul(q1, quat_conj(q2))
+        return 2.0 * math.atan2(math.hypot(x, y, z), abs(w))
+
+    # Exact and near-singular pitch = ±90 deg across roll/yaw and negated -q.
+    for eps in (0.0, 1e-12, 1e-9, 1e-7):
+        for sign in (1.0, -1.0):
+            pitch = sign * (0.5 * math.pi - eps)
+            for roll in (0.0, 0.3, -1.2, math.pi):
+                for yaw in (
+                    0.0,
+                    math.radians(30.0),
+                    math.radians(60.0),
+                    2.0,
+                    -2.0,
+                    math.pi,
+                ):
+                    q = _quat_from_rpy(roll, pitch, yaw)
+                    for variant in (q, tuple(-c for c in q)):
+                        r_out, p_out, y_out = quat_to_rpy(variant)
+                        assert all(math.isfinite(a) for a in (r_out, p_out, y_out))
+                        assert _rot_err(q, _quat_from_rpy(r_out, p_out, y_out)) < (
+                            1e-12 if eps == 0.0 else 1e-6
+                        )
+
+    # Non-finite input must stay NaN instead of clamping to ±pi/2.
+    assert all(math.isnan(a) for a in quat_to_rpy((math.nan, 0.0, 0.0, 0.0)))
+    assert all(math.isnan(a) for a in quat_to_rpy((1.0, math.inf, 0.0, 0.0)))
+
+    # End-to-end MJCF translation preserves Rz(30°) * Ry(90°) pose in SDF.
+    xml = (
+        '<mujoco><compiler angle="degree" eulerseq="XYZ"/><worldbody>'
+        '<body name="base" pos="0 0 0.5" euler="0 90 30"><freejoint/>'
+        '<geom name="g" type="sphere" size="0.05"/></body>'
+        "</worldbody></mujoco>"
+    )
+    tr = _translate_xml(tmp_path, xml)
+    match = re.search(r'<model name="[^"]+">\s*<pose>([^<]+)</pose>', tr.sdf)
+    assert match is not None
+    pose = [float(v) for v in match.group(1).split()]
+    expected = _quat_from_rpy(0.0, math.radians(90.0), math.radians(30.0))
+    assert _rot_err(expected, _quat_from_rpy(pose[3], pose[4], pose[5])) < 1e-12
