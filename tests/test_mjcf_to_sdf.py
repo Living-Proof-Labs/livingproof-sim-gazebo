@@ -4761,14 +4761,21 @@ def test_defaults_orientation_override_fromto_zero_quat_and_include_paths(tmp_pa
             '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
         )
 
-    # 3. fromto inside <default><geom> is rejected instead of dropping box children.
-    with pytest.raises(ValueError, match="cannot specify fromto"):
-        _run(
-            '<mujoco><default><geom fromto="0 0 0 0 0 0.5"/></default>'
-            '<worldbody><body name="base"><freejoint/>'
-            '<geom name="g1" type="box" size="0.1 0.1 0.1"/>'
-            "</body></worldbody></mujoco>"
-        )
+    # 3. fromto inside <default><geom> is allowed (Go1 parity), ignored on non-capsule/cylinder
+    #    children unless declared directly, and overridden by child pos/orientation.
+    t_ft = _run(
+        '<mujoco><default><geom type="capsule" size="0.03" fromto="0 0 0 0 0 0.5"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom name="c_inh"/>'
+        '<geom name="b_keep" type="box" size="0.1 0.2 0.3"/>'
+        '<geom name="c_ovr" size="0.04 0.1" pos="1 0 0" euler="0 0 90"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert [c["name"] for c in t_ft.colliders] == ["c_inh", "b_keep", "c_ovr"]
+    assert t_ft.colliders[0]["local_pos"] == pytest.approx([0.0, 0.0, 0.25])
+    assert t_ft.colliders[1]["shape"] == "box"
+    assert t_ft.colliders[2]["local_pos"] == pytest.approx([1.0, 0.0, 0.0])
+    assert t_ft.colliders[2]["local_quat"] == pytest.approx([s, 0.0, 0.0, s])
 
     # 4. Second top-level unnamed <default> propagates inheritrange to earlier child classes.
     t_def = _run(

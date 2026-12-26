@@ -182,8 +182,9 @@ class _RobotWorkerSession:
                         raw_line = bytes(self._stdout_buf)
                         self._stdout_buf.clear()
                         return raw_line.decode("utf-8", errors="replace")
+                    prev_len = len(self._stdout_buf)
                     self._stdout_buf.extend(chunk)
-                    nl = self._stdout_buf.find(b"\n")
+                    nl = self._stdout_buf.find(b"\n", prev_len)
                     if nl != -1:
                         if nl >= MAX_IPC_LINE_BYTES:
                             raise _ReadIOError("line too large")
@@ -1114,16 +1115,20 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             "(category=trial_worker_invalid_json)"
         )
     for sample in samples:
-        if (
-            not isinstance(sample, list)
-            or len(sample) != 3
-            or not all(
-                isinstance(v, (int, float))
-                and not isinstance(v, bool)
-                and math.isfinite(v)
-                for v in sample
-            )
-        ):
+        valid_sample = isinstance(sample, list) and len(sample) == 3
+        if valid_sample:
+            for v in sample:
+                if not isinstance(v, (int, float)) or isinstance(v, bool):
+                    valid_sample = False
+                    break
+                try:
+                    if not math.isfinite(v):
+                        valid_sample = False
+                        break
+                except OverflowError:
+                    valid_sample = False
+                    break
+        if not valid_sample:
             raise RuntimeError(
                 "Gazebo trial worker returned invalid sample entry "
                 "(category=trial_worker_invalid_json)"

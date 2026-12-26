@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from livingproof_sim_gazebo._worker_errors import read_tail_text
+
 FPS = 25
 WIDTH = 640
 HEIGHT = 480
@@ -435,8 +437,6 @@ def diagnostics(
         logs.extend(sorted(Path(home).glob(".gz/rendering/*.log")))
         logs.extend(sorted(Path(home).glob(".gz/*.log")))
     for log in logs[:3]:
-        from livingproof_sim_gazebo._worker_errors import read_tail_text
-
         text = read_tail_text(log, max_bytes=65536, limit=65536)
         if not text:
             continue

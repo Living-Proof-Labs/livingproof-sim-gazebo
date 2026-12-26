@@ -122,13 +122,13 @@ def capture(output: Path, deadline: float):
                 )
         finally:
             try:
-                for number in previous:
-                    while True:
-                        try:
+                while True:
+                    try:
+                        for number in previous:
                             signal.signal(number, signal.SIG_IGN)
-                            break
-                        except RenderInterrupted:
-                            continue
+                        break
+                    except RenderInterrupted:
+                        continue
                 for process in processes:
                     signal_process_group(process, signal.SIGTERM)
                 for process in processes:

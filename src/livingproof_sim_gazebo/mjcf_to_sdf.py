@@ -373,10 +373,17 @@ def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
             f"MJCF element specifies conflicting orientation attributes: "
             f"{', '.join(src_orients)}."
         )
-    if len(src_orients) == 1:
+    if "fromto" in src:
+        dst.pop("pos", None)
         for key in _ORIENTATION_ATTRS:
-            if key != src_orients[0]:
-                dst.pop(key, None)
+            dst.pop(key, None)
+    else:
+        if "pos" in src or src_orients:
+            dst.pop("fromto", None)
+        if len(src_orients) == 1:
+            for key in _ORIENTATION_ATTRS:
+                if key != src_orients[0]:
+                    dst.pop(key, None)
     dst.update(src)
 
 
@@ -395,8 +402,6 @@ def _collect_defaults(
         for child in node:
             if child.tag == "default":
                 continue
-            if child.tag == "geom" and "fromto" in child.attrib:
-                raise ValueError("MJCF <default><geom> cannot specify fromto.")
             _update_attrs(own.setdefault(child.tag, {}), child.attrib)
         for child in node:
             if child.tag == "default":
@@ -544,9 +549,12 @@ def _geom_spec(
         return False, "", None
     name = attrs.get("name") or fallback_name
 
-    if "fromto" in attrs:
-        if gtype not in ("capsule", "cylinder"):
+    use_fromto = "fromto" in attrs
+    if use_fromto and gtype not in ("capsule", "cylinder"):
+        if "fromto" in geom_el.attrib:
             return False, "", None
+        use_fromto = False
+    if use_fromto:
         x1, y1, z1, x2, y2, z2 = _floats(attrs["fromto"], 6)
         pos = (
             0.5 * s if math.isfinite(s := x1 + x2) else 0.5 * x1 + 0.5 * x2,

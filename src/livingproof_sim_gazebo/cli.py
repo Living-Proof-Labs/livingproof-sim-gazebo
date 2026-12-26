@@ -181,13 +181,13 @@ def main():
         raise Stopped(number)
 
     def _ignore_signals():
-        for number in old:
-            while True:
-                try:
+        while True:
+            try:
+                for number in old:
                     signal.signal(number, signal.SIG_IGN)
-                    break
-                except Stopped:
-                    continue
+                break
+            except Stopped:
+                continue
 
     def _close_streams():
         for stream_name in ("stdout", "stderr"):

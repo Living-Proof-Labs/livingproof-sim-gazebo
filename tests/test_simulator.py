@@ -1418,6 +1418,7 @@ def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
         def select(self, timeout=None):
             return []
 
+    real_selector = selectors.DefaultSelector
     monkeypatch.setattr(selectors, "DefaultSelector", _EmptySelector)
 
     from types import SimpleNamespace
@@ -1448,7 +1449,7 @@ def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
     assert sim_mod.CLOSE_WAIT_TIMEOUT_S not in tp.wait_timeouts
 
     # EOF path classifies worker_exit without leaking raw stderr.
-    monkeypatch.undo()
+    monkeypatch.setattr(selectors, "DefaultSelector", real_selector)
     r_fd, w_fd = os.pipe()
     os.close(w_fd)
     r_file = os.fdopen(r_fd, "rb")
@@ -2490,7 +2491,7 @@ def test_session_selector_buffering_bounds_and_worker_validation(tmp_path, monke
         p_err.stdout.close()
 
     # 7. _worker passes stderr=DEVNULL, runs _transport_env inside setup guard,
-    #    and rejects malformed/bool/non-finite samples with category=trial_worker_invalid_json.
+    #    and rejects bool, wrong-length, wrong-count, and huge-int samples.
     monkeypatch.setattr(
         sim_mod,
         "_transport_env",
@@ -2507,6 +2508,7 @@ def test_session_selector_buffering_bounds_and_worker_validation(tmp_path, monke
         '{"samples": [[0.0, 0.0, true]]}\n',
         '{"samples": [[0.0, 0.0]]}\n',
         '{"samples": []}\n',
+        f'{{"samples": [[0.0, 0.0, {10**400}]]}}\n',
     ):
 
         class _FakeWorkerProc:

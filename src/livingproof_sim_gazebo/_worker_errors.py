@@ -171,4 +171,4 @@ def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> s
             data = fh.read(max_bytes)
     except OSError:
         return ""
-    return data.decode("utf-8", errors="replace")[-limit:]
+    return "" if limit <= 0 else data.decode("utf-8", errors="replace")[-limit:]
