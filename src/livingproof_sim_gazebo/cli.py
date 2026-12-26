@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Bounded, headless native Gazebo physics."""
 
 import argparse
@@ -15,7 +16,10 @@ from pathlib import Path
 
 from livingproof_common.versioning import Consumer, current_version
 
-from livingproof_sim_gazebo._worker_errors import strict_json_loads
+from livingproof_sim_gazebo._worker_errors import (
+    signal_process_group,
+    strict_json_loads,
+)
 
 
 def identity(timeout=10):
@@ -176,14 +180,21 @@ def main():
     def stop(number, _frame):
         raise Stopped(number)
 
-    def _signal_process_group(sig):
-        if getattr(process, "returncode", None) is not None:
-            return
-        pid = getattr(process, "pid", None)
-        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-            with suppress(OSError):
-                if os.getpgid(pid) == pid:
-                    os.killpg(pid, sig)
+    def _ignore_signals():
+        while True:
+            try:
+                for number in old:
+                    signal.signal(number, signal.SIG_IGN)
+                break
+            except Stopped:
+                continue
+
+    def _close_streams():
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(process, stream_name, None)
+            if stream is not None and not getattr(stream, "closed", True):
+                with suppress(OSError):
+                    stream.close()
 
     old = {}
     try:
@@ -191,13 +202,12 @@ def main():
             old[number] = signal.signal(number, stop)
         stdout, stderr = process.communicate(timeout=remaining)
     except BaseException as exc:
-        for number in old:
-            signal.signal(number, signal.SIG_IGN)
-        _signal_process_group(signal.SIGTERM)
+        _ignore_signals()
+        signal_process_group(process, signal.SIGTERM)
         try:
             process.communicate(timeout=2)
         except (subprocess.TimeoutExpired, OSError, ValueError):
-            _signal_process_group(signal.SIGKILL)
+            signal_process_group(process, signal.SIGKILL)
             with suppress(subprocess.TimeoutExpired, OSError, ValueError):
                 process.communicate(timeout=5)
         if isinstance(exc, Stopped):
@@ -211,11 +221,8 @@ def main():
         raise
     finally:
         try:
-            for stream_name in ("stdout", "stderr"):
-                stream = getattr(process, stream_name, None)
-                if stream is not None and not getattr(stream, "closed", True):
-                    with suppress(OSError):
-                        stream.close()
+            _ignore_signals()
+            _close_streams()
         finally:
             for number, handler in old.items():
                 signal.signal(number, handler)
@@ -281,7 +288,7 @@ def main():
     if args.output and full_json is not None:
         try:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(full_json)
+            args.output.write_text(full_json, encoding="utf-8")
         except OSError as exc:
             print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
             return 2

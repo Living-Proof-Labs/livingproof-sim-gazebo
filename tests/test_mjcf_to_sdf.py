@@ -4718,3 +4718,104 @@ def test_expand_includes_detects_self_and_mutual_cycles(tmp_path):
                 "actuators": [],
             }
         )
+
+
+def test_defaults_orientation_override_fromto_zero_quat_and_include_paths(tmp_path):
+    def _run(xml: str, *, keyframe=None, actuators=()):
+        p = tmp_path / "case.xml"
+        p.write_text(xml, encoding="utf-8")
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        return translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(p),
+                "sha256": digest,
+                "base_body": "base",
+                "keyframe": keyframe,
+                "actuators": list(actuators),
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    # 1. Child euler overrides inherited default quat instead of silently losing.
+    s = math.sqrt(0.5)
+    t = _run(
+        '<mujoco><default><geom quat="0.7071067811865476 0.7071067811865476 0 0"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom name="g1" type="box" size="0.1 0.2 0.3" euler="0 0 90"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert t.colliders[0]["local_quat"] == pytest.approx([s, 0.0, 0.0, s])
+
+    # 2. Conflicting orientation attributes on one element or default are rejected.
+    with pytest.raises(ValueError, match="conflicting orientation attributes"):
+        _run(
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<geom name="g1" type="box" size="0.1 0.2 0.3" quat="1 0 0 0" euler="0 0 90"/>'
+            "</body></worldbody></mujoco>"
+        )
+    with pytest.raises(ValueError, match="conflicting orientation attributes"):
+        _run(
+            '<mujoco><default><geom quat="1 0 0 0" zaxis="1 0 0"/></default>'
+            '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+        )
+
+    # 3. fromto inside <default><geom> is allowed (Go1 parity), ignored on non-capsule/cylinder
+    #    children unless declared directly, and overridden by child pos/orientation.
+    t_ft = _run(
+        '<mujoco><default><geom type="capsule" size="0.03" fromto="0 0 0 0 0 0.5"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom name="c_inh"/>'
+        '<geom name="b_keep" type="box" size="0.1 0.2 0.3"/>'
+        '<geom name="c_ovr" size="0.04 0.1" pos="1 0 0" euler="0 0 90"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert [c["name"] for c in t_ft.colliders] == ["c_inh", "b_keep", "c_ovr"]
+    assert t_ft.colliders[0]["local_pos"] == pytest.approx([0.0, 0.0, 0.25])
+    assert t_ft.colliders[1]["shape"] == "box"
+    assert t_ft.colliders[2]["local_pos"] == pytest.approx([1.0, 0.0, 0.0])
+    assert t_ft.colliders[2]["local_quat"] == pytest.approx([s, 0.0, 0.0, s])
+
+    # 4. Second top-level unnamed <default> propagates inheritrange to earlier child classes.
+    t_def = _run(
+        "<mujoco>"
+        '<default><joint range="-2 2"/><position ctrlrange="-2 2"/>'
+        '<default class="a"><position kp="20"/></default></default>'
+        '<default><position inheritrange="0.5"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="arm"><joint name="j1" type="hinge"/></body>'
+        "</body></worldbody>"
+        '<actuator><position name="m1" joint="j1" class="a"/></actuator>'
+        "</mujoco>",
+        actuators=["m1"],
+    )
+    assert t_def.actuators[0]["ctrlrange"] == pytest.approx(
+        [-math.radians(1.0), math.radians(1.0)]
+    )
+
+    # 5. Zero quat, zero zaxis, and zero keyframe free-joint quat are rejected.
+    with pytest.raises(ValueError, match="quat cannot be all zeros"):
+        _run(
+            '<mujoco><worldbody><body name="base" quat="0 0 0 0">'
+            "<freejoint/></body></worldbody></mujoco>"
+        )
+    with pytest.raises(ValueError, match="zaxis cannot be zero"):
+        _run(
+            '<mujoco><worldbody><body name="base" zaxis="0 0 0">'
+            "<freejoint/></body></worldbody></mujoco>"
+        )
+    with pytest.raises(ValueError, match="zero quaternion"):
+        _run(
+            '<mujoco><worldbody><body name="base"><freejoint/></body></worldbody>'
+            '<keyframe><key name="k" qpos="0 0 0.5 0 0 0 0"/></keyframe></mujoco>',
+            keyframe="k",
+        )
+
+    # 6. Missing include quotes the raw file attribute instead of resolving absolute path.
+    with pytest.raises(FileNotFoundError, match=r"'missing_sub\.xml'") as exc_inc:
+        _run(
+            '<mujoco><include file="missing_sub.xml"/>'
+            '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+        )
+    assert str(tmp_path) not in str(exc_inc.value)

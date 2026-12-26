@@ -2125,6 +2125,7 @@ def test_simulator_session_rejects_nan_missing_values_and_close_timeout(
     tmp_path, monkeypatch
 ):
     import io
+    import os
     import subprocess
 
     from livingproof_sim_gazebo import simulator
@@ -2134,8 +2135,12 @@ def test_simulator_session_rejects_nan_missing_values_and_close_timeout(
 
     class _FakeProc:
         def __init__(self, line: str):
-            self.stdin = io.StringIO()
-            self.stdout = io.StringIO(line)
+            self.stdin = io.BytesIO()
+            r_fd, w_fd = os.pipe()
+            if line:
+                os.write(w_fd, line.encode("utf-8"))
+            os.close(w_fd)
+            self.stdout = os.fdopen(r_fd, "rb")
             self.stderr = None
             self.pid = -1
 
@@ -2145,15 +2150,18 @@ def test_simulator_session_rejects_nan_missing_values_and_close_timeout(
         def kill(self):
             pass
 
-    monkeypatch.setattr(simulator.select, "select", lambda r, _w, _x, _t: (r, [], []))
     for bad_line in (
         '{"ok": true, "values": {"x": NaN}}\n',
         '{"ok": true}\n',
     ):
-        sess = simulator._RobotWorkerSession(_FakeProc(bad_line), stderr_path)
-        with pytest.raises(RuntimeError, match="category=invalid_json"):
-            sess.read_observation()
-        assert sess.last_stderr == "diag-detail"
+        proc = _FakeProc(bad_line)
+        try:
+            sess = simulator._RobotWorkerSession(proc, stderr_path)
+            with pytest.raises(RuntimeError, match="category=invalid_json"):
+                sess.read_observation()
+            assert sess.last_stderr == "diag-detail"
+        finally:
+            proc.stdout.close()
 
     sess_close = simulator._RobotWorkerSession(_FakeProc(""), stderr_path)
     sess_close.close()
@@ -2447,8 +2455,12 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
 
     class _ReadProc:
         def __init__(self, line: str):
-            self.stdin = io.StringIO()
-            self.stdout = io.StringIO(line)
+            self.stdin = io.BytesIO()
+            r_fd, w_fd = os.pipe()
+            if line:
+                os.write(w_fd, line.encode("utf-8"))
+            os.close(w_fd)
+            self.stdout = os.fdopen(r_fd, "rb")
             self.stderr = None
             self.pid = 9001
 
@@ -2458,19 +2470,26 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
         def kill(self):
             pass
 
-    monkeypatch.setattr(simulator.select, "select", lambda r, _w, _x, _t: (r, [], []))
     for bad_line in (
         '{"ok": true, "values": {"x": 1e309}}\n',
         '{"ok": true, "values": {"x": -1e309}}\n',
         "[" * 10000 + "]" * 10000 + "\n",
     ):
-        sess = simulator._RobotWorkerSession(_ReadProc(bad_line), stderr_path)
-        with pytest.raises(RuntimeError, match="category=invalid_json"):
-            sess.read_observation()
+        proc = _ReadProc(bad_line)
+        try:
+            sess = simulator._RobotWorkerSession(proc, stderr_path)
+            with pytest.raises(RuntimeError, match="category=invalid_json"):
+                sess.read_observation()
+        finally:
+            proc.stdout.close()
 
-    nan_sess = simulator._RobotWorkerSession(_ReadProc(""), stderr_path)
-    with pytest.raises(ValueError):
-        nan_sess.step({"a": float("nan")})
+    nan_proc = _ReadProc("")
+    try:
+        nan_sess = simulator._RobotWorkerSession(nan_proc, stderr_path)
+        with pytest.raises(ValueError):
+            nan_sess.step({"a": float("nan")})
+    finally:
+        nan_proc.stdout.close()
 
     with (
         pytest.raises(ValueError),
@@ -2699,3 +2718,98 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
     with pytest.raises(RuntimeError, match="stopped early"):
         render.capture(out_png, time.monotonic() + 5.0)
     assert reaped_kills == [(7002, signal.SIGTERM)]
+
+
+def test_encoder_abort_suppresses_unlink_oserror_and_render_waits_for_iend(
+    tmp_path, monkeypatch
+):
+    import re
+    import time
+
+    from livingproof_sim_gazebo import render, screencast
+
+    # 1. Encoder.abort() must swallow OSError from unlink() on the partial file.
+    enc = screencast.Encoder.__new__(screencast.Encoder)
+    enc._close = lambda: None
+    enc.frames = 0
+    enc._directory = tmp_path
+    enc.name = "cast.webm"
+
+    class _BadPath:
+        def exists(self):
+            return False
+
+        def unlink(self, missing_ok=False):
+            raise OSError("read-only media dir")
+
+    enc._partial = _BadPath()
+    enc.abort()
+
+    # 2. render.capture() rejects truncated PNG without IEND until deadline, then
+    #    accepts a complete PNG with IEND after an initial <8-byte partial write.
+    out_trunc = tmp_path / "trunc.png"
+
+    class _TruncPngGz:
+        def __init__(self, cmd, **_kw):
+            self.cmd = cmd
+            self.pid = 7201 if cmd[1] == "sim" else 7202
+            self.returncode = None
+            if cmd[1] == "sim":
+                world_path = next(a for a in cmd if a.endswith("render.sdf"))
+                text = type(tmp_path)(world_path).read_text(encoding="utf-8")
+                m = re.search(r"<save[^>]*>\s*<path>([^<]+)</path>", text)
+                assert m is not None
+                frames_dir = type(tmp_path)(m.group(1))
+                frames_dir.mkdir(parents=True, exist_ok=True)
+                (frames_dir / "frame0.png").write_bytes(b"\x89PNG\r\n\x1a\nPARTIAL")
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(render.subprocess, "Popen", _TruncPngGz)
+    monkeypatch.setattr(render.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(render.os, "killpg", lambda *_a: None)
+    with pytest.raises(TimeoutError):
+        render.capture(out_trunc, time.monotonic() + 0.35)
+    assert not out_trunc.exists()
+
+    out_ok = tmp_path / "complete.png"
+    valid_png = b"\x89PNG\r\n\x1a\nPAYLOAD" + b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    state = {"frame_path": None, "sleeps": 0}
+    real_sleep = time.sleep
+
+    class _PartialThenFullGz:
+        def __init__(self, cmd, **_kw):
+            self.cmd = cmd
+            self.pid = 7301 if cmd[1] == "sim" else 7302
+            self.returncode = None
+            if cmd[1] == "sim":
+                world_path = next(a for a in cmd if a.endswith("render.sdf"))
+                text = type(tmp_path)(world_path).read_text(encoding="utf-8")
+                m = re.search(r"<save[^>]*>\s*<path>([^<]+)</path>", text)
+                assert m is not None
+                frames_dir = type(tmp_path)(m.group(1))
+                frames_dir.mkdir(parents=True, exist_ok=True)
+                fp = frames_dir / "frame0.png"
+                fp.write_bytes(b"\x89PNG")
+                state["frame_path"] = fp
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fast_sleep(_sec):
+        state["sleeps"] += 1
+        if state["sleeps"] == 2 and state["frame_path"] is not None:
+            state["frame_path"].write_bytes(valid_png)
+        real_sleep(0.001)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _PartialThenFullGz)
+    monkeypatch.setattr(render.time, "sleep", _fast_sleep)
+    render.capture(out_ok, time.monotonic() + 5.0)
+    assert out_ok.read_bytes() == valid_png

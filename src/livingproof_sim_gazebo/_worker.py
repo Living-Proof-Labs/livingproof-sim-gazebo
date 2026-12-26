@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Run Gazebo in a separate process, so the caller can enforce a deadline."""
 
 import hashlib

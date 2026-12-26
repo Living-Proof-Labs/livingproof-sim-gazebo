@@ -6,7 +6,9 @@ from __future__ import annotations
 import builtins
 import json
 import math
+import os
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 DEFAULT_WORKER_ERROR_CATEGORY = "worker_error"
@@ -133,3 +135,40 @@ def is_valid_entity(entity: Any) -> bool:
         and (not isinstance(entity, int) or entity > 0)
         and bool(entity)
     )
+
+
+def signal_process_group(proc: Any, sig: int, *, fallback_kill: bool = False) -> bool:
+    """Signal a worker's dedicated process group when it is still unreaped and a leader.
+
+    Returns True when a signal was sent (via ``os.killpg`` or ``proc.kill``).
+    """
+    if getattr(proc, "returncode", None) is not None:
+        return False
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, sig)
+                return True
+        except OSError:
+            pass
+    if fallback_kill:
+        try:
+            proc.kill()
+        except OSError:
+            return False
+        return True
+    return False
+
+
+def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> str:
+    """Read at most ``max_bytes`` from the end of ``path`` and return the last ``limit`` chars."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes), os.SEEK_SET)
+            data = fh.read(max_bytes)
+    except OSError:
+        return ""
+    return "" if limit <= 0 else data.decode("utf-8", errors="replace")[-limit:]

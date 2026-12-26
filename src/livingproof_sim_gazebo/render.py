@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Capture one Gazebo camera frame through a finite headless OGRE2 run."""
 
 import os
@@ -9,6 +10,11 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 from xml.sax.saxutils import escape
+
+from livingproof_sim_gazebo._worker_errors import read_tail_text, signal_process_group
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
 class RenderInterrupted(Exception):
@@ -42,15 +48,6 @@ def capture(output: Path, deadline: float):
 
         def interrupt(number, _frame):
             raise RenderInterrupted(number)
-
-        def _signal_process_group(process, sig):
-            if getattr(process, "returncode", None) is not None:
-                return
-            pid = getattr(process, "pid", None)
-            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-                with suppress(OSError):
-                    if os.getpgid(pid) == pid:
-                        os.killpg(pid, sig)
 
         previous = {}
         try:
@@ -106,35 +103,39 @@ def capture(output: Path, deadline: float):
                             frame_bytes = images[0].read_bytes()
                         except OSError:
                             frame_bytes = None
-                        if frame_bytes is not None:
-                            if frame_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+                        if frame_bytes is not None and len(frame_bytes) >= 8:
+                            if frame_bytes[:8] != _PNG_SIGNATURE:
                                 raise RuntimeError("camera output was not a PNG")
-                            output.parent.mkdir(parents=True, exist_ok=True)
-                            output.write_bytes(frame_bytes)
-                            return
+                            if frame_bytes.endswith(_PNG_IEND):
+                                output.parent.mkdir(parents=True, exist_ok=True)
+                                output.write_bytes(frame_bytes)
+                                return
                     if processes[0].poll() is not None:
                         log.flush()
                         raise RuntimeError(
                             "Gazebo stopped before producing a camera image: "
-                            + (root / "server.log").read_text(
-                                encoding="utf-8", errors="replace"
-                            )[-1000:]
+                            + read_tail_text(root / "server.log")
                         )
                     time.sleep(0.1)
                 raise TimeoutError(
                     "Gazebo camera did not produce a frame before the deadline"
                 )
         finally:
-            for number in previous:
-                signal.signal(number, signal.SIG_IGN)
             try:
+                while True:
+                    try:
+                        for number in previous:
+                            signal.signal(number, signal.SIG_IGN)
+                        break
+                    except RenderInterrupted:
+                        continue
                 for process in processes:
-                    _signal_process_group(process, signal.SIGTERM)
+                    signal_process_group(process, signal.SIGTERM)
                 for process in processes:
                     try:
                         process.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        _signal_process_group(process, signal.SIGKILL)
+                        signal_process_group(process, signal.SIGKILL)
                         with suppress(subprocess.TimeoutExpired, OSError):
                             process.wait(timeout=5)
                     except OSError:

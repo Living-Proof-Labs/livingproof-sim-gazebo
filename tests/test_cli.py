@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Exercise the installed command and a real Gazebo falling world."""
 
 import json
@@ -541,5 +542,103 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
     assert render_killed == [(602, signal.SIGTERM), (602, signal.SIGKILL)]
     assert waits == [(601, 2), (602, 2), (602, 5)]
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+
+
+def test_cli_normal_exit_ignores_signals_while_closing_and_render_retries_sig_ign(
+    tmp_path, monkeypatch
+):
+    import signal
+    import time
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli, render
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    events = []
+    real_signal = signal.signal
+
+    def _track_cli_sig(num, handler):
+        if num in (signal.SIGINT, signal.SIGTERM):
+            events.append(("signal", num, handler))
+        return real_signal(num, handler)
+
+    class _Stream:
+        def __init__(self, name):
+            self.name = name
+            self.closed = False
+
+        def close(self):
+            events.append(("close", self.name))
+            self.closed = True
+
+    class _OkProc:
+        pid = 700
+        returncode = 0
+
+        def __init__(self):
+            self.stdout = _Stream("stdout")
+            self.stderr = _Stream("stderr")
+
+        def communicate(self, timeout=None):
+            return '{"steps": 1}\n', ""
+
+    out_path = tmp_path / "traj.json"
+    monkeypatch.setattr(cli, "identity", lambda _t: {"version": "0.0.0"})
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _OkProc())
+    monkeypatch.setattr(cli.signal, "signal", _track_cli_sig)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--output", str(out_path)],
+    )
+    assert cli.main() == 0
+    ign_idx = next(
+        i for i, e in enumerate(events) if e[0] == "signal" and e[2] is signal.SIG_IGN
+    )
+    close_idxs = [i for i, e in enumerate(events) if e[0] == "close"]
+    assert close_idxs and all(i > ign_idx for i in close_idxs)
+    assert out_path.read_text(encoding="utf-8").strip().startswith("{")
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+
+    # render.capture retries SIG_IGN if RenderInterrupted arrives between SIGINT and SIGTERM,
+    # still cleaning up both child groups and restoring handlers.
+    killed = []
+    ign_raised = {"done": False}
+
+    def _flaky_sig(num, handler):
+        if (
+            handler is signal.SIG_IGN
+            and num == signal.SIGTERM
+            and not ign_raised["done"]
+        ):
+            ign_raised["done"] = True
+            raise render.RenderInterrupted(signal.SIGTERM)
+        return real_signal(num, handler)
+
+    class _EarlyExitGz:
+        def __init__(self, cmd, **_kw):
+            self.cmd = cmd
+            self.pid = 711 if cmd[1] == "sim" else 712
+            self.returncode = None
+
+        def poll(self):
+            return 1 if self.cmd[1] == "sim" else None
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(render.signal, "signal", _flaky_sig)
+    monkeypatch.setattr(render.subprocess, "Popen", _EarlyExitGz)
+    monkeypatch.setattr(render.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(render.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    with pytest.raises(RuntimeError, match="Gazebo stopped before producing"):
+        render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
+    assert ign_raised["done"] is True
+    assert killed == [(711, signal.SIGTERM), (712, signal.SIGTERM)]
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm

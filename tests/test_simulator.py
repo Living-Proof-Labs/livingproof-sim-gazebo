@@ -870,7 +870,7 @@ def test_read_observation_invalid_json_omits_raw_stderr_and_stdout(tmp_path):
     r_fd, w_fd = os.pipe()
     os.write(w_fd, f"not-valid-json {secret}\n".encode())
     os.close(w_fd)
-    r_file = os.fdopen(r_fd, "r", encoding="utf-8")
+    r_file = os.fdopen(r_fd, "rb")
     try:
 
         class _FakeProc:
@@ -1396,7 +1396,7 @@ def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
     tmp_path, monkeypatch
 ):
     import os
-    import select
+    import selectors
 
     from livingproof_sim_gazebo import simulator as sim_mod
 
@@ -1405,12 +1405,26 @@ def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
     stderr_path.write_text(f"raw stderr {secret}\n", encoding="utf-8")
 
     # Timeout path sets _killed and skips the 20s wait on close().
-    monkeypatch.setattr(select, "select", lambda *_a, **_kw: ([], [], []))
+    class _EmptySelector:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def register(self, *_a, **_kw):
+            pass
+
+        def select(self, timeout=None):
+            return []
+
+    real_selector = selectors.DefaultSelector
+    monkeypatch.setattr(selectors, "DefaultSelector", _EmptySelector)
 
     from types import SimpleNamespace
 
     class _TimeoutProc:
-        stdout = SimpleNamespace(closed=True)
+        stdout = SimpleNamespace(closed=True, fileno=lambda: 99)
         stdin = None
         stderr = None
 
@@ -1435,11 +1449,11 @@ def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
     assert sim_mod.CLOSE_WAIT_TIMEOUT_S not in tp.wait_timeouts
 
     # EOF path classifies worker_exit without leaking raw stderr.
+    monkeypatch.setattr(selectors, "DefaultSelector", real_selector)
     r_fd, w_fd = os.pipe()
     os.close(w_fd)
-    r_file = os.fdopen(r_fd, "r", encoding="utf-8")
+    r_file = os.fdopen(r_fd, "rb")
     try:
-        monkeypatch.setattr(select, "select", lambda r, *_a, **_kw: (r, [], []))
 
         class _EofProc:
             stdout = r_file
@@ -1642,9 +1656,6 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
                 proc = _fake_popen_factory(None, "", "", seen=seen)(cmd, **kwargs)
 
                 def _communicate(timeout=None):
-                    if len(proc.timeouts) == 0:
-                        proc.timeouts.append(timeout)
-                        raise exc
                     proc.timeouts.append(timeout)
                     raise exc
 
@@ -2036,7 +2047,7 @@ def test_read_observation_error_payload_and_non_object_json(tmp_path):
         r_fd, w_fd = os.pipe()
         os.write(w_fd, (line + "\n").encode("utf-8"))
         os.close(w_fd)
-        r_file = os.fdopen(r_fd, "r", encoding="utf-8")
+        r_file = os.fdopen(r_fd, "rb")
         try:
 
             class _FakeProc:
@@ -2122,7 +2133,6 @@ def test_worker_error_category_allowlist_rejects_spoofs_and_bad_prefixes():
 def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
     import io
     import os
-    import select
     import subprocess
     import tempfile
     from contextlib import contextmanager
@@ -2189,20 +2199,34 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
         sim._robot_loop("<sdf/>", {}, 0, {}, None)
     assert "category=worker_exit" not in str(loop_exc.value)
 
-    # 3. read_observation handles select/readline errors, raising _kill_process_group on timeout,
+    # 3. read_observation handles selector/read errors, raising _kill_process_group on timeout,
     #    truthy non-bool ok, and non-dict values.
+    import selectors
+
     stderr_path = tmp_path / "worker.log"
     stderr_path.write_text("", encoding="utf-8")
 
-    class _FakeStream(io.StringIO):
-        def __init__(self, text="", *, read_exc=None):
-            super().__init__(text)
-            self._read_exc = read_exc
+    class _FakeStream(io.BytesIO):
+        def __init__(self, data=b""):
+            super().__init__(data)
 
-        def readline(self, *a, **kw):
-            if self._read_exc is not None:
-                raise self._read_exc
-            return super().readline(*a, **kw)
+    class _PipeReader:
+        def __init__(self, data: bytes):
+            r_fd, w_fd = os.pipe()
+            if data:
+                os.write(w_fd, data)
+            os.close(w_fd)
+            self._file = os.fdopen(r_fd, "rb")
+
+        def fileno(self):
+            return self._file.fileno()
+
+        @property
+        def closed(self):
+            return self._file.closed
+
+        def close(self):
+            self._file.close()
 
     class _SessionProc:
         def __init__(self, stdout, *, wait_exc=None, wait_rc=0):
@@ -2226,37 +2250,68 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
 
     monkeypatch.setattr(sim_mod, "_kill_process_group", _raise_kill)
 
-    # select.select ValueError (e.g. fd >= FD_SETSIZE) -> worker_io_error.
-    p_sel = _SessionProc(_FakeStream())
-    monkeypatch.setattr(
-        select,
-        "select",
-        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("fd out of range")),
-    )
+    # selector ValueError -> worker_io_error.
+    class _ErrSelector:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def register(self, *_a, **_kw):
+            pass
+
+        def select(self, timeout=None):
+            raise ValueError("fd out of range")
+
+    real_selector = selectors.DefaultSelector
+    monkeypatch.setattr(selectors, "DefaultSelector", _ErrSelector)
+    p_sel = _SessionProc(_PipeReader(b""))
     sess_sel = sim_mod._RobotWorkerSession(p_sel, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=worker_io_error, rc=0"):
         sess_sel.read_observation()
+    p_sel.stdout.close()
     assert p_sel.wait_timeouts == [5]
 
-    # readline OSError -> worker_io_error.
-    monkeypatch.setattr(select, "select", lambda r, *_a: (r, [], []))
-    p_rl = _SessionProc(_FakeStream(read_exc=OSError("bad read")))
+    # os.read OSError -> worker_io_error.
+    monkeypatch.setattr(selectors, "DefaultSelector", real_selector)
+    real_os_read = os.read
+    monkeypatch.setattr(
+        os, "read", lambda *_a: (_ for _ in ()).throw(OSError("bad read"))
+    )
+    p_rl = _SessionProc(_PipeReader(b"ok\n"))
     sess_rl = sim_mod._RobotWorkerSession(p_rl, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=worker_io_error, rc=0"):
         sess_rl.read_observation()
+    p_rl.stdout.close()
     assert p_rl.wait_timeouts == [5]
+    monkeypatch.setattr(os, "read", real_os_read)
 
-    # Timeout suppresses OSError from _kill_process_group and still sets _killed and waits.
-    monkeypatch.setattr(select, "select", lambda *_a: ([], [], []))
-    p_to = _SessionProc(_FakeStream(), wait_rc=-9)
+    # Timeout suppresses OSError from _kill_process_group and keeps _killed False.
+    class _EmptySelector:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def register(self, *_a, **_kw):
+            pass
+
+        def select(self, timeout=None):
+            return []
+
+    monkeypatch.setattr(selectors, "DefaultSelector", _EmptySelector)
+    p_to = _SessionProc(_PipeReader(b""), wait_rc=-9)
     sess_to = sim_mod._RobotWorkerSession(p_to, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=worker_timeout"):
         sess_to.read_observation()
-    assert sess_to._killed is True
+    p_to.stdout.close()
+    assert sess_to._killed is False
     assert sess_to.returncode == -9
     assert p_to.wait_timeouts == [5]
 
-    # close() timeout suppresses OSError from _kill_process_group and still marks _killed and waits.
+    # close() timeout suppresses OSError from _kill_process_group and keeps _killed False.
     p_cl = _SessionProc(
         _FakeStream(),
         wait_exc=subprocess.TimeoutExpired(cmd="worker", timeout=20),
@@ -2264,24 +2319,31 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
     )
     sess_cl = sim_mod._RobotWorkerSession(p_cl, stderr_path)
     sess_cl.close()
-    assert sess_cl._killed is True
+    assert sess_cl._killed is False
     assert sess_cl.returncode == -9
     assert p_cl.wait_timeouts == [sim_mod.CLOSE_WAIT_TIMEOUT_S, 5]
     assert p_cl.stdin.closed and p_cl.stdout.closed and p_cl.stderr.closed
 
+    # close() suppresses OSError from proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S).
+    p_cl_os = _SessionProc(_FakeStream(), wait_exc=OSError("ECHILD"))
+    sess_cl_os = sim_mod._RobotWorkerSession(p_cl_os, stderr_path)
+    sess_cl_os.close()
+    assert sess_cl_os.returncode is None
+    assert p_cl_os.stdin.closed and p_cl_os.stdout.closed and p_cl_os.stderr.closed
+
     # Truthy non-bool ok and non-dict values are rejected.
-    monkeypatch.setattr(select, "select", lambda r, *_a: (r, [], []))
-    sess_ok = sim_mod._RobotWorkerSession(
-        _SessionProc(_FakeStream('{"ok": 1, "values": {}}\n')), stderr_path
-    )
+    monkeypatch.setattr(selectors, "DefaultSelector", real_selector)
+    p_ok = _SessionProc(_PipeReader(b'{"ok": 1, "values": {}}\n'))
+    sess_ok = sim_mod._RobotWorkerSession(p_ok, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=worker_error"):
         sess_ok.read_observation()
+    p_ok.stdout.close()
 
-    sess_vals = sim_mod._RobotWorkerSession(
-        _SessionProc(_FakeStream('{"ok": true, "values": []}\n')), stderr_path
-    )
+    p_vals = _SessionProc(_PipeReader(b'{"ok": true, "values": []}\n'))
+    sess_vals = sim_mod._RobotWorkerSession(p_vals, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=invalid_json"):
         sess_vals.read_observation()
+    p_vals.stdout.close()
 
     # 4. _execute_robot skips screencast TemporaryDirectory when cast_name is None,
     #    and maps setup OSError when recording.
@@ -2315,3 +2377,156 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match=r"category=screencast_setup_error"):
         sim._execute_robot(0, {}, None, {"name": "t1"})
     assert len(tmp_calls) == 1
+
+
+def test_session_selector_buffering_bounds_and_worker_validation(tmp_path, monkeypatch):
+    import io
+    import os
+    import subprocess
+    from contextlib import suppress
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    stderr_path = tmp_path / "worker.log"
+    stderr_path.write_text("x" * 6000 + "TAIL_MARKER", encoding="utf-8")
+
+    def _make_pipe(data: bytes):
+        r_fd, w_fd = os.pipe()
+        if data:
+            os.write(w_fd, data)
+        os.close(w_fd)
+        return os.fdopen(r_fd, "rb")
+
+    class _Proc:
+        def __init__(self, stdout, *, wait_rc=0, wait_exc=None):
+            self.pid = 910
+            self.returncode = None
+            self.stdin = io.BytesIO()
+            self.stdout = stdout
+            self.stderr = io.BytesIO()
+            self._wait_rc = wait_rc
+            self._wait_exc = wait_exc
+
+        def wait(self, timeout=None):
+            if self._wait_exc is not None:
+                raise self._wait_exc
+            return self._wait_rc
+
+    monkeypatch.setattr(sim_mod, "_kill_process_group", lambda *_a, **_kw: True)
+
+    # 1. Two JSON lines delivered in one pipe chunk are buffered across calls.
+    p_multi = _Proc(
+        _make_pipe(
+            b'{"ok": true, "values": {"step": 1}}\n{"ok": true, "values": {"step": 2}}\n'
+        )
+    )
+    sess_multi = sim_mod._RobotWorkerSession(p_multi, stderr_path)
+    try:
+        assert sess_multi.read_observation() == {"step": 1}
+        assert sess_multi.read_observation() == {"step": 2}
+    finally:
+        p_multi.stdout.close()
+
+    # 2. Partial line without newline still hits STEP_TIMEOUT_S.
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b'{"ok": true')
+    r_partial = os.fdopen(r_fd, "rb")
+    monkeypatch.setattr(sim_mod, "STEP_TIMEOUT_S", 0.05)
+    p_part = _Proc(r_partial, wait_rc=-9)
+    sess_part = sim_mod._RobotWorkerSession(p_part, stderr_path)
+    try:
+        with pytest.raises(RuntimeError, match=r"category=worker_timeout"):
+            sess_part.read_observation()
+        assert sess_part._killed is True
+        assert sess_part.last_stderr.endswith("TAIL_MARKER")
+        assert len(sess_part.last_stderr) <= 1000
+    finally:
+        with suppress(OSError):
+            os.close(w_fd)
+        r_partial.close()
+
+    # 3. Line exceeding MAX_IPC_LINE_BYTES fails with worker_io_error.
+    monkeypatch.setattr(sim_mod, "MAX_IPC_LINE_BYTES", 32)
+    monkeypatch.setattr(sim_mod, "STEP_TIMEOUT_S", 5.0)
+    p_big = _Proc(_make_pipe(b"a" * 64 + b"\n"))
+    sess_big = sim_mod._RobotWorkerSession(p_big, stderr_path)
+    try:
+        with pytest.raises(RuntimeError, match=r"category=worker_io_error"):
+            sess_big.read_observation()
+    finally:
+        p_big.stdout.close()
+
+    # 4. Invalid UTF-8 bytes decode with replacement -> invalid_json (not worker_io_error).
+    monkeypatch.setattr(sim_mod, "MAX_IPC_LINE_BYTES", 1024)
+    p_utf8 = _Proc(_make_pipe(b"\xff\xfe bad\n"))
+    sess_utf8 = sim_mod._RobotWorkerSession(p_utf8, stderr_path)
+    try:
+        with pytest.raises(RuntimeError, match=r"category=invalid_json"):
+            sess_utf8.read_observation()
+    finally:
+        p_utf8.stdout.close()
+
+    # 5. _abort_and_wait preserves prior returncode and marks _killed when wait raises OSError.
+    p_wait_err = _Proc(_make_pipe(b""), wait_exc=OSError("ECHILD"))
+    sess_wait_err = sim_mod._RobotWorkerSession(p_wait_err, stderr_path)
+    sess_wait_err.returncode = 7
+    try:
+        assert sess_wait_err._abort_and_wait() == 7
+        assert sess_wait_err._killed is True
+        assert sess_wait_err.returncode == 7
+    finally:
+        p_wait_err.stdout.close()
+
+    # 6. raw_error in last_stderr is capped to 1000 chars.
+    monkeypatch.setattr(sim_mod, "MAX_IPC_LINE_BYTES", 4096)
+    stderr_empty = tmp_path / "empty.log"
+    stderr_empty.write_text("", encoding="utf-8")
+    p_err = _Proc(_make_pipe((f'{{"ok": false, "error": "{"e" * 2000}"}}\n').encode()))
+    sess_err = sim_mod._RobotWorkerSession(p_err, stderr_empty)
+    try:
+        with pytest.raises(RuntimeError, match=r"category=worker_error"):
+            sess_err.read_observation()
+        assert len(sess_err.last_stderr) == 1000
+    finally:
+        p_err.stdout.close()
+
+    # 7. _worker passes stderr=DEVNULL, runs _transport_env inside setup guard,
+    #    and rejects bool, wrong-length, wrong-count, and huge-int samples.
+    monkeypatch.setattr(
+        sim_mod,
+        "_transport_env",
+        lambda _prefix: (_ for _ in ()).throw(OSError("urandom failed")),
+    )
+    with pytest.raises(RuntimeError, match=r"category=trial_worker_setup_error"):
+        sim_mod._worker("<sdf/>", 1, 1)
+
+    monkeypatch.setattr(
+        sim_mod, "_transport_env", lambda _prefix: {"GZ_IP": "127.0.0.1"}
+    )
+    seen_kwargs = []
+    for bad_out in (
+        '{"samples": [[0.0, 0.0, true]]}\n',
+        '{"samples": [[0.0, 0.0]]}\n',
+        '{"samples": []}\n',
+        f'{{"samples": [[0.0, 0.0, {10**400}]]}}\n',
+    ):
+
+        class _FakeWorkerProc:
+            returncode = 0
+            stdout = io.StringIO(bad_out)
+            stderr = None
+
+            def __init__(self, payload=bad_out):
+                self._payload = payload
+
+            def communicate(self, timeout=None):
+                return self._payload, ""
+
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *a, cls=_FakeWorkerProc, **kw: seen_kwargs.append(kw) or cls(),
+        )
+        with pytest.raises(RuntimeError, match=r"category=trial_worker_invalid_json"):
+            sim_mod._worker("<sdf/>", 1, 1)
+    assert all(kw["stderr"] is subprocess.DEVNULL for kw in seen_kwargs)
