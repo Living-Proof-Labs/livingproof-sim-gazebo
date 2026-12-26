@@ -204,6 +204,9 @@ class Encoder:
         except Exception as exc:
             self.abort()
             raise RuntimeError(f"cannot start the trial screencast: {exc}") from exc
+        except BaseException:
+            self.abort()
+            raise
 
     def due(self, time_s: float) -> bool:
         return time_s + 1e-9 >= self.frames / FPS
@@ -216,8 +219,12 @@ class Encoder:
         frame.planes[0].update(rgb)
         frame.pts = pts
         frame.time_base = _TIME_BASE
-        for packet in self._stream.encode(frame):
-            self._container.mux(packet)
+        try:
+            for packet in self._stream.encode(frame):
+                self._container.mux(packet)
+        except BaseException:
+            self._close_failed = True
+            raise
         self.frames += 1
         self._last_pts = pts
 
@@ -265,15 +272,17 @@ class Encoder:
         """Close after a failure, keeping any frames already recorded."""
         # Best effort: the trial's own error is the one to report.
         closed = False
-        with suppress(Exception):
-            self._close()
-            closed = True
-        if closed and self.frames and not getattr(self, "_close_failed", False):
+        try:
             with suppress(Exception):
-                if self._partial.exists():
-                    os.replace(self._partial, self._directory / self.name)
-        with suppress(Exception):
-            self._partial.unlink(missing_ok=True)
+                self._close()
+                closed = True
+            if closed and self.frames and not getattr(self, "_close_failed", False):
+                with suppress(Exception):
+                    if self._partial.exists():
+                        os.replace(self._partial, self._directory / self.name)
+        finally:
+            with suppress(BaseException):
+                self._partial.unlink(missing_ok=True)
 
 
 class CameraFeed:
@@ -290,6 +299,10 @@ class CameraFeed:
 
         def cb(msg: Any) -> None:
             stamp = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
+            width = getattr(msg, "width", 0)
+            height = getattr(msg, "height", 0)
+            if (width and width != WIDTH) or (height and height != HEIGHT):
+                return
             data = bytes(msg.data)
             if len(data) != WIDTH * HEIGHT * 3:
                 return

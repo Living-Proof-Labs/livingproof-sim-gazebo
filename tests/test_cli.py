@@ -734,6 +734,9 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
     import os
     import signal
     import stat
+    from pathlib import Path
+
+    import pytest
 
     from livingproof_sim_gazebo import _worker_errors
 
@@ -744,6 +747,51 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
     _worker_errors.write_atomic_bytes(existing, b"new")
     assert existing.read_bytes() == b"new"
     assert stat.S_IMODE(existing.stat().st_mode) == 0o640
+
+    # Strip special mode bits (setuid/setgid/sticky) when rewriting an existing file.
+    special_mode = _worker_errors._target_file_mode
+    real_lstat = os.lstat
+
+    def _fake_lstat(path):
+        st = real_lstat(path)
+        if Path(path) == existing:
+            return os.stat_result(
+                (stat.S_IFREG | 0o4755, *st[1:]),
+            )
+        return st
+
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    assert special_mode(existing) == 0o755
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    # Real _current_umask() reads /proc/self/status when available.
+    real_umask = os.umask(0o027)
+    try:
+        assert _worker_errors._current_umask() == 0o027
+        # Fallback when /proc/self/status cannot be read probes with 0o077 and restores.
+        seen_probes = []
+        real_os_umask = os.umask
+
+        def _spy_umask(mask):
+            seen_probes.append(mask)
+            return real_os_umask(mask)
+
+        real_read_text = Path.read_text
+
+        def _fail_proc(self, *args, **kwargs):
+            if str(self) == "/proc/self/status":
+                raise OSError("proc unavailable")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _fail_proc)
+        monkeypatch.setattr(os, "umask", _spy_umask)
+        assert _worker_errors._current_umask() == 0o027
+        assert seen_probes == [0o077, 0o027]
+        assert real_os_umask(0o027) == 0o027
+        monkeypatch.setattr(os, "umask", real_os_umask)
+        monkeypatch.setattr(Path, "read_text", real_read_text)
+    finally:
+        os.umask(real_umask)
 
     # New files follow 0o666 & ~umask rather than mkstemp's 0o600.
     monkeypatch.setattr(_worker_errors, "_current_umask", lambda: 0o022)
@@ -762,11 +810,57 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
     assert link.read_bytes() == b"replaced"
     assert stat.S_IMODE(link.stat().st_mode) == 0o644
     assert secret.read_bytes() == b"keep"
+    assert stat.S_IMODE(secret.stat().st_mode) == 0o600
 
-    # pthread_sigmask blocks SIGINT and SIGTERM during temp creation and replace.
+    # Failures in write() and fchmod() clean up temp files and leave prior target intact.
+    target = tmp_path / "keep.bin"
+    target.write_bytes(b"original")
+    if hasattr(os, "fchmod"):
+
+        def _fail_fchmod(_fd, _mode):
+            raise OSError("fchmod failed")
+
+        monkeypatch.setattr(os, "fchmod", _fail_fchmod)
+        with pytest.raises(OSError, match="fchmod failed"):
+            _worker_errors.write_atomic_bytes(target, b"updated")
+        monkeypatch.undo()
+        monkeypatch.setattr(_worker_errors, "_current_umask", lambda: 0o022)
+        assert target.read_bytes() == b"original"
+        assert list(tmp_path.glob("*.tmp")) == []
+
+    real_fdopen = os.fdopen
+
+    def _fail_write_fdopen(fd, mode="r", *args, **kwargs):
+        fh = real_fdopen(fd, mode, *args, **kwargs)
+
+        class _BoomFile:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                fh.close()
+                return False
+
+            def write(self, _data):
+                raise OSError("disk full")
+
+            def fileno(self):
+                return fh.fileno()
+
+        return _BoomFile()
+
+    monkeypatch.setattr(os, "fdopen", _fail_write_fdopen)
+    with pytest.raises(OSError, match="disk full"):
+        _worker_errors.write_atomic_bytes(target, b"updated")
+    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    assert target.read_bytes() == b"original"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # pthread_sigmask blocks SIGINT and SIGTERM during temp creation and replace, restoring mask.
     calls = []
     if hasattr(signal, "pthread_sigmask"):
         real_sigmask = signal.pthread_sigmask
+        initial_mask = set(real_sigmask(signal.SIG_BLOCK, ()))
 
         def _spy_sigmask(how, mask):
             calls.append((how, set(mask)))
@@ -775,9 +869,51 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
         monkeypatch.setattr(signal, "pthread_sigmask", _spy_sigmask)
         masked_out = tmp_path / "masked.bin"
         _worker_errors.write_atomic_bytes(masked_out, b"ok")
+        assert len(calls) == 4
         assert calls[0][0] == signal.SIG_BLOCK
         assert {signal.SIGINT, signal.SIGTERM} <= calls[0][1]
-        assert calls[1][0] == signal.SIG_SETMASK
+        assert calls[1] == (signal.SIG_SETMASK, initial_mask)
         assert calls[2][0] == signal.SIG_BLOCK
-        assert calls[3][0] == signal.SIG_SETMASK
+        assert {signal.SIGINT, signal.SIGTERM} <= calls[2][1]
+        assert calls[3] == (signal.SIG_SETMASK, initial_mask)
+        assert set(real_sigmask(signal.SIG_BLOCK, ())) == initial_mask
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
+    import signal
+    import sys
+
+    from livingproof_sim_gazebo import cli
+
+    events = []
+    real_signal = signal.signal
+
+    def _spy_signal(num, handler):
+        if num in (signal.SIGINT, signal.SIGTERM):
+            events.append(("signal", num, handler))
+        return real_signal(num, handler)
+
+    real_popen = cli.subprocess.Popen
+
+    def _spy_popen(*args, **kwargs):
+        cmd = args[0] if args else kwargs.get("args", ())
+        if isinstance(cmd, (list, tuple)) and "livingproof_sim_gazebo._worker" in cmd:
+            events.append(("popen",))
+            raise OSError("boom")
+        return real_popen(*args, **kwargs)
+
+    import pytest
+
+    monkeypatch.setattr(cli.signal, "signal", _spy_signal)
+    monkeypatch.setattr(cli.subprocess, "Popen", _spy_popen)
+    monkeypatch.setattr(cli, "identity", lambda *_a, **_kw: {"gazebo": "8.0.0"})
+    monkeypatch.setattr(
+        sys, "argv", ["livingproof-sim-gazebo", "--output", str(tmp_path / "o.json")]
+    )
+    with pytest.raises(OSError, match="boom"):
+        cli.main()
+    popen_idx = events.index(("popen",))
+    sig_events_before = [e[1] for e in events[:popen_idx] if e[0] == "signal"]
+    assert signal.SIGINT in sig_events_before
+    assert signal.SIGTERM in sig_events_before

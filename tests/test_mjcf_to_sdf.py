@@ -4901,3 +4901,136 @@ def test_mjcf_fromto_defaults_class_and_axisangle_hardening(tmp_path):
             '<mujoco><worldbody><body name="base" axisangle="0 0 0 45">'
             "<freejoint/></body></worldbody></mujoco>"
         )
+
+
+def test_mjcf_include_limits_toctou_default_cycle_and_worldbody_qpos(
+    tmp_path, monkeypatch
+):
+    import xml.etree.ElementTree as ET
+
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    # 1. Diamond DAG include expansion hits include-count cap instead of exploding.
+    leaf = tmp_path / "leaf.xml"
+    leaf.write_text("<mujoco/>", encoding="utf-8")
+    prev = leaf
+    for idx in range(10):
+        nxt = tmp_path / f"n{idx}.xml"
+        nxt.write_text(
+            f'<mujoco><include file="{prev.name}"/><include file="{prev.name}"/></mujoco>',
+            encoding="utf-8",
+        )
+        prev = nxt
+    root = ET.fromstring(prev.read_bytes())
+    with pytest.raises(ValueError, match="include count exceeds limit"):
+        mjcf_to_sdf._expand_includes(root, tmp_path)
+
+    # 2. Nesting depth cap rejects deep non-cyclic chains.
+    chain_prev = tmp_path / "d0.xml"
+    chain_prev.write_text("<mujoco/>", encoding="utf-8")
+    for idx in range(1, mjcf_to_sdf._MAX_INCLUDE_DEPTH + 2):
+        nxt = tmp_path / f"d{idx}.xml"
+        nxt.write_text(
+            f'<mujoco><include file="{chain_prev.name}"/></mujoco>', encoding="utf-8"
+        )
+        chain_prev = nxt
+    chain_root = ET.fromstring(chain_prev.read_bytes())
+    with pytest.raises(ValueError, match="include nesting exceeds limit"):
+        mjcf_to_sdf._expand_includes(chain_root, tmp_path)
+
+    # 3. Element count cap rejects expanded trees above limit.
+    big_xml = tmp_path / "big.xml"
+    big_xml.write_text("<mujoco>" + "<site name='s'/>" * 100 + "</mujoco>")
+    monkeypatch.setattr(mjcf_to_sdf, "_MAX_EXPANDED_ELEMENTS", 50)
+    big_root = ET.fromstring("<mujoco><include file='big.xml'/></mujoco>")
+    with pytest.raises(ValueError, match="element count exceeds limit"):
+        mjcf_to_sdf._expand_includes(big_root, tmp_path)
+    monkeypatch.undo()
+
+    # 4. SHA-256 TOCTOU: translate_robot parses verified bytes without calling ET.parse().
+    model_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.2"><freejoint/>'
+        '<geom name="g" type="sphere" size="0.1"/>'
+        "</body></worldbody></mujoco>"
+    )
+    model_path = tmp_path / "toctou.xml"
+    model_path.write_text(model_xml, encoding="utf-8")
+    digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
+
+    def _forbid_parse(*_args, **_kwargs):
+        raise AssertionError("ET.parse must not reopen model_path")
+
+    monkeypatch.setattr(mjcf_to_sdf.ET, "parse", _forbid_parse)
+    t_ok = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(model_path),
+            "sha256": digest,
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert t_ok.base_body == "base"
+
+    # 5. Preceding/sibling articulated bodies (hinge + ball) do not shift base_body qpos.
+    sibling_xml = (
+        '<mujoco><compiler angle="radian"/><worldbody>'
+        '<body name="prop"><joint name="p_h" type="hinge"/>'
+        '<body name="prop2"><joint name="p_b" type="ball"/></body></body>'
+        '<body name="base" pos="0 0 0.1"><freejoint/>'
+        '<body name="arm"><joint name="j1" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody>"
+        '<keyframe><key name="home" qpos="9.0 0.0 0.0 0.0 1.0 1.0 2.0 3.0 1.0 0.0 0.0 0.0 0.5"/></keyframe>'
+        "</mujoco>"
+    )
+    sib_path = tmp_path / "sibling.xml"
+    sib_path.write_text(sibling_xml, encoding="utf-8")
+    sib_sha = hashlib.sha256(sib_path.read_bytes()).hexdigest()
+    t_sib = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(sib_path),
+            "sha256": sib_sha,
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+            "keyframe": "home",
+        }
+    )
+    assert t_sib.base_pose[:3] == pytest.approx((1.0, 2.0, 3.0))
+    assert t_sib.initial_joint_positions["j1"] == pytest.approx(0.5)
+
+    # 7. Non-finite trailing keyframe qpos entry is rejected.
+    nan_xml = sibling_xml.replace("0.5", "0.5 nan")
+    nan_path = tmp_path / "sibling_nan.xml"
+    nan_path.write_text(nan_xml, encoding="utf-8")
+    with pytest.raises(ValueError, match="non-finite qpos"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(nan_path),
+                "sha256": hashlib.sha256(nan_path.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+                "keyframe": "home",
+            }
+        )
+
+    # 8. Unknown joint type outside base_body is rejected when selecting a keyframe.
+    bad_j_xml = sibling_xml.replace('type="ball"', 'type="mystery"')
+    bad_j_path = tmp_path / "sibling_bad_j.xml"
+    bad_j_path.write_text(bad_j_xml, encoding="utf-8")
+    with pytest.raises(ContractValidationError, match="Unsupported MJCF joint type"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(bad_j_path),
+                "sha256": hashlib.sha256(bad_j_path.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+                "keyframe": "home",
+            }
+        )

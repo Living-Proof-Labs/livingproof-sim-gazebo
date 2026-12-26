@@ -146,13 +146,19 @@ class _RobotWorkerSession:
         return rc
 
     def _read_stdout_line(self) -> str | None:
+        def _decode(raw: bytes) -> str:
+            try:
+                return raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError as exc:
+                raise _ReadIOError("invalid UTF-8 from worker") from exc
+
         nl = self._stdout_buf.find(b"\n")
         if nl != -1:
             if nl >= MAX_IPC_LINE_BYTES:
                 raise _ReadIOError("line too large")
             raw_line = bytes(self._stdout_buf[: nl + 1])
             del self._stdout_buf[: nl + 1]
-            return raw_line.decode("utf-8", errors="replace")
+            return _decode(raw_line)
         if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
             raise _ReadIOError("line too large")
 
@@ -183,7 +189,7 @@ class _RobotWorkerSession:
                             return None
                         raw_line = bytes(self._stdout_buf)
                         self._stdout_buf.clear()
-                        return raw_line.decode("utf-8", errors="replace")
+                        return _decode(raw_line)
                     prev_len = len(self._stdout_buf)
                     self._stdout_buf.extend(chunk)
                     nl = self._stdout_buf.find(b"\n", prev_len)
@@ -192,7 +198,7 @@ class _RobotWorkerSession:
                             raise _ReadIOError("line too large")
                         raw_line = bytes(self._stdout_buf[: nl + 1])
                         del self._stdout_buf[: nl + 1]
-                        return raw_line.decode("utf-8", errors="replace")
+                        return _decode(raw_line)
                     if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
                         raise _ReadIOError("line too large")
         except (OSError, ValueError) as exc:
@@ -307,6 +313,15 @@ class _RobotWorkerSession:
                         self.returncode = self._proc.wait(timeout=5)
                 except OSError:
                     pass
+                except BaseException:
+                    killed = False
+                    with suppress(OSError):
+                        killed = _kill_process_group(self._proc)
+                    if killed:
+                        self._killed = True
+                    with suppress(subprocess.TimeoutExpired, OSError):
+                        self.returncode = self._proc.wait(timeout=5)
+                    raise
             if self.returncode != 0:
                 self.last_stderr = self._stderr_tail().strip()
         finally:

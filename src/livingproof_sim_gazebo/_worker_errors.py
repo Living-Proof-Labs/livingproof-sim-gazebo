@@ -10,6 +10,7 @@ import os
 import signal
 import stat
 import tempfile
+import threading
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -179,6 +180,9 @@ def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> s
     return "" if limit <= 0 else data.decode("utf-8", errors="replace")[-limit:]
 
 
+_UMASK_LOCK = threading.Lock()
+
+
 def _current_umask() -> int:
     try:
         for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
@@ -186,8 +190,9 @@ def _current_umask() -> int:
                 return int(line.split(":", 1)[1].strip(), 8)
     except (OSError, ValueError):
         pass
-    old = os.umask(0o022)
-    os.umask(old)
+    with _UMASK_LOCK:
+        old = os.umask(0o077)
+        os.umask(old)
     return old
 
 
@@ -197,7 +202,7 @@ def _target_file_mode(target: Path) -> int:
     except OSError:
         return 0o666 & ~_current_umask()
     if stat.S_ISREG(st.st_mode):
-        return stat.S_IMODE(st.st_mode)
+        return stat.S_IMODE(st.st_mode) & 0o777
     return 0o666 & ~_current_umask()
 
 

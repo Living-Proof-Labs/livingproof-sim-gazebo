@@ -167,22 +167,6 @@ def main():
         import uuid
 
         env["GZ_PARTITION"] = f"livingproof_demo_{uuid.uuid4().hex}"
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "livingproof_sim_gazebo._worker",
-            str(world),
-            str(args.steps),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        start_new_session=True,
-    )
 
     class Stopped(Exception):
         def __init__(self, number):
@@ -200,7 +184,11 @@ def main():
             except Stopped:
                 continue
 
+    process = None
+
     def _close_streams():
+        if process is None:
+            return
         for stream_name in ("stdout", "stderr"):
             stream = getattr(process, stream_name, None)
             if stream is not None and not getattr(stream, "closed", True):
@@ -211,16 +199,33 @@ def main():
     try:
         for number in (signal.SIGINT, signal.SIGTERM):
             old[number] = signal.signal(number, stop)
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "livingproof_sim_gazebo._worker",
+                str(world),
+                str(args.steps),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            start_new_session=True,
+        )
         stdout, stderr = process.communicate(timeout=remaining)
     except BaseException as exc:
         _ignore_signals()
-        signal_process_group(process, signal.SIGTERM)
-        try:
-            process.communicate(timeout=2)
-        except (subprocess.TimeoutExpired, OSError, ValueError):
-            signal_process_group(process, signal.SIGKILL)
-            with suppress(subprocess.TimeoutExpired, OSError, ValueError):
-                process.communicate(timeout=5)
+        if process is not None:
+            signal_process_group(process, signal.SIGTERM)
+            try:
+                process.communicate(timeout=2)
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                signal_process_group(process, signal.SIGKILL)
+                with suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                    process.communicate(timeout=5)
         if isinstance(exc, Stopped):
             return 128 + exc.number
         if isinstance(exc, subprocess.TimeoutExpired):
