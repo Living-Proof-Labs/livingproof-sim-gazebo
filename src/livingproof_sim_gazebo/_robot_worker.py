@@ -212,7 +212,7 @@ def _normalize_quat_exact(
         a = abs(n)
         a_sq = a * a
         if (a_sq << 2150) <= s:
-            out.append(0.0)
+            out.append(math.copysign(0.0, sign))
             continue
         e = max(-1075, (a_sq.bit_length() - s.bit_length()) // 2)
         while _cmp_sq_shifted(a_sq, s, 2 * (e + 1)) >= 0:
@@ -670,7 +670,7 @@ def compute_sensor_values(
         if has_rot:
             scale = max((abs(v) for v in (*vec, *res)), default=0.0)
             rot_err = _mul_up(64.0 * _FLOAT64_EPS, scale)
-        total_err = _add_up(_mul_up(2.0, vec_err), rot_err)
+        total_err = _add_up(_mul_up(2.0, vec_err) if has_rot else vec_err, rot_err)
         return not math.isfinite(total_err) or total_err > _POSE_ERR_TOL
 
     def _format_exact_rangefinder_hit(

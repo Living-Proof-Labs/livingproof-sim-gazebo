@@ -15820,19 +15820,28 @@ def test_framequat_and_frame_axes_exact_fallbacks():
             "linacc": zero3,
         }
 
-    def _ref(quat, local_quat=ident):
+    def _ref(local_quat=ident):
         return {"link": "r", "local_pos": zero3, "local_quat": local_quat}
 
-    # Exact helper checks including zero, subnormal, extreme ratio, and tie rounding.
+    # Exact helper checks including zero, signed-zero underflow, subnormal, extreme ratio, and near-ties.
     assert worker_mod._normalize_quat_exact(
         (Fraction(0), Fraction(0), Fraction(0), Fraction(0))
     ) == [1.0, 0.0, 0.0, 0.0]
+    neg_uf = worker_mod._normalize_quat_exact(
+        (Fraction(1), Fraction(-1, 2**1075), Fraction(0), Fraction(0))
+    )
+    assert neg_uf[0] == 1.0 and neg_uf[1] == 0.0
+    assert math.copysign(1.0, neg_uf[1]) == -1.0
     assert worker_mod._normalize_quat_exact(
         (Fraction(1e308), Fraction(1e-322), Fraction(0), Fraction(0))
     ) == [1.0, 0.0, 0.0, 0.0]
     assert worker_mod._normalize_quat_exact(
         (Fraction(1e-322), Fraction(1.5e-322), Fraction(0), Fraction(0))
     ) == [0.5547001962252291, 0.8320502943378437, 0.0, 0.0]
+    near_one = worker_mod._normalize_quat_exact(
+        (Fraction(1 - 2**-54), Fraction(2**-54), Fraction(0), Fraction(0))
+    )
+    assert near_one[0] == 1.0
 
     # framequat: O(1) quat_mul cancellation (no ref).
     got = worker_mod.compute_sensor_values(
@@ -15949,7 +15958,7 @@ def test_framequat_and_frame_axes_exact_fallbacks():
                 "link": "b",
                 "local_pos": zero3,
                 "local_quat": ident,
-                "ref": _ref(rq, rlocal),
+                "ref": _ref(rlocal),
             }
         ]
         if exp_fy is not None:
@@ -15961,7 +15970,7 @@ def test_framequat_and_frame_axes_exact_fallbacks():
                         "link": "b",
                         "local_pos": zero3,
                         "local_quat": ident,
-                        "ref": _ref(rq, rlocal),
+                        "ref": _ref(rlocal),
                     },
                     {
                         "name": f"fz_{label}",
@@ -15969,7 +15978,7 @@ def test_framequat_and_frame_axes_exact_fallbacks():
                         "link": "b",
                         "local_pos": zero3,
                         "local_quat": ident,
-                        "ref": _ref(rq, rlocal),
+                        "ref": _ref(rlocal),
                     },
                 ]
             )
@@ -15992,7 +16001,7 @@ def test_framequat_and_frame_axes_exact_fallbacks():
                 "link": "b",
                 "local_pos": zero3,
                 "local_quat": ident,
-                "ref": _ref((1.0, 0.0, 1.0, 0.0)),
+                "ref": _ref(),
             },
             {
                 "name": "fx90",
@@ -16000,7 +16009,7 @@ def test_framequat_and_frame_axes_exact_fallbacks():
                 "link": "b",
                 "local_pos": zero3,
                 "local_quat": ident,
-                "ref": _ref((1.0, 0.0, 1.0, 0.0)),
+                "ref": _ref(),
             },
             {
                 "name": "fz90",
@@ -16008,7 +16017,7 @@ def test_framequat_and_frame_axes_exact_fallbacks():
                 "link": "b",
                 "local_pos": zero3,
                 "local_quat": ident,
-                "ref": _ref((1.0, 0.0, 1.0, 0.0)),
+                "ref": _ref(),
             },
         ],
         {
@@ -16059,7 +16068,7 @@ def test_framequat_and_frame_axes_exact_fallbacks():
                 "link": "id",
                 "local_pos": zero3,
                 "local_quat": ident,
-                "ref": _ref(ident, (1e200, 3e-124, 0.0, 0.0)),
+                "ref": _ref((1e200, 3e-124, 0.0, 0.0)),
             },
         ],
         {
@@ -16220,13 +16229,6 @@ def test_sensor_cumulative_error_rvec_rounding_and_underflow():
         "angvel": (0.0, 0.0, 1.0),
         "linacc": (0.0, 0.0, 1.0),
     }
-    id_link = {
-        "pos": zero3,
-        "quat": ident,
-        "linvel": zero3,
-        "angvel": zero3,
-        "linacc": zero3,
-    }
     got_canc = worker_mod.compute_sensor_values(
         [
             {
@@ -16334,7 +16336,6 @@ def test_sensor_cumulative_error_rvec_rounding_and_underflow():
                 "angvel": (0.0, 0.0, 2.0**-1022),
                 "linacc": zero3,
             },
-            "unused": id_link,
         },
         (0.0, 0.0, -9.81),
     )

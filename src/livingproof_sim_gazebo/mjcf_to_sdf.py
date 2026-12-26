@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
 import xml.etree.ElementTree as ET
 from collections import UserString
 from collections.abc import Sequence
@@ -92,9 +93,14 @@ def quat_rotate(
 ) -> tuple[float, float, float]:
     w, x, y, z = quat_normalize(q)
     vx, vy, vz = v
-    tx = (2.0 * y) * vz - (2.0 * z) * vy
-    ty = (2.0 * z) * vx - (2.0 * x) * vz
-    tz = (2.0 * x) * vy - (2.0 * y) * vx
+    if max(abs(vx), abs(vy), abs(vz)) <= 0.5 * sys.float_info.max:
+        tx = (2.0 * y) * vz - (2.0 * z) * vy
+        ty = (2.0 * z) * vx - (2.0 * x) * vz
+        tz = (2.0 * x) * vy - (2.0 * y) * vx
+    else:
+        tx = 2.0 * (y * vz - z * vy)
+        ty = 2.0 * (z * vx - x * vz)
+        tz = 2.0 * (x * vy - y * vx)
     return (
         vx + w * tx + (y * tz - z * ty),
         vy + w * ty + (z * tx - x * tz),
@@ -484,9 +490,9 @@ def _geom_spec(
             return False, "", None
         x1, y1, z1, x2, y2, z2 = _floats(attrs["fromto"], 6)
         pos = (
-            x1 + 0.5 * (x2 - x1) if (x1 < 0.0) == (x2 < 0.0) else 0.5 * (x1 + x2),
-            y1 + 0.5 * (y2 - y1) if (y1 < 0.0) == (y2 < 0.0) else 0.5 * (y1 + y2),
-            z1 + 0.5 * (z2 - z1) if (z1 < 0.0) == (z2 < 0.0) else 0.5 * (z1 + z2),
+            0.5 * s if math.isfinite(s := x1 + x2) else 0.5 * x1 + 0.5 * x2,
+            0.5 * s if math.isfinite(s := y1 + y2) else 0.5 * y1 + 0.5 * y2,
+            0.5 * s if math.isfinite(s := z1 + z2) else 0.5 * z1 + 0.5 * z2,
         )
         if not all(math.isfinite(v) for v in pos):
             raise ValueError(
