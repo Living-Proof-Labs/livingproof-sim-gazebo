@@ -16481,3 +16481,370 @@ def test_sensor_cumulative_error_rvec_rounding_and_underflow():
     assert got_uf["lv_uf"] == [5e-324, 0.0, 0.0]
     assert got_uf["fp_uf"] == [0.0, -5e-324, 2.2250738585072014e-308]
     assert got_uf["g_uf"] == [0.0, 5e-324, 2.2250738585072014e-308]
+
+
+def test_world_worker_transport_isolation_and_run_guards(
+    monkeypatch, tmp_path: Path, capsys
+):
+    import importlib
+    import os
+    import subprocess
+    import types
+
+    from livingproof_sim_gazebo import realization
+
+    # 1. realization._worker() isolates GZ_IP/GZ_PARTITION and preserves caller overrides.
+    real_subprocess_run = subprocess.run
+    captured_envs: list[dict[str, str]] = []
+
+    def _fake_run(_cmd, **kwargs):
+        captured_envs.append(kwargs["env"])
+        return subprocess.CompletedProcess(
+            args=_cmd, returncode=0, stdout='{"ok": true}\n', stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.delenv("GZ_IP", raising=False)
+    monkeypatch.delenv("GZ_PARTITION", raising=False)
+    assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {"ok": True}
+    assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {"ok": True}
+    assert captured_envs[0]["GZ_IP"] == "127.0.0.1"
+    assert captured_envs[0]["GZ_PARTITION"].startswith("livingproof_world_")
+    assert captured_envs[0]["GZ_PARTITION"] != captured_envs[1]["GZ_PARTITION"]
+    assert "GZ_IP" not in os.environ
+    assert "GZ_PARTITION" not in os.environ
+
+    monkeypatch.setenv("GZ_IP", "10.0.0.9")
+    monkeypatch.setenv("GZ_PARTITION", "custom_partition")
+    realization._worker("<sdf/>", {"models": [], "markers": []})
+    assert captured_envs[2]["GZ_IP"] == "10.0.0.9"
+    assert captured_envs[2]["GZ_PARTITION"] == "custom_partition"
+
+    # 1b. __main__ sets GZ_IP/GZ_PARTITION before importing gz.transport13.
+    fake_gz_dir = tmp_path / "fake_gz"
+    (fake_gz_dir / "gz" / "msgs10").mkdir(parents=True)
+    (fake_gz_dir / "gz" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_gz_dir / "gz" / "msgs10" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_gz_dir / "gz" / "math7.py").write_text("", encoding="utf-8")
+    (fake_gz_dir / "gz" / "msgs10" / "contacts_pb2.py").write_text(
+        "Contacts = object\n", encoding="utf-8"
+    )
+    (fake_gz_dir / "gz" / "sim8.py").write_text(
+        "Joint = Link = Model = TestFixture = World = object\n"
+        "world_entity = lambda _ecm: None\n",
+        encoding="utf-8",
+    )
+    (fake_gz_dir / "gz" / "transport13.py").write_text(
+        "import json, os\n"
+        "print(json.dumps({'GZ_IP': os.environ.get('GZ_IP'), "
+        "'GZ_PARTITION': os.environ.get('GZ_PARTITION')}))\n"
+        "raise SystemExit(0)\n",
+        encoding="utf-8",
+    )
+    import livingproof_sim_gazebo as pkg
+
+    src_dir = str(Path(pkg.__file__).resolve().parents[1])
+    sub_env = os.environ.copy()
+    sub_env.pop("GZ_IP", None)
+    sub_env.pop("GZ_PARTITION", None)
+    sub_env["PYTHONPATH"] = os.pathsep.join(
+        [src_dir, str(fake_gz_dir), sub_env.get("PYTHONPATH", "")]
+    ).strip(os.pathsep)
+    sub = real_subprocess_run(
+        [sys.executable, "-m", "livingproof_sim_gazebo._world_worker"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=sub_env,
+    )
+    seen_env = json.loads(sub.stdout.strip().splitlines()[-1])
+    assert seen_env["GZ_IP"] == "127.0.0.1"
+    assert seen_env["GZ_PARTITION"].startswith("livingproof_world_")
+
+    # 2. _world_worker guards transport env, empty contact names, swallowed callback errors,
+    # and server.run() returning False in both main() and reset_main().
+    callbacks: dict[str, object] = {}
+    server_cfg: dict[str, object] = {"return_value": True, "swallow": False}
+
+    class _ContactEnd:
+        def __init__(self, name):
+            self.name = name
+
+    class _ContactItem:
+        def __init__(self, c1, c2):
+            self.collision1 = _ContactEnd(c1)
+            self.collision2 = _ContactEnd(c2)
+
+    class _ContactsMsg:
+        contact = (
+            _ContactItem("", "probe::ball::collision"),
+            _ContactItem("::link::collision", "probe::ball::collision"),
+            _ContactItem("obstacle-1::link::collision", "probe::ball::collision"),
+        )
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Pose:
+        def pos(self):
+            return _Vec(0.0, 0.0, 0.1)
+
+    class _Link:
+        def __init__(self, _name):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def world_pose(self, _ecm):
+            return _Pose()
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _Joint:
+        def __init__(self, _name):
+            pass
+
+        def set_velocity(self, _ecm, _value):
+            pass
+
+    class _Model:
+        def __init__(self, _name):
+            pass
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Info:
+        def __init__(self, iterations):
+            self.iterations = iterations
+
+    class _Server:
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, _blocking, _steps, _paused):
+            self.calls += 1
+            if "on_contacts" in callbacks:
+                callbacks["on_contacts"](_ContactsMsg())
+            ret = server_cfg["return_value"]
+            if isinstance(ret, list):
+                ret = ret[min(self.calls - 1, len(ret) - 1)]
+            if server_cfg["swallow"]:
+                callbacks["pre"](_Info(1), None)
+                callbacks["post"](_Info(1), None)
+            return ret
+
+    class _Fixture:
+        def __init__(self, _sdf):
+            self._server = _Server()
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return self._server
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, cb):
+            callbacks["on_contacts"] = cb
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = _Joint
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: None
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    worker_name = "livingproof_sim_gazebo._world_worker"
+    prev_worker = sys.modules.pop(worker_name, None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module(worker_name)
+
+        monkeypatch.delenv("GZ_IP", raising=False)
+        monkeypatch.delenv("GZ_PARTITION", raising=False)
+        worker.configure_transport_env()
+        assert os.environ["GZ_IP"] == "127.0.0.1"
+        assert os.environ["GZ_PARTITION"].startswith("livingproof_world_")
+
+        monkeypatch.setenv("GZ_IP", "10.0.0.5")
+        monkeypatch.setenv("GZ_PARTITION", "caller_part")
+        worker.configure_transport_env()
+        assert os.environ["GZ_IP"] == "10.0.0.5"
+        assert os.environ["GZ_PARTITION"] == "caller_part"
+
+        # Empty collision names are dropped while declared model names remain.
+        run_scenario = {
+            "models": ["obstacle-1"],
+            "markers": [],
+            "dt": 0.001,
+            "run": {"settle": 0.001, "seconds": 0.0, "axis": None},
+        }
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(sdf_path), json.dumps(run_scenario)]
+        )
+        worker.main()
+        payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert payload["contacts"] == ["obstacle-1"]
+
+        # server.run() returning False fails loudly in main().
+        server_cfg.update({"return_value": False, "swallow": False})
+        with pytest.raises(RuntimeError, match="server.run\\(\\) returned False"):
+            worker.main()
+
+        # Callback error raised inside post() surfaces after server.run() returns in both main() and reset_main().
+        def _boom_post(*_args, **_kwargs):
+            raise RuntimeError("boom in read_back")
+
+        monkeypatch.setattr(worker, "read_back", _boom_post)
+        orig_run = _Server.run
+
+        def _run_iter3(self, _blocking, _steps, _paused):
+            callbacks["pre"](_Info(3), None)
+            callbacks["post"](_Info(3), None)
+            return True
+
+        monkeypatch.setattr(_Server, "run", _run_iter3)
+        readback_scenario = {"models": [], "markers": []}
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(sdf_path), json.dumps(readback_scenario)]
+        )
+        callbacks.clear()
+        with pytest.raises(RuntimeError, match="boom in read_back"):
+            worker.main()
+        monkeypatch.setattr(_Server, "run", orig_run)
+
+        callbacks.clear()
+        server_cfg.update({"return_value": True, "swallow": True})
+        with pytest.raises(RuntimeError, match="boom in read_back"):
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": 0.02, "speed": 0.25},
+                },
+            )
+
+        # pre() error beats server.run() returning False and short-circuits post().
+        post_called = False
+        orig_read_back_fn = worker.read_back
+
+        def _track_post(*_args, **_kwargs):
+            nonlocal post_called
+            post_called = True
+            return {"boxes": {}, "probe": [0.0, 0.0, 0.1]}
+
+        def _boom_model(_self, _ecm, _name):
+            raise RuntimeError("boom in pre")
+
+        monkeypatch.setattr(worker, "read_back", _track_post)
+        monkeypatch.setattr(_World, "model_by_name", _boom_model)
+        callbacks.clear()
+        server_cfg.update({"return_value": False, "swallow": True})
+        with pytest.raises(RuntimeError, match="boom in pre"):
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": 0.02, "speed": 0.25},
+                },
+            )
+        assert not post_called
+        monkeypatch.setattr(_World, "model_by_name", lambda _self, _ecm, name: name)
+        monkeypatch.setattr(worker, "read_back", orig_read_back_fn)
+
+        # reset_main() fails loudly when readback or drive server.run() returns False.
+        monkeypatch.setattr(
+            worker,
+            "read_back",
+            lambda *_args, **_kwargs: {"boxes": {}, "probe": [0.0, 0.0, 0.1]},
+        )
+        callbacks.clear()
+        server_cfg.update({"return_value": False, "swallow": False})
+        with pytest.raises(RuntimeError, match="world readback"):
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": 0.02, "speed": 0.25},
+                },
+            )
+        callbacks.clear()
+        server_cfg.update({"return_value": [True, False], "swallow": True})
+        with pytest.raises(RuntimeError, match="reset drive"):
+            worker.reset_main(
+                sdf_path,
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": 0.02, "speed": 0.25},
+                },
+            )
+    finally:
+        if prev_worker is None:
+            sys.modules.pop(worker_name, None)
+        else:
+            sys.modules[worker_name] = prev_worker
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")

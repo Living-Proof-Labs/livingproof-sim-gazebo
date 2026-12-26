@@ -146,11 +146,20 @@ def quat_from_axis_angle(
 
 def quat_to_rpy(q: tuple[float, float, float, float]) -> tuple[float, float, float]:
     w, x, y, z = quat_normalize(q)
+    if not all(math.isfinite(v) for v in (w, x, y, z)):
+        return (math.nan, math.nan, math.nan)
+    sinp = 2.0 * (w * y - z * x)
+    # Near pitch = ±90 deg, roll and yaw terms collapse to rounding noise, so
+    # fix roll = 0 and solve the combined yaw ∓ roll angle directly.
+    if abs(sinp) >= 1.0 - 1e-14:
+        pitch = math.copysign(0.5 * math.pi, sinp)
+        yaw = math.atan2(2.0 * (w * z - x * y), (w * w + y * y) - (x * x + z * z))
+        return (0.0, pitch, yaw)
+
     sinr_cosp = 2.0 * (w * x + y * z)
     cosr_cosp = 1.0 - 2.0 * (x * x + y * y)
     roll = math.atan2(sinr_cosp, cosr_cosp)
 
-    sinp = max(-1.0, min(1.0, 2.0 * (w * y - z * x)))
     pitch = math.asin(sinp)
 
     siny_cosp = 2.0 * (w * z + x * y)
