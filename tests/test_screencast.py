@@ -1322,7 +1322,7 @@ def test_kill_process_group_and_close_timeout_and_subprocess_env(monkeypatch, tm
     simulator._kill_process_group(p_bool)
     assert p_bool.killed is True
 
-    # close() still closes stdout/stdin/stderr when post-kill wait() raises TimeoutExpired.
+    # close() suppresses post-kill wait() TimeoutExpired, records last_stderr, and closes streams.
     class _Stream:
         def __init__(self):
             self.closed = False
@@ -1352,9 +1352,13 @@ def test_kill_process_group_and_close_timeout_and_subprocess_env(monkeypatch, tm
             self.killed = True
 
     hung = _HungProc()
-    session = simulator._RobotWorkerSession(hung, tmp_path / "worker.log")
-    with pytest.raises(subprocess.TimeoutExpired):
-        session.close()
+    stderr_log = tmp_path / "worker.log"
+    stderr_log.write_text("hung-stderr", encoding="utf-8")
+    session = simulator._RobotWorkerSession(hung, stderr_log)
+    session.close()
+    assert session._killed is True
+    assert session.returncode is None
+    assert session.last_stderr == "hung-stderr"
     assert hung.killed is True
     assert hung.stdin.closed and hung.stdout.closed and hung.stderr.closed
 
@@ -1994,7 +1998,36 @@ def test_finish_with_screencast_isolates_broken_pipe_flushes(monkeypatch):
         rw._finish_with_screencast(_OkPausedCast(), object())
     assert exc0.value.code == 0
     assert stderr_ok.flushed is True
-    assert exits == [1, 0]
+
+    class _NonPausedFailCast:
+        paused_server_started = False
+
+        def finish(self, _server):
+            raise RuntimeError("not paused")
+
+    with pytest.raises(RuntimeError, match="not paused"):
+        rw._finish_with_screencast(_NonPausedFailCast(), object())
+
+    stdout_flushed = []
+
+    class _TrackStdout:
+        def flush(self):
+            stdout_flushed.append(True)
+
+    class _BrokenStderr:
+        def write(self, _s):
+            raise BrokenPipeError("broken stderr")
+
+        def flush(self):
+            raise BrokenPipeError("broken stderr")
+
+    monkeypatch.setattr(rw.sys, "stdout", _TrackStdout())
+    monkeypatch.setattr(rw.sys, "stderr", _BrokenStderr())
+    with pytest.raises(SystemExit) as exc1b:
+        rw._finish_with_screencast(_FailingCast(), object())
+    assert exc1b.value.code == 1
+    assert stdout_flushed == [True]
+    assert exits == [1, 0, 1]
 
 
 def test_capture_fallback_scans_newest_first_and_early_png(tmp_path, monkeypatch):
@@ -2007,6 +2040,7 @@ def test_capture_fallback_scans_newest_first_and_early_png(tmp_path, monkeypatch
     good.write_bytes(b"good")
     bad.write_bytes(b"bad")
     encoded = []
+    read_order = []
 
     class _FakeEncoder:
         frames = 1
@@ -2035,6 +2069,7 @@ def test_capture_fallback_scans_newest_first_and_early_png(tmp_path, monkeypatch
             return [good, bad]
 
         def read_saved_frame(self, path):
+            read_order.append(path)
             return b"ok-rgb" if path == good else None
 
         def tracking_pose(self, _pos):
@@ -2046,12 +2081,13 @@ def test_capture_fallback_scans_newest_first_and_early_png(tmp_path, monkeypatch
     recorder._feed = _SilentFeed()
     recorder._frames_dir = frames_dir
     recorder._mover = type("_M", (), {"move": lambda _self, _p: None})()
-    recorder._mover_ok = True
-    recorder._mover_failed = False
+    recorder._mover_ok = 0
+    recorder._mover_failed = 0
     recorder._transport_missed = False
     recorder._first_frame_wait_s = 0.0
     recorder._ticks = 1
     recorder._capture({"base_pose": {"position": [0.0, 0.0, 0.0]}}, 0.02)
+    assert read_order == [bad, good]
     assert encoded == [b"ok-rgb"]
     assert recorder._transport_missed is True
 
