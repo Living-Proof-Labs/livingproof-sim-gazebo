@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -182,20 +183,21 @@ class SpecMismatch(Exception):
         )
         if reason == "duplicate_request":
             message = (
-                "multiple Gazebo realizations are registered for this world spec, so "
-                f"Gazebo was not started: expected id {_safe_repr(expected['id'])}, "
+                "multiple Gazebo realizations are registered for the requested world "
+                "spec, so Gazebo was not started: expected id "
+                f"{_safe_repr(expected['id'])}, "
                 f"version {_safe_repr(expected['version'])} "
                 "(duplicate realization files); "
                 f"received id {_safe_repr(received['id'])}, "
                 f"version {_safe_repr(received['version'])}, "
                 f"format {_safe_repr(received['format'])}. "
-                "Keep only one matching *.gazebo.json realization file for this world "
-                f"id and version in {location}."
+                "Keep only one matching *.gazebo.json realization file for the "
+                f"requested world id and version in {location}."
             )
         elif reason == "duplicate_document":
             message = (
                 "multiple Gazebo realizations are registered for the received world "
-                "spec, so Gazebo was not started: expected id "
+                "spec, so Gazebo was not started: requested id "
                 f"{_safe_repr(expected['id'])}, "
                 f"version {_safe_repr(expected['version'])}; "
                 f"received id {_safe_repr(received['id'])}, "
@@ -314,7 +316,10 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
         return []
     loaded = []
     for path in sorted(root.glob("*.gazebo.json")):
-        data = json.loads(path.read_text())
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SpecError(f"{path.name} is not valid JSON: {exc.msg}.") from exc
         if not isinstance(data, dict):
             raise SpecError(
                 f"{path.name} must contain a JSON object, got {type(data).__name__}."
@@ -2765,6 +2770,8 @@ def sdf_check(path: Path) -> dict:
         check=False,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
     )
     text = (done.stdout + done.stderr).strip()
@@ -2775,36 +2782,80 @@ def sdf_check(path: Path) -> dict:
     }
 
 
+def _kill_worker_group(proc: subprocess.Popen[str]) -> None:
+    """Best-effort kill of a worker process group on timeout."""
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, signal.SIGKILL)
+                return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
     env = os.environ.copy()
-    env.setdefault("GZ_IP", "127.0.0.1")
-    env.setdefault("GZ_PARTITION", f"livingproof_world_{uuid.uuid4().hex}")
+    if not env.get("GZ_IP"):
+        env["GZ_IP"] = "127.0.0.1"
+    if not env.get("GZ_PARTITION"):
+        env["GZ_PARTITION"] = f"livingproof_world_{uuid.uuid4().hex}"
     with tempfile.TemporaryDirectory(prefix="gazebo-world-") as tmp:
-        path = Path(tmp) / "world.sdf"
-        path.write_text(sdf)
-        done = subprocess.run(
+        tmp_path = Path(tmp)
+        path = tmp_path / "world.sdf"
+        scenario_path = tmp_path / "scenario.json"
+        path.write_text(sdf, encoding="utf-8")
+        scenario_path.write_text(
+            json.dumps(scenario, allow_nan=False), encoding="utf-8"
+        )
+        proc = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
                 "livingproof_sim_gazebo._world_worker",
                 str(path),
-                json.dumps(scenario),
+                f"@{scenario_path}",
             ],
-            check=False,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
             env=env,
+            start_new_session=True,
         )
-    if done.returncode != 0:
-        raise RuntimeError(
-            f"Gazebo worker failed ({done.returncode}): {done.stderr[-2000:]}"
-        )
-    lines = done.stdout.strip().splitlines()
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_worker_group(proc)
+            proc.communicate()
+            raise
+    if proc.returncode != 0:
+        detail = (stderr or stdout).strip()[-2000:]
+        raise RuntimeError(f"Gazebo worker failed ({proc.returncode}): {detail}")
+    lines = stdout.strip().splitlines()
     if not lines:
-        detail = (done.stderr or done.stdout).strip()[-2000:]
+        detail = (stderr or stdout).strip()[-2000:]
         raise RuntimeError(f"Gazebo worker returned no output: {detail}")
-    return json.loads(lines[-1])
+
+    def _reject_constant(token: str) -> None:
+        raise ValueError(f"non-finite JSON constant: {token}")
+
+    try:
+        payload = json.loads(lines[-1], parse_constant=_reject_constant)
+    except ValueError as exc:
+        detail = (stderr or stdout).strip()[-2000:]
+        suffix = f"; worker output: {detail}" if detail else ""
+        raise RuntimeError(f"Gazebo worker returned invalid JSON{suffix}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+            f"Gazebo worker returned non-object JSON payload ({type(payload).__name__})"
+        )
+    return payload
 
 
 def _aabb_within_tol_exact(

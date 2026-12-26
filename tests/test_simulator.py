@@ -859,15 +859,16 @@ def test_check_robots_own_model_non_mapping_raises_contract_validation_error():
         assert exc_info.value.key == "robot_model"
 
 
-def test_read_observation_invalid_json_includes_stderr_tail(tmp_path):
+def test_read_observation_invalid_json_omits_raw_stderr_and_stdout(tmp_path):
     import os
 
     from livingproof_sim_gazebo.simulator import _RobotWorkerSession
 
+    secret = "SYNTHETIC_SECRET_MARKER_9f3c"
     stderr_path = tmp_path / "worker.stderr"
-    stderr_path.write_text("fatal OGRE2 error on stderr\n", encoding="utf-8")
+    stderr_path.write_text(f"fatal OGRE2 error {secret}\n", encoding="utf-8")
     r_fd, w_fd = os.pipe()
-    os.write(w_fd, b"not-valid-json\n")
+    os.write(w_fd, f"not-valid-json {secret}\n".encode())
     os.close(w_fd)
     r_file = os.fdopen(r_fd, "r", encoding="utf-8")
     try:
@@ -883,8 +884,10 @@ def test_read_observation_invalid_json_includes_stderr_tail(tmp_path):
                 return 1
 
         session = _RobotWorkerSession(_FakeProc(), stderr_path)  # type: ignore[arg-type]
-        with pytest.raises(RuntimeError, match="fatal OGRE2 error on stderr"):
+        with pytest.raises(RuntimeError, match="category=invalid_json") as exc_info:
             session.read_observation()
+        assert secret not in str(exc_info.value)
+        assert secret in session.last_stderr
     finally:
         r_file.close()
 
@@ -896,7 +899,7 @@ def test_robot_loop_checks_nonzero_worker_exit_without_screencast(monkeypatch):
 
     class _BadExitSession:
         returncode = 137
-        last_stderr = "worker crashed on shutdown"
+        last_stderr = "worker crashed on shutdown SYNTHETIC_SECRET_MARKER_a1"
 
         def read_observation(self):
             return {
@@ -920,8 +923,10 @@ def test_robot_loop_checks_nonzero_worker_exit_without_screencast(monkeypatch):
     sim = sim_mod.GazeboSimulator()
     sim._period_steps = 20
     sim._timestep = 0.001
-    with pytest.raises(RuntimeError, match="rc=137.*worker crashed on shutdown"):
+    with pytest.raises(RuntimeError, match=r"rc=137.*category=worker_exit") as exc_info:
         sim._robot_loop("<sdf/>", {}, 0, {}, None)
+    assert "worker crashed on shutdown" not in str(exc_info.value)
+    assert "SYNTHETIC_SECRET_MARKER_a1" not in str(exc_info.value)
 
 
 def test_point_box_within_probe_tol_validates_tol():
@@ -1377,3 +1382,207 @@ def test_validate_time_span_rejects_overflow_and_uint64_in_all_modes(monkeypatch
     )
     obs = sim.run_with_robot({"steps": 0}, _DummyRobot())  # type: ignore[arg-type]
     assert len(obs) == 1 and obs[0].time_s == 0.0
+
+
+def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
+    tmp_path, monkeypatch
+):
+    import os
+    import select
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    secret = "SYNTHETIC_SECRET_MARKER_t42"
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text(f"raw stderr {secret}\n", encoding="utf-8")
+
+    # Timeout path sets _killed and skips the 20s wait on close().
+    monkeypatch.setattr(select, "select", lambda *_a, **_kw: ([], [], []))
+
+    from types import SimpleNamespace
+
+    class _TimeoutProc:
+        stdout = SimpleNamespace(closed=True)
+        stdin = None
+        stderr = None
+
+        def __init__(self):
+            self.killed = False
+            self.wait_timeouts = []
+
+        def kill(self):
+            self.killed = True
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            return -9
+
+    tp = _TimeoutProc()
+    sess = sim_mod._RobotWorkerSession(tp, stderr_path)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="category=worker_timeout") as exc_info:
+        sess.read_observation()
+    assert secret not in str(exc_info.value)
+    assert tp.killed is True
+    sess.close()
+    assert sim_mod.CLOSE_WAIT_TIMEOUT_S not in tp.wait_timeouts
+
+    # EOF path classifies worker_exit without leaking raw stderr.
+    r_fd, w_fd = os.pipe()
+    os.close(w_fd)
+    r_file = os.fdopen(r_fd, "r", encoding="utf-8")
+    try:
+        monkeypatch.setattr(select, "select", lambda r, *_a, **_kw: (r, [], []))
+
+        class _EofProc:
+            stdout = r_file
+            stdin = None
+            stderr = None
+
+            def kill(self):
+                raise AssertionError("fallback kill should not run on EOF")
+
+            def wait(self, timeout=None):
+                return 2
+
+        sess_eof = sim_mod._RobotWorkerSession(_EofProc(), stderr_path)  # type: ignore[arg-type]
+        with pytest.raises(
+            RuntimeError, match=r"category=worker_exit, rc=2"
+        ) as exc_eof:
+            sess_eof.read_observation()
+        assert secret not in str(exc_eof.value)
+        assert secret in sess_eof.last_stderr
+    finally:
+        r_file.close()
+
+    # Empty GZ_IP / GZ_PARTITION are replaced with isolated defaults.
+    monkeypatch.setenv("GZ_IP", "")
+    monkeypatch.setenv("GZ_PARTITION", "")
+    env = sim_mod._transport_env("robot")
+    assert env["GZ_IP"] == "127.0.0.1"
+    assert env["GZ_PARTITION"].startswith("livingproof_robot_")
+
+
+def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
+    import importlib
+    import os
+    import subprocess
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    for bad_out in ('{"samples": [NaN]}\n', "[1, 2]\n", '{"samples": "bad"}\n'):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *args, out=bad_out, **kwargs: subprocess.CompletedProcess(
+                args[0], 0, stdout=out, stderr=""
+            ),
+        )
+        with pytest.raises(RuntimeError, match="invalid JSON"):
+            sim_mod._worker("<sdf/>", 1, 1)
+
+    callbacks = {}
+    server_cfg = {"return_value": True, "boom": False}
+
+    class _Pos:
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 1.0
+
+    class _Pose:
+        def pos(self):
+            return _Pos()
+
+    class _Info:
+        def __init__(self, iterations, paused=False):
+            self.iterations = iterations
+            self.paused = paused
+
+    class _Link:
+        def __init__(self, _ent):
+            pass
+
+        def world_pose(self, _ecm):
+            if server_cfg["boom"]:
+                raise AssertionError("trial callback boom")
+            return _Pose()
+
+    class _Model:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, _name):
+            return 1
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return 1
+
+    class _Server:
+        def run(self, _blocking, total, _paused):
+            callbacks["post"](_Info(0, paused=True), None)
+            callbacks["post"](_Info(total), None)
+            return server_cfg["return_value"]
+
+    class _TestFixture:
+        def __init__(self, _path):
+            pass
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Link = _Link
+    gz_sim8.Model = _Model
+    gz_sim8.TestFixture = _TestFixture
+    gz_sim8.World = _World
+    gz_sim8.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._trial_worker")
+        monkeypatch.setenv("GZ_IP", "")
+        monkeypatch.setenv("GZ_PARTITION", "")
+        worker.configure_transport_env()
+        assert os.environ["GZ_IP"] == "127.0.0.1"
+        assert os.environ["GZ_PARTITION"].startswith("livingproof_trial_")
+
+        sdf_path = tmp_path / "world.sdf"
+        sdf_path.write_text("<sdf/>", encoding="utf-8")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["_trial_worker", str(sdf_path), '{"periods": 1, "period_steps": 1}'],
+        )
+        server_cfg.update({"return_value": False, "boom": False})
+        with pytest.raises(RuntimeError, match="server.run\\(\\) returned False"):
+            worker.main()
+
+        server_cfg.update({"return_value": True, "boom": True})
+        with pytest.raises(AssertionError, match="trial callback boom"):
+            worker.main()
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._trial_worker"] = prev

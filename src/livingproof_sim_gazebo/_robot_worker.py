@@ -13,7 +13,6 @@ import math
 import os
 import sys
 import time
-import traceback
 import uuid
 from collections.abc import Sequence
 from contextlib import suppress
@@ -4635,12 +4634,12 @@ class ScreencastRecorder:
                     if saved is not None:
                         break
                 if saved is not None:
-                    self._transport_missed = True
                     break
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.02)
         if latest is not None:
+            self._transport_missed = False
             self._encoder.encode(latest[1], time_s)
             return
         self._transport_missed = True
@@ -4769,8 +4768,10 @@ def configure_transport_env() -> None:
     GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
     """
 
-    os.environ.setdefault("GZ_IP", "127.0.0.1")
-    os.environ.setdefault("GZ_PARTITION", f"livingproof_screencast_{uuid.uuid4().hex}")
+    if not os.environ.get("GZ_IP"):
+        os.environ["GZ_IP"] = "127.0.0.1"
+    if not os.environ.get("GZ_PARTITION"):
+        os.environ["GZ_PARTITION"] = f"livingproof_screencast_{uuid.uuid4().hex}"
 
 
 def make_post_update(
@@ -4863,7 +4864,7 @@ def make_post_update(
             sim_time_s = _sim_time_seconds(info)
             if sim_time_s is not None:
                 state["sim_time_s"] = sim_time_s
-        except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -4994,7 +4995,7 @@ def main() -> None:
             )
             for jname, total_tau in tau_by_joint.items():
                 state["joints"][jname].set_force(ecm, [total_tau])
-        except (RuntimeError, KeyError, TypeError, ValueError, IndexError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = f"{type(exc).__name__}: {exc}"
 
@@ -5052,10 +5053,12 @@ def main() -> None:
     if cast is not None:
         try:
             paused_started = cast.finish(fixture.server())
-        except BaseException:
+        except BaseException as exc:
             if cast.paused_server_started:
                 with suppress(OSError):
-                    traceback.print_exc(file=sys.stderr)
+                    sys.stderr.write(
+                        f"screencast_finish_failed: {type(exc).__name__}\n"
+                    )
                     sys.stdout.flush()
                     sys.stderr.flush()
                 os._exit(1)

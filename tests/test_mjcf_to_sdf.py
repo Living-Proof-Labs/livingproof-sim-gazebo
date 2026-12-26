@@ -4675,3 +4675,45 @@ def test_duplicate_body_site_and_multiple_nonfree_joints_rejected(tmp_path):
     )
     with pytest.raises(ContractValidationError, match="multiple non-free joints"):
         _translate_xml(tmp_path, multi_joints)
+
+
+def test_expand_includes_detects_self_and_mutual_cycles(tmp_path):
+    from livingproof_sim_gazebo.mjcf_to_sdf import translate_robot
+
+    self_xml = tmp_path / "self.xml"
+    self_xml.write_text(
+        '<mujoco><include file="self.xml"/><worldbody><body name="base">'
+        "<freejoint/></body></worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    digest_self = hashlib.sha256(self_xml.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="MJCF include cycle detected"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(self_xml),
+                "sha256": digest_self,
+                "base_body": "base",
+                "actuators": [],
+            }
+        )
+
+    a_xml = tmp_path / "a.xml"
+    b_xml = tmp_path / "b.xml"
+    a_xml.write_text(
+        '<mujoco><include file="b.xml"/><worldbody><body name="base">'
+        "<freejoint/></body></worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    b_xml.write_text('<mujoco><include file="a.xml"/></mujoco>', encoding="utf-8")
+    digest_a = hashlib.sha256(a_xml.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="MJCF include cycle detected"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(a_xml),
+                "sha256": digest_a,
+                "base_body": "base",
+                "actuators": [],
+            }
+        )

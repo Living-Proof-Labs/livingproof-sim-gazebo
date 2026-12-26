@@ -17,8 +17,10 @@ def configure_transport_env() -> None:
     GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
     """
 
-    os.environ.setdefault("GZ_IP", "127.0.0.1")
-    os.environ.setdefault("GZ_PARTITION", f"livingproof_world_{uuid.uuid4().hex}")
+    if not os.environ.get("GZ_IP"):
+        os.environ["GZ_IP"] = "127.0.0.1"
+    if not os.environ.get("GZ_PARTITION"):
+        os.environ["GZ_PARTITION"] = f"livingproof_world_{uuid.uuid4().hex}"
 
 
 if __name__ == "__main__":
@@ -101,11 +103,21 @@ def yaw_deg(pose):
     return math.degrees(math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z)))
 
 
+def _require_entity(entity, kind: str, name: str):
+    if type(entity) is int and entity == 0:
+        raise RuntimeError(f"Gazebo world is missing {kind} {_safe_repr(name)}")
+    return entity
+
+
 def read_back(world, ecm, names, markers, *, include_probe: bool = True):
     """World boxes, rotations, place poses and probe centre, or None until boxes exist."""
     boxes, rot, quats = {}, {}, {}
     for n in names:
-        link = Link(Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link"))
+        model_ent = _require_entity(world.model_by_name(ecm, n), "model", n)
+        link_ent = _require_entity(
+            Model(model_ent).link_by_name(ecm, "link"), "link", f"{n}/link"
+        )
+        link = Link(link_ent)
         local_box = link.axis_aligned_box(ecm)
         if local_box is None:
             return None
@@ -116,9 +128,14 @@ def read_back(world, ecm, names, markers, *, include_probe: bool = True):
         rot[n] = rotation_deg(pose)
         quats[n] = quat_list(pose)
     places = {}
-    model = Model(world.model_by_name(ecm, "places"))
+    places_ent = _require_entity(world.model_by_name(ecm, "places"), "model", "places")
+    model = Model(places_ent)
     for marker in markers:
-        pose = Link(model.link_by_name(ecm, marker.replace("/", "--"))).world_pose(ecm)
+        link_name = marker.replace("/", "--")
+        link_ent = _require_entity(
+            model.link_by_name(ecm, link_name), "link", f"places/{link_name}"
+        )
+        pose = Link(link_ent).world_pose(ecm)
         if pose is None:
             return None
         xyz = vec(pose.pos())
@@ -232,11 +249,18 @@ def reset_main(path, scenario):
             world = World(world_entity(ecm))
             if not state["enabled"]:
                 for n in names:
-                    Link(
-                        Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
-                    ).enable_bounding_box_checks(ecm, True)
+                    model_ent = _require_entity(world.model_by_name(ecm, n), "model", n)
+                    link_ent = _require_entity(
+                        Model(model_ent).link_by_name(ecm, "link"),
+                        "link",
+                        f"{n}/link",
+                    )
+                    Link(link_ent).enable_bounding_box_checks(ecm, True)
                 state["enabled"] = True
-            probe = Model(world.model_by_name(ecm, "probe"))
+            probe_ent = _require_entity(
+                world.model_by_name(ecm, "probe"), "model", "probe"
+            )
+            probe = Model(probe_ent)
             v = drive_speed if state["phase"] == "drive" else 0.0
             if state["phase"] == "hold":
                 return  # keep the driven pose until the reset
@@ -257,9 +281,13 @@ def reset_main(path, scenario):
                 if read is not None:
                     state[phase] = read  # first complete read of the phase
             elif phase == "drive":
-                pose = Link(
-                    Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
-                ).world_pose(ecm)
+                probe_ent = _require_entity(
+                    world.model_by_name(ecm, "probe"), "model", "probe"
+                )
+                ball_ent = _require_entity(
+                    Model(probe_ent).link_by_name(ecm, "ball"), "link", "probe/ball"
+                )
+                pose = Link(ball_ent).world_pose(ecm)
                 if pose is not None:
                     x = pose.pos().x()
                     if not math.isfinite(x):
@@ -310,17 +338,52 @@ def reset_main(path, scenario):
     print(json.dumps({"before": state["before"], "moved_x": moved}, allow_nan=False))
 
 
-def main():
-    path, scenario = Path(sys.argv[1]), json.loads(sys.argv[2])
+def _load_scenario(raw: str) -> dict:
+    if raw.startswith("@"):
+        text = Path(raw[1:]).read_text(encoding="utf-8")
+    else:
+        text = raw
+    try:
+        scenario = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"invalid scenario JSON: {exc.msg}") from exc
+    if not isinstance(scenario, dict):
+        raise SystemExit("expected scenario JSON object")
     if "models" not in scenario or "markers" not in scenario:
         raise SystemExit(
             "expected scenario.models (geometry names from the world spec) and "
             "scenario.markers (place marker names)"
         )
+    if not isinstance(scenario["models"], list) or not all(
+        isinstance(name, str) for name in scenario["models"]
+    ):
+        raise SystemExit("expected scenario.models to be a list of strings")
+    if not isinstance(scenario["markers"], list) or not all(
+        isinstance(name, str) for name in scenario["markers"]
+    ):
+        raise SystemExit("expected scenario.markers to be a list of strings")
+    if (
+        "run" in scenario
+        and scenario["run"] is not None
+        and not isinstance(scenario["run"], dict)
+    ):
+        raise SystemExit("expected scenario.run to be an object")
+    if "reset" in scenario and not isinstance(scenario["reset"], dict):
+        raise SystemExit("expected scenario.reset to be an object")
+    return scenario
+
+
+def main():
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: _world_worker <world.sdf> <scenario-json|@file>")
+    path = Path(sys.argv[1])
+    scenario = _load_scenario(sys.argv[2])
     if "reset" in scenario:
         return reset_main(path, scenario)
     names = scenario["models"]
     run = scenario.get("run")
+    if run and "dt" not in scenario:
+        raise SystemExit("expected scenario.dt when scenario.run is provided")
     steps = (
         5
         if not run
@@ -371,19 +434,30 @@ def main():
             world = World(world_entity(ecm))
             if not state["enabled"]:
                 for n in names:
-                    Link(
-                        Model(world.model_by_name(ecm, n)).link_by_name(ecm, "link")
-                    ).enable_bounding_box_checks(ecm, True)
+                    model_ent = _require_entity(world.model_by_name(ecm, n), "model", n)
+                    link_ent = _require_entity(
+                        Model(model_ent).link_by_name(ecm, "link"),
+                        "link",
+                        f"{n}/link",
+                    )
+                    Link(link_ent).enable_bounding_box_checks(ecm, True)
                 if run:
-                    Link(
-                        Model(world.model_by_name(ecm, "probe")).link_by_name(
-                            ecm, "ball"
-                        )
-                    ).enable_velocity_checks(ecm, True)
+                    probe_ent = _require_entity(
+                        world.model_by_name(ecm, "probe"), "model", "probe"
+                    )
+                    ball_ent = _require_entity(
+                        Model(probe_ent).link_by_name(ecm, "ball"),
+                        "link",
+                        "probe/ball",
+                    )
+                    Link(ball_ent).enable_velocity_checks(ecm, True)
                 state["enabled"] = True
             if not run:
                 return
-            probe = Model(world.model_by_name(ecm, "probe"))
+            probe_ent = _require_entity(
+                world.model_by_name(ecm, "probe"), "model", "probe"
+            )
+            probe = Model(probe_ent)
             t = info.iterations * scenario["dt"]
             vx = vy = 0.0
             if t > run["settle"] and coord is not None:
@@ -393,7 +467,10 @@ def main():
                     if state["samples"]:
                         pos = state["samples"][-1][coord]
                     else:
-                        pose = Link(probe.link_by_name(ecm, "ball")).world_pose(ecm)
+                        ball_ent = _require_entity(
+                            probe.link_by_name(ecm, "ball"), "link", "probe/ball"
+                        )
+                        pose = Link(ball_ent).world_pose(ecm)
                         if pose is None:
                             pos = None
                         else:
@@ -429,9 +506,13 @@ def main():
                 if read is not None:
                     state["read"] = read
                 return
-            ball = Link(
-                Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
+            probe_ent = _require_entity(
+                world.model_by_name(ecm, "probe"), "model", "probe"
             )
+            ball_ent = _require_entity(
+                Model(probe_ent).link_by_name(ecm, "ball"), "link", "probe/ball"
+            )
+            ball = Link(ball_ent)
             pose, vel = ball.world_pose(ecm), ball.world_linear_velocity(ecm)
             if pose is None or vel is None:
                 return

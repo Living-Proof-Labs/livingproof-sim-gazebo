@@ -161,3 +161,196 @@ def test_colliding_output_paths_fail_before_engine_or_writes(tmp_path):
         assert "must name different files" in result.stderr
         assert target.read_bytes() == b"original evidence"
     assert not (tmp_path / "new-file").exists()
+
+
+def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
+    import ast
+    import sys
+    import types
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli
+
+    src = Path(__file__).resolve().parents[1] / "src" / "livingproof_sim_gazebo"
+    tree = ast.parse((src / "_worker.py").read_text(encoding="utf-8"))
+    main_guard = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "__name__"
+    )
+    call_lines = [
+        node.lineno
+        for node in main_guard.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "configure_transport_env"
+    ]
+    gz_lines = [
+        node.lineno
+        for node in tree.body
+        if (
+            isinstance(node, ast.Import)
+            and any(alias.name.startswith("gz.") for alias in node.names)
+        )
+        or (isinstance(node, ast.ImportFrom) and (node.module or "").startswith("gz."))
+    ]
+    assert call_lines and gz_lines and min(call_lines) < min(gz_lines)
+
+    callbacks = {}
+    server_cfg = {"return_value": True, "z": 1.0, "boom": False}
+
+    class _Pos:
+        def z(self):
+            return server_cfg["z"]
+
+    class _Pose:
+        def pos(self):
+            return _Pos()
+
+    class _Info:
+        def __init__(self, iterations, paused=False):
+            self.iterations = iterations
+            self.paused = paused
+
+    class _Link:
+        def __init__(self, _ent):
+            pass
+
+        def world_pose(self, _ecm):
+            if server_cfg["boom"]:
+                raise AssertionError("demo callback boom")
+            return _Pose()
+
+    class _Model:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, _name):
+            return 1
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return 1
+
+    class _Server:
+        def run(self, _blocking, steps, _paused):
+            callbacks["post"](_Info(0, paused=True), None)
+            for idx in range(1, steps + 1):
+                callbacks["post"](_Info(idx), None)
+            return server_cfg["return_value"]
+
+    class _TestFixture:
+        def __init__(self, _path):
+            pass
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Link = _Link
+    gz_sim8.Model = _Model
+    gz_sim8.TestFixture = _TestFixture
+    gz_sim8.World = _World
+    gz_sim8.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+
+    import importlib
+
+    worker = importlib.import_module("livingproof_sim_gazebo._worker")
+    monkeypatch.setenv("GZ_IP", "")
+    monkeypatch.setenv("GZ_PARTITION", "")
+    worker.configure_transport_env()
+    assert os.environ["GZ_IP"] == "127.0.0.1"
+    assert os.environ["GZ_PARTITION"].startswith("livingproof_demo_")
+
+    sdf_path = tmp_path / "falling.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "0"])
+    with pytest.raises(SystemExit, match="positive integer"):
+        worker.main()
+
+    monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "2"])
+    server_cfg.update({"return_value": False, "z": 1.0, "boom": False})
+    with pytest.raises(RuntimeError, match="server.run\\(\\) returned False"):
+        worker.main()
+
+    server_cfg.update({"return_value": True, "z": float("nan"), "boom": False})
+    with pytest.raises(RuntimeError, match="non-finite ball z"):
+        worker.main()
+
+    server_cfg.update({"return_value": True, "z": 1.0, "boom": True})
+    with pytest.raises(AssertionError, match="demo callback boom"):
+        worker.main()
+
+    # cli.main rejects NaN/non-dict JSON evidence and isolates GZ_IP/GZ_PARTITION.
+    popen_calls = []
+
+    class _FakeProc:
+        pid = 999999
+        returncode = 0
+
+        def __init__(self, stdout):
+            self._stdout = stdout
+
+        def communicate(self, timeout=None):
+            return self._stdout, ""
+
+    monkeypatch.setattr(
+        cli, "identity", lambda _t: {"engine": "Gazebo Sim, version 8."}
+    )
+    monkeypatch.setenv("GZ_IP", "")
+    monkeypatch.setenv("GZ_PARTITION", "")
+    for bad_out in ('{"z": NaN}\n', "[1, 2]\n", "   \n"):
+        monkeypatch.setattr(
+            cli.subprocess,
+            "Popen",
+            lambda *args, out=bad_out, **kwargs: (
+                popen_calls.append(kwargs) or _FakeProc(out)
+            ),
+        )
+        monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+        assert cli.main() == 2
+    assert popen_calls[0]["encoding"] == "utf-8"
+    assert popen_calls[0]["errors"] == "replace"
+    assert popen_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
+    assert popen_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_demo_")
+
+    # killpg ProcessLookupError race during timeout still returns 124 cleanly.
+    class _TimeoutProc:
+        pid = 999998
+        returncode = -9
+
+        def __init__(self):
+            self.calls = 0
+
+        def communicate(self, timeout=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
+            return "", ""
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _TimeoutProc())
+    monkeypatch.setattr(
+        cli.os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError())
+    )
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    assert cli.main() == 124

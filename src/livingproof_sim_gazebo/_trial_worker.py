@@ -16,8 +16,10 @@ def configure_transport_env() -> None:
     GZ_IP and GZ_PARTITION when it starts. Explicit caller values are kept.
     """
 
-    os.environ.setdefault("GZ_IP", "127.0.0.1")
-    os.environ.setdefault("GZ_PARTITION", f"livingproof_trial_{uuid.uuid4().hex}")
+    if not os.environ.get("GZ_IP"):
+        os.environ["GZ_IP"] = "127.0.0.1"
+    if not os.environ.get("GZ_PARTITION"):
+        os.environ["GZ_PARTITION"] = f"livingproof_trial_{uuid.uuid4().hex}"
 
 
 if __name__ == "__main__":
@@ -56,26 +58,43 @@ def main():
     total_steps = _total_steps(periods, period_steps)
     fixture = TestFixture(str(path))
     samples = []
+    state = {"error": None}
 
     def post(info, ecm):
-        if info.iterations % period_steps:
+        if state["error"] is not None or getattr(info, "paused", False):
             return
-        world = World(world_entity(ecm))
-        pose = Link(
-            Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
-        ).world_pose(ecm)
-        if pose is None:
-            raise RuntimeError(f"probe pose unavailable at iteration {info.iterations}")
-        position = [pose.pos().x(), pose.pos().y(), pose.pos().z()]
-        if not all(math.isfinite(value) for value in position):
-            raise RuntimeError(f"non-finite probe state at iteration {info.iterations}")
-        samples.append(position)
+        try:
+            if info.iterations % period_steps:
+                return
+            world = World(world_entity(ecm))
+            pose = Link(
+                Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
+            ).world_pose(ecm)
+            if pose is None:
+                raise RuntimeError(
+                    f"probe pose unavailable at iteration {info.iterations}"
+                )
+            position = [pose.pos().x(), pose.pos().y(), pose.pos().z()]
+            if not all(math.isfinite(value) for value in position):
+                raise RuntimeError(
+                    f"non-finite probe state at iteration {info.iterations}"
+                )
+            samples.append(position)
+        except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
+            if state["error"] is None:
+                state["error"] = exc
 
     fixture.on_post_update(post)
     fixture.finalize()
     if total_steps:  # run(..., 0, ...) would run forever
-        fixture.server().run(True, total_steps, False)
-    print(json.dumps({"samples": samples}))
+        ran = fixture.server().run(True, total_steps, False)
+        if state["error"] is not None:
+            raise state["error"]
+        if ran is False:
+            raise RuntimeError(
+                "Gazebo server.run() returned False before completing trial steps"
+            )
+    print(json.dumps({"samples": samples}, allow_nan=False))
 
 
 if __name__ == "__main__":

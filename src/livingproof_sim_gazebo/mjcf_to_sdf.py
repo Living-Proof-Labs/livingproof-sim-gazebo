@@ -314,7 +314,9 @@ def _pose_str(
     return " ".join(repr(float(v)) for v in (pos[0], pos[1], pos[2], r, p, y))
 
 
-def _expand_includes(element: ET.Element, base_dir: Path) -> None:
+def _expand_includes(
+    element: ET.Element, base_dir: Path, _active: frozenset[Path] = frozenset()
+) -> None:
     """Replace <include file="..."/> children in-place with included children."""
     i = 0
     while i < len(element):
@@ -324,16 +326,18 @@ def _expand_includes(element: ET.Element, base_dir: Path) -> None:
             if not rel:
                 raise ValueError("<include> element missing file attribute.")
             inc_path = (base_dir / rel).resolve()
+            if inc_path in _active:
+                raise ValueError(f"MJCF include cycle detected: {inc_path}")
             if not inc_path.is_file():
                 raise FileNotFoundError(f"MJCF include file not found: {inc_path}")
             inc_root = ET.parse(inc_path).getroot()
-            _expand_includes(inc_root, inc_path.parent)
+            _expand_includes(inc_root, inc_path.parent, _active | {inc_path})
             element.remove(child)
             for offset, inc_child in enumerate(list(inc_root)):
                 element.insert(i + offset, inc_child)
             i += len(inc_root)
         else:
-            _expand_includes(child, base_dir)
+            _expand_includes(child, base_dir, _active)
             i += 1
 
 
@@ -709,7 +713,7 @@ def translate_robot(
         )
 
     root = ET.parse(model_path).getroot()
-    _expand_includes(root, model_path.parent)
+    _expand_includes(root, model_path.parent, frozenset({model_path.resolve()}))
 
     compiler_attrs: dict[str, str] = {}
     for comp_el in root.findall("compiler"):
