@@ -4268,3 +4268,6 @@ def test_translate_robot_normalizes_start_pose_yaw(tmp_path):
     assert spec_huge.initial_link_states["base"]["quat"] == pytest.approx(
         spec_expected_huge.initial_link_states["base"]["quat"], abs=1e-12
     )
+    spec_sub = translate_robot(model, start_pose=(0.0, 0.0, -5e-324))
+    qz = spec_sub.initial_link_states["base"]["quat"][3]
+    assert qz == 0.0 and math.copysign(1.0, qz) == 1.0

@@ -570,22 +570,28 @@ def pitched_ramp_box(
     )
 
 
+def _fraction_to_float(val: Fraction) -> float:
+    try:
+        return float(val)
+    except OverflowError:
+        return -math.inf if val < 0 else math.inf
+
+
 def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
     """Eight world-frame corners of a pitched ramp box."""
     local_size, _, quat = pitched_ramp_box(geometry)
     centre = geometry["centre"]
-    if any(2.0 * (0.5 * v) != v for v in local_size):
+    c0, c1, c2 = float(centre[0]), float(centre[1]), float(centre[2])
+    if all(math.isfinite(v) for v in (*local_size, *quat, c0, c1, c2)) and any(
+        2.0 * (0.5 * v) != v for v in local_size
+    ):
         q_f = (
             Fraction(quat[0]),
             Fraction(quat[1]),
             Fraction(quat[2]),
             Fraction(quat[3]),
         )
-        c_f = (
-            Fraction(float(centre[0])),
-            Fraction(float(centre[1])),
-            Fraction(float(centre[2])),
-        )
+        c_f = (Fraction(c0), Fraction(c1), Fraction(c2))
         hx_f, hy_f, hz_f = (Fraction(v) / 2 for v in local_size)
         corners_exact: list[tuple[float, float, float]] = []
         for sx_i in (-1, 1):
@@ -596,9 +602,9 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
                     )
                     corners_exact.append(
                         (
-                            float(c_f[0] + off_f[0]),
-                            float(c_f[1] + off_f[1]),
-                            float(c_f[2] + off_f[2]),
+                            _fraction_to_float(c_f[0] + off_f[0]),
+                            _fraction_to_float(c_f[1] + off_f[1]),
+                            _fraction_to_float(c_f[2] + off_f[2]),
                         )
                     )
         return corners_exact
@@ -1585,6 +1591,13 @@ def _abs_diff_gt(a: float | Fraction, b: float | Fraction, tol: float) -> bool:
     return abs(a - b) > tol
 
 
+def _fmt_bound(value: float | Fraction) -> str:
+    fv = float(value)
+    if isinstance(value, Fraction) and Fraction(fv) != value:
+        return f"{fv!r} (rounded from exact extent)"
+    return repr(fv)
+
+
 def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None:
     name = geometry.get("name")
     if type(name) is not str or not name:
@@ -1622,16 +1635,17 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             if off_floor:
                 return (
                     f"geometry {name!r} ({role}) must stand on the floor "
-                    f"(bottom at z = 0, got {float(bottom)!r})"
+                    f"(bottom at z = 0, got {_fmt_bound(bottom)})"
                 )
+            wall_limit = wall_height - _BOUND_EPS
             too_high = (
-                top >= Fraction(wall_height) - Fraction(_BOUND_EPS)
+                top >= Fraction(wall_limit)
                 if isinstance(top, Fraction)
-                else top >= wall_height - _BOUND_EPS
+                else top >= wall_limit
             )
             if too_high:
                 return (
-                    f"geometry {name!r} ({role}) top z = {float(top)!r} must be below "
+                    f"geometry {name!r} ({role}) top z = {_fmt_bound(top)} must be below "
                     f"wall_height {wall_height!r}"
                 )
         return None
@@ -1771,16 +1785,17 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         if off_floor:
             return (
                 f"geometry {name!r} (ramp) must stand on the floor "
-                f"(bottom at z = 0, got {float(bottom)!r})"
+                f"(bottom at z = 0, got {_fmt_bound(bottom)})"
             )
+        wall_limit = wall_height - _BOUND_EPS
         too_high = (
-            top >= Fraction(wall_height) - Fraction(_BOUND_EPS)
+            top >= Fraction(wall_limit)
             if isinstance(top, Fraction)
-            else top >= wall_height - _BOUND_EPS
+            else top >= wall_limit
         )
         if too_high:
             return (
-                f"geometry {name!r} (ramp) top z = {float(top)!r} must be below "
+                f"geometry {name!r} (ramp) top z = {_fmt_bound(top)} must be below "
                 f"wall_height {wall_height!r}"
             )
         return None
@@ -2259,10 +2274,10 @@ def _v(values) -> str:
 
 
 def _pose(xyz, yaw_deg=0.0) -> str:
-    yaw = math.remainder(float(yaw_deg), 360.0)
-    if yaw == 0.0:
-        yaw = 0.0
-    return f"{_v(xyz)} 0 0 {math.radians(yaw)!r}"
+    rad = math.radians(math.remainder(float(yaw_deg), 360.0))
+    if rad == 0.0:
+        rad = 0.0
+    return f"{_v(xyz)} 0 0 {rad!r}"
 
 
 def _pose_rpy(xyz, rpy: tuple[float, float, float]) -> str:
