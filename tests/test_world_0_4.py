@@ -15801,3 +15801,550 @@ def test_sensor_rot_cancel_cross_prop_err_and_rangefinder_branches():
         )
     assert spy_sub_dir.call_count == 1
     assert got_sub_dir["rf_subdir"] == [4.5]
+
+
+def test_framequat_and_frame_axes_exact_fallbacks():
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    zero3 = (0.0, 0.0, 0.0)
+    ident = (1.0, 0.0, 0.0, 0.0)
+
+    def _state(quat):
+        return {
+            "pos": zero3,
+            "quat": quat,
+            "linvel": zero3,
+            "angvel": zero3,
+            "linacc": zero3,
+        }
+
+    def _ref(local_quat=ident):
+        return {"link": "r", "local_pos": zero3, "local_quat": local_quat}
+
+    # Exact helper checks including zero, signed-zero underflow, subnormal, extreme ratio, and near-ties.
+    assert worker_mod._normalize_quat_exact(
+        (Fraction(0), Fraction(0), Fraction(0), Fraction(0))
+    ) == [1.0, 0.0, 0.0, 0.0]
+    neg_uf = worker_mod._normalize_quat_exact(
+        (Fraction(1), Fraction(-1, 2**1075), Fraction(0), Fraction(0))
+    )
+    assert neg_uf[0] == 1.0 and neg_uf[1] == 0.0
+    assert math.copysign(1.0, neg_uf[1]) == -1.0
+    assert worker_mod._normalize_quat_exact(
+        (Fraction(1e308), Fraction(1e-322), Fraction(0), Fraction(0))
+    ) == [1.0, 0.0, 0.0, 0.0]
+    assert worker_mod._normalize_quat_exact(
+        (Fraction(1e-322), Fraction(1.5e-322), Fraction(0), Fraction(0))
+    ) == [0.5547001962252291, 0.8320502943378437, 0.0, 0.0]
+    near_one_up = worker_mod._normalize_quat_exact(
+        (Fraction(2**27), Fraction(1), Fraction(0), Fraction(0))
+    )
+    assert near_one_up[0] == 1.0
+    assert near_one_up[1] == 7.450580596923828e-09
+    near_one_dn = worker_mod._normalize_quat_exact(
+        (Fraction(2**26), Fraction(1), Fraction(0), Fraction(0))
+    )
+    assert near_one_dn[0] == math.nextafter(1.0, 0.0)
+    assert near_one_dn[1] == 1.4901161193847655e-08
+
+    # framequat: O(1) quat_mul cancellation (no ref).
+    got = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fq",
+                "type": "framequat",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": (0.66, -0.8800000000000001, 0.0, 0.0),
+            },
+            {
+                "name": "fy",
+                "type": "frameyaxis",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": (0.66, -0.8800000000000001, 0.0, 0.0),
+            },
+            {
+                "name": "fz",
+                "type": "framezaxis",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": (0.66, -0.8800000000000001, 0.0, 0.0),
+            },
+        ],
+        {"b": _state((0.6, 0.8, 0.0, 0.0))},
+        (0.0, 0.0, -9.81),
+    )
+    assert got["fq"] == [1.0, 4.037174635000572e-18, 0.0, 0.0]
+    assert got["fy"] == [0.0, 1.0, 8.074349270001144e-18]
+    assert got["fz"] == [0.0, -8.074349270001144e-18, 1.0]
+
+    # framequat: subnormal local_quat and subnormal lquat.
+    got_sub = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fq_l",
+                "type": "framequat",
+                "link": "b1",
+                "local_pos": zero3,
+                "local_quat": (1e-322, 1.5e-322, 0.0, 0.0),
+            },
+            {
+                "name": "fq_b",
+                "type": "framequat",
+                "link": "b2",
+                "local_pos": zero3,
+                "local_quat": ident,
+            },
+            {
+                "name": "fy_sub",
+                "type": "frameyaxis",
+                "link": "b3",
+                "local_pos": zero3,
+                "local_quat": ident,
+            },
+        ],
+        {
+            "b1": _state(ident),
+            "b2": _state((3e-322, 4e-322, 0.0, 0.0)),
+            "b3": _state((1e-320, 2e-320, 0.0, 0.0)),
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_sub["fq_l"] == [0.5547001962252291, 0.8320502943378437, 0.0, 0.0]
+    assert got_sub["fq_b"] == [0.6015767391116985, 0.7988150142302881, 0.0, 0.0]
+    assert got_sub["fy_sub"] == [0.0, -0.6, 0.8]
+
+    # framequat and frame*axis with ref: different scale, near-cancel, exact 90°, identical, subnormal ref.
+    ref_cases = [
+        (
+            "scale",
+            (0.6, 0.8, 0.0, 0.0),
+            (3.0, 4.0, 0.0, 0.0),
+            ident,
+            [1.0, 4.440892098500626e-17, 0.0, 0.0],
+            [0.0, 1.0, 8.881784197001252e-17],
+            [0.0, -8.881784197001252e-17, 1.0],
+        ),
+        (
+            "near",
+            (0.6, 0.8, 0.0, 0.0),
+            (0.6, 0.8 + 1e-16, 0.0, 0.0),
+            ident,
+            [1.0, -6.661338147750938e-17, 0.0, 0.0],
+            [0.0, 1.0, -1.3322676295501876e-16],
+            [0.0, 1.3322676295501876e-16, 1.0],
+        ),
+        (
+            "ident",
+            (0.6, 0.8, 0.0, 0.0),
+            (0.6, 0.8, 0.0, 0.0),
+            ident,
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            "subref",
+            ident,
+            (1e-320, 1.5e-320, 0.0, 0.0),
+            ident,
+            [0.5547001962252291, -0.8320502943378437, 0.0, 0.0],
+            None,
+            None,
+        ),
+    ]
+    for label, bq, rq, rlocal, exp_fq, exp_fy, exp_fz in ref_cases:
+        sensors = [
+            {
+                "name": f"fq_{label}",
+                "type": "framequat",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": _ref(rlocal),
+            }
+        ]
+        if exp_fy is not None:
+            sensors.extend(
+                [
+                    {
+                        "name": f"fy_{label}",
+                        "type": "frameyaxis",
+                        "link": "b",
+                        "local_pos": zero3,
+                        "local_quat": ident,
+                        "ref": _ref(rlocal),
+                    },
+                    {
+                        "name": f"fz_{label}",
+                        "type": "framezaxis",
+                        "link": "b",
+                        "local_pos": zero3,
+                        "local_quat": ident,
+                        "ref": _ref(rlocal),
+                    },
+                ]
+            )
+        got_ref = worker_mod.compute_sensor_values(
+            sensors,
+            {"b": _state(bq), "r": _state(rq)},
+            (0.0, 0.0, -9.81),
+        )
+        assert got_ref[f"fq_{label}"] == exp_fq, label
+        if exp_fy is not None:
+            assert got_ref[f"fy_{label}"] == exp_fy, label
+            assert got_ref[f"fz_{label}"] == exp_fz, label
+
+    # Exact 90° cancellation across y-axis.
+    got_90 = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fq90",
+                "type": "framequat",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": _ref(),
+            },
+            {
+                "name": "fx90",
+                "type": "framexaxis",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": _ref(),
+            },
+            {
+                "name": "fz90",
+                "type": "framezaxis",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": _ref(),
+            },
+        ],
+        {
+            "b": _state((math.cos(math.pi / 4.0), 0.0, math.sin(math.pi / 4.0), 0.0)),
+            "r": _state((1.0, 0.0, 1.0, 0.0)),
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_90["fq90"] == [1.0, 0.0, -7.850462293418876e-17, 0.0]
+    assert got_90["fx90"] == [1.0, 0.0, 1.5700924586837752e-16]
+    assert got_90["fz90"] == [-1.5700924586837752e-16, 0.0, 1.0]
+
+    # Collapsed normal lquat and collapsed ref quats on frameyaxis/framezaxis.
+    got_col = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fy_c1",
+                "type": "frameyaxis",
+                "link": "b1",
+                "local_pos": zero3,
+                "local_quat": ident,
+            },
+            {
+                "name": "fz_c1",
+                "type": "framezaxis",
+                "link": "b1",
+                "local_pos": zero3,
+                "local_quat": ident,
+            },
+            {
+                "name": "fy_c2",
+                "type": "frameyaxis",
+                "link": "b2",
+                "local_pos": zero3,
+                "local_quat": ident,
+            },
+            {
+                "name": "fy_rc",
+                "type": "frameyaxis",
+                "link": "id",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "b1", "local_pos": zero3, "local_quat": ident},
+            },
+            {
+                "name": "fy_rlc",
+                "type": "frameyaxis",
+                "link": "id",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": _ref((1e200, 3e-124, 0.0, 0.0)),
+            },
+        ],
+        {
+            "id": _state(ident),
+            "b1": _state((1e200, 2e-124, 0.0, 0.0)),
+            "b2": _state((1e200, 3e-124, 0.0, 0.0)),
+            "r": _state(ident),
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_col["fy_c1"] == [0.0, 1.0, 5e-324]
+    assert got_col["fz_c1"] == [0.0, -5e-324, 1.0]
+    assert got_col["fy_c2"] == [0.0, 1.0, 5e-324]
+    assert got_col["fy_rc"] == [0.0, 1.0, -5e-324]
+    assert got_col["fy_rlc"] == [0.0, 1.0, -5e-324]
+
+    # Non-finite input stays NaN rather than triggering exact fallback.
+    got_nan = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fq_nan",
+                "type": "framequat",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": ident,
+            }
+        ],
+        {"b": _state((math.nan, 0.0, 0.0, 0.0))},
+        (0.0, 0.0, -9.81),
+    )
+    assert all(math.isnan(v) for v in got_nan["fq_nan"])
+
+
+def test_sensor_cumulative_error_rvec_rounding_and_underflow():
+    from livingproof_sim_gazebo import _robot_worker as worker_mod
+
+    zero3 = (0.0, 0.0, 0.0)
+    ident = (1.0, 0.0, 0.0, 0.0)
+
+    # _add_up and _mul_up boundary checks.
+    assert worker_mod._add_up(0.0, 1.0) == 1.0
+    assert worker_mod._add_up(1.0, 0.0) == 1.0
+    assert worker_mod._add_up(1e308, 1e308) == math.inf
+    assert worker_mod._add_up(2.0**-38, 2.0**-91) > 2.0**-38 + 2.0**-91
+    assert worker_mod._mul_up(0.0, 5.0) == 0.0
+    assert worker_mod._mul_up(2.0**-537, 2.0**-538) == 5e-324
+    assert worker_mod._mul_up(1e308, 10.0) == math.inf
+
+    # Unrounded rvec_err sum in framelinvel with ref.
+    got_rvec = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "lv_rvec",
+                "type": "framelinvel",
+                "link": "b",
+                "local_pos": (256.0, 0.0, 0.0),
+                "local_quat": ident,
+                "ref": {
+                    "link": "r",
+                    "local_pos": (0.0, 2.0**-91, 0.0),
+                    "local_quat": ident,
+                },
+            }
+        ],
+        {
+            "b": {
+                "pos": (-256.0, 2.0**-37, 0.0),
+                "quat": (0.6, 0.8, 0.0, 0.0),
+                "linvel": zero3,
+                "angvel": zero3,
+                "linacc": zero3,
+            },
+            "r": {
+                "pos": (0.0, 2.0**-37, 0.0),
+                "quat": ident,
+                "linvel": zero3,
+                "angvel": (0.0, 0.0, 2.74877906944),
+                "linacc": zero3,
+            },
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_rvec["lv_rvec"] == [0.0, 0.0, 0.0]
+
+    # Cumulative error across stages exceeding _POSE_ERR_TOL (1e-11).
+    got_cum_pos = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "fp_cum",
+                "type": "framepos",
+                "link": "b",
+                "local_pos": (-7e-12, 0.0, 0.0),
+                "local_quat": ident,
+                "ref": {
+                    "link": "r",
+                    "local_pos": (7e-12, 0.0, 0.0),
+                    "local_quat": ident,
+                },
+            }
+        ],
+        {
+            "b": {
+                "pos": (1e5, 0.0, 0.0),
+                "quat": ident,
+                "linvel": zero3,
+                "angvel": zero3,
+                "linacc": zero3,
+            },
+            "r": {
+                "pos": (1e5, 0.0, 0.0),
+                "quat": ident,
+                "linvel": zero3,
+                "angvel": zero3,
+                "linacc": zero3,
+            },
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_cum_pos["fp_cum"] == [-1.4e-11, 0.0, 0.0]
+
+    got_cum_lv = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "lv_cum",
+                "type": "framelinvel",
+                "link": "b",
+                "local_pos": (0.0, -7e-12, 0.0),
+                "local_quat": ident,
+                "ref": {"link": "r", "local_pos": zero3, "local_quat": ident},
+            }
+        ],
+        {
+            "b": {
+                "pos": (0.0, 1e5, 0.0),
+                "quat": ident,
+                "linvel": (1e5, 0.0, 0.0),
+                "angvel": (0.0, 0.0, 1.0),
+                "linacc": zero3,
+            },
+            "r": {
+                "pos": (0.0, 1e5, 0.0),
+                "quat": ident,
+                "linvel": (1e5, 0.0, 0.0),
+                "angvel": (0.0, 0.0, -1.4),
+                "linacc": zero3,
+            },
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_cum_lv["lv_cum"] == [1.68e-11, 0.0, 0.0]
+
+    # O(1) quat_mul cancellation on PR #313 sensors.
+    canc_lq = (0.66, -0.8800000000000001, 0.0, 0.0)
+    canc_link = {
+        "pos": zero3,
+        "quat": (0.6, 0.8, 0.0, 0.0),
+        "linvel": (0.0, 0.0, 1.0),
+        "angvel": (0.0, 0.0, 1.0),
+        "linacc": (0.0, 0.0, 1.0),
+    }
+    got_canc = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "g",
+                "type": "gyro",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": canc_lq,
+            },
+            {
+                "name": "a",
+                "type": "accelerometer",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": canc_lq,
+            },
+            {
+                "name": "v",
+                "type": "velocimeter",
+                "link": "b",
+                "local_pos": zero3,
+                "local_quat": canc_lq,
+            },
+            {
+                "name": "fp",
+                "type": "framepos",
+                "link": "id",
+                "local_pos": (0.0, 0.0, 1.0),
+                "local_quat": ident,
+                "ref": {"link": "b", "local_pos": zero3, "local_quat": canc_lq},
+            },
+            {
+                "name": "flv",
+                "type": "framelinvel",
+                "link": "id",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "b", "local_pos": zero3, "local_quat": canc_lq},
+            },
+            {
+                "name": "fav",
+                "type": "frameangvel",
+                "link": "id",
+                "local_pos": zero3,
+                "local_quat": ident,
+                "ref": {"link": "b", "local_pos": zero3, "local_quat": canc_lq},
+            },
+        ],
+        {
+            "b": canc_link,
+            "id": {
+                "pos": zero3,
+                "quat": ident,
+                "linvel": (0.0, 0.0, 2.0),
+                "angvel": (0.0, 0.0, 2.0),
+                "linacc": zero3,
+            },
+        },
+        zero3,
+    )
+    assert got_canc["g"] == [0.0, 8.074349270001144e-18, 1.0]
+    assert got_canc["a"] == [0.0, 8.074349270001144e-18, 1.0]
+    assert got_canc["v"] == [0.0, 8.074349270001144e-18, 1.0]
+    assert got_canc["fp"] == [0.0, 8.074349270001144e-18, 1.0]
+    assert got_canc["flv"] == [0.0, 8.074349270001144e-18, 1.0]
+    assert got_canc["fav"] == [0.0, 8.074349270001144e-18, 1.0]
+
+    # Premature underflow in cross product and quat_rotate.
+    got_uf = worker_mod.compute_sensor_values(
+        [
+            {
+                "name": "lv_uf",
+                "type": "framelinvel",
+                "link": "cross_b",
+                "local_pos": (0.0, -(2.0**-538), 2.0**-538),
+                "local_quat": ident,
+            },
+            {
+                "name": "fp_uf",
+                "type": "framepos",
+                "link": "rot_b",
+                "local_pos": (0.0, 0.0, 2.0**-1022),
+                "local_quat": ident,
+            },
+            {
+                "name": "g_uf",
+                "type": "gyro",
+                "link": "rot_b",
+                "local_pos": zero3,
+                "local_quat": ident,
+            },
+        ],
+        {
+            "cross_b": {
+                "pos": zero3,
+                "quat": ident,
+                "linvel": zero3,
+                "angvel": (0.0, 2.0**-537, 2.0**-537),
+                "linacc": zero3,
+            },
+            "rot_b": {
+                "pos": zero3,
+                "quat": (1.0, 2.0**-53, 0.0, 0.0),
+                "linvel": zero3,
+                "angvel": (0.0, 0.0, 2.0**-1022),
+                "linacc": zero3,
+            },
+        },
+        (0.0, 0.0, -9.81),
+    )
+    assert got_uf["lv_uf"] == [5e-324, 0.0, 0.0]
+    assert got_uf["fp_uf"] == [0.0, -5e-324, 2.2250738585072014e-308]
+    assert got_uf["g_uf"] == [0.0, 5e-324, 2.2250738585072014e-308]

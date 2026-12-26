@@ -348,7 +348,6 @@ class GazeboSimulator:
         trial: dict[str, Any] | None = None,
     ) -> list[SimulationObservation]:
         _validate_time_span(steps, self._period_steps, self._timestep)
-        self._trial_for_media = trial or {}
         assert self._sdf is not None and self._translated is not None
         meta = {
             "model_name": self._translated.model_name,
@@ -367,9 +366,7 @@ class GazeboSimulator:
         }
         observations: list[SimulationObservation] = []
         cast_name = (
-            screencast.file_name(self._trial_for_media)
-            if self._media_dir is not None
-            else None
+            screencast.file_name(trial or {}) if self._media_dir is not None else None
         )
         sdf = self._sdf
         result_path: Path | None = None
