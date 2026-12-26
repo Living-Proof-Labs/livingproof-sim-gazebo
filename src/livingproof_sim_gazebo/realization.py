@@ -2883,6 +2883,8 @@ def sdf_check(path: Path) -> dict:
 
 def _kill_worker_group(proc: subprocess.Popen[str]) -> None:
     """Best-effort kill of a worker process group on timeout."""
+    if getattr(proc, "returncode", None) is not None:
+        return
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:

@@ -1480,38 +1480,43 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
     import livingproof_sim_gazebo as pkg
     from livingproof_sim_gazebo import simulator as sim_mod
 
-    def _fake_popen_factory(
-        returncode, stdout, stderr, *, timeout_exc=False, seen=None
-    ):
+    def _fake_popen_factory(returncode, stdout, stderr, *, seen=None):
+        class _FakeStream:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
         class _FakeProc:
             def __init__(self, cmd, **kwargs):
                 self.pid = 777
                 self.returncode = returncode
-                self.stdout = None
-                self.stderr = None
+                self.stdout = _FakeStream()
+                self.stderr = _FakeStream()
                 self.timeouts = []
                 if seen is not None:
                     seen.append((cmd, kwargs, self))
 
             def communicate(self, timeout=None):
                 self.timeouts.append(timeout)
-                if timeout_exc:
-                    raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
                 return stdout, stderr
 
         return _FakeProc
 
     secret = "SYNTHETIC_TRIAL_SECRET_77c1"
+    normal_seen = []
     monkeypatch.setattr(
         subprocess,
         "Popen",
-        _fake_popen_factory(7, f"out {secret}\n", f"err {secret}\n"),
+        _fake_popen_factory(7, f"out {secret}\n", f"err {secret}\n", seen=normal_seen),
     )
     with pytest.raises(
         RuntimeError, match=r"category=trial_worker_exit, rc=7"
     ) as exit_exc:
         sim_mod._worker("<sdf/>", 1, 1)
     assert secret not in str(exit_exc.value)
+    assert normal_seen[0][2].stdout.closed and normal_seen[0][2].stderr.closed
 
     monkeypatch.setattr(
         subprocess, "Popen", _fake_popen_factory(0, "", f"err {secret}\n")
@@ -1531,7 +1536,7 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         '{"samples": "bad"}\n',
     ):
         monkeypatch.setattr(subprocess, "Popen", _fake_popen_factory(0, bad_out, ""))
-        with pytest.raises(RuntimeError, match="invalid JSON"):
+        with pytest.raises(RuntimeError, match=r"category=trial_worker_invalid_json"):
             sim_mod._worker("<sdf/>", 1, 1)
 
     timeout_cmd = [
@@ -1541,7 +1546,7 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         f"/tmp/{secret}/world.sdf",
     ]
 
-    def _fake_timeout_popen_factory(seen):
+    def _fake_timeout_popen_factory(seen, events=None, *, drain_exc=None):
         def _popen(cmd, **kwargs):
             proc = _fake_popen_factory(None, "", "", seen=seen)(cmd, **kwargs)
             orig_communicate = proc.communicate
@@ -1552,6 +1557,11 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
                     raise subprocess.TimeoutExpired(
                         cmd=timeout_cmd, timeout=timeout or 1
                     )
+                if events is not None:
+                    events.append(("drain", timeout))
+                if drain_exc is not None:
+                    proc.timeouts.append(timeout)
+                    raise drain_exc
                 return orig_communicate(timeout=timeout)
 
             proc.communicate = _communicate
@@ -1560,20 +1570,48 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         return _popen
 
     timeout_seen = []
-    killed_procs = []
+    timeout_events = []
     monkeypatch.setattr(
-        sim_mod, "_kill_process_group", lambda proc: killed_procs.append(proc.pid)
+        sim_mod,
+        "_kill_process_group",
+        lambda proc: timeout_events.append(("kill", proc.pid)),
     )
-    monkeypatch.setattr(subprocess, "Popen", _fake_timeout_popen_factory(timeout_seen))
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _fake_timeout_popen_factory(timeout_seen, events=timeout_events),
+    )
     with pytest.raises(
         RuntimeError, match=r"category=trial_worker_timeout"
     ) as timeout_exc:
         sim_mod._worker("<sdf/>", 1, 1)
     assert secret not in str(timeout_exc.value)
     assert timeout_exc.value.__cause__ is None
+    assert timeout_exc.value.__suppress_context__ is True
     assert timeout_seen[0][1]["start_new_session"] is True
-    assert killed_procs == [777]
+    assert timeout_events == [("kill", 777), ("drain", 5)]
     assert timeout_seen[0][2].timeouts == [sim_mod.WORKER_TIMEOUT_S, 5]
+    assert timeout_seen[0][2].stdout.closed and timeout_seen[0][2].stderr.closed
+
+    # Second communicate(timeout=5) failure must still map cleanly to trial_worker_timeout.
+    for drain_exc in (
+        subprocess.TimeoutExpired(cmd=timeout_cmd, timeout=5),
+        OSError(f"drain failed {secret}"),
+    ):
+        drain_seen = []
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            _fake_timeout_popen_factory(drain_seen, drain_exc=drain_exc),
+        )
+        with pytest.raises(
+            RuntimeError, match=r"category=trial_worker_timeout"
+        ) as drain_err:
+            sim_mod._worker("<sdf/>", 1, 1)
+        assert secret not in str(drain_err.value)
+        assert drain_err.value.__cause__ is None
+        assert drain_err.value.__suppress_context__ is True
+        assert drain_seen[0][2].stdout.closed and drain_seen[0][2].stderr.closed
 
     # OSError from process-group kill during timeout cleanup must still drain and map cleanly.
     kill_err_seen = []
@@ -1589,35 +1627,148 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         sim_mod._worker("<sdf/>", 1, 1)
     assert secret not in str(timeout_kill_exc.value)
     assert timeout_kill_exc.value.__cause__ is None
+    assert timeout_kill_exc.value.__suppress_context__ is True
     assert kill_err_seen[0][2].timeouts == [sim_mod.WORKER_TIMEOUT_S, 5]
 
-    # Process-launch OSError must not expose local executable or path markers.
-    def _fail_trial_popen(*_args, **_kwargs):
-        raise FileNotFoundError(
-            2, "No such file or directory", f"/synthetic/{secret}/python"
-        )
+    # Non-timeout communicate errors map to trial_worker_io_error without leaking paths.
+    for comm_exc in (
+        OSError(f"pipe read failed {secret}"),
+        ValueError(f"bad fd {secret}"),
+    ):
+        io_seen = []
 
-    monkeypatch.setattr(subprocess, "Popen", _fail_trial_popen)
-    with pytest.raises(
-        RuntimeError, match=r"category=trial_worker_launch_error"
-    ) as trial_launch_exc:
+        def _make_io_popen(seen, exc=comm_exc):
+            def _popen(cmd, **kwargs):
+                proc = _fake_popen_factory(None, "", "", seen=seen)(cmd, **kwargs)
+                orig = proc.communicate
+
+                def _communicate(timeout=None):
+                    if len(proc.timeouts) == 0:
+                        proc.timeouts.append(timeout)
+                        raise exc
+                    return orig(timeout=timeout)
+
+                proc.communicate = _communicate
+                return proc
+
+            return _popen
+
+        monkeypatch.setattr(subprocess, "Popen", _make_io_popen(io_seen))
+        with pytest.raises(
+            RuntimeError, match=r"category=trial_worker_io_error"
+        ) as io_err:
+            sim_mod._worker("<sdf/>", 1, 1)
+        assert secret not in str(io_err.value)
+        assert io_err.value.__cause__ is None
+        assert io_err.value.__suppress_context__ is True
+        assert io_seen[0][2].timeouts == [sim_mod.WORKER_TIMEOUT_S, 5]
+        assert io_seen[0][2].stdout.closed and io_seen[0][2].stderr.closed
+
+    # BaseException cleanup suppresses OSError from _kill_process_group and preserves the error.
+    base_seen = []
+
+    def _kb_popen(cmd, **kwargs):
+        proc = _fake_popen_factory(None, "", "", seen=base_seen)(cmd, **kwargs)
+        orig = proc.communicate
+
+        def _communicate(timeout=None):
+            if len(proc.timeouts) == 0:
+                proc.timeouts.append(timeout)
+                raise KeyboardInterrupt()
+            return orig(timeout=timeout)
+
+        proc.communicate = _communicate
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", _kb_popen)
+    with pytest.raises(KeyboardInterrupt):
         sim_mod._worker("<sdf/>", 1, 1)
-    assert secret not in str(trial_launch_exc.value)
-    assert trial_launch_exc.value.__cause__ is None
+    assert base_seen[0][2].timeouts == [sim_mod.WORKER_TIMEOUT_S, 5]
+    assert base_seen[0][2].stdout.closed and base_seen[0][2].stderr.closed
 
-    def _fail_robot_popen(*_args, **_kwargs):
-        raise PermissionError(13, "Permission denied", f"/synthetic/{secret}/python")
+    # Process-launch OSError and ValueError must not expose local executable or path markers.
+    for launch_exc in (
+        FileNotFoundError(
+            2, "No such file or directory", f"/synthetic/{secret}/python"
+        ),
+        ValueError(f"embedded null byte /synthetic/{secret}"),
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *_a, _e=launch_exc, **_kw: (_ for _ in ()).throw(_e),
+        )
+        with pytest.raises(
+            RuntimeError, match=r"category=trial_worker_launch_error"
+        ) as trial_launch_exc:
+            sim_mod._worker("<sdf/>", 1, 1)
+        assert secret not in str(trial_launch_exc.value)
+        assert trial_launch_exc.value.__cause__ is None
+        assert trial_launch_exc.value.__suppress_context__ is True
 
-    monkeypatch.setattr(subprocess, "Popen", _fail_robot_popen)
+    for robot_launch_exc_in in (
+        PermissionError(13, "Permission denied", f"/synthetic/{secret}/python"),
+        ValueError(f"bad argv /synthetic/{secret}"),
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *_a, _e=robot_launch_exc_in, **_kw: (_ for _ in ()).throw(_e),
+        )
+        with (
+            pytest.raises(
+                RuntimeError, match=r"category=worker_launch_error"
+            ) as robot_launch_exc,
+            sim_mod._open_robot_session("<sdf/>", {}),
+        ):
+            pass
+        assert secret not in str(robot_launch_exc.value)
+        assert robot_launch_exc.value.__cause__ is None
+        assert robot_launch_exc.value.__suppress_context__ is True
+
+    # Setup errors and cleanup OSError must not leak temp paths or mask primary errors.
+    import tempfile
+
+    real_tmp_dir = tempfile.TemporaryDirectory
+    monkeypatch.setattr(
+        tempfile,
+        "TemporaryDirectory",
+        lambda **_kw: (_ for _ in ()).throw(OSError(f"/tmp/{secret}/denied")),
+    )
+    with pytest.raises(
+        RuntimeError, match=r"category=trial_worker_setup_error"
+    ) as trial_setup_exc:
+        sim_mod._worker("<sdf/>", 1, 1)
+    assert secret not in str(trial_setup_exc.value)
+    assert trial_setup_exc.value.__cause__ is None
+
     with (
         pytest.raises(
-            RuntimeError, match=r"category=worker_launch_error"
-        ) as robot_launch_exc,
+            RuntimeError, match=r"category=worker_setup_error"
+        ) as robot_setup_exc,
         sim_mod._open_robot_session("<sdf/>", {}),
     ):
         pass
-    assert secret not in str(robot_launch_exc.value)
-    assert robot_launch_exc.value.__cause__ is None
+    assert secret not in str(robot_setup_exc.value)
+    assert robot_setup_exc.value.__cause__ is None
+
+    cleanup_called = []
+
+    class _CleanupFailTmp:
+        def __init__(self, prefix=""):
+            self._inner = real_tmp_dir(prefix=prefix)
+            self.name = self._inner.name
+
+        def cleanup(self):
+            cleanup_called.append(True)
+            self._inner.cleanup()
+            raise OSError(f"cleanup failed /tmp/{secret}")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _CleanupFailTmp)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen_factory(7, "", ""))
+    with pytest.raises(RuntimeError, match=r"category=trial_worker_exit, rc=7"):
+        sim_mod._worker("<sdf/>", 1, 1)
+    assert cleanup_called == [True]
 
     callbacks = {}
     server_cfg = {"return_value": True, "boom": False}
@@ -1966,3 +2117,201 @@ def test_worker_error_category_allowlist_rejects_spoofs_and_bad_prefixes():
         worker_exception_category("worker_error", RuntimeError("x"))
         in SAFE_WORKER_ERROR_CATEGORIES
     )
+
+
+def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
+    import io
+    import os
+    import select
+    import subprocess
+    import tempfile
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import realization
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    # 1. _kill_process_group and realization._kill_worker_group skip already-reaped procs
+    #    and _kill_process_group returns False when proc.kill() raises OSError.
+    killpg_calls = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: killpg_calls.append((pid, sig)))
+
+    class _ReapedProc:
+        pid = 801
+        returncode = 0
+
+        def kill(self):
+            raise AssertionError("must not kill reaped proc")
+
+    assert sim_mod._kill_process_group(_ReapedProc()) is False
+    realization._kill_worker_group(_ReapedProc())
+    assert killpg_calls == []
+
+    class _KillErrProc:
+        pid = 802
+        returncode = None
+
+        def kill(self):
+            raise PermissionError("denied")
+
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 999)
+    assert sim_mod._kill_process_group(_KillErrProc()) is False
+
+    # 2. _robot_loop classifies force-kill with rc=-9 as worker_timeout, not worker_exit.
+    class _KilledRcSession:
+        returncode = -9
+        _killed = True
+        last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "joints": {},
+                "sensors": {},
+                "contacts": [],
+            }
+
+    @contextmanager
+    def _yield_killed(_sdf, _meta):
+        yield _KilledRcSession()
+
+    monkeypatch.setattr(sim_mod, "_open_robot_session", _yield_killed)
+    sim = sim_mod.GazeboSimulator()
+    sim._period_steps = 20
+    sim._timestep = 0.001
+    with pytest.raises(
+        RuntimeError, match=r"\(rc=-9\).*category=worker_timeout"
+    ) as loop_exc:
+        sim._robot_loop("<sdf/>", {}, 0, {}, None)
+    assert "category=worker_exit" not in str(loop_exc.value)
+
+    # 3. read_observation handles select/readline errors, raising _kill_process_group on timeout,
+    #    truthy non-bool ok, and non-dict values.
+    stderr_path = tmp_path / "worker.log"
+    stderr_path.write_text("", encoding="utf-8")
+
+    class _FakeStream(io.StringIO):
+        def __init__(self, text="", *, read_exc=None):
+            super().__init__(text)
+            self._read_exc = read_exc
+
+        def readline(self, *a, **kw):
+            if self._read_exc is not None:
+                raise self._read_exc
+            return super().readline(*a, **kw)
+
+    class _SessionProc:
+        def __init__(self, stdout, *, wait_exc=None, wait_rc=0):
+            self.pid = 803
+            self.returncode = None
+            self.stdin = _FakeStream()
+            self.stdout = stdout
+            self.stderr = _FakeStream()
+            self.wait_timeouts = []
+            self._wait_exc = wait_exc
+            self._wait_rc = wait_rc
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            if self._wait_exc is not None and len(self.wait_timeouts) == 1:
+                raise self._wait_exc
+            return self._wait_rc
+
+    def _raise_kill(_proc, **_kw):
+        raise OSError("kill failed")
+
+    monkeypatch.setattr(sim_mod, "_kill_process_group", _raise_kill)
+
+    # select.select ValueError (e.g. fd >= FD_SETSIZE) -> worker_io_error.
+    p_sel = _SessionProc(_FakeStream())
+    monkeypatch.setattr(
+        select,
+        "select",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("fd out of range")),
+    )
+    sess_sel = sim_mod._RobotWorkerSession(p_sel, stderr_path)
+    with pytest.raises(RuntimeError, match=r"category=worker_io_error, rc=0"):
+        sess_sel.read_observation()
+    assert p_sel.wait_timeouts == [5]
+
+    # readline OSError -> worker_io_error.
+    monkeypatch.setattr(select, "select", lambda r, *_a: (r, [], []))
+    p_rl = _SessionProc(_FakeStream(read_exc=OSError("bad read")))
+    sess_rl = sim_mod._RobotWorkerSession(p_rl, stderr_path)
+    with pytest.raises(RuntimeError, match=r"category=worker_io_error, rc=0"):
+        sess_rl.read_observation()
+    assert p_rl.wait_timeouts == [5]
+
+    # Timeout suppresses OSError from _kill_process_group and still sets _killed and waits.
+    monkeypatch.setattr(select, "select", lambda *_a: ([], [], []))
+    p_to = _SessionProc(_FakeStream(), wait_rc=-9)
+    sess_to = sim_mod._RobotWorkerSession(p_to, stderr_path)
+    with pytest.raises(RuntimeError, match=r"category=worker_timeout"):
+        sess_to.read_observation()
+    assert sess_to._killed is True
+    assert sess_to.returncode == -9
+    assert p_to.wait_timeouts == [5]
+
+    # close() timeout suppresses OSError from _kill_process_group and still marks _killed and waits.
+    p_cl = _SessionProc(
+        _FakeStream(),
+        wait_exc=subprocess.TimeoutExpired(cmd="worker", timeout=20),
+        wait_rc=-9,
+    )
+    sess_cl = sim_mod._RobotWorkerSession(p_cl, stderr_path)
+    sess_cl.close()
+    assert sess_cl._killed is True
+    assert sess_cl.returncode == -9
+    assert p_cl.wait_timeouts == [sim_mod.CLOSE_WAIT_TIMEOUT_S, 5]
+    assert p_cl.stdin.closed and p_cl.stdout.closed and p_cl.stderr.closed
+
+    # Truthy non-bool ok and non-dict values are rejected.
+    monkeypatch.setattr(select, "select", lambda r, *_a: (r, [], []))
+    sess_ok = sim_mod._RobotWorkerSession(
+        _SessionProc(_FakeStream('{"ok": 1, "values": {}}\n')), stderr_path
+    )
+    with pytest.raises(RuntimeError, match=r"category=worker_error"):
+        sess_ok.read_observation()
+
+    sess_vals = sim_mod._RobotWorkerSession(
+        _SessionProc(_FakeStream('{"ok": true, "values": []}\n')), stderr_path
+    )
+    with pytest.raises(RuntimeError, match=r"category=invalid_json"):
+        sess_vals.read_observation()
+
+    # 4. _execute_robot skips screencast TemporaryDirectory when cast_name is None,
+    #    and maps setup OSError when recording.
+    sim._sdf = "<sdf/>"
+    sim._robot_model = {"name": "bot"}
+    sim._geometry = []
+    sim._gravity = (0.0, 0.0, -9.81)
+    sim._translated = SimpleNamespace(
+        model_name="bot",
+        base_body="base",
+        joints=[],
+        actuators=[],
+        sensors=[],
+        colliders=[],
+        initial_joint_positions={},
+        initial_actuator_targets={},
+        initial_link_states={"base": {"pos": [0.0, 0.0, 0.2]}},
+    )
+    sim._media_dir = None
+    monkeypatch.setattr(sim, "_robot_loop", lambda *_a, **_kw: [])
+    tmp_calls = []
+    monkeypatch.setattr(
+        tempfile,
+        "TemporaryDirectory",
+        lambda **kw: tmp_calls.append(kw) or (_ for _ in ()).throw(OSError("no tmp")),
+    )
+    assert sim._execute_robot(0, {}, None, None) == []
+    assert tmp_calls == []
+
+    sim._media_dir = tmp_path
+    with pytest.raises(RuntimeError, match=r"category=screencast_setup_error"):
+        sim._execute_robot(0, {}, None, {"name": "t1"})
+    assert len(tmp_calls) == 1

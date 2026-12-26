@@ -430,3 +430,110 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
         ],
     )
     assert cli.main() == 2
+
+
+def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    import time
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli, render
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    killed = []
+    monkeypatch.setattr(cli.os, "getpgid", lambda pid: pid if pid == 500 else 999)
+    monkeypatch.setattr(cli.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+
+    class _FakeStream:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class _ErrorProc:
+        def __init__(self, pid, returncode=None):
+            self.pid = pid
+            self.returncode = returncode
+            self.stdout = _FakeStream()
+            self.stderr = _FakeStream()
+            self.timeouts = []
+
+        def communicate(self, timeout=None):
+            self.timeouts.append(timeout)
+            if len(self.timeouts) == 1:
+                raise OSError("synthetic communicate error")
+            return "", ""
+
+    # Non-timeout communicate error still terminates worker group and restores signals.
+    monkeypatch.setattr(cli, "identity", lambda _t: {"version": "0.0.0"})
+    err_proc = _ErrorProc(500)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: err_proc)
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    with pytest.raises(OSError, match="synthetic communicate error"):
+        cli.main()
+    assert killed == [(500, signal.SIGTERM)]
+    assert err_proc.timeouts[1:] == [2]
+    assert err_proc.stdout.closed and err_proc.stderr.closed
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+
+    # Non-leader pid and already-reaped returncode must never trigger os.killpg.
+    for pid, rc in ((501, None), (500, 0)):
+        killed.clear()
+        proc = _ErrorProc(pid, returncode=rc)
+        monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, p=proc, **kw: p)
+        with pytest.raises(OSError, match="synthetic communicate error"):
+            cli.main()
+        assert killed == []
+
+    # render.capture restores signals when opening server.log fails.
+    real_open = cli.Path.open
+
+    def _fail_server_log(self, *a, **kw):
+        if self.name == "server.log":
+            raise OSError("cannot open server.log")
+        return real_open(self, *a, **kw)
+
+    monkeypatch.setattr(cli.Path, "open", _fail_server_log)
+    with pytest.raises(OSError, match="cannot open server.log"):
+        render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+    monkeypatch.setattr(cli.Path, "open", real_open)
+
+    # render.capture skips non-leader/reaped killpg and still cleans up sibling on wait OSError.
+    render_killed = []
+    waits = []
+    monkeypatch.setattr(render.os, "getpgid", lambda pid: pid if pid == 602 else 999)
+    monkeypatch.setattr(
+        render.os, "killpg", lambda pid, sig: render_killed.append((pid, sig))
+    )
+
+    class _RenderProc:
+        def __init__(self, cmd, **_kw):
+            self.cmd = cmd
+            self.pid = 601 if cmd[1] == "sim" else 602
+            self.returncode = None
+
+        def poll(self):
+            return 1 if self.cmd[1] == "sim" else None
+
+        def wait(self, timeout=None):
+            waits.append((self.pid, timeout))
+            if self.pid == 601:
+                raise OSError("wait failed on first process")
+            if timeout == 2:
+                raise subprocess.TimeoutExpired(cmd=self.cmd, timeout=2)
+            return 0
+
+    monkeypatch.setattr(render.subprocess, "Popen", _RenderProc)
+    with pytest.raises(RuntimeError, match="Gazebo stopped before producing"):
+        render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
+    assert render_killed == [(602, signal.SIGTERM), (602, signal.SIGKILL)]
+    assert waits == [(601, 2), (602, 2), (602, 5)]
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm

@@ -2653,6 +2653,7 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
 
     monkeypatch.setattr(render.signal, "signal", _track_render_sig)
     monkeypatch.setattr(render.subprocess, "Popen", _BadPngGz)
+    monkeypatch.setattr(render.os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(
         render.os, "killpg", lambda pid, sig: render_kills.append((pid, sig))
     )
