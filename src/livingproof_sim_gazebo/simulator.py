@@ -122,6 +122,8 @@ class _RobotWorkerSession:
         self._proc = proc
         self._stderr_path = stderr_path
         self._killed = False
+        self._aborted = False
+        self._close_timed_out = False
         self._stdout_buf = bytearray()
         self.returncode: int | None = None
         self.last_stderr: str = ""
@@ -673,8 +675,13 @@ class GazeboSimulator:
         context = " while finishing screencast" if meta.get("screencast") else ""
         if killed or close_timed_out:
             detail = f" (rc={rc})" if rc is not None else ""
+            reason = (
+                "was force-killed after timeout"
+                if killed
+                else "timed out during shutdown (force-kill not confirmed)"
+            )
             raise RuntimeError(
-                f"Gazebo robot worker was force-killed after timeout{detail}{context} "
+                f"Gazebo robot worker {reason}{detail}{context} "
                 "(category=worker_timeout)"
             )
         if rc not in (None, 0):

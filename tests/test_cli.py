@@ -728,3 +728,56 @@ def test_cli_help_stderr_cap_atomic_output_and_worker_steps_cap(
             sys.modules.pop("livingproof_sim_gazebo._worker", None)
         else:
             sys.modules["livingproof_sim_gazebo._worker"] = prev
+
+
+def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
+    import os
+    import signal
+    import stat
+
+    from livingproof_sim_gazebo import _worker_errors
+
+    # Preserve existing regular-file permissions (e.g. 0o640).
+    existing = tmp_path / "existing.json"
+    existing.write_bytes(b"old")
+    os.chmod(existing, 0o640)
+    _worker_errors.write_atomic_bytes(existing, b"new")
+    assert existing.read_bytes() == b"new"
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o640
+
+    # New files follow 0o666 & ~umask rather than mkstemp's 0o600.
+    monkeypatch.setattr(_worker_errors, "_current_umask", lambda: 0o022)
+    created = tmp_path / "created.png"
+    _worker_errors.write_atomic_bytes(created, b"png")
+    assert stat.S_IMODE(created.stat().st_mode) == 0o644
+
+    # Symlink target is replaced using the umask-derived mode rather than following target mode.
+    secret = tmp_path / "secret.bin"
+    secret.write_bytes(b"keep")
+    os.chmod(secret, 0o600)
+    link = tmp_path / "link.bin"
+    link.symlink_to(secret)
+    _worker_errors.write_atomic_bytes(link, b"replaced")
+    assert not link.is_symlink()
+    assert link.read_bytes() == b"replaced"
+    assert stat.S_IMODE(link.stat().st_mode) == 0o644
+    assert secret.read_bytes() == b"keep"
+
+    # pthread_sigmask blocks SIGINT and SIGTERM during temp creation and replace.
+    calls = []
+    if hasattr(signal, "pthread_sigmask"):
+        real_sigmask = signal.pthread_sigmask
+
+        def _spy_sigmask(how, mask):
+            calls.append((how, set(mask)))
+            return real_sigmask(how, mask)
+
+        monkeypatch.setattr(signal, "pthread_sigmask", _spy_sigmask)
+        masked_out = tmp_path / "masked.bin"
+        _worker_errors.write_atomic_bytes(masked_out, b"ok")
+        assert calls[0][0] == signal.SIG_BLOCK
+        assert {signal.SIGINT, signal.SIGTERM} <= calls[0][1]
+        assert calls[1][0] == signal.SIG_SETMASK
+        assert calls[2][0] == signal.SIG_BLOCK
+        assert calls[3][0] == signal.SIG_SETMASK
+    assert list(tmp_path.glob("*.tmp")) == []

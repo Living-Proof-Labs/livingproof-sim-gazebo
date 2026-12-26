@@ -7,7 +7,11 @@ import builtins
 import json
 import math
 import os
+import signal
+import stat
+import tempfile
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -173,3 +177,74 @@ def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> s
     except OSError:
         return ""
     return "" if limit <= 0 else data.decode("utf-8", errors="replace")[-limit:]
+
+
+def _current_umask() -> int:
+    try:
+        for line in Path("/proc/self/status").read_text(encoding="ascii").splitlines():
+            if line.startswith("Umask:"):
+                return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    old = os.umask(0o022)
+    os.umask(old)
+    return old
+
+
+def _target_file_mode(target: Path) -> int:
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return 0o666 & ~_current_umask()
+    if stat.S_ISREG(st.st_mode):
+        return stat.S_IMODE(st.st_mode)
+    return 0o666 & ~_current_umask()
+
+
+def write_atomic_bytes(target: Path, data: bytes) -> None:
+    """Atomically write ``data`` to ``target``, preserving regular-file mode."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = _target_file_mode(target)
+    block_sigs = (
+        {signal.SIGINT, signal.SIGTERM} if hasattr(signal, "pthread_sigmask") else None
+    )
+    tmp_path: Path | None = None
+    fd: int | None = None
+    try:
+        prev_mask = None
+        if block_sigs is not None:
+            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
+        try:
+            fd, raw_path = tempfile.mkstemp(
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+            )
+            tmp_path = Path(raw_path)
+        finally:
+            if prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+        tmp_file = os.fdopen(fd, "wb")
+        fd = None
+        with tmp_file:
+            tmp_file.write(data)
+            if hasattr(os, "fchmod"):
+                os.fchmod(tmp_file.fileno(), mode)
+            else:
+                os.chmod(tmp_path, mode)
+        prev_mask = None
+        if block_sigs is not None:
+            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
+        try:
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)

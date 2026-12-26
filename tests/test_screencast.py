@@ -2890,11 +2890,24 @@ def test_read_saved_frame_without_numpy_stride_dims_and_ffmpeg_error(
             self.planes = [_FakePlane()]
 
     class _FakeFrame:
+        width = screencast.WIDTH
+        height = screencast.HEIGHT
+
         def reformat(self, format):
             assert format == "rgb24"
             return _FakeReformatted()
 
+    class _FakeStreams:
+        def __init__(self, video):
+            self.video = video
+
     class _FakeContainer:
+        def __init__(self, frames, video_streams=None):
+            self._frames = frames
+            self.streams = _FakeStreams(
+                [object()] if video_streams is None else video_streams
+            )
+
         def __enter__(self):
             return self
 
@@ -2902,11 +2915,40 @@ def test_read_saved_frame_without_numpy_stride_dims_and_ffmpeg_error(
             return False
 
         def decode(self, video=0):
-            return iter([_FakeFrame()])
+            if not self.streams.video:
+                raise IndexError("tuple index out of range")
+            return iter(self._frames)
 
-    monkeypatch.setattr(av_module, "open", lambda _p: _FakeContainer())
+    monkeypatch.setattr(av_module, "open", lambda _p: _FakeContainer([_FakeFrame()]))
     padded = screencast.read_saved_frame(good)
     assert padded == bytes([7, 8, 9]) * (screencast.WIDTH * screencast.HEIGHT)
+
+    # Wrong-sized frame is rejected before calling reformat().
+    class _WrongSizeFrame:
+        width = screencast.WIDTH - 1
+        height = screencast.HEIGHT
+
+        def reformat(self, **_kw):
+            raise AssertionError("reformat must not run for wrong-sized frames")
+
+    monkeypatch.setattr(
+        av_module, "open", lambda _p: _FakeContainer([_WrongSizeFrame()])
+    )
+    assert screencast.read_saved_frame(good) is None
+
+    # Container with no video stream returns None without crashing with IndexError.
+    monkeypatch.setattr(
+        av_module, "open", lambda _p: _FakeContainer([], video_streams=[])
+    )
+    assert screencast.read_saved_frame(good) is None
+
+    # Non-empty video stream whose decode() still raises IndexError returns None.
+    class _IndexErrorContainer(_FakeContainer):
+        def decode(self, video=0):
+            raise IndexError("tuple index out of range")
+
+    monkeypatch.setattr(av_module, "open", lambda _p: _IndexErrorContainer([]))
+    assert screencast.read_saved_frame(good) is None
 
     # Non-ValueError av.error.FFmpegError (e.g. EOFError) returns None.
     def _raise_eof(_p):
@@ -3292,3 +3334,258 @@ def test_robot_worker_main_validates_gravity(tmp_path, monkeypatch):
         )
         with pytest.raises(exc_type, match="gravity must be a 3-element"):
             rw.main()
+
+
+def test_encoder_abort_does_not_promote_partial_after_internal_close_failure(tmp_path):
+    class _FailMuxStream:
+        def encode(self):
+            return [b"pkt"]
+
+    class _FailMuxContainer:
+        def __init__(self):
+            self.closed = False
+
+        def mux(self, _packet):
+            raise RuntimeError("mux failed")
+
+        def close(self):
+            self.closed = True
+
+    enc = object.__new__(screencast.Encoder)
+    enc._directory = tmp_path
+    enc.name = "trial.webm"
+    enc._partial = tmp_path / ".trial.webm.partial"
+    enc._partial.write_bytes(b"corrupt-partial")
+    enc.frames = 2
+    container = _FailMuxContainer()
+    enc._container = container
+    enc._stream = _FailMuxStream()
+    enc._close_failed = False
+
+    with pytest.raises(RuntimeError, match="mux failed"):
+        enc.finish()
+    assert container.closed is True
+    assert enc._close_failed is True
+    enc.abort()
+    assert not enc._partial.exists()
+    assert not (tmp_path / "trial.webm").exists()
+
+    # Also protect against container.close() raising after stream flush succeeded.
+    class _OkStream:
+        def encode(self):
+            return []
+
+    class _FailCloseContainer:
+        def close(self):
+            raise OSError("close failed")
+
+    enc2 = object.__new__(screencast.Encoder)
+    enc2._directory = tmp_path
+    enc2.name = "trial2.webm"
+    enc2._partial = tmp_path / ".trial2.webm.partial"
+    enc2._partial.write_bytes(b"corrupt-partial-2")
+    enc2.frames = 1
+    enc2._container = _FailCloseContainer()
+    enc2._stream = _OkStream()
+    enc2._close_failed = False
+
+    with pytest.raises(OSError, match="close failed"):
+        enc2.finish()
+    enc2.abort()
+    assert not enc2._partial.exists()
+    assert not (tmp_path / "trial2.webm").exists()
+
+
+def test_ipc_byte_cap_invalid_utf8_type_categories_and_overflow(monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    # Multi-byte UTF-8 line shorter than _MAX_IPC_LINE_BYTES chars but larger in bytes.
+    payload_bytes = ("\U0001f600" * (rw._MAX_IPC_LINE_BYTES // 4 + 1)).encode("utf-8")
+    assert len(payload_bytes) > rw._MAX_IPC_LINE_BYTES
+    out_big = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(io.BytesIO(payload_bytes), out_big, object(), {}, 1)
+    assert json.loads(out_big.getvalue())["category"] == "worker_command_too_large"
+
+    # Invalid UTF-8 bytes emit a JSON worker_error frame instead of crashing.
+    out_utf8 = io.StringIO()
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(io.BytesIO(b"\xff\xfe\n"), out_utf8, object(), {}, 1)
+    assert json.loads(out_utf8.getvalue())["category"] == "worker_error"
+
+    # Valid bytes command works cleanly.
+    assert (
+        rw.run_command_loop(
+            io.BytesIO(b'{"cmd": "stop"}\n'), io.StringIO(), object(), {}, 1
+        )
+        is True
+    )
+
+    # Wrong-type target values emit worker_error:TypeError.
+    for bad_targets in ({"j": True}, {"j": "1.0"}):
+        state = {"targets": {"j": 0.5}}
+        with pytest.raises(rw._CategorizedWorkerError) as exc_info:
+            rw.step_control_period(
+                SimpleNamespace(run=lambda *a: True), state, 1, bad_targets
+            )
+        assert exc_info.value.category == "worker_error:TypeError"
+        assert state["targets"] == {"j": 0.5}
+
+    # Huge integer in _parse_finite_mapping raises ValueError, not OverflowError.
+    with pytest.raises(ValueError, match="must be finite"):
+        rw._parse_finite_mapping({"m": {"j": 10**400}}, "m")
+
+
+def test_post_update_intermediate_joint_read_and_shutdown_timeout_message(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import simulator
+
+    class _Vec:
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Rot:
+        def w(self):
+            return 1.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Pose:
+        def pos(self):
+            return _Vec()
+
+        def rot(self):
+            return _Rot()
+
+    class _Link:
+        def world_pose(self, _ecm):
+            return _Pose()
+
+    class _EmptyJoint:
+        def position(self, _ecm):
+            return []
+
+        def velocity(self, _ecm):
+            return []
+
+    # Intermediate substep (capture=False) after iteration 0 rejects empty joint reads.
+    state = {
+        "error": None,
+        "error_category": None,
+        "iterations": 1,
+        "step_updates": 0,
+        "target_updates": 5,
+        "links": {"base": _Link()},
+        "joints": {"j1": _EmptyJoint()},
+    }
+    post = rw.make_post_update(
+        resolve_entities=lambda _ecm: None,
+        state=state,
+        base_body="base",
+        joints_meta=[{"name": "j1"}],
+        sensors_meta=[],
+        colliders_meta=[],
+        geometry=[],
+        gravity=(0.0, 0.0, -9.81),
+        initial_joint_positions={"j1": 0.0},
+    )
+    post(SimpleNamespace(paused=False, iterations=2, sim_time=0.004), None)
+    assert state["error"] is not None
+    assert "joint state unavailable" in state["error"]
+
+    # On iteration 0 before capture, empty joint read still falls back safely.
+    state0 = {
+        "error": None,
+        "error_category": None,
+        "iterations": 0,
+        "step_updates": 0,
+        "target_updates": 5,
+        "links": {"base": _Link()},
+        "joints": {"j1": _EmptyJoint()},
+    }
+    post0 = rw.make_post_update(
+        resolve_entities=lambda _ecm: None,
+        state=state0,
+        base_body="base",
+        joints_meta=[{"name": "j1"}],
+        sensors_meta=[],
+        colliders_meta=[],
+        geometry=[],
+        gravity=(0.0, 0.0, -9.81),
+        initial_joint_positions={"j1": 0.0},
+    )
+    post0(SimpleNamespace(paused=False, iterations=1, sim_time=0.002), None)
+    assert state0["error"] is None
+
+    # _RobotWorkerSession initializes flags up front.
+    sess_init = simulator._RobotWorkerSession(object(), Path("/nonexistent"))
+    assert sess_init._aborted is False
+    assert sess_init._close_timed_out is False
+
+    # _robot_loop reports unconfirmed force-kill truthfully when close timed out without kill.
+    class _UnconfirmedTimeoutSession:
+        returncode = None
+        _killed = False
+        _close_timed_out = True
+        last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def close(self):
+            pass
+
+    @contextmanager
+    def _yield_unconfirmed(_sdf, _meta):
+        yield _UnconfirmedTimeoutSession()
+
+    sim = simulator.GazeboSimulator()
+    sim._period_steps = 1
+    sim._timestep = 0.002
+    sim._model_name = "m"
+    sim._base_body = "base"
+    sim._joints_meta = []
+    sim._actuators_meta = []
+    sim._sensors_meta = []
+    sim._colliders_meta = []
+    sim._geometry = []
+    sim._gravity = (0.0, 0.0, -9.81)
+    sim._initial_joint_positions = {}
+    sim._initial_actuator_targets = {}
+    sim._robot_model = SimpleNamespace(name="m")
+    sim._media_dir = None
+    monkeypatch.setattr(simulator, "_open_robot_session", _yield_unconfirmed)
+    monkeypatch.setattr(simulator, "validate_values", lambda _v: None)
+    with pytest.raises(RuntimeError) as exc_info:
+        sim._robot_loop("<sdf/>", {}, 0, {}, None)
+    msg = str(exc_info.value)
+    assert "category=worker_timeout" in msg
+    assert "force-kill not confirmed" in msg
+    assert "was force-killed" not in msg

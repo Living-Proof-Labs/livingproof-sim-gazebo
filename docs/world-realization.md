@@ -72,7 +72,7 @@ For `livingproof-world/0.4` specs, `dimensions` keys are restricted to
 and `exterior_width`). `wall_height` is required and must be finite and
 strictly positive; when present, optional `clear_width`, `wall_thickness`, and
 `floor_thickness` must also be finite and strictly positive (omitting optional
-keys remains supported for minimal fixtures).
+keys and `boundaries` remains supported for minimal fixtures).
 
 Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 
@@ -206,7 +206,12 @@ Each `realizations/*.gazebo.json` file allows only these keys:
 
 Any other key, including `geometry`, `places`, a contact margin, a surface
 layer, or an offset, is unsupported. `note` (when present) must be a string and
-`probe.drive` must be a non-empty string. `surface.min_depth` and `surface.soft_cfm`
+`probe.drive` must be a non-empty string. `physics.max_step_size` must be finite
+and strictly positive, `physics.gravity` must be 3 finite numbers, `surface.mu`,
+`mu2`, `kp`, `kd`, and `max_vel` must be finite and non-negative, `probe.radius`
+and `probe.density` must be finite and strictly positive (yielding finite
+positive mass and inertia), and `probe.mu`, `effort_limit`, and `max_speed` must
+be finite and non-negative. `surface.min_depth` and `surface.soft_cfm`
 let bodies sink into each other, so they must be `0`. Any other value is
 unsupported.
 
