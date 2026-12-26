@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Any
 
 from livingproof_sim_gazebo._worker_errors import (
+    is_valid_entity,
     normalize_worker_error_category,
+    strict_json_loads,
     worker_exception_category,
 )
 from livingproof_sim_gazebo.mjcf_to_sdf import (
@@ -4596,23 +4598,38 @@ class ScreencastRecorder:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
         except OSError:
             return None
 
     def _stop_topic_echo(self) -> None:
+        import signal
         import subprocess
 
         proc = getattr(self, "_topic_echo", None)
         if proc is None or proc.poll() is not None:
             return
-        with suppress(OSError):
-            proc.terminate()
+        pid = getattr(proc, "pid", None)
+        is_group_leader = False
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            with suppress(OSError):
+                is_group_leader = os.getpgid(pid) == pid
+        if is_group_leader:
+            with suppress(OSError):
+                os.killpg(pid, signal.SIGTERM)
+        else:
+            with suppress(OSError):
+                proc.terminate()
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            with suppress(OSError):
-                proc.kill()
+            if is_group_leader:
+                with suppress(OSError):
+                    os.killpg(pid, signal.SIGKILL)
+            else:
+                with suppress(OSError):
+                    proc.kill()
             with suppress(subprocess.TimeoutExpired, OSError):
                 proc.wait(timeout=2)
         except OSError:
@@ -4738,7 +4755,9 @@ class ScreencastRecorder:
                     self._missing_image_error(), category="screencast_no_image"
                 )
             reference = self._encoder.finish()
-            self._result_path.write_text(json.dumps(reference), encoding="utf-8")
+            self._result_path.write_text(
+                json.dumps(reference, allow_nan=False), encoding="utf-8"
+            )
             return paused_server_started
         except BaseException:
             with suppress(BaseException):
@@ -4764,10 +4783,6 @@ def _emit_worker_error(stdout: Any, category: str) -> None:
     stdout.flush()
 
 
-def _reject_json_constant(token: str) -> None:
-    raise ValueError(f"non-finite JSON constant: {token}")
-
-
 def run_command_loop(
     stdin: Any,
     stdout: Any,
@@ -4782,7 +4797,7 @@ def run_command_loop(
         if not line:
             continue
         try:
-            msg = json.loads(line, parse_constant=_reject_json_constant)
+            msg = strict_json_loads(line)
         except ValueError as exc:
             _report_local_stderr(f"invalid command JSON: {type(exc).__name__}: {exc}")
             _emit_worker_error(stdout, worker_exception_category("worker_error", exc))
@@ -4947,14 +4962,14 @@ def make_entity_resolver(
     """Resolve and cache Gazebo model links and joints atomically, rejecting null IDs."""
 
     def _require_entity(entity: Any, kind: str, name: str) -> Any:
-        if not entity:
+        if not is_valid_entity(entity):
             raise RuntimeError(f"Gazebo {kind} {name!r} was not found")
         return entity
 
     def _resolve_entities(ecm: Any) -> None:
         if state["links"] or state["joints"]:
             return
-        world = world_cls(world_entity_fn(ecm))
+        world = world_cls(_require_entity(world_entity_fn(ecm), "world", "world"))
         model_entity = _require_entity(
             world.model_by_name(ecm, model_name), "model", model_name
         )
@@ -5059,9 +5074,54 @@ def _finish_with_screencast(cast: ScreencastRecorder, server: Any) -> None:
         os._exit(0)
 
 
+def emit_step0_snapshot(
+    stdout: Any,
+    *,
+    meta: dict[str, Any],
+    base_body: str,
+    joints_meta: list[dict[str, Any]],
+    sensors_meta: list[dict[str, Any]],
+    colliders_meta: list[dict[str, Any]],
+    geometry: list[dict[str, Any]],
+    gravity: tuple[float, ...],
+    initial_joint_positions: dict[str, float],
+) -> None:
+    """Emit the initial step-0 observation or a categorized JSON error frame."""
+    try:
+        initial_link_states: dict[str, dict[str, Any]] = meta["initial_link_states"]
+        base0 = initial_link_states[base_body]
+        step0_values = {
+            "sensors": compute_sensor_values(
+                sensors_meta, initial_link_states, gravity, geometry
+            ),
+            "joints": {
+                j["name"]: {
+                    "position": float(initial_joint_positions.get(j["name"], 0.0)),
+                    "velocity": 0.0,
+                }
+                for j in joints_meta
+            },
+            "base_pose": {"position": base0["pos"], "quaternion": base0["quat"]},
+            "contacts": compute_collider_contacts(
+                colliders_meta, initial_link_states, geometry
+            ),
+        }
+        encoded = json.dumps({"ok": True, "values": step0_values}, allow_nan=False)
+    except Exception as exc:
+        _report_local_stderr(f"step 0 error: {type(exc).__name__}: {exc}")
+        _emit_worker_error(stdout, worker_exception_category("worker_error", exc))
+        raise SystemExit(1) from exc
+    stdout.write(encoded + "\n")
+    stdout.flush()
+
+
 def main() -> None:
     sdf_path = Path(sys.argv[1])
-    meta = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    meta = strict_json_loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise TypeError(
+            f"meta.json must contain a JSON object, got {type(meta).__name__}"
+        )
     configure_transport_env()
     import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
     from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
@@ -5096,9 +5156,24 @@ def main() -> None:
             f"period_steps must be an integer in [1, {MAX_UINT64}], "
             f"got {_safe_repr(period_steps)}"
         )
-    initial_joint_positions: dict[str, float] = meta["initial_joint_positions"]
+    initial_joint_positions: dict[str, float] = {}
+    for k, v in (meta.get("initial_joint_positions") or {}).items():
+        if isinstance(v, bool):
+            raise TypeError(
+                f"initial_joint_positions[{k!r}] must be finite, got {_safe_repr(v)}"
+            )
+        val = float(v)
+        if not math.isfinite(val):
+            raise ValueError(
+                f"initial_joint_positions[{k!r}] must be finite, got {_safe_repr(v)}"
+            )
+        initial_joint_positions[str(k)] = val
     initial_actuator_targets: dict[str, float] = {}
     for k, v in (meta.get("initial_actuator_targets") or {}).items():
+        if isinstance(v, bool):
+            raise TypeError(
+                f"initial_actuator_targets[{k!r}] must be finite, got {_safe_repr(v)}"
+            )
         val = float(v)
         if not math.isfinite(val):
             raise ValueError(
@@ -5168,25 +5243,17 @@ def main() -> None:
     # Note: gz.sim8 Server::Run(blocking=True, iterations=N, paused=True) never
     # increments processedIterations while paused and blocks forever, so every
     # server.run() call must pass paused=False.
-    initial_link_states: dict[str, dict[str, Any]] = meta["initial_link_states"]
-    base0 = initial_link_states[base_body]
-    step0_values = {
-        "sensors": compute_sensor_values(
-            sensors_meta, initial_link_states, gravity, geometry
-        ),
-        "joints": {
-            j["name"]: {
-                "position": float(initial_joint_positions.get(j["name"], 0.0)),
-                "velocity": 0.0,
-            }
-            for j in joints_meta
-        },
-        "base_pose": {"position": base0["pos"], "quaternion": base0["quat"]},
-        "contacts": compute_collider_contacts(
-            colliders_meta, initial_link_states, geometry
-        ),
-    }
-    print(json.dumps({"ok": True, "values": step0_values}, allow_nan=False), flush=True)
+    emit_step0_snapshot(
+        sys.stdout,
+        meta=meta,
+        base_body=base_body,
+        joints_meta=joints_meta,
+        sensors_meta=sensors_meta,
+        colliders_meta=colliders_meta,
+        geometry=geometry,
+        gravity=gravity,
+        initial_joint_positions=initial_joint_positions,
+    )
 
     cast = None
     if meta.get("screencast"):

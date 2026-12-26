@@ -27,6 +27,8 @@ from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
+from livingproof_sim_gazebo._worker_errors import strict_json_loads
+
 REALIZATIONS = Path(__file__).parent / "realizations"
 SUPPORTED_FORMAT = "livingproof-world/0.1"
 FORMAT_04 = "livingproof-world/0.4"
@@ -323,7 +325,7 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
         except UnicodeDecodeError as exc:
             raise SpecError(f"{path.name} is not valid UTF-8: {exc.reason}.") from exc
         try:
-            data = json.loads(text)
+            data = strict_json_loads(text)
         except json.JSONDecodeError as exc:
             raise SpecError(f"{path.name} is not valid JSON: {exc.msg}.") from exc
         except ValueError as exc:
@@ -2929,8 +2931,8 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             stdout, stderr = proc.communicate(timeout=timeout)
         except BaseException:
             _kill_worker_group(proc)
-            with suppress(OSError):
-                proc.communicate()
+            with suppress(subprocess.TimeoutExpired, OSError):
+                proc.communicate(timeout=5)
             raise
     if proc.returncode != 0:
         detail = (stderr.strip() or stdout.strip())[-2000:]
@@ -2939,12 +2941,8 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
     if not lines:
         detail = (stderr.strip() or stdout.strip())[-2000:]
         raise RuntimeError(f"Gazebo worker returned no output: {detail}")
-
-    def _reject_constant(token: str) -> None:
-        raise ValueError(f"non-finite JSON constant: {token}")
-
     try:
-        payload = json.loads(lines[-1], parse_constant=_reject_constant)
+        payload = strict_json_loads(lines[-1])
     except ValueError as exc:
         detail = (stderr.strip() or stdout.strip())[-2000:]
         suffix = f"; worker output: {detail}" if detail else ""

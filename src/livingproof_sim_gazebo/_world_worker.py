@@ -38,6 +38,7 @@ from gz.sim8 import (
 )
 from gz.transport13 import Node
 
+from livingproof_sim_gazebo._worker_errors import is_valid_entity, strict_json_loads
 from livingproof_sim_gazebo.realization import (
     MAX_UINT64,
     _finite_number,
@@ -104,7 +105,7 @@ def yaw_deg(pose):
 
 
 def _require_entity(entity, kind: str, name: str):
-    if type(entity) is int and entity == 0:
+    if not is_valid_entity(entity):
         raise RuntimeError(f"Gazebo world is missing {kind} {_safe_repr(name)}")
     return entity
 
@@ -254,10 +255,10 @@ def reset_main(path, scenario):
     state = {"phase": "before", "enabled": False, "error": None}
 
     def pre(info, ecm):
-        if state["error"] is not None:
+        if state["error"] is not None or getattr(info, "paused", False):
             return
         try:
-            world = World(world_entity(ecm))
+            world = World(_require_entity(world_entity(ecm), "world", "world"))
             if not state["enabled"]:
                 for n in names:
                     model_ent = _require_entity(world.model_by_name(ecm, n), "model", n)
@@ -288,10 +289,10 @@ def reset_main(path, scenario):
                 state["error"] = exc
 
     def post(info, ecm):
-        if state["error"] is not None:
+        if state["error"] is not None or getattr(info, "paused", False):
             return
         try:
-            world = World(world_entity(ecm))
+            world = World(_require_entity(world_entity(ecm), "world", "world"))
             phase = state["phase"]
             if phase == "before" and phase not in state:
                 read = read_back(world, ecm, names, markers)
@@ -363,9 +364,11 @@ def _load_scenario(raw: str) -> dict:
     else:
         text = raw
     try:
-        scenario = json.loads(text)
+        scenario = strict_json_loads(text)
     except json.JSONDecodeError as exc:
         raise SystemExit(f"invalid scenario JSON: {exc.msg}") from exc
+    except ValueError as exc:
+        raise SystemExit(f"invalid scenario JSON: {exc}") from exc
     if not isinstance(scenario, dict):
         raise SystemExit("expected scenario JSON object")
     if "models" not in scenario or "markers" not in scenario:
@@ -465,10 +468,10 @@ def main():
         raise RuntimeError("could not subscribe to /probe/contact")
 
     def pre(info, ecm):
-        if state["error"] is not None:
+        if state["error"] is not None or getattr(info, "paused", False):
             return
         try:
-            world = World(world_entity(ecm))
+            world = World(_require_entity(world_entity(ecm), "world", "world"))
             if not state["enabled"]:
                 for n in names:
                     model_ent = _require_entity(world.model_by_name(ecm, n), "model", n)
@@ -501,7 +504,7 @@ def main():
                 if run_target is None:
                     v = run_speed
                 else:
-                    if state["samples"]:
+                    if stride == 1 and state["samples"]:
                         pos = state["samples"][-1][coord]
                     else:
                         ball_ent = _require_entity(
@@ -536,10 +539,10 @@ def main():
                 state["error"] = exc
 
     def post(info, ecm):
-        if state["error"] is not None:
+        if state["error"] is not None or getattr(info, "paused", False):
             return
         try:
-            world = World(world_entity(ecm))
+            world = World(_require_entity(world_entity(ecm), "world", "world"))
             if not run:
                 if info.iterations < 3:
                     return

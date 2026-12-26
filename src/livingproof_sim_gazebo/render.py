@@ -85,7 +85,7 @@ def capture(output: Path, deadline: float):
                 while time.monotonic() < deadline:
                     if processes[1].poll() is not None:
                         processes[1] = subscribe()
-                    images = list(frames.glob("*.png"))
+                    images = sorted(frames.glob("*.png"))
                     image_ready = False
                     if images:
                         with suppress(OSError):
@@ -93,10 +93,12 @@ def capture(output: Path, deadline: float):
                     if image_ready:
                         # ImageSaver writes synchronously; wait briefly for the write to finish.
                         time.sleep(0.2)
+                        with images[0].open("rb") as frame_file:
+                            header = frame_file.read(8)
+                        if header != b"\x89PNG\r\n\x1a\n":
+                            raise RuntimeError("camera output was not a PNG")
                         output.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(images[0], output)
-                        if output.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
-                            raise RuntimeError("camera output was not a PNG")
                         return
                     if processes[0].poll() is not None:
                         log.flush()
@@ -111,17 +113,20 @@ def capture(output: Path, deadline: float):
                     "Gazebo camera did not produce a frame before the deadline"
                 )
             finally:
-                for process in processes:
-                    if process.poll() is None:
+                for number in previous:
+                    signal.signal(number, signal.SIG_IGN)
+                try:
+                    for process in processes:
                         with suppress(OSError):
                             os.killpg(process.pid, signal.SIGTERM)
-                for number, handler in previous.items():
-                    signal.signal(number, handler)
-                for process in processes:
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        with suppress(OSError):
-                            os.killpg(process.pid, signal.SIGKILL)
-                        with suppress(OSError):
-                            process.wait()
+                    for process in processes:
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            with suppress(OSError):
+                                os.killpg(process.pid, signal.SIGKILL)
+                            with suppress(subprocess.TimeoutExpired, OSError):
+                                process.wait(timeout=5)
+                finally:
+                    for number, handler in previous.items():
+                        signal.signal(number, handler)

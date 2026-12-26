@@ -347,7 +347,14 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("GZ_IP", "")
     monkeypatch.setenv("GZ_PARTITION", "")
-    for bad_out in ('{"z": NaN}\n', "[1, 2]\n", "   \n"):
+    for bad_out in (
+        '{"z": NaN}\n',
+        '{"z": 1e309}\n',
+        '{"z": -1e309}\n',
+        "[" * 10000 + "]" * 10000 + "\n",
+        "[1, 2]\n",
+        "   \n",
+    ):
         monkeypatch.setattr(
             cli.subprocess,
             "Popen",
@@ -362,23 +369,60 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     assert popen_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
     assert popen_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_demo_")
 
-    # killpg ProcessLookupError race during timeout still returns 124 cleanly.
+    # killpg ProcessLookupError race during timeout still returns 124 cleanly,
+    # ignores SIGINT/SIGTERM during cleanup, and bounds post-SIGKILL communicate().
+    import signal
+
+    signal_events = []
+    real_signal = signal.signal
+
+    def track_signal(num, handler):
+        if num in (signal.SIGINT, signal.SIGTERM):
+            signal_events.append((num, handler))
+        return real_signal(num, handler)
+
     class _TimeoutProc:
         pid = 999998
         returncode = -9
 
         def __init__(self):
             self.calls = 0
+            self.timeouts = []
 
         def communicate(self, timeout=None):
             self.calls += 1
-            if self.calls == 1:
-                raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
-            return "", ""
+            self.timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
 
-    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _TimeoutProc())
+    timeout_proc = _TimeoutProc()
+    monkeypatch.setattr(cli.signal, "signal", track_signal)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: timeout_proc)
     monkeypatch.setattr(
         cli.os, "killpg", lambda _pid, _sig: (_ for _ in ()).throw(ProcessLookupError())
     )
     monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
     assert cli.main() == 124
+    assert timeout_proc.timeouts[1:] == [2, 5]
+    assert any(handler is signal.SIG_IGN for _num, handler in signal_events)
+
+    # render_output read_bytes OSError returns exit 2 instead of a raw traceback.
+    monkeypatch.setattr(cli.signal, "signal", real_signal)
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda *a, **kw: _FakeProc('{"steps": 1}\n')
+    )
+    from livingproof_sim_gazebo import render as render_mod
+
+    monkeypatch.setattr(render_mod, "capture", lambda *_a, **_kw: None)
+    missing_render = cli.Path("/nonexistent/render-missing.png")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--render-output",
+            str(missing_render),
+        ],
+    )
+    assert cli.main() == 2

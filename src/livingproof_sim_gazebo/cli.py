@@ -9,10 +9,13 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from livingproof_common.versioning import Consumer, current_version
+
+from livingproof_sim_gazebo._worker_errors import strict_json_loads
 
 
 def identity(timeout=10):
@@ -180,6 +183,8 @@ def main():
     try:
         stdout, stderr = process.communicate(timeout=remaining)
     except (subprocess.TimeoutExpired, Stopped) as exc:
+        for number in old:
+            signal.signal(number, signal.SIG_IGN)
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except OSError:
@@ -191,7 +196,8 @@ def main():
                 os.killpg(process.pid, signal.SIGKILL)
             except OSError:
                 pass
-            process.communicate()
+            with suppress(subprocess.TimeoutExpired, OSError):
+                process.communicate(timeout=5)
         if isinstance(exc, Stopped):
             return 128 + exc.number
         print(f"Gazebo exceeded {args.timeout:g}s. Try --timeout 120.", file=sys.stderr)
@@ -209,12 +215,8 @@ def main():
     if not lines:
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
-
-    def _reject_constant(token: str) -> None:
-        raise ValueError(f"non-finite JSON constant: {token}")
-
     try:
-        evidence = json.loads(lines[-1], parse_constant=_reject_constant)
+        evidence = strict_json_loads(lines[-1])
     except ValueError:
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
@@ -235,24 +237,41 @@ def main():
         except (OSError, RuntimeError) as exc:
             print(f"Headless camera capture failed: {exc}", file=sys.stderr)
             return 2
-        evidence["render_output"] = str(args.render_output)
-        evidence["render_sha256"] = hashlib.sha256(
-            args.render_output.read_bytes()
-        ).hexdigest()
-        evidence["render_world_sha256"] = hashlib.sha256(
-            (Path(__file__).parent / "models/render.sdf").read_bytes()
-        ).hexdigest()
+        try:
+            evidence["render_output"] = str(args.render_output)
+            evidence["render_sha256"] = hashlib.sha256(
+                args.render_output.read_bytes()
+            ).hexdigest()
+            evidence["render_world_sha256"] = hashlib.sha256(
+                (Path(__file__).parent / "models/render.sdf").read_bytes()
+            ).hexdigest()
+        except OSError as exc:
+            print(f"Headless camera capture failed: {exc}", file=sys.stderr)
+            return 2
         evidence["renderer"] = "OGRE2 with EGL; LIBGL_ALWAYS_SOFTWARE=1"
         evidence["render_run"] = "separate finite camera simulation"
 
-    if args.output:
+    try:
+        summary_json = json.dumps(
+            {k: v for k, v in evidence.items() if k != "trajectory"},
+            allow_nan=False,
+        )
+        full_json = (
+            json.dumps(evidence, indent=2, allow_nan=False) + "\n"
+            if args.output
+            else None
+        )
+    except ValueError:
+        print("Gazebo returned invalid evidence.", file=sys.stderr)
+        return 2
+    if args.output and full_json is not None:
         try:
             args.output.parent.mkdir(parents=True, exist_ok=True)
-            args.output.write_text(json.dumps(evidence, indent=2) + "\n")
+            args.output.write_text(full_json)
         except OSError as exc:
             print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
             return 2
-    print(json.dumps({k: v for k, v in evidence.items() if k != "trajectory"}))
+    print(summary_json)
     return 0
 
 

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import builtins
+import json
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -94,3 +96,36 @@ def safe_worker_error_category(payload: Mapping[str, Any]) -> str:
     cannot cross the shareable evidence boundary.
     """
     return normalize_worker_error_category(payload.get("category"))
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float: {token}")
+    return value
+
+
+def strict_json_loads(text: str) -> Any:
+    """Parse JSON while rejecting non-finite constants, float overflow, and excess depth."""
+    try:
+        return json.loads(
+            text,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
+
+
+def is_valid_entity(entity: Any) -> bool:
+    """Return True when ``entity`` is a non-null, non-bool Gazebo entity handle."""
+    return (
+        entity is not None
+        and not isinstance(entity, bool)
+        and (not isinstance(entity, int) or entity > 0)
+        and bool(entity)
+    )
