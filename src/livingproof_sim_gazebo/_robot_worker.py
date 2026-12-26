@@ -423,6 +423,37 @@ def compute_sensor_values(
             Fraction(lvel[2]) + vel_off_f[2],
         )
 
+    def _frame_pos_needs_exact(
+        raw: tuple[
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+        ],
+        pos: tuple[float, float, float],
+    ) -> bool:
+        lpos, lquat_raw, lquat, _lvel, _lang, _lacc, local_pos, _local_quat = raw
+        if not _all_finite(lpos, lquat_raw, local_pos):
+            return False
+        off = quat_rotate(lquat, local_pos)
+        if not _all_finite(off, pos):
+            return True
+        if _quat_needs_exact(lquat_raw, lquat) or _has_subnormal(
+            (*lpos, *local_pos, *lquat_raw, *off, *pos)
+        ):
+            return True
+        if any(v != 0.0 for v in lquat_raw[1:]):
+            off_scale = max((abs(v) for v in (*local_pos, *off)), default=0.0)
+            off_err = 64.0 * _FLOAT64_EPS * off_scale
+            if not math.isfinite(off_err) or off_err > _POSE_ERR_TOL:
+                return True
+        sum_err = max(abs(_two_sum_err(lpos[i], off[i])) for i in range(3))
+        return not math.isfinite(sum_err) or sum_err > _POSE_ERR_TOL
+
     primitives = geometry_primitives(list(geometry)) if geometry else []
     out: dict[str, list[float]] = {}
     for spec in sensors:
@@ -484,7 +515,11 @@ def compute_sensor_values(
                 rlpos, rlquat_raw, _, _, _, _, rlocal_pos, rlocal_quat = rraw
                 diff = (pos[0] - rpos[0], pos[1] - rpos[1], pos[2] - rpos[2])
                 rot = quat_rotate(quat_conj(rquat), diff)
-                if not _all_finite(pos, rpos, diff, rot) and _all_finite(
+                if (
+                    not _all_finite(pos, rpos, diff, rot)
+                    or _frame_pos_needs_exact(raw, pos)
+                    or _frame_pos_needs_exact(rraw, rpos)
+                ) and _all_finite(
                     lpos,
                     lquat_raw,
                     local_pos,
@@ -545,8 +580,12 @@ def compute_sensor_values(
                     lv_diff[2] + cor[2],
                 )
                 rot = quat_rotate(quat_conj(rquat), rel_linvel)
-                if not _all_finite(
-                    pos, rpos, linvel, rlinvel, rvec, cor, lv_diff, rel_linvel, rot
+                if (
+                    not _all_finite(
+                        pos, rpos, linvel, rlinvel, rvec, cor, lv_diff, rel_linvel, rot
+                    )
+                    or _frame_pos_needs_exact(raw, pos)
+                    or _frame_pos_needs_exact(rraw, rpos)
                 ) and _all_finite(
                     lpos,
                     lquat_raw,
@@ -627,9 +666,9 @@ def compute_sensor_values(
                     )
             else:
                 cutoff_f = None
-            if not _all_finite(pos) and _all_finite(
-                lpos, lquat_raw, local_pos, local_quat
-            ):
+            if (
+                not _all_finite(pos) or _frame_pos_needs_exact(raw, pos)
+            ) and _all_finite(lpos, lquat_raw, local_pos, local_quat):
                 best_f = _eval_exact_rangefinder(
                     lpos, lquat_raw, local_pos, local_quat, primitives
                 )
@@ -1239,16 +1278,17 @@ def _min_pen_on_circle(
             continue
         a = _dot(vec, v1)
         b = _dot(vec, v2)
-        cut_tol = 1e-12 * vec_scale
-        if abs(a) > cut_tol or abs(b) > cut_tol:
+        if (a != 0.0 or b != 0.0) and math.isfinite(a) and math.isfinite(b):
             cuts.append(math.atan2(-a, b) % math.pi)
-    if abs(v1[2]) > 1e-12 or abs(v2[2]) > 1e-12:
+    if (v1[2] != 0.0 or v2[2] != 0.0) and math.isfinite(v1[2]) and math.isfinite(v2[2]):
         cuts.append(math.atan2(v2[2], v1[2]) % math.pi)
     cuts.sort()
     samples: list[float] = []
     for idx in range(len(cuts) - 1):
         lo, hi = cuts[idx], cuts[idx + 1]
         if hi - lo < 1e-12:
+            if lo < math.pi and (not samples or lo > samples[-1]):
+                samples.append(lo)
             continue
         for sub in range(4):
             samples.append(lo + (hi - lo) * (sub / 4.0))
@@ -1542,6 +1582,7 @@ def _cylinder_box_contact_depth_scaled(
     if best < -tol:
         return _CYL_OVERFLOW if _early_sep_needs_exact(best, axis0_err) else None
     axis_evals: list[tuple[float, float]] = [(best, axis0_err)]
+    checked_xy_circle = False
     for axis in box_axes_c:
         cand = _cylinder_box_penetration(axis, bc_c, box_axes_c, hb, radius, half_len)
         if not math.isfinite(cand):
@@ -1576,8 +1617,29 @@ def _cylinder_box_contact_depth_scaled(
                 quats is not None and not _is_relative_upright_exact(quats[0], quats[1])
             )
         ):
-            return _CYL_OVERFLOW
-    if dist_2d > 0.0:
+            if checked_xy_circle:
+                continue
+            checked_xy_circle = True
+            # Every cross axis (0, 0, 1) x axis lies on the xy unit circle, so minimizing
+            # over S^1_xy bounds pen(caxis) without 1/cross_norm amplification.
+            cand = _min_pen_on_circle(
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                bc_c,
+                box_axes_c,
+                hb,
+                radius,
+                half_len,
+            )
+            if not math.isfinite(cand):
+                return _CYL_OVERFLOW
+            if _early_sep_needs_exact(cand, circle_err):
+                return _CYL_OVERFLOW
+            if cand < -tol:
+                return None
+            axis_evals.append((cand, circle_err))
+            best = min(best, cand)
+    if dist_2d > 0.0 and not checked_xy_circle:
         rx_axis, ry_axis = _unit_xy(closest_2d[0], closest_2d[1])
         raxis = (rx_axis, ry_axis, 0.0)
         cand = _cylinder_box_penetration(raxis, bc_c, box_axes_c, hb, radius, half_len)
@@ -2443,16 +2505,32 @@ def _cylinder_box_sat_exact(
                 q1 = 2 * (na[0] * dn[0] + na[1] * dn[1])
                 q2 = dn[0] * dn[0] + dn[1] * dn[1]
                 if tol_q >= 0 and r_q > 0:
-                    if q2 == 0 or q1 >= 0:
-                        if l_min * l_min <= r2 * q0:
-                            continue
-                    elif q1 + 2 * q2 <= 0:
-                        if l_min * l_min <= r2 * (q0 + q1 + q2):
-                            continue
+                    # L(s) = l0 + l1*s is linear, so {s in [0, 1] : L(s) <= 0} is a
+                    # single sub-interval [s_lo, s_hi]. If f(s) = r^2*Q(s) - L(s)^2 >= 0
+                    # across [s_lo, s_hi], then L(s) + r*sqrt(Q(s)) >= 0 >= -tol*sqrt(G(s))
+                    # for all s in (0, 1), proving no separating axis lies in this cone.
+                    l_end = l0 + l1
+                    c0 = r2 * q0 - l0 * l0
+                    c1 = r2 * q1 - 2 * l0 * l1
+                    c2 = r2 * q2 - l1 * l1
+                    if l0 <= 0 and l_end <= 0:
+                        s_lo, s_hi = f0, f1
+                        ends_ok = c0 >= 0 and c0 + c1 + c2 >= 0
+                    elif l0 < 0:
+                        # l_end > 0 implies l1 > 0; at s_hi = -l0/l1, L(s_hi)=0 so f(s_hi)>=0.
+                        s_lo, s_hi = f0, -l0 / l1
+                        ends_ok = c0 >= 0
                     else:
-                        q2_4 = 4 * q2
-                        if q2_4 * l_min * l_min <= r2 * (q2_4 * q0 - q1 * q1):
-                            continue
+                        # l0 > 0 and l_end < 0 implies l1 < 0; at s_lo = -l0/l1, L(s_lo)=0.
+                        s_lo, s_hi = -l0 / l1, f1
+                        ends_ok = c0 + c1 + c2 >= 0
+                    if ends_ok and (
+                        c2 <= 0
+                        or -c1 <= 2 * c2 * s_lo
+                        or -c1 >= 2 * c2 * s_hi
+                        or c1 * c1 - 4 * c2 * c0 <= 0
+                    ):
+                        continue
                 g0 = q0 + na[2] * na[2]
                 g1 = q1 + 2 * na[2] * dn[2]
                 g2 = q2 + dn[2] * dn[2]

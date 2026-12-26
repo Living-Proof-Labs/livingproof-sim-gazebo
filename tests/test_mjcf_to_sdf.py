@@ -4051,6 +4051,108 @@ def test_sensor_exact_unnormalized_quat_and_rangefinder_origin_overflow():
         )
 
 
+def test_compute_sensor_values_finite_pos_precision_loss():
+    from unittest.mock import patch
+
+    import livingproof_sim_gazebo._robot_worker as worker_mod
+
+    id_q = [1.0, 0.0, 0.0, 0.0]
+    zero = [0.0, 0.0, 0.0]
+    # In float64, 1e20 + 1.0 collapses to 1e20 while remaining finite.
+    sensors = [
+        {
+            "name": "rf_miss",
+            "type": "rangefinder",
+            "link": "l",
+            "local_pos": [1.0, 0.0, 0.0],
+            "local_quat": id_q,
+            "cutoff": 20.0,
+        },
+        {
+            "name": "rf_hit",
+            "type": "rangefinder",
+            "link": "l",
+            "local_pos": [1.0, 0.0, 0.0],
+            "local_quat": id_q,
+            "cutoff": 20.0,
+        },
+        {
+            "name": "fp_ref",
+            "type": "framepos",
+            "link": "l",
+            "local_pos": [1.0, 0.0, 0.0],
+            "local_quat": id_q,
+            "ref": {"link": "r", "local_pos": zero, "local_quat": id_q},
+        },
+        {
+            "name": "fv_ref",
+            "type": "framelinvel",
+            "link": "l",
+            "local_pos": [1.0, 0.0, 0.0],
+            "local_quat": id_q,
+            "ref": {"link": "r", "local_pos": zero, "local_quat": id_q},
+        },
+    ]
+    states = {
+        "l": {
+            "pos": [1e20, 0.0, 0.0],
+            "quat": id_q,
+            "linvel": zero,
+            "angvel": zero,
+            "linacc": zero,
+        },
+        "r": {
+            "pos": [1e20, 0.0, 0.0],
+            "quat": id_q,
+            "linvel": zero,
+            "angvel": [0.0, 0.0, 1.0],
+            "linacc": zero,
+        },
+    }
+    narrow_obs = [
+        {
+            "name": "obs",
+            "type": "box",
+            "role": "obstacle",
+            "centre": [1e20, 0.0, 10.0],
+            "size": [0.5, 0.5, 1.0],
+        }
+    ]
+    out_miss = compute_sensor_values(sensors, states, (0.0, 0.0, -9.81), narrow_obs)
+    assert out_miss["rf_miss"] == [-1.0]
+    assert out_miss["fp_ref"] == [1.0, 0.0, 0.0]
+    assert out_miss["fv_ref"] == [0.0, -1.0, 0.0]
+
+    wide_obs = [
+        {
+            "name": "wide",
+            "type": "box",
+            "role": "obstacle",
+            "centre": [1e20, 0.0, 10.0],
+            "size": [3.0, 0.5, 1.0],
+        }
+    ]
+    out_hit = compute_sensor_values(
+        [sensors[1], {**sensors[1], "name": "rf_cut", "cutoff": 5.0}],
+        states,
+        (0.0, 0.0, -9.81),
+        wide_obs,
+    )
+    assert out_hit["rf_hit"] == [9.5]
+    assert out_hit["rf_cut"] == [5.0]
+
+    # Zero local_pos at large finite lpos keeps the fast path without exact fallback.
+    zero_off_sensor = [{**sensors[0], "local_pos": zero}]
+    with patch.object(
+        worker_mod,
+        "_eval_exact_rangefinder",
+        side_effect=AssertionError("unexpected exact fallback"),
+    ):
+        assert compute_sensor_values(
+            zero_off_sensor, states, (0.0, 0.0, -9.81), narrow_obs
+        ) == {"rf_miss": [9.5]}
+
+
 def test_joint_limited_and_autolimits_parity(tmp_path):
     def _tr(xml: str, actuators: list[str] | None = None):
         p = tmp_path / "joint_limits.xml"
