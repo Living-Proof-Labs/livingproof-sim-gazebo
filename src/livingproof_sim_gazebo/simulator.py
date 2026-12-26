@@ -45,6 +45,9 @@ from livingproof_sim_gazebo import mjcf_to_sdf, realization, screencast
 from livingproof_sim_gazebo._worker_errors import (
     safe_worker_error_category as _safe_worker_error_category,
 )
+from livingproof_sim_gazebo._worker_errors import (
+    strict_json_loads as _strict_json_loads,
+)
 
 PROBE = "probe"
 """Name reported for the realization's probe sphere, the body a run without a robot observes."""
@@ -75,18 +78,23 @@ def _transport_env(
 
 def _kill_process_group(
     proc: subprocess.Popen[str], *, fallback_kill: bool = True
-) -> None:
-    """Kill a worker's dedicated process group (including child helpers like gz topic)."""
+) -> bool:
+    """Kill a worker's dedicated process group (including child helpers like gz topic).
+
+    Returns True when a SIGKILL signal was sent (via ``killpg`` or ``proc.kill``).
+    """
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
             if os.getpgid(pid) == pid:
                 os.killpg(pid, signal.SIGKILL)
-                return
+                return True
         except OSError:
             pass
     if fallback_kill:
         proc.kill()
+        return True
+    return False
 
 
 class UnsupportedSetup(ValueError):
@@ -133,12 +141,13 @@ class _RobotWorkerSession:
             )
         line = self._proc.stdout.readline()
         if not line:
-            _kill_process_group(self._proc, fallback_kill=False)
+            killed = _kill_process_group(self._proc, fallback_kill=False)
             rc: int | None = None
             try:
                 rc = self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._killed = True
+                if killed:
+                    self._killed = True
             except OSError:
                 pass
             self.returncode = rc
@@ -148,11 +157,8 @@ class _RobotWorkerSession:
                 f"(category=worker_exit, rc={rc})"
             )
 
-        def _reject_constant(token: str) -> None:
-            raise ValueError(f"non-finite JSON constant: {token}")
-
         try:
-            payload = json.loads(line, parse_constant=_reject_constant)
+            payload = _strict_json_loads(line)
         except ValueError as exc:
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
@@ -181,15 +187,20 @@ class _RobotWorkerSession:
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
         assert self._proc.stdin is not None
+        encoded = json.dumps({"cmd": "step", "targets": targets}, allow_nan=False)
         try:
-            self._proc.stdin.write(
-                json.dumps({"cmd": "step", "targets": targets}) + "\n"
-            )
+            self._proc.stdin.write(encoded + "\n")
             self._proc.stdin.flush()
         except OSError as exc:
+            killed = _kill_process_group(self._proc, fallback_kill=False)
             rc: int | None = None
-            with suppress(subprocess.TimeoutExpired, OSError):
+            try:
                 rc = self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if killed:
+                    self._killed = True
+            except OSError:
+                pass
             self.returncode = rc
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
@@ -238,7 +249,7 @@ def _open_robot_session(
         sdf_path = tmp_path / "world.sdf"
         meta_path = tmp_path / "meta.json"
         sdf_path.write_text(sdf, encoding="utf-8")
-        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        meta_path.write_text(json.dumps(meta, allow_nan=False), encoding="utf-8")
         stderr_path = tmp_path / "worker.log"
         if meta.get("screencast"):
             env = _transport_env(
@@ -491,13 +502,19 @@ class GazeboSimulator:
             observations = self._robot_loop(sdf, meta, steps, command, robot)
             if cast_name is not None and result_path is not None and observations:
                 reference = _read_media_result(result_path)
-                if reference is not None:
-                    last = observations[-1]
-                    observations[-1] = SimulationObservation(
-                        step=last.step,
-                        time_s=last.time_s,
-                        values={**last.values, "media": [reference]},
+                if reference is None:
+                    raise RuntimeError(
+                        "Gazebo robot worker did not emit valid media metadata "
+                        "(category=invalid_media_metadata)"
                     )
+                last = observations[-1]
+                updated_values = {**last.values, "media": [reference]}
+                validate_values(updated_values)
+                observations[-1] = SimulationObservation(
+                    step=last.step,
+                    time_s=last.time_s,
+                    values=updated_values,
+                )
         finally:
             session_tmp.cleanup()
         return observations
@@ -540,11 +557,17 @@ class GazeboSimulator:
                     SimulationObservation(step=tick, time_s=time_s, values=values)
                 )
         rc = getattr(session, "returncode", None)
+        killed = bool(getattr(session, "_killed", False))
+        context = " while finishing screencast" if meta.get("screencast") else ""
         if rc not in (None, 0):
-            context = " while finishing screencast" if meta.get("screencast") else ""
             raise RuntimeError(
                 f"Gazebo robot worker exited with rc={rc}{context} "
                 "(category=worker_exit)"
+            )
+        if killed:
+            raise RuntimeError(
+                f"Gazebo robot worker was force-killed after timeout{context} "
+                "(category=worker_timeout)"
             )
         return observations
 
@@ -753,7 +776,7 @@ def _period_steps(control_dt_s: float, timestep: float) -> int:
 def _read_media_result(path: Path) -> dict[str, Any] | None:
     """The worker's media reference, or None when it recorded no frame."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _strict_json_loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -897,8 +920,10 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
     with tempfile.TemporaryDirectory(prefix="gazebo-trial-") as tmp:
         path = Path(tmp) / "world.sdf"
         path.write_text(sdf, encoding="utf-8")
-        request = json.dumps({"periods": periods, "period_steps": period_steps})
-        done = subprocess.run(
+        request = json.dumps(
+            {"periods": periods, "period_steps": period_steps}, allow_nan=False
+        )
+        proc = subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -906,31 +931,40 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 str(path),
                 request,
             ],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            check=False,
-            timeout=WORKER_TIMEOUT_S,
             env=_transport_env("trial"),
+            start_new_session=True,
         )
-    if done.returncode != 0:
+        try:
+            stdout, _stderr = proc.communicate(timeout=WORKER_TIMEOUT_S)
+        except BaseException:
+            _kill_process_group(proc)
+            with suppress(subprocess.TimeoutExpired, OSError):
+                proc.communicate(timeout=5)
+            raise
+        finally:
+            for stream_name in ("stdout", "stderr"):
+                stream = getattr(proc, stream_name, None)
+                if stream is not None and not getattr(stream, "closed", True):
+                    with suppress(OSError):
+                        stream.close()
+    if proc.returncode != 0:
         raise RuntimeError(
             f"Gazebo trial worker failed "
-            f"(category=trial_worker_exit, rc={done.returncode})"
+            f"(category=trial_worker_exit, rc={proc.returncode})"
         )
-    lines = done.stdout.strip().splitlines()
+    lines = stdout.strip().splitlines()
     if not lines:
         raise RuntimeError(
             f"Gazebo trial worker returned no output "
-            f"(category=trial_worker_no_output, rc={done.returncode})"
+            f"(category=trial_worker_no_output, rc={proc.returncode})"
         )
-
-    def _reject_constant(token: str) -> None:
-        raise ValueError(f"non-finite JSON constant: {token}")
-
     try:
-        data = json.loads(lines[-1], parse_constant=_reject_constant)
+        data = _strict_json_loads(lines[-1])
     except ValueError as exc:
         raise RuntimeError("Gazebo trial worker returned invalid JSON") from exc
     if not isinstance(data, dict) or not isinstance(data.get("samples"), list):

@@ -28,7 +28,14 @@ if __name__ == "__main__":
 import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
+from livingproof_sim_gazebo._worker_errors import is_valid_entity, strict_json_loads
 from livingproof_sim_gazebo.realization import MAX_UINT64, _safe_repr
+
+
+def _require_entity(entity, kind: str, name: str):
+    if not is_valid_entity(entity):
+        raise RuntimeError(f"Gazebo {kind} {name!r} was not found")
+    return entity
 
 
 def _total_steps(periods, period_steps) -> int:
@@ -53,7 +60,21 @@ def _total_steps(periods, period_steps) -> int:
 
 
 def main():
-    path, request = Path(sys.argv[1]), json.loads(sys.argv[2])
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: _trial_worker <world.sdf> <request-json>")
+    path = Path(sys.argv[1])
+    try:
+        request = strict_json_loads(sys.argv[2])
+    except ValueError as exc:
+        raise SystemExit(f"invalid trial request JSON: {exc}") from exc
+    if (
+        not isinstance(request, dict)
+        or "periods" not in request
+        or "period_steps" not in request
+    ):
+        raise SystemExit(
+            "invalid trial request JSON: expected object with periods and period_steps"
+        )
     periods, period_steps = request["periods"], request["period_steps"]
     total_steps = _total_steps(periods, period_steps)
     fixture = TestFixture(str(path))
@@ -66,9 +87,12 @@ def main():
         try:
             if info.iterations % period_steps:
                 return
-            world = World(world_entity(ecm))
+            world = World(_require_entity(world_entity(ecm), "world", "world"))
+            model = Model(
+                _require_entity(world.model_by_name(ecm, "probe"), "model", "probe")
+            )
             pose = Link(
-                Model(world.model_by_name(ecm, "probe")).link_by_name(ecm, "ball")
+                _require_entity(model.link_by_name(ecm, "ball"), "link", "ball")
             ).world_pose(ecm)
             if pose is None:
                 raise RuntimeError(

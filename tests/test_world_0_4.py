@@ -1505,6 +1505,8 @@ def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
         def max(self):
             return _Vec(0.5, 0.5, 0.5)
 
+    no_pose = object()
+
     class _Link:
         def __init__(self, info):
             self._info = info
@@ -1513,7 +1515,7 @@ def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
             return _Box()
 
         def world_pose(self, _ecm):
-            return self._info
+            return None if self._info is no_pose else self._info
 
     class _Model:
         def __init__(self, links):
@@ -1543,7 +1545,7 @@ def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
     gz_sim.Model = _Model
     gz_sim.TestFixture = object
     gz_sim.World = _World
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = object
     for mod_name, mod in (
@@ -1562,7 +1564,7 @@ def test_world_worker_read_back_guards_missing_place_pose_and_include_probe(
         missing_pose_world = _World(
             {
                 "floor": {"link": _Pose((0.0, 0.0, 0.0))},
-                "places": {"spawn-west": None},
+                "places": {"spawn-west": no_pose},
             }
         )
         assert (
@@ -1978,7 +1980,7 @@ def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path:
     gz_sim.Model = _Model
     gz_sim.TestFixture = _Fixture
     gz_sim.World = _World
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = _Node
     for mod_name, mod in (
@@ -2628,7 +2630,7 @@ def test_world_worker_step_count_rejects_overflow_and_non_finite_inputs(
     for attr in ("Joint", "Link", "Model", "World"):
         setattr(gz_sim, attr, object)
     gz_sim.TestFixture = _FailFixture
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = _Node
     for mod_name, mod in (
@@ -2969,7 +2971,7 @@ def test_trial_and_robot_workers_and_world_worker_uint64_and_safe_repr(
     for attr in ("Joint", "Link", "Model", "World"):
         setattr(gz_sim, attr, object)
     gz_sim.TestFixture = _FailFixture
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = _Node
     for mod_name, mod in (
@@ -4929,7 +4931,7 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
     gz_sim.Model = _Model
     gz_sim.TestFixture = _Fixture
     gz_sim.World = _World
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = _Node
     for mod_name, mod in (
@@ -10374,7 +10376,7 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
     gz_sim.Model = _Model
     gz_sim.TestFixture = _Fixture
     gz_sim.World = _World
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = _Node
     for mod_name, mod in (
@@ -10399,6 +10401,7 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
             pose: tuple[float, float, float] | None,
             *,
             post_first: bool = False,
+            stride: int = 10,
         ):
             velocities.clear()
             callbacks.clear()
@@ -10409,7 +10412,7 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
                 "models": [],
                 "markers": [],
                 "dt": 0.001,
-                "stride": 10,
+                "stride": stride,
                 "run": {
                     "axis": axis,
                     "target": target,
@@ -10448,10 +10451,15 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
         assert velocities["probe-x"] == [0.0]
         assert velocities["probe-y"] == [0.0]
 
-        # Once samples exist, pre uses state["samples"][-1][coord] (2.5, not mutated 9.0).
-        _run_case("y", 2.51, (2.5, 2.5, 0.1), post_first=True)
+        # When stride == 1 and samples exist, pre reuses state["samples"][-1][coord] (2.5).
+        _run_case("y", 2.51, (2.5, 2.5, 0.1), post_first=True, stride=1)
         assert velocities["probe-x"] == [0.0]
         assert velocities["probe-y"] == [pytest.approx(0.1, abs=1e-9)]
+
+        # When stride > 1, pre reads live probe pose (mutated 9.0, not stale 2.5).
+        _run_case("y", 2.51, (2.5, 2.5, 0.1), post_first=True, stride=10)
+        assert velocities["probe-x"] == [0.0]
+        assert velocities["probe-y"] == [-0.25]
 
         for bad_pose in (
             (0.0, math.nan, 0.1),
@@ -11180,7 +11188,7 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
     gz_sim.Model = _Model
     gz_sim.TestFixture = _Fixture
     gz_sim.World = _World
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = _Node
     for mod_name, mod in (
@@ -11270,8 +11278,12 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
                     ),
                 ],
             )
-            with pytest.raises(ValueError, match="probe run speed"):
-                worker.main()
+            if isinstance(bad_speed, float) and not math.isfinite(bad_speed):
+                with pytest.raises(SystemExit, match="invalid scenario JSON"):
+                    worker.main()
+            else:
+                with pytest.raises(ValueError, match="probe run speed"):
+                    worker.main()
         for bad_target in (True, False, math.nan, math.inf, -math.inf, 10**400, "1.0"):
             monkeypatch.setattr(
                 sys,
@@ -11287,8 +11299,12 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
                     ),
                 ],
             )
-            with pytest.raises(ValueError, match="probe run target"):
-                worker.main()
+            if isinstance(bad_target, float) and not math.isfinite(bad_target):
+                with pytest.raises(SystemExit, match="invalid scenario JSON"):
+                    worker.main()
+            else:
+                with pytest.raises(ValueError, match="probe run target"):
+                    worker.main()
         assert fixture_calls == 0
 
         # Valid extreme finite targets clamp cleanly to +/-abs(speed); target=0.0 != None.
@@ -13778,7 +13794,7 @@ def test_world_worker_step_count_overflow_and_dimensions_keys(
     gz_sim.Model = object
     gz_sim.TestFixture = _FailFixture
     gz_sim.World = object
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = object
     for mod_name, mod in (
@@ -16834,7 +16850,7 @@ def test_world_worker_transport_isolation_and_run_guards(
     gz_sim.Model = _Model
     gz_sim.TestFixture = _Fixture
     gz_sim.World = _World
-    gz_sim.world_entity = lambda _ecm: None
+    gz_sim.world_entity = lambda _ecm: 1
     gz_transport = types.ModuleType("gz.transport13")
     gz_transport.Node = _Node
     for mod_name, mod in (
@@ -17530,6 +17546,272 @@ def test_world_worker_validates_required_run_and_reset_keys(tmp_path, monkeypatc
         )
         with pytest.raises(SystemExit, match=r"scenario\.run\.settle"):
             worker.main()
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")
+
+
+def test_realization_and_world_worker_hardening(tmp_path, monkeypatch):
+    import importlib
+    import subprocess
+    import sys
+    import types
+    from unittest.mock import patch
+
+    import livingproof_sim_gazebo as pkg
+
+    # 1. load_realizations() rejects non-finite float overflow as SpecError.
+    bad_dir = tmp_path / "reals"
+    bad_dir.mkdir()
+    (bad_dir / "bad.gazebo.json").write_text('{"x": 1e309}', encoding="utf-8")
+    with pytest.raises(realization.SpecError, match="not valid JSON"):
+        realization.load_realizations(bad_dir)
+
+    # 2. realization._worker() rejects 1e309 and excess nesting depth as RuntimeError,
+    #    and bounds post-kill communicate(timeout=5) without masking TimeoutExpired.
+    class _FakeProc:
+        def __init__(self, returncode, stdout, stderr, *, timeout_always=False):
+            self.pid = 555
+            self.returncode = returncode
+            self._stdout = stdout
+            self._stderr = stderr
+            self._timeout_always = timeout_always
+            self.timeouts = []
+
+        def communicate(self, timeout=None):
+            self.timeouts.append(timeout)
+            if self._timeout_always:
+                raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
+            return self._stdout, self._stderr
+
+    for bad_stdout in ('{"x": 1e309}\n', "[" * 10000 + "]" * 10000 + "\n"):
+        fake = _FakeProc(0, bad_stdout, "")
+        with (
+            patch.object(realization.subprocess, "Popen", return_value=fake),
+            pytest.raises(RuntimeError, match="invalid JSON"),
+        ):
+            realization._worker("<sdf/>", {"models": [], "markers": []})
+
+    hung = _FakeProc(None, "", "", timeout_always=True)
+    killed = []
+    with (
+        patch.object(realization.subprocess, "Popen", return_value=hung),
+        patch.object(realization, "_kill_worker_group", side_effect=killed.append),
+        pytest.raises(subprocess.TimeoutExpired),
+    ):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=3.0)
+    assert killed == [hung]
+    assert hung.timeouts == [3.0, 5]
+
+    # 3. _world_worker _require_entity, _load_scenario, paused ticks, and stride > 1 live pose.
+    callbacks = {}
+    world_ent_value = {"id": 1}
+    pose_x = {"val": 0.0}
+    vel_cmds = []
+    pose_reads = {"count": 0}
+
+    class _Vec:
+        def __init__(self, x, y=0.0, z=0.0):
+            self._x, self._y, self._z = x, y, z
+
+        def x(self):
+            return self._x
+
+        def y(self):
+            return self._y
+
+        def z(self):
+            return self._z
+
+    class _Pose:
+        def pos(self):
+            pose_reads["count"] += 1
+            return _Vec(pose_x["val"])
+
+    class _FakeLink:
+        def __init__(self, _ent):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def world_pose(self, _ecm):
+            return _Pose()
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0)
+
+    class _FakeJoint:
+        def __init__(self, ent):
+            self.ent = ent
+
+        def set_velocity(self, _ecm, vals):
+            vel_cmds.append((self.ent, vals[0]))
+
+    class _FakeModel:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, _name):
+            return 2
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _FakeWorld:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return 1
+
+    class _Info:
+        def __init__(self, iterations, paused=False):
+            self.iterations = iterations
+            self.paused = paused
+
+    class _FakeServer:
+        def run(self, _blocking, total, _paused):
+            if total == 5:
+                # Emit paused ticks before real ticks in reset_main() phase='before'.
+                callbacks["pre"](_Info(0, paused=True), None)
+                callbacks["post"](_Info(0, paused=True), None)
+                callbacks["pre"](_Info(1), None)
+                callbacks["post"](_Info(1), None)
+            elif total == 3:
+                # stride=2 targeted run: paused tick must be skipped; iter 2 records
+                # sample at x=0.0, then pose moves to 0.5 before iter 3 pre().
+                callbacks["pre"](_Info(0, paused=True), None)
+                callbacks["post"](_Info(0, paused=True), None)
+                pose_x["val"] = 0.0
+                callbacks["pre"](_Info(1), None)
+                callbacks["post"](_Info(1), None)
+                callbacks["pre"](_Info(2), None)
+                callbacks["post"](_Info(2), None)  # sample recorded at x=0.0
+                pose_x["val"] = (
+                    0.5  # moved after last sample; iter 3 pre() must read live 0.5
+                )
+                callbacks["pre"](_Info(3), None)
+                callbacks["post"](_Info(3), None)
+            return True
+
+    class _FakeFixture:
+        def __init__(self, _path):
+            pass
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _FakeServer()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_msgs10 = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Joint = _FakeJoint
+    gz_sim8.Link = _FakeLink
+    gz_sim8.Model = _FakeModel
+    gz_sim8.TestFixture = _FakeFixture
+    gz_sim8.World = _FakeWorld
+    gz_sim8.world_entity = lambda _ecm: world_ent_value["id"]
+    gz_transport13 = types.ModuleType("gz.transport13")
+    gz_transport13.Node = type(
+        "_Node", (), {"subscribe": lambda self, *_a, **_kw: True}
+    )
+
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math7),
+        ("gz.msgs10", gz_msgs10),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim8),
+        ("gz.transport13", gz_transport13),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        for bad_ent in (0, -1, False, True, None):
+            with pytest.raises(RuntimeError, match="missing model"):
+                worker._require_entity(bad_ent, "model", "m")
+        for bad_json in ('{"x": 1e309}', "[" * 10000 + "]" * 10000):
+            with pytest.raises(SystemExit, match="invalid scenario JSON"):
+                worker._load_scenario(bad_json)
+
+        # world_entity == 0 raises RuntimeError mentioning "world".
+        world_ent_value["id"] = 0
+        with pytest.raises(RuntimeError, match="missing world"):
+            worker.reset_main(
+                tmp_path / "w.sdf",
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.01,
+                    "reset": {"seconds": 0.01, "speed": 0.1},
+                },
+            )
+
+        # Stride=2 targeted run reads live pose instead of stale samples[-1] (x=0.0).
+        world_ent_value["id"] = 1
+        monkeypatch.setattr(
+            worker,
+            "read_back",
+            lambda *_a, **_kw: {
+                "boxes": {},
+                "rot": {},
+                "quats": {},
+                "probe": [0.0, 0.0, 0.0],
+            },
+        )
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        scenario_json = (
+            '{"models": [], "markers": [], "dt": 0.01, "stride": 2, '
+            '"run": {"settle": 0.0, "seconds": 0.03, "axis": "x", '
+            '"speed": 1.0, "target": 0.5}}'
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(tmp_path / "w.sdf"), scenario_json]
+        )
+        with redirect_stdout(buf):
+            worker.main()
+        result = json.loads(buf.getvalue().strip())
+        assert len(result["samples"]) == 1  # paused iter 0 and odd iters 1, 3 skipped
+        assert result["samples"][0]["x"] == 0.0
+        # iter 1 & 2 drove at 1.0; iter 3 read live 0.5 == target so v == 0.0 (not stale 0.0 -> 1.0).
+        assert vel_cmds == [
+            ("probe-x", 1.0),
+            ("probe-y", 0.0),
+            ("probe-x", 1.0),
+            ("probe-y", 0.0),
+            ("probe-x", 0.0),
+            ("probe-y", 0.0),
+        ]
+        assert pose_reads["count"] >= 3
     finally:
         if prev is None:
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)

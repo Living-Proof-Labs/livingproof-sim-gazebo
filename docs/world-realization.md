@@ -222,12 +222,15 @@ Nothing is substituted.
 Pytest loads fixture specs from `tests/fixtures/worlds/`, translates them,
 runs the probe in Gazebo, and asserts geometry, places, gravity, and reload
 reset against each spec and its realization. Pytest also loads `0.4` fixture
-specs from `tests/fixtures/worlds-0.4/` and `tests/fixtures/worlds-0.4/released/`
-to check `PROVENANCE.json` digests, `gz sdf -k`, geometry, rotation, and place
-readback, contact channels, and probe setup and stepping in Gazebo. Each
-`PROVENANCE.json` (at a fixture directory root or inside a world-version
-subdirectory) names the `livingproof-worlds` tag and commit the specs were
-copied from. The package does not import those fixtures.
+specs from `tests/fixtures/worlds-0.4/` to check `PROVENANCE.json` digests,
+`gz sdf -k`, geometry, rotation, and place readback, contact channels, and probe
+setup and stepping in Gazebo, and loads released `0.4` snapshots from
+`tests/fixtures/worlds-0.4/released/` to check `PROVENANCE.json` digests,
+`accept`/`translate`, `gz sdf -k`, probe setup and `steps=0` start pose, and
+finite `steps=5` stepping in Gazebo. Each `PROVENANCE.json` (at a fixture
+directory root or inside a world-version subdirectory) names the
+`livingproof-worlds` tag and commit the specs were copied from. The package does
+not import those fixtures.
 
 The probe is a sliding sphere: three prismatic joints and no rotation. Its
 radius, density, friction, and speed limit come from the realization. It starts

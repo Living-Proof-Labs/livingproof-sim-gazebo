@@ -28,6 +28,14 @@ if __name__ == "__main__":
 import gz.math7  # noqa: F401 -- registers Pose3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
+from livingproof_sim_gazebo._worker_errors import is_valid_entity
+
+
+def _require_entity(entity, kind: str, name: str):
+    if not is_valid_entity(entity):
+        raise RuntimeError(f"Gazebo {kind} {name!r} was not found")
+    return entity
+
 
 def main():
     if len(sys.argv) < 3:
@@ -47,15 +55,23 @@ def main():
         if state["error"] is not None or getattr(info, "paused", False):
             return
         try:
-            model = Model(World(world_entity(ecm)).model_by_name(ecm, "ball"))
-            pose = Link(model.link_by_name(ecm, "body")).world_pose(ecm)
-            if pose is not None:
-                z = pose.pos().z()
-                if not math.isfinite(z):
-                    raise RuntimeError(
-                        f"non-finite ball z position at iteration {info.iterations}"
-                    )
-                samples.append({"step": info.iterations, "z_m": z})
+            world = World(_require_entity(world_entity(ecm), "world", "world"))
+            model = Model(
+                _require_entity(world.model_by_name(ecm, "ball"), "model", "ball")
+            )
+            pose = Link(
+                _require_entity(model.link_by_name(ecm, "body"), "link", "body")
+            ).world_pose(ecm)
+            if pose is None:
+                raise RuntimeError(
+                    f"ball pose unavailable at iteration {info.iterations}"
+                )
+            z = pose.pos().z()
+            if not math.isfinite(z):
+                raise RuntimeError(
+                    f"non-finite ball z position at iteration {info.iterations}"
+                )
+            samples.append({"step": info.iterations, "z_m": z})
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
                 state["error"] = exc

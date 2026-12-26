@@ -1102,22 +1102,30 @@ def test_start_pose_and_empty_worker_stdout_guards(monkeypatch):
             sim_mod._start_pose(spec, bad_place)
         assert exc_info.value.key == "start"
 
+    class _WorkerProc:
+        stdout = None
+        stderr = None
+        returncode = 0
+
+        def __init__(self, out: str, err: str):
+            self._out = out
+            self._err = err
+
+        def communicate(self, timeout=None):
+            return self._out, self._err
+
     for empty_stdout in ("", "\n", "   \n"):
         monkeypatch.setattr(
             subprocess,
-            "run",
-            lambda *args, out=empty_stdout, **kwargs: subprocess.CompletedProcess(
-                args[0], 0, stdout=out, stderr="no output"
-            ),
+            "Popen",
+            lambda *args, out=empty_stdout, **kwargs: _WorkerProc(out, "no output"),
         )
         with pytest.raises(RuntimeError, match="no output"):
             sim_mod._worker("<sdf/>", 1, 1)
     monkeypatch.setattr(
         subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args[0], 0, stdout='{"samples": []}\n\n', stderr=""
-        ),
+        "Popen",
+        lambda *args, **kwargs: _WorkerProc('{"samples": []}\n\n', ""),
     )
     assert sim_mod._worker("<sdf/>", 0, 1) == []
 
@@ -1472,13 +1480,32 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
     import livingproof_sim_gazebo as pkg
     from livingproof_sim_gazebo import simulator as sim_mod
 
+    def _fake_popen_factory(
+        returncode, stdout, stderr, *, timeout_exc=False, seen=None
+    ):
+        class _FakeProc:
+            def __init__(self, cmd, **kwargs):
+                self.pid = 777
+                self.returncode = returncode
+                self.stdout = None
+                self.stderr = None
+                self.timeouts = []
+                if seen is not None:
+                    seen.append((cmd, kwargs, self))
+
+            def communicate(self, timeout=None):
+                self.timeouts.append(timeout)
+                if timeout_exc:
+                    raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
+                return stdout, stderr
+
+        return _FakeProc
+
     secret = "SYNTHETIC_TRIAL_SECRET_77c1"
     monkeypatch.setattr(
         subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args[0], 7, stdout=f"out {secret}\n", stderr=f"err {secret}\n"
-        ),
+        "Popen",
+        _fake_popen_factory(7, f"out {secret}\n", f"err {secret}\n"),
     )
     with pytest.raises(
         RuntimeError, match=r"category=trial_worker_exit, rc=7"
@@ -1487,11 +1514,7 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
     assert secret not in str(exit_exc.value)
 
     monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args[0], 0, stdout="", stderr=f"err {secret}\n"
-        ),
+        subprocess, "Popen", _fake_popen_factory(0, "", f"err {secret}\n")
     )
     with pytest.raises(
         RuntimeError, match=r"category=trial_worker_no_output, rc=0"
@@ -1499,16 +1522,33 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         sim_mod._worker("<sdf/>", 1, 1)
     assert secret not in str(empty_exc.value)
 
-    for bad_out in ('{"samples": [NaN]}\n', "[1, 2]\n", '{"samples": "bad"}\n'):
-        monkeypatch.setattr(
-            subprocess,
-            "run",
-            lambda *args, out=bad_out, **kwargs: subprocess.CompletedProcess(
-                args[0], 0, stdout=out, stderr=""
-            ),
-        )
+    for bad_out in (
+        '{"samples": [NaN]}\n',
+        '{"samples": [1e309]}\n',
+        '{"samples": [-1e309]}\n',
+        "[" * 10000 + "]" * 10000 + "\n",
+        "[1, 2]\n",
+        '{"samples": "bad"}\n',
+    ):
+        monkeypatch.setattr(subprocess, "Popen", _fake_popen_factory(0, bad_out, ""))
         with pytest.raises(RuntimeError, match="invalid JSON"):
             sim_mod._worker("<sdf/>", 1, 1)
+
+    timeout_seen = []
+    killed_procs = []
+    monkeypatch.setattr(
+        sim_mod, "_kill_process_group", lambda proc: killed_procs.append(proc.pid)
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _fake_popen_factory(None, "", "", timeout_exc=True, seen=timeout_seen),
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        sim_mod._worker("<sdf/>", 1, 1)
+    assert timeout_seen[0][1]["start_new_session"] is True
+    assert killed_procs == [777]
+    assert timeout_seen[0][2].timeouts == [sim_mod.WORKER_TIMEOUT_S, 5]
 
     callbacks = {}
     server_cfg = {"return_value": True, "boom": False}
@@ -1622,6 +1662,22 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         with redirect_stdout(buf):
             worker.main()
         assert json.loads(buf.getvalue().strip()) == {"samples": [[0.0, 0.0, 1.0]]}
+
+        # Reject invalid CLI request JSON and null/bool/negative Gazebo entity IDs.
+        for bad_req in ('{"periods": 1e309, "period_steps": 1}', "[1, 2]", "{}"):
+            monkeypatch.setattr(sys, "argv", ["_trial_worker", str(sdf_path), bad_req])
+            with pytest.raises(SystemExit, match="invalid trial request JSON"):
+                worker.main()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["_trial_worker", str(sdf_path), '{"periods": 1, "period_steps": 1}'],
+        )
+        for bad_ent in (0, -1, False, True, None):
+            monkeypatch.setattr(worker, "world_entity", lambda _ecm, e=bad_ent: e)
+            with pytest.raises(RuntimeError, match="world"):
+                worker.main()
+        monkeypatch.setattr(worker, "world_entity", lambda _ecm: 1)
     finally:
         if prev is None:
             sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)

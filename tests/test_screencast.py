@@ -1392,18 +1392,25 @@ def test_kill_process_group_and_close_timeout_and_subprocess_env(monkeypatch, tm
     assert popen_calls[1]["env"]["GZ_IP"] == "127.0.0.1"
     assert popen_calls[1]["env"]["GZ_PARTITION"].startswith("livingproof_robot_")
 
-    run_calls = []
+    trial_calls = []
 
-    def fake_run(_cmd, **kwargs):
-        run_calls.append(kwargs)
-        return subprocess.CompletedProcess(
-            args=_cmd, returncode=0, stdout='{"samples": []}\n', stderr=""
-        )
+    class _TrialProc:
+        stdout = None
+        stderr = None
+        returncode = 0
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+        def communicate(self, timeout=None):
+            return '{"samples": []}\n', ""
+
+    def fake_trial_popen(_cmd, **kwargs):
+        trial_calls.append(kwargs)
+        return _TrialProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_trial_popen)
     assert simulator._worker("<sdf/>", 0, 1) == []
-    assert run_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
-    assert run_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_trial_")
+    assert trial_calls[0]["start_new_session"] is True
+    assert trial_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
+    assert trial_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_trial_")
 
 
 def test_screencast_rpy_gimbal_lock_and_saved_frames_single_stat(tmp_path, monkeypatch):
@@ -2204,3 +2211,486 @@ def test_render_capture_env_encoding_deadline_and_killpg_race(tmp_path, monkeypa
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
     assert envs[0]["GZ_IP"] == "127.0.0.1"
     assert signal.getsignal(signal.SIGINT) is prev_sigint
+
+
+def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
+    tmp_path, monkeypatch, capsys
+):
+    import io
+    import json
+    import os
+    import signal
+    import subprocess
+    import time
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import render, simulator
+
+    # 1. run_command_loop rejects float overflow (1e309 / -1e309) and excess nesting.
+    for raw_input in (
+        '{"cmd": "step", "targets": {"a": 1e309}}\n',
+        '{"cmd": "step", "targets": {"a": -1e309}}\n',
+        "[" * 10000 + "]" * 10000 + "\n",
+    ):
+        out = io.StringIO()
+        with pytest.raises(SystemExit) as exc:
+            rw.run_command_loop(io.StringIO(raw_input), out, object(), {}, 1)
+        assert exc.value.code == 1
+        assert json.loads(out.getvalue().strip()) == {
+            "ok": False,
+            "category": "worker_error:ValueError",
+            "error": "worker_error:ValueError",
+        }
+        assert capsys.readouterr().err
+
+    # 2. emit_step0_snapshot emits categorized error frame on NaN / missing key.
+    out_step0 = io.StringIO()
+    with pytest.raises(SystemExit) as exc0:
+        rw.emit_step0_snapshot(
+            out_step0,
+            meta={
+                "initial_link_states": {
+                    "base": {"pos": [float("nan"), 0.0, 0.0], "quat": [1, 0, 0, 0]}
+                }
+            },
+            base_body="base",
+            joints_meta=[],
+            sensors_meta=[],
+            colliders_meta=[],
+            geometry=[],
+            gravity=(0.0, 0.0, -9.81),
+            initial_joint_positions={},
+        )
+    assert exc0.value.code == 1
+    assert json.loads(out_step0.getvalue().strip()) == {
+        "ok": False,
+        "category": "worker_error:ValueError",
+        "error": "worker_error:ValueError",
+    }
+    assert "NaN" not in out_step0.getvalue()
+    assert capsys.readouterr().err
+
+    # 3. make_entity_resolver rejects invalid world_entity and bool/negative IDs atomically.
+    class _Obj:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return model_ret["val"]
+
+        def link_by_name(self, _ecm, _name):
+            return link_ret["val"]
+
+        def joint_by_name(self, _ecm, _name):
+            return joint_ret["val"]
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def enable_acceleration_checks(self, _ecm, _flag):
+            pass
+
+        def enable_position_check(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_check(self, _ecm, _flag):
+            pass
+
+    model_ret = {"val": 1}
+    link_ret = {"val": 2}
+    joint_ret = {"val": 3}
+    for bad_world in (0, None, False, True, -1):
+        state = {"links": {}, "joints": {}}
+        resolver = rw.make_entity_resolver(
+            state=state,
+            model_name="m",
+            needed_links={"base"},
+            joints_meta=[{"name": "j"}],
+            world_entity_fn=lambda _ecm, w=bad_world: w,
+            world_cls=_Obj,
+            model_cls=_Obj,
+            link_cls=_Obj,
+            joint_cls=_Obj,
+        )
+        with pytest.raises(RuntimeError, match="world"):
+            resolver(None)
+        assert state == {"links": {}, "joints": {}}
+
+    for bad_ent in (True, -1, 0, None, False):
+        for target_box, label in (
+            (model_ret, "model"),
+            (link_ret, "link"),
+            (joint_ret, "joint"),
+        ):
+            model_ret["val"], link_ret["val"], joint_ret["val"] = 1, 2, 3
+            target_box["val"] = bad_ent
+            state = {"links": {}, "joints": {}}
+            resolver = rw.make_entity_resolver(
+                state=state,
+                model_name="m",
+                needed_links={"base"},
+                joints_meta=[{"name": "j"}],
+                world_entity_fn=lambda _ecm: 99,
+                world_cls=_Obj,
+                model_cls=_Obj,
+                link_cls=_Obj,
+                joint_cls=_Obj,
+            )
+            with pytest.raises(RuntimeError, match=label):
+                resolver(None)
+            assert state == {"links": {}, "joints": {}}
+
+    # 4. _start_topic_echo uses start_new_session=True and _stop_topic_echo uses killpg,
+    #    including TimeoutExpired -> SIGKILL, non-leader fallback, and already-exited no-op.
+    echo_popen = []
+    echo_events = []
+
+    class _EchoProc:
+        pid = 8080
+
+        def __init__(self, *, stubborn=False, exited=False):
+            self._stubborn = stubborn
+            self._exited = exited
+            self._waits = 0
+
+        def poll(self):
+            return 0 if self._exited else None
+
+        def terminate(self):
+            echo_events.append("terminate")
+
+        def kill(self):
+            echo_events.append("kill")
+
+        def wait(self, timeout=None):
+            self._waits += 1
+            echo_events.append(("wait", timeout))
+            if self._stubborn and self._waits == 1:
+                raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout)
+            return 0
+
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kw: echo_popen.append((cmd, kw)) or _EchoProc(),
+    )
+    echo_kills = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: echo_kills.append((pid, sig)))
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._sc = SimpleNamespace(CAMERA_TOPIC="/cam")
+    rec._topic_echo = rec._start_topic_echo()
+    assert echo_popen[0][1]["start_new_session"] is True
+    rec._stop_topic_echo()
+    assert echo_kills == [(8080, signal.SIGTERM)]
+
+    # TimeoutExpired escalates to SIGKILL via killpg.
+    echo_kills.clear()
+    rec._topic_echo = _EchoProc(stubborn=True)
+    rec._stop_topic_echo()
+    assert echo_kills == [(8080, signal.SIGTERM), (8080, signal.SIGKILL)]
+
+    # Already-exited echo skips signaling completely.
+    echo_kills.clear()
+    echo_events.clear()
+    rec._topic_echo = _EchoProc(exited=True)
+    rec._stop_topic_echo()
+    assert echo_kills == [] and echo_events == []
+
+    # Non-leader echo falls back to proc.terminate() / proc.kill().
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 1)
+    echo_kills.clear()
+    echo_events.clear()
+    rec._topic_echo = _EchoProc(stubborn=True)
+    rec._stop_topic_echo()
+    assert echo_kills == []
+    assert echo_events == ["terminate", ("wait", 2), "kill", ("wait", 2)]
+
+    # 4b. _parse_finite_mapping requires dict and finite non-bool int/float values.
+    assert rw._parse_finite_mapping({}, "initial_actuator_targets", optional=True) == {}
+    assert (
+        rw._parse_finite_mapping(
+            {"initial_actuator_targets": None},
+            "initial_actuator_targets",
+            optional=True,
+        )
+        == {}
+    )
+    assert rw._parse_finite_mapping(
+        {"initial_joint_positions": {"j": 1, "k": 0.25}}, "initial_joint_positions"
+    ) == {"j": 1.0, "k": 0.25}
+    for bad_map in (["bad"], "bad", 1, True, [], "", 0, False, None):
+        with pytest.raises(TypeError, match="must be a dict"):
+            rw._parse_finite_mapping(
+                {"initial_joint_positions": bad_map}, "initial_joint_positions"
+            )
+    for bad_val in ("1.5", True, False, None, []):
+        with pytest.raises(TypeError, match="must be a real number"):
+            rw._parse_finite_mapping(
+                {"initial_joint_positions": {"j": bad_val}}, "initial_joint_positions"
+            )
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="must be finite"):
+            rw._parse_finite_mapping(
+                {"initial_joint_positions": {"j": bad_num}}, "initial_joint_positions"
+            )
+
+    # 5. _RobotWorkerSession rejects 1e309 / deep JSON and NaN targets, and kills group on OSError.
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("diag", encoding="utf-8")
+
+    class _ReadProc:
+        def __init__(self, line: str):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO(line)
+            self.stderr = None
+            self.pid = 9001
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(simulator.select, "select", lambda r, _w, _x, _t: (r, [], []))
+    for bad_line in (
+        '{"ok": true, "values": {"x": 1e309}}\n',
+        '{"ok": true, "values": {"x": -1e309}}\n',
+        "[" * 10000 + "]" * 10000 + "\n",
+    ):
+        sess = simulator._RobotWorkerSession(_ReadProc(bad_line), stderr_path)
+        with pytest.raises(RuntimeError, match="category=invalid_json"):
+            sess.read_observation()
+
+    nan_sess = simulator._RobotWorkerSession(_ReadProc(""), stderr_path)
+    with pytest.raises(ValueError):
+        nan_sess.step({"a": float("nan")})
+
+    with (
+        pytest.raises(ValueError),
+        simulator._open_robot_session("<sdf/>", {"x": float("inf")}),
+    ):
+        pass
+
+    kill_calls = []
+
+    def _fake_kill_group(proc, fallback_kill=True):
+        kill_calls.append((proc.pid, fallback_kill))
+        return kill_return["val"]
+
+    kill_return = {"val": True}
+    monkeypatch.setattr(simulator, "_kill_process_group", _fake_kill_group)
+
+    class _PipeStream:
+        def __init__(self):
+            self.closed = False
+
+        def write(self, _data):
+            raise BrokenPipeError("gone")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _BrokenPipeHungProc:
+        pid = 9002
+
+        def __init__(self):
+            self.stdin = _PipeStream()
+            self.stdout = _PipeStream()
+            self.stderr = _PipeStream()
+            self.wait_timeouts = []
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+    bp = _BrokenPipeHungProc()
+    bp_sess = simulator._RobotWorkerSession(bp, stderr_path)
+    with pytest.raises(RuntimeError, match=r"category=worker_pipe_closed, rc=None"):
+        bp_sess.step({})
+    assert kill_calls == [(9002, False)]
+    assert bp_sess._killed is True
+    bp_sess.close()
+    assert bp.wait_timeouts == [5, 1]
+    assert bp.stdin.closed and bp.stdout.closed and bp.stderr.closed
+
+    # If _kill_process_group returns False (no SIGKILL sent), _killed stays False so close() retries.
+    kill_calls.clear()
+    kill_return["val"] = False
+    bp2 = _BrokenPipeHungProc()
+    bp2_sess = simulator._RobotWorkerSession(bp2, stderr_path)
+    with pytest.raises(RuntimeError, match=r"category=worker_pipe_closed, rc=None"):
+        bp2_sess.step({})
+    assert bp2_sess._killed is False
+    bp2_sess.close()
+    assert bp2.wait_timeouts == [5, simulator.CLOSE_WAIT_TIMEOUT_S, 5]
+    assert kill_calls == [(9002, False), (9002, True)]
+
+    # 6. _robot_loop raises category=worker_timeout when force-killed with returncode=None.
+    class _KilledSession:
+        returncode = None
+        _killed = True
+        last_stderr = ""
+
+        def read_observation(self):
+            return {
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def close(self):
+            pass
+
+    @contextmanager
+    def _yield_killed(_sdf, _meta):
+        yield _KilledSession()
+
+    monkeypatch.setattr(simulator, "_open_robot_session", _yield_killed)
+    sim = simulator.GazeboSimulator()
+    sim._period_steps = 1
+    sim._timestep = 0.02
+    sim._robot_model = {"actuators": []}
+    with pytest.raises(RuntimeError, match="category=worker_timeout"):
+        sim._robot_loop("<sdf/>", {}, 0, {}, None)
+
+    # 7. _execute_robot raises category=invalid_media_metadata when media.json is missing/corrupt.
+    media_dir = tmp_path / "media_req"
+    media_dir.mkdir()
+    sim2 = simulator.GazeboSimulator()
+    sim2._ready = True
+    sim2._sdf = '<sdf version="1.9"><world name="w"/></sdf>'
+    sim2._geometry = []
+    sim2._period_steps = 1
+    sim2._timestep = 0.02
+    sim2._media_dir = media_dir
+    sim2._gravity = (0.0, 0.0, -9.81)
+    sim2._robot_model = {"actuators": []}
+    sim2._translated = SimpleNamespace(
+        model_name="bot",
+        base_body="base",
+        joints=[],
+        actuators=[],
+        sensors=[],
+        colliders=[],
+        initial_joint_positions={},
+        initial_actuator_targets={},
+        initial_link_states={"base": {"pos": [0.0, 0.0, 0.25], "quat": [1, 0, 0, 0]}},
+    )
+    obs0 = [
+        SimpleNamespace(
+            step=0,
+            time_s=0.0,
+            values={
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            },
+        )
+    ]
+    monkeypatch.setattr(sim2, "_robot_loop", lambda *_a, **_kw: list(obs0))
+    monkeypatch.setattr(
+        simulator.screencast, "add_camera", lambda sdf, _base, _dir: sdf
+    )
+    with pytest.raises(RuntimeError, match="category=invalid_media_metadata"):
+        sim2._execute_robot(0, {}, None, {"name": "t", "steps": 0})
+
+    # _read_media_result rejects 1e309.
+    bad_media = tmp_path / "bad_media.json"
+    bad_media.write_text('{"frames": 1e309}', encoding="utf-8")
+    assert simulator._read_media_result(bad_media) is None
+
+    # 8. render.capture() validates PNG header before copying, avoids killpg on reaped
+    #    PIDs (PID-reuse guard), bounds post-SIGKILL wait(timeout=5), and ignores signals.
+    out_png = tmp_path / "should_not_exist.png"
+    render_kills = []
+    render_waits = []
+    render_signals = []
+    real_sig = signal.signal
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _track_render_sig(num, handler):
+        if num in (signal.SIGINT, signal.SIGTERM):
+            render_signals.append((num, handler))
+        return real_sig(num, handler)
+
+    class _BadPngGz:
+        def __init__(self, cmd, **_kw):
+            self.cmd = cmd
+            self.pid = 6001 if cmd[1] == "sim" else 6002
+            self.returncode = None
+            if cmd[1] == "sim":
+                import re
+
+                world_path = next(a for a in cmd if a.endswith("render.sdf"))
+                text = type(tmp_path)(world_path).read_text(encoding="utf-8")
+                m = re.search(r"<save[^>]*>\s*<path>([^<]+)</path>", text)
+                assert m is not None
+                frames_dir = type(tmp_path)(m.group(1))
+                frames_dir.mkdir(parents=True, exist_ok=True)
+                (frames_dir / "frame0.png").write_bytes(b"NOT_A_PNG_DATA")
+
+        def poll(self):
+            return self.returncode  # unreaped while alive (realistic POSIX)
+
+        def wait(self, timeout=None):
+            render_waits.append((self.pid, timeout))
+            raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout)
+
+    monkeypatch.setattr(render.signal, "signal", _track_render_sig)
+    monkeypatch.setattr(render.subprocess, "Popen", _BadPngGz)
+    monkeypatch.setattr(
+        render.os, "killpg", lambda pid, sig: render_kills.append((pid, sig))
+    )
+    with pytest.raises(RuntimeError, match="camera output was not a PNG"):
+        render.capture(out_png, time.monotonic() + 5.0)
+    assert not out_png.exists()
+    assert (6001, signal.SIGTERM) in render_kills
+    assert (6002, signal.SIGTERM) in render_kills
+    assert (6001, signal.SIGKILL) in render_kills
+    assert (6002, signal.SIGKILL) in render_kills
+    assert (6001, 5) in render_waits and (6002, 5) in render_waits
+    assert any(h is signal.SIG_IGN for _n, h in render_signals)
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+
+    # Already-reaped process (returncode set by poll()) must NOT be passed to killpg().
+    reaped_kills = []
+
+    class _ReapedSimGz:
+        def __init__(self, cmd, stdout=None, stderr=None, **_kw):
+            self.cmd = cmd
+            self.pid = 7001 if cmd[1] == "sim" else 7002
+            self.returncode = 1 if cmd[1] == "sim" else None
+            if cmd[1] == "sim" and stderr is not None:
+                stderr.write("stopped early")
+                stderr.flush()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return 0 if self.returncode is None else self.returncode
+
+    monkeypatch.setattr(render.signal, "signal", real_sig)
+    monkeypatch.setattr(render.subprocess, "Popen", _ReapedSimGz)
+    monkeypatch.setattr(
+        render.os, "killpg", lambda pid, sig: reaped_kills.append((pid, sig))
+    )
+    with pytest.raises(RuntimeError, match="stopped early"):
+        render.capture(out_png, time.monotonic() + 5.0)
+    assert reaped_kills == [(7002, signal.SIGTERM)]
