@@ -15516,7 +15516,7 @@ def test_sensor_rot_cancel_cross_prop_err_and_rangefinder_branches():
     )
 
     # 3. Direct _rangefinder_box_uncertain branch coverage via compute_sensor_values:
-    #    cutoff straddle, best_hi skip, rotated ramp, zero-thickness box, inside vs
+    #    cutoff monotonicity, best_hi skip, rotated ramp, zero-thickness box, inside vs
     #    boundary origin, and subnormal direction fallback.
     rot_lq = [math.cos(0.05), 0.0, math.sin(0.05), 0.0]
     front_box = {
@@ -15525,29 +15525,34 @@ def test_sensor_rot_cancel_cross_prop_err_and_rangefinder_branches():
         "centre": [0.0, 0.0, 5.0],
         "size": [4.0, 4.0, 1.0],
     }
-    straddle_cut = 4.5 / math.cos(0.1)
+    base_rf = {
+        "name": "rf_cut",
+        "type": "rangefinder",
+        "link": "b",
+        "local_pos": zero3,
+        "local_quat": rot_lq,
+    }
     with patch.object(
         worker_mod,
         "_eval_exact_rangefinder",
-        wraps=worker_mod._eval_exact_rangefinder,
-    ) as spy_ex:
-        got_cut = worker_mod.compute_sensor_values(
-            [
-                {
-                    "name": "rf_straddle",
-                    "type": "rangefinder",
-                    "link": "b",
-                    "local_pos": zero3,
-                    "local_quat": rot_lq,
-                    "cutoff": straddle_cut,
-                }
-            ],
+        side_effect=AssertionError("non-grazing cutoff should stay on fast path"),
+    ):
+        hit_no_cut = worker_mod.compute_sensor_values(
+            [base_rf], {"b": base_state}, (0.0, 0.0, -9.81), [front_box]
+        )["rf_cut"][0]
+        assert worker_mod.compute_sensor_values(
+            [{**base_rf, "cutoff": hit_no_cut}],
             {"b": base_state},
             (0.0, 0.0, -9.81),
             [front_box],
-        )
-    assert spy_ex.call_count == 1
-    assert got_cut["rf_straddle"][0] == pytest.approx(straddle_cut, rel=1e-12)
+        )["rf_cut"] == [hit_no_cut]
+        below = math.nextafter(hit_no_cut, 0.0)
+        assert worker_mod.compute_sensor_values(
+            [{**base_rf, "cutoff": below}],
+            {"b": base_state},
+            (0.0, 0.0, -9.81),
+            [front_box],
+        )["rf_cut"] == [below]
 
     # best_hi skip: a farther grazing box behind a verified closer hit is skipped.
     grazing_far = {

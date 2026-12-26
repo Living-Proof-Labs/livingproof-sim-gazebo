@@ -596,7 +596,6 @@ def compute_sensor_values(
         o_err: float,
         dir_err: float,
         hit: float | None,
-        cutoff_f: float | None,
         best_hi: float | None,
     ) -> tuple[bool, float | None]:
         c_vals = _safe_vec(box.get("centre"), 3)
@@ -646,20 +645,11 @@ def compute_sensor_values(
             return True, None
         box_shr = {**box, "size": [2.0 * v for v in h_shr]}
         hit_shr = ray_box_distance(origin, direction, box_shr)
-        if hit_exp is None or hit_shr is None:
+        if hit_shr is None:
             return True, None
         if hit_exp == 0.0 and hit_shr == 0.0:
             return False, 0.0
-        if (
-            hit_exp > 0.0
-            and hit_shr >= hit_exp
-            and (hit_shr - hit_exp) <= 1e-10 * hit
-            and not (
-                cutoff_f is not None
-                and cutoff_f > 0.0
-                and hit_exp <= cutoff_f <= hit_shr
-            )
-        ):
+        if hit_exp > 0.0 and hit_shr >= hit_exp and (hit_shr - hit_exp) <= 1e-10 * hit:
             return False, hit_shr
         return True, None
 
@@ -985,19 +975,17 @@ def compute_sensor_values(
                     hit = ray_box_distance(pos, direction, box)
                     if check_ray_err:
                         uncertain, hit_hi = _rangefinder_box_uncertain(
-                            pos, direction, box, o_err, dir_err, hit, cutoff_f, best_hi
+                            pos, direction, box, o_err, dir_err, hit, best_hi
                         )
                         if uncertain:
                             exact_candidates.append(box)
                             continue
-                        if hit is not None:
+                        if hit is not None and hit_hi is not None:
                             if best is None or hit < best:
                                 best = hit
-                            if hit_hi is not None and (
-                                best_hi is None or hit_hi < best_hi
-                            ):
+                            if best_hi is None or hit_hi < best_hi:
                                 best_hi = hit_hi
-                            continue
+                        continue
                     if hit is not None:
                         if best is None or hit < best:
                             best = hit
