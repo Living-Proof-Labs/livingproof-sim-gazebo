@@ -2342,16 +2342,33 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
                 resolver(None)
             assert state == {"links": {}, "joints": {}}
 
-    # 4. _start_topic_echo uses start_new_session=True and _stop_topic_echo uses killpg.
+    # 4. _start_topic_echo uses start_new_session=True and _stop_topic_echo uses killpg,
+    #    including TimeoutExpired -> SIGKILL, non-leader fallback, and already-exited no-op.
     echo_popen = []
+    echo_events = []
 
     class _EchoProc:
         pid = 8080
 
+        def __init__(self, *, stubborn=False, exited=False):
+            self._stubborn = stubborn
+            self._exited = exited
+            self._waits = 0
+
         def poll(self):
-            return None
+            return 0 if self._exited else None
+
+        def terminate(self):
+            echo_events.append("terminate")
+
+        def kill(self):
+            echo_events.append("kill")
 
         def wait(self, timeout=None):
+            self._waits += 1
+            echo_events.append(("wait", timeout))
+            if self._stubborn and self._waits == 1:
+                raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout)
             return 0
 
     monkeypatch.setattr(
@@ -2368,6 +2385,57 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
     assert echo_popen[0][1]["start_new_session"] is True
     rec._stop_topic_echo()
     assert echo_kills == [(8080, signal.SIGTERM)]
+
+    # TimeoutExpired escalates to SIGKILL via killpg.
+    echo_kills.clear()
+    rec._topic_echo = _EchoProc(stubborn=True)
+    rec._stop_topic_echo()
+    assert echo_kills == [(8080, signal.SIGTERM), (8080, signal.SIGKILL)]
+
+    # Already-exited echo skips signaling completely.
+    echo_kills.clear()
+    echo_events.clear()
+    rec._topic_echo = _EchoProc(exited=True)
+    rec._stop_topic_echo()
+    assert echo_kills == [] and echo_events == []
+
+    # Non-leader echo falls back to proc.terminate() / proc.kill().
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 1)
+    echo_kills.clear()
+    echo_events.clear()
+    rec._topic_echo = _EchoProc(stubborn=True)
+    rec._stop_topic_echo()
+    assert echo_kills == []
+    assert echo_events == ["terminate", ("wait", 2), "kill", ("wait", 2)]
+
+    # 4b. _parse_finite_mapping requires dict and finite non-bool int/float values.
+    assert rw._parse_finite_mapping({}, "initial_actuator_targets", optional=True) == {}
+    assert (
+        rw._parse_finite_mapping(
+            {"initial_actuator_targets": None},
+            "initial_actuator_targets",
+            optional=True,
+        )
+        == {}
+    )
+    assert rw._parse_finite_mapping(
+        {"initial_joint_positions": {"j": 1, "k": 0.25}}, "initial_joint_positions"
+    ) == {"j": 1.0, "k": 0.25}
+    for bad_map in (["bad"], "bad", 1, True, [], "", 0, False, None):
+        with pytest.raises(TypeError, match="must be a dict"):
+            rw._parse_finite_mapping(
+                {"initial_joint_positions": bad_map}, "initial_joint_positions"
+            )
+    for bad_val in ("1.5", True, False, None, []):
+        with pytest.raises(TypeError, match="must be a real number"):
+            rw._parse_finite_mapping(
+                {"initial_joint_positions": {"j": bad_val}}, "initial_joint_positions"
+            )
+    for bad_num in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="must be finite"):
+            rw._parse_finite_mapping(
+                {"initial_joint_positions": {"j": bad_num}}, "initial_joint_positions"
+            )
 
     # 5. _RobotWorkerSession rejects 1e309 / deep JSON and NaN targets, and kills group on OSError.
     stderr_path = tmp_path / "worker.stderr"
@@ -2407,14 +2475,17 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
         pass
 
     kill_calls = []
-    monkeypatch.setattr(
-        simulator,
-        "_kill_process_group",
-        lambda proc, fallback_kill=True: kill_calls.append((proc.pid, fallback_kill)),
-    )
+
+    def _fake_kill_group(proc, fallback_kill=True):
+        kill_calls.append((proc.pid, fallback_kill))
+        return kill_return["val"]
+
+    kill_return = {"val": True}
+    monkeypatch.setattr(simulator, "_kill_process_group", _fake_kill_group)
 
     class _PipeStream:
-        closed = False
+        def __init__(self):
+            self.closed = False
 
         def write(self, _data):
             raise BrokenPipeError("gone")
@@ -2427,11 +2498,11 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
 
     class _BrokenPipeHungProc:
         pid = 9002
-        stdin = _PipeStream()
-        stdout = _PipeStream()
-        stderr = _PipeStream()
 
         def __init__(self):
+            self.stdin = _PipeStream()
+            self.stdout = _PipeStream()
+            self.stderr = _PipeStream()
             self.wait_timeouts = []
 
         def wait(self, timeout=None):
@@ -2446,6 +2517,19 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
     assert bp_sess._killed is True
     bp_sess.close()
     assert bp.wait_timeouts == [5, 1]
+    assert bp.stdin.closed and bp.stdout.closed and bp.stderr.closed
+
+    # If _kill_process_group returns False (no SIGKILL sent), _killed stays False so close() retries.
+    kill_calls.clear()
+    kill_return["val"] = False
+    bp2 = _BrokenPipeHungProc()
+    bp2_sess = simulator._RobotWorkerSession(bp2, stderr_path)
+    with pytest.raises(RuntimeError, match=r"category=worker_pipe_closed, rc=None"):
+        bp2_sess.step({})
+    assert bp2_sess._killed is False
+    bp2_sess.close()
+    assert bp2.wait_timeouts == [5, simulator.CLOSE_WAIT_TIMEOUT_S, 5]
+    assert kill_calls == [(9002, False), (9002, True)]
 
     # 6. _robot_loop raises category=worker_timeout when force-killed with returncode=None.
     class _KilledSession:
@@ -2529,8 +2613,8 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
     bad_media.write_text('{"frames": 1e309}', encoding="utf-8")
     assert simulator._read_media_result(bad_media) is None
 
-    # 8. render.capture() validates PNG header before copying, kills exited wrapper groups,
-    #    bounds post-SIGKILL wait(timeout=5), and ignores signals during cleanup.
+    # 8. render.capture() validates PNG header before copying, avoids killpg on reaped
+    #    PIDs (PID-reuse guard), bounds post-SIGKILL wait(timeout=5), and ignores signals.
     out_png = tmp_path / "should_not_exist.png"
     render_kills = []
     render_waits = []
@@ -2548,6 +2632,7 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
         def __init__(self, cmd, **_kw):
             self.cmd = cmd
             self.pid = 6001 if cmd[1] == "sim" else 6002
+            self.returncode = None
             if cmd[1] == "sim":
                 import re
 
@@ -2560,7 +2645,7 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
                 (frames_dir / "frame0.png").write_bytes(b"NOT_A_PNG_DATA")
 
         def poll(self):
-            return 0  # wrapper already exited; killpg must still run
+            return self.returncode  # unreaped while alive (realistic POSIX)
 
         def wait(self, timeout=None):
             render_waits.append((self.pid, timeout))
@@ -2582,3 +2667,30 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
     assert any(h is signal.SIG_IGN for _n, h in render_signals)
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
+
+    # Already-reaped process (returncode set by poll()) must NOT be passed to killpg().
+    reaped_kills = []
+
+    class _ReapedSimGz:
+        def __init__(self, cmd, stdout=None, stderr=None, **_kw):
+            self.cmd = cmd
+            self.pid = 7001 if cmd[1] == "sim" else 7002
+            self.returncode = 1 if cmd[1] == "sim" else None
+            if cmd[1] == "sim" and stderr is not None:
+                stderr.write("stopped early")
+                stderr.flush()
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return 0 if self.returncode is None else self.returncode
+
+    monkeypatch.setattr(render.signal, "signal", real_sig)
+    monkeypatch.setattr(render.subprocess, "Popen", _ReapedSimGz)
+    monkeypatch.setattr(
+        render.os, "killpg", lambda pid, sig: reaped_kills.append((pid, sig))
+    )
+    with pytest.raises(RuntimeError, match="stopped early"):
+        render.capture(out_png, time.monotonic() + 5.0)
+    assert reaped_kills == [(7002, signal.SIGTERM)]

@@ -2934,6 +2934,12 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             with suppress(subprocess.TimeoutExpired, OSError):
                 proc.communicate(timeout=5)
             raise
+        finally:
+            for stream_name in ("stdout", "stderr"):
+                stream = getattr(proc, stream_name, None)
+                if stream is not None and not getattr(stream, "closed", True):
+                    with suppress(OSError):
+                        stream.close()
     if proc.returncode != 0:
         detail = (stderr.strip() or stdout.strip())[-2000:]
         raise RuntimeError(f"Gazebo worker failed ({proc.returncode}): {detail}")

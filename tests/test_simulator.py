@@ -1495,8 +1495,6 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
 
             def communicate(self, timeout=None):
                 self.timeouts.append(timeout)
-                if timeout_exc and len(self.timeouts) == 1:
-                    raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
                 if timeout_exc:
                     raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
                 return stdout, stderr

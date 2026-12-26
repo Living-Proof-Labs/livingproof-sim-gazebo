@@ -5115,6 +5115,28 @@ def emit_step0_snapshot(
     stdout.flush()
 
 
+def _parse_finite_mapping(
+    meta: dict[str, Any], key: str, *, optional: bool = False
+) -> dict[str, float]:
+    """Validate that ``meta[key]`` is a dict mapping strings to finite real numbers."""
+    if key not in meta and optional:
+        return {}
+    raw = meta.get(key)
+    if raw is None and optional:
+        return {}
+    if not isinstance(raw, dict):
+        raise TypeError(f"{key} must be a dict, got {type(raw).__name__}")
+    parsed: dict[str, float] = {}
+    for k, v in raw.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise TypeError(f"{key}[{k!r}] must be a real number, got {_safe_repr(v)}")
+        val = float(v)
+        if not math.isfinite(val):
+            raise ValueError(f"{key}[{k!r}] must be finite, got {_safe_repr(v)}")
+        parsed[str(k)] = val
+    return parsed
+
+
 def main() -> None:
     sdf_path = Path(sys.argv[1])
     meta = strict_json_loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
@@ -5156,30 +5178,10 @@ def main() -> None:
             f"period_steps must be an integer in [1, {MAX_UINT64}], "
             f"got {_safe_repr(period_steps)}"
         )
-    initial_joint_positions: dict[str, float] = {}
-    for k, v in (meta.get("initial_joint_positions") or {}).items():
-        if isinstance(v, bool):
-            raise TypeError(
-                f"initial_joint_positions[{k!r}] must be finite, got {_safe_repr(v)}"
-            )
-        val = float(v)
-        if not math.isfinite(val):
-            raise ValueError(
-                f"initial_joint_positions[{k!r}] must be finite, got {_safe_repr(v)}"
-            )
-        initial_joint_positions[str(k)] = val
-    initial_actuator_targets: dict[str, float] = {}
-    for k, v in (meta.get("initial_actuator_targets") or {}).items():
-        if isinstance(v, bool):
-            raise TypeError(
-                f"initial_actuator_targets[{k!r}] must be finite, got {_safe_repr(v)}"
-            )
-        val = float(v)
-        if not math.isfinite(val):
-            raise ValueError(
-                f"initial_actuator_targets[{k!r}] must be finite, got {_safe_repr(v)}"
-            )
-        initial_actuator_targets[str(k)] = val
+    initial_joint_positions = _parse_finite_mapping(meta, "initial_joint_positions")
+    initial_actuator_targets = _parse_finite_mapping(
+        meta, "initial_actuator_targets", optional=True
+    )
 
     needed_links = {base_body}
     for s in sensors_meta:

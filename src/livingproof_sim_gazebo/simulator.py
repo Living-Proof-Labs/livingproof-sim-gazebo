@@ -78,18 +78,23 @@ def _transport_env(
 
 def _kill_process_group(
     proc: subprocess.Popen[str], *, fallback_kill: bool = True
-) -> None:
-    """Kill a worker's dedicated process group (including child helpers like gz topic)."""
+) -> bool:
+    """Kill a worker's dedicated process group (including child helpers like gz topic).
+
+    Returns True when a SIGKILL signal was sent (via ``killpg`` or ``proc.kill``).
+    """
     pid = getattr(proc, "pid", None)
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
             if os.getpgid(pid) == pid:
                 os.killpg(pid, signal.SIGKILL)
-                return
+                return True
         except OSError:
             pass
     if fallback_kill:
         proc.kill()
+        return True
+    return False
 
 
 class UnsupportedSetup(ValueError):
@@ -136,12 +141,13 @@ class _RobotWorkerSession:
             )
         line = self._proc.stdout.readline()
         if not line:
-            _kill_process_group(self._proc, fallback_kill=False)
+            killed = _kill_process_group(self._proc, fallback_kill=False)
             rc: int | None = None
             try:
                 rc = self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._killed = True
+                if killed:
+                    self._killed = True
             except OSError:
                 pass
             self.returncode = rc
@@ -186,12 +192,13 @@ class _RobotWorkerSession:
             self._proc.stdin.write(encoded + "\n")
             self._proc.stdin.flush()
         except OSError as exc:
-            _kill_process_group(self._proc, fallback_kill=False)
+            killed = _kill_process_group(self._proc, fallback_kill=False)
             rc: int | None = None
             try:
                 rc = self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._killed = True
+                if killed:
+                    self._killed = True
             except OSError:
                 pass
             self.returncode = rc

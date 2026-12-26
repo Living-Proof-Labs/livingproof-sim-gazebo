@@ -191,7 +191,7 @@ def main():
             pass
         try:
             process.communicate(timeout=2)
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except OSError:
@@ -203,6 +203,11 @@ def main():
         print(f"Gazebo exceeded {args.timeout:g}s. Try --timeout 120.", file=sys.stderr)
         return 124
     finally:
+        for stream_name in ("stdout", "stderr"):
+            stream = getattr(process, stream_name, None)
+            if stream is not None and not getattr(stream, "closed", True):
+                with suppress(OSError):
+                    stream.close()
         for number, handler in old.items():
             signal.signal(number, handler)
     if process.returncode:

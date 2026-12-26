@@ -98,14 +98,18 @@ def safe_worker_error_category(payload: Mapping[str, Any]) -> str:
     return normalize_worker_error_category(payload.get("category"))
 
 
+def _token_preview(token: str) -> str:
+    return token if len(token) <= 64 else f"{token[:64]}..."
+
+
 def _reject_json_constant(token: str) -> None:
-    raise ValueError(f"non-finite JSON constant: {token}")
+    raise ValueError(f"non-finite JSON constant: {_token_preview(token)}")
 
 
 def _parse_finite_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
-        raise ValueError(f"non-finite JSON float: {token}")
+        raise ValueError(f"non-finite JSON float: {_token_preview(token)}")
     return value
 
 

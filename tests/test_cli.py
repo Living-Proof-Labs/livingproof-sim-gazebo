@@ -395,6 +395,8 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
             raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
 
     timeout_proc = _TimeoutProc()
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
     monkeypatch.setattr(cli.signal, "signal", track_signal)
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: timeout_proc)
     monkeypatch.setattr(
@@ -404,6 +406,8 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     assert cli.main() == 124
     assert timeout_proc.timeouts[1:] == [2, 5]
     assert any(handler is signal.SIG_IGN for _num, handler in signal_events)
+    assert signal.getsignal(signal.SIGINT) is prev_sigint
+    assert signal.getsignal(signal.SIGTERM) is prev_sigterm
 
     # render_output read_bytes OSError returns exit 2 instead of a raw traceback.
     monkeypatch.setattr(cli.signal, "signal", real_signal)

@@ -164,7 +164,7 @@ def read_back(world, ecm, names, markers, *, include_probe: bool = True):
     }
     if include_probe:
         probe = world.model_by_name(ecm, "probe")
-        if probe:
+        if is_valid_entity(probe):
             ball_ent = _require_entity(
                 Model(probe).link_by_name(ecm, "ball"), "link", "probe/ball"
             )
