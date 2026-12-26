@@ -14384,37 +14384,39 @@ def test_world_04_exact_pitched_ramp_and_span_bounds() -> None:
         )
 
     # Normal-dimension pitched ramp whose exact min_z < -1e-6 is rejected even if float rounds up.
-    min_err = realization._world_04_geometry_problem(
-        {
-            "name": "r-min-bad",
-            "type": "box",
-            "role": "ramp",
-            "centre": [0.0, 0.0, 9.999998999999997],
-            "size": [28.264271247461895, 1.0, 0.02],
-            "axis": "x",
-            "pitch_deg": 45.0,
-        },
-        100.0,
-    )
-    assert min_err is not None
-    assert "extends below floor" in min_err
-    assert "rounded from exact extent" in min_err
+    for axis, pitch_deg in (("x", 45.0), ("x", -45.0), ("y", 45.0), ("y", -45.0)):
+        min_err = realization._world_04_geometry_problem(
+            {
+                "name": f"r-min-bad-{axis}-{pitch_deg}",
+                "type": "box",
+                "role": "ramp",
+                "centre": [0.0, 0.0, 9.999998999999997],
+                "size": [28.264271247461895, 1.0, 0.02],
+                "axis": axis,
+                "pitch_deg": pitch_deg,
+            },
+            100.0,
+        )
+        assert min_err is not None
+        assert "extends below floor" in min_err
+        assert "rounded from exact extent" in min_err
 
-    # Pitched ramp whose exact max_z >= wall_height - 1e-9 is rejected.
-    max_err = realization._world_04_geometry_problem(
-        {
-            "name": "r-max-bad",
-            "type": "box",
-            "role": "ramp",
-            "centre": [0.0, 0.0, 1.749999999],
-            "size": [1.0, 1.0, 1e-15],
-            "axis": "x",
-            "pitch_deg": 30.0,
-        },
-        2.0,
-    )
-    assert max_err is not None
-    assert "must be below wall_height" in max_err
+    # Pitched ramp whose exact max_z >= wall_height - 1e-9 is rejected for both axes and pitch signs.
+    for axis, pitch_deg in (("x", 30.0), ("x", -30.0), ("y", 30.0), ("y", -30.0)):
+        max_err = realization._world_04_geometry_problem(
+            {
+                "name": f"r-max-bad-{axis}-{pitch_deg}",
+                "type": "box",
+                "role": "ramp",
+                "centre": [0.0, 0.0, 1.749999999],
+                "size": [1.0, 1.0, 1e-15],
+                "axis": axis,
+                "pitch_deg": pitch_deg,
+            },
+            2.0,
+        )
+        assert max_err is not None
+        assert "must be below wall_height" in max_err
 
     # 2. _span_exact_if_needed falls back to Fraction when centre +/- half rounds or overflows.
     lo_round, hi_round = realization._span_exact_if_needed(1e7, 1e-4)
@@ -14426,26 +14428,41 @@ def test_world_04_exact_pitched_ramp_and_span_bounds() -> None:
     assert isinstance(lo_ovf, Fraction) and isinstance(hi_ovf, Fraction)
     assert not math.isfinite(realization._fraction_to_float(hi_ovf))
 
+    tiny_err = realization._world_04_geometry_problem(
+        {
+            "name": "box-tiny-rounded",
+            "type": "box",
+            "role": "step",
+            "centre": [0.0, 0.0, 1e-6 + 1e-16],
+            "size": [1.0, 1.0, 1e-16],
+        },
+        2.0,
+    )
+    assert tiny_err is not None
+    assert "must stand on the floor" in tiny_err
+    assert "rounded from exact extent" in tiny_err
+
     # Stepped ramps whose float-rounded SDF boxes have gaps exceeding 1e-6 * run are rejected.
-    for cx, sx in ((1e7, 1e-4), (1e5, 1e-6)):
-        gap_err = realization._world_04_geometry_problem(
-            {
-                "name": "sr-gap",
-                "type": "steps",
-                "role": "ramp",
-                "centre": [cx, 0.0, 0.1],
-                "size": [sx, 1.0, 0.2],
-                "axis": "x",
-                "steps": 2,
-                "uphill": "+",
-            },
-            1.0,
-        )
-        assert gap_err is not None
-        assert (
-            "steps overlap or separate" in gap_err
-            or "exceed declared bounds" in gap_err
-        )
+    for uphill in ("+", "-"):
+        for cx, sx in ((1e7, 1e-4), (1e5, 1e-6)):
+            gap_err = realization._world_04_geometry_problem(
+                {
+                    "name": f"sr-gap-{uphill}",
+                    "type": "steps",
+                    "role": "ramp",
+                    "centre": [cx, 0.0, 0.1],
+                    "size": [sx, 1.0, 0.2],
+                    "axis": "x",
+                    "steps": 2,
+                    "uphill": uphill,
+                },
+                1.0,
+            )
+            assert gap_err is not None
+            assert (
+                "steps overlap or separate" in gap_err
+                or "exceed declared bounds" in gap_err
+            )
 
     # Raised box and stepped ramp whose exact top is strictly below wall_height - 1e-9 pass.
     for role in ("threshold", "coaming", "obstacle", "step"):
@@ -14478,3 +14495,69 @@ def test_world_04_exact_pitched_ramp_and_span_bounds() -> None:
         )
         is None
     )
+
+
+def test_pitched_ramp_corners_exact_cancellation_and_zero_quat() -> None:
+    # Direct _pitched_ramp_corners_exact treats zero quaternions as identity instead of dividing by zero.
+    for zero_q in ((0.0, 0.0, 0.0, 0.0), (-0.0, 0.0, -0.0, 0.0)):
+        corners_f = realization._pitched_ramp_corners_exact(
+            [2.0, 4.0, 6.0], zero_q, (1.0, -2.0, 3.0)
+        )
+        assert corners_f is not None
+        got = sorted(tuple(float(v) for v in corner) for corner in corners_f)
+        expected = sorted(
+            (1.0 + sx, -2.0 + sy, 3.0 + sz)
+            for sx in (-1.0, 1.0)
+            for sy in (-2.0, 2.0)
+            for sz in (-3.0, 3.0)
+        )
+        assert got == expected
+
+    # Cancelling pitched ramps match exact rational rotation instead of flipping sign in float64.
+    for size, axis, pitch_deg in (
+        ([1.7e308, 1.0, 1.7e308], "x", 45.0),
+        ([1.7e308, 1.0, 1.7e308], "y", -45.0),
+        ([1e5, 1.0, 1e5], "x", 45.0),
+        ([1e5, 1.0, 1e5], "x", -45.0),
+        ([1e5, 1.0, 1e5], "y", 45.0),
+        ([1e5, 1.0, 1e5], "y", -45.0),
+    ):
+        geom = {
+            "name": "r-cancel",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.0],
+            "size": size,
+            "axis": axis,
+            "pitch_deg": pitch_deg,
+        }
+        local_size, _, quat = realization.pitched_ramp_box(geom)
+        exact = realization._pitched_ramp_corners_exact(
+            local_size, quat, (0.0, 0.0, 0.0)
+        )
+        assert exact is not None
+        expected_corners = [
+            tuple(realization._fraction_to_float(coord) for coord in corner)
+            for corner in exact
+        ]
+        assert realization.pitched_ramp_corners(geom) == expected_corners
+
+    # Translation cancellation near zero also matches exact rational corners.
+    geom_trans = {
+        "name": "r-trans-cancel",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.9330127018922193],
+        "size": [2.0, 1.0, 1.0],
+        "axis": "x",
+        "pitch_deg": 30.0,
+    }
+    ls, _, q = realization.pitched_ramp_box(geom_trans)
+    exact_t = realization._pitched_ramp_corners_exact(
+        ls, q, (0.0, 0.0, 0.9330127018922193)
+    )
+    assert exact_t is not None
+    assert realization.pitched_ramp_corners(geom_trans) == [
+        tuple(realization._fraction_to_float(coord) for coord in corner)
+        for corner in exact_t
+    ]
