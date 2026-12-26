@@ -903,7 +903,9 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
         if isinstance(cmd, (list, tuple)) and "livingproof_sim_gazebo._worker" in cmd:
             events.append(("popen",))
             if hasattr(signal, "pthread_sigmask"):
-                observed_blocked.append(set(signal.pthread_sigmask(signal.SIG_BLOCK, ())))
+                observed_blocked.append(
+                    set(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+                )
             raise OSError("boom")
         return real_popen(*args, **kwargs)
 
