@@ -14833,9 +14833,80 @@ def test_near_parallel_wheel_xy_circle_and_exact_cone_filter() -> None:
         is worker_mod._CYL_OVERFLOW
     )
     shallow_bc = worker_mod.quat_rotate(worker_mod.quat_conj(gn), (0.0, 0.0, 0.149))
-    assert (
-        worker_mod._cylinder_box_contact_depth_scaled(
-            0.1, 0.025, shallow_bc, (5.0, 5.0, 0.05), baxes, 1e-6, exact_quats=False
+    with patch.object(
+        worker_mod, "_min_pen_on_circle", wraps=worker_mod._min_pen_on_circle
+    ) as spy_circle:
+        assert (
+            worker_mod._cylinder_box_contact_depth_scaled(
+                0.1, 0.025, shallow_bc, (5.0, 5.0, 0.05), baxes, 1e-6, exact_quats=False
+            )
+            is worker_mod._CYL_OVERFLOW
         )
-        is worker_mod._CYL_OVERFLOW
+    assert spy_circle.call_count >= 1
+
+    # 4. _min_pen_on_circle retains cusp cuts below 1e-12 * vec_scale and narrow-arc
+    #    endpoints so tiny-tilt high-aspect boxes stay within circle_err of p(caxis).
+    hb2 = 500000.0
+    hb_n1 = (8.249888704493291e-07, 9.506988641613799e-07, hb2)
+    th_s1 = 2.2009
+    tilt1 = 0.99e-12 / max(abs(math.sin(th_s1)), abs(math.cos(th_s1)))
+    ha1 = 0.5 * tilt1
+    qb1 = (
+        math.cos(ha1),
+        math.sin(ha1) * math.cos(th_s1),
+        math.sin(ha1) * math.sin(th_s1),
+        0.0,
     )
+    box_n1 = {
+        "name": "b",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0 * hb_n1[0], 2.0 * hb_n1[1], 2.0 * hb_n1[2]],
+        "quat": list(qb1),
+    }
+    r1, hl1 = 350.0, 501000.0
+    fd1 = worker_mod._cylinder_box_contact_depth(
+        (0.0, 0.0, 0.0), r1, hl1, (1.0, 0.0, 0.0, 0.0), box_n1, tol=1e-6
+    )
+    axes_n1 = tuple(
+        worker_mod.quat_rotate(worker_mod._normalize_quat_float(qb1), a)
+        for a in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    )
+    cn1 = math.hypot(axes_n1[2][0], axes_n1[2][1])
+    cax1 = (-axes_n1[2][1] / cn1, axes_n1[2][0] / cn1, 0.0)
+    p_cax1 = worker_mod._cylinder_box_penetration(
+        cax1, (0.0, 0.0, 0.0), axes_n1, hb_n1, r1, hl1
+    )
+    cerr1 = (
+        256.0
+        * worker_mod._FLOAT64_EPS
+        * max(sum(hb_n1), r1 + hl1, max(*hb_n1, r1, hl1, 1e-6))
+    )
+    assert fd1 is not None and fd1 - p_cax1 <= cerr1
+
+    hb_n2 = (3.678e-7, 9.162e-8, 500000.0)
+    bc_n2 = (-2.803e-7, 4.645e-9, 0.0)
+    th_s2, tilt2 = 1.3737, 9.836e-13
+    ha2 = 0.5 * tilt2
+    qb2 = (
+        math.cos(ha2),
+        math.sin(ha2) * math.cos(th_s2),
+        math.sin(ha2) * math.sin(th_s2),
+        0.0,
+    )
+    axes_n2 = tuple(
+        worker_mod.quat_rotate(worker_mod._normalize_quat_float(qb2), a)
+        for a in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    )
+    cn2 = math.hypot(axes_n2[2][0], axes_n2[2][1])
+    cax2 = (-axes_n2[2][1] / cn2, axes_n2[2][0] / cn2, 0.0)
+    cand2 = worker_mod._min_pen_on_circle(
+        (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), bc_n2, axes_n2, hb_n2, 0.0, 500000.0
+    )
+    p_cax2 = worker_mod._cylinder_box_penetration(
+        cax2, bc_n2, axes_n2, hb_n2, 0.0, 500000.0
+    )
+    cerr2 = (
+        256.0 * worker_mod._FLOAT64_EPS * max(sum(hb_n2), 500000.0, math.hypot(*bc_n2))
+    )
+    assert cand2 - p_cax2 <= cerr2

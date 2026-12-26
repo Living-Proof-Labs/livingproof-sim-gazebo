@@ -1278,16 +1278,21 @@ def _min_pen_on_circle(
             continue
         a = _dot(vec, v1)
         b = _dot(vec, v2)
-        cut_tol = 1e-12 * vec_scale
-        if abs(a) > cut_tol or abs(b) > cut_tol:
+        if (a != 0.0 or b != 0.0) and math.isfinite(a) and math.isfinite(b):
             cuts.append(math.atan2(-a, b) % math.pi)
-    if abs(v1[2]) > 1e-12 or abs(v2[2]) > 1e-12:
+    if (
+        (v1[2] != 0.0 or v2[2] != 0.0)
+        and math.isfinite(v1[2])
+        and math.isfinite(v2[2])
+    ):
         cuts.append(math.atan2(v2[2], v1[2]) % math.pi)
     cuts.sort()
     samples: list[float] = []
     for idx in range(len(cuts) - 1):
         lo, hi = cuts[idx], cuts[idx + 1]
         if hi - lo < 1e-12:
+            if not samples or lo > samples[-1]:
+                samples.append(lo)
             continue
         for sub in range(4):
             samples.append(lo + (hi - lo) * (sub / 4.0))
