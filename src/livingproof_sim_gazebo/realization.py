@@ -591,14 +591,16 @@ def _pitched_ramp_corners_exact(
         Fraction(quat[2]),
         Fraction(quat[3]),
     )
+    is_zero_quat = not any(q_f)
     c_f = (Fraction(centre[0]), Fraction(centre[1]), Fraction(centre[2]))
     hx_f, hy_f, hz_f = (Fraction(v) / 2 for v in local_size)
     corners_exact: list[tuple[Fraction, Fraction, Fraction]] = []
     for sx_i in (-1, 1):
         for sy_i in (-1, 1):
             for sz_i in (-1, 1):
-                off_f = _quat_rotate_rational(
-                    q_f, (sx_i * hx_f, sy_i * hy_f, sz_i * hz_f)
+                local_off = (sx_i * hx_f, sy_i * hy_f, sz_i * hz_f)
+                off_f = (
+                    local_off if is_zero_quat else _quat_rotate_rational(q_f, local_off)
                 )
                 corners_exact.append(
                     (
@@ -615,30 +617,47 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
     local_size, _, quat = pitched_ramp_box(geometry)
     centre = geometry["centre"]
     c = (float(centre[0]), float(centre[1]), float(centre[2]))
-    if any(2.0 * (0.5 * v) != v for v in local_size):
+    all_finite = all(math.isfinite(v) for v in (*local_size, *quat, *c))
+
+    def _exact_corners() -> list[tuple[float, float, float]]:
         corners_exact = _pitched_ramp_corners_exact(local_size, quat, c)
-        if corners_exact is not None:
-            return [
-                (
-                    _fraction_to_float(corner[0]),
-                    _fraction_to_float(corner[1]),
-                    _fraction_to_float(corner[2]),
-                )
-                for corner in corners_exact
-            ]
+        assert corners_exact is not None
+        return [
+            (
+                _fraction_to_float(corner[0]),
+                _fraction_to_float(corner[1]),
+                _fraction_to_float(corner[2]),
+            )
+            for corner in corners_exact
+        ]
+
+    if all_finite and (
+        any(2.0 * (0.5 * v) != v for v in local_size)
+        or _has_subnormal((*local_size, *c))
+        or any(abs(v) > 1e6 for v in (*local_size, *c))
+    ):
+        return _exact_corners()
+    axis_idx = _axis_index(geometry)
     hx, hy, hz = (0.5 * v for v in local_size)
+    plane_scale = max(abs(hy if axis_idx == 1 else hx), abs(hz))
     corners: list[tuple[float, float, float]] = []
     for sx in (-1.0, 1.0):
         for sy in (-1.0, 1.0):
             for sz in (-1.0, 1.0):
                 off = _quat_rotate(quat, (sx * hx, sy * hy, sz * hz))
-                corners.append(
-                    (
-                        c[0] + off[0],
-                        c[1] + off[1],
-                        c[2] + off[2],
+                corner = (c[0] + off[0], c[1] + off[1], c[2] + off[2])
+                if all_finite and (
+                    not all(math.isfinite(v) for v in (*off, *corner))
+                    or abs(off[axis_idx]) <= 1e-6 * plane_scale
+                    or abs(off[2]) <= 1e-6 * plane_scale
+                    or any(
+                        (scale := max(abs(c[i]), abs(off[i]))) > 0.0
+                        and abs(corner[i]) <= 1e-6 * scale
+                        for i in range(3)
                     )
-                )
+                ):
+                    return _exact_corners()
+                corners.append(corner)
     return corners
 
 
