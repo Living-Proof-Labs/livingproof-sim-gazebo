@@ -48,7 +48,9 @@ class TranslatedRobot:
 
 
 def _floats(text: str | None, expected: int | None = None) -> list[float]:
-    if not text:
+    if text is None:
+        if expected is not None:
+            raise ValueError(f"expected {expected} numbers, got 0: {text!r}")
         return []
     values = [float(tok) for tok in text.split()]
     if expected is not None and len(values) != expected:
@@ -1014,7 +1016,7 @@ def translate_robot(
         else:
             rel_pos_l = (
                 _floats(body_el.get("pos"), 3)
-                if body_el.get("pos")
+                if "pos" in body_el.attrib
                 else [0.0, 0.0, 0.0]
             )
             rel_pos = (rel_pos_l[0], rel_pos_l[1], rel_pos_l[2])
@@ -1474,8 +1476,9 @@ def translate_robot(
                 )
             seen_sensor_names.add(sname)
             stype = s_el.tag
+            s_attrs = _merged_attrs(s_el, stype, defaults, "")
             if stype in ("velocimeter", "gyro", "accelerometer"):
-                site_name = s_el.get("site")
+                site_name = s_attrs.get("site")
                 if site_name and site_name in sites_by_name:
                     sensors_by_name[sname] = {
                         "name": sname,
@@ -1491,16 +1494,16 @@ def translate_robot(
                 "framelinvel",
                 "frameangvel",
             ):
-                objtype = s_el.get("objtype", "site")
+                objtype = s_attrs.get("objtype", "site")
                 if objtype == "site":
-                    objname = s_el.get("objname")
+                    objname = s_attrs.get("objname")
                     if objname is None:
-                        objname = s_el.get("site")
+                        objname = s_attrs.get("site")
                     target = sites_by_name.get(objname or "")
                 elif objtype in ("body", "xbody"):
-                    objname = s_el.get("objname")
+                    objname = s_attrs.get("objname")
                     if objname is None:
-                        objname = s_el.get("body")
+                        objname = s_attrs.get("body")
                     target = (
                         world_frame_spec
                         if objname == "world"
@@ -1514,8 +1517,8 @@ def translate_robot(
                         "type": stype,
                         **_copy_frame_spec(target),
                     }
-                    reftype = s_el.get("reftype")
-                    refname = s_el.get("refname")
+                    reftype = s_attrs.get("reftype")
+                    refname = s_attrs.get("refname")
                     if reftype is not None or refname is not None:
                         if not reftype or not refname:
                             continue
@@ -1534,14 +1537,14 @@ def translate_robot(
                         entry["ref"] = _copy_frame_spec(ref_target)
                     sensors_by_name[sname] = entry
             elif stype == "rangefinder":
-                site_name = s_el.get("site")
+                site_name = s_attrs.get("site")
                 if site_name and site_name in sites_by_name:
                     rf_entry: dict[str, Any] = {
                         "name": sname,
                         "type": "rangefinder",
                         **_copy_frame_spec(sites_by_name[site_name]),
                     }
-                    cutoff_raw = s_el.get("cutoff")
+                    cutoff_raw = s_attrs.get("cutoff")
                     if cutoff_raw is not None:
                         try:
                             cutoff = float(cutoff_raw)
@@ -1569,7 +1572,7 @@ def translate_robot(
         requested_sensors.append(sensors_by_name[sname])
 
     base_pos_l = (
-        _floats(base_el.get("pos"), 3) if base_el.get("pos") else [0.0, 0.0, 0.0]
+        _floats(base_el.get("pos"), 3) if "pos" in base_el.attrib else [0.0, 0.0, 0.0]
     )
     base_pos = (base_pos_l[0], base_pos_l[1], base_pos_l[2])
     if not all(math.isfinite(v) for v in base_pos):

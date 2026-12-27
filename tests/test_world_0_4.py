@@ -760,7 +760,11 @@ def _assert_quat_matches(
 
 @pytest.mark.parametrize("name", VALID_NAMES)
 def test_0_4_fixtures_pass_gz_sdf_and_read_back_in_gazebo(tmp_path: Path, name: str):
+    import shutil
+
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    if shutil.which("gz") is None:
+        pytest.skip("Gazebo CLI is not installed in this environment")
     document, _digest = _load_fixture(name)
     ext = _write_realization(tmp_path, document)
     sdf = realization.to_sdf(document, ext)
@@ -18698,3 +18702,82 @@ def test_world_worker_sanitizes_errors_and_suppresses_cleanup_oserror(monkeypatc
         realization._worker("<sdf/>", {"models": [], "markers": []})
     assert secret not in str(exc_io.value)
     assert exc_io.value.__cause__ is None
+
+
+def test_nan_key_multiset_worker_value_error_and_load_scenario_oserror(
+    tmp_path, monkeypatch
+):
+    import importlib
+    import sys
+    import types
+
+    # 1. Duplicate NaN keys compare as a multiset regardless of insertion order.
+    k1, k2 = float("nan"), float("nan")
+    assert realization._same_unvalidated_value({k1: 1, k2: 2}, {k1: 2, k2: 1}) is True
+    assert realization._same_unvalidated_value({k1: 1, k2: 2}, {k1: 2, k2: 3}) is False
+
+    # 2. _worker() sanitizes UnicodeEncodeError and ValueError during setup.
+    with pytest.raises(
+        RuntimeError, match="category=world_worker_setup_error"
+    ) as exc_surrogate:
+        realization._worker("\ud800", {"models": [], "markers": []})
+    assert exc_surrogate.value.__cause__ is None
+    with pytest.raises(
+        RuntimeError, match="category=world_worker_setup_error"
+    ) as exc_nan:
+        realization._worker(
+            "<sdf/>", {"models": [], "markers": [], "bad": float("nan")}
+        )
+    assert exc_nan.value.__cause__ is None
+
+    # 3. _load_scenario() omits full directory path when OSError has empty strerror.
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_msgs10 = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    for attr in ("Joint", "Link", "Model", "TestFixture", "World", "world_entity"):
+        setattr(gz_sim8, attr, object)
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = object
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.msgs10", gz_msgs10)
+    monkeypatch.setitem(sys.modules, "gz.msgs10.contacts_pb2", gz_contacts)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    monkeypatch.setitem(sys.modules, "gz.transport13", gz_transport)
+
+    import livingproof_sim_gazebo as pkg
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        secret_dir = tmp_path / "private_dir_marker"
+        secret_dir.mkdir()
+        scenario_file = secret_dir / "scenario.json"
+        real_read_text = Path.read_text
+
+        def _boom_read_text(self, *args, **kwargs):
+            if self == scenario_file:
+                raise OSError(None, "")
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", _boom_read_text)
+        with pytest.raises(SystemExit) as exc_load:
+            worker._load_scenario(f"@{scenario_file}")
+        msg = str(exc_load.value)
+        assert "scenario.json" in msg
+        assert "OSError" in msg
+        assert "private_dir_marker" not in msg
+    finally:
+        if prev is not None:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev
+        else:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")

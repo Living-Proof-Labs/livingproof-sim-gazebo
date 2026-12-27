@@ -401,9 +401,11 @@ def _unvalidated_key_sig(key) -> tuple | None:
     return tuple(tokens)
 
 
-def _same_unvalidated_value(left, right) -> bool:
+def _same_unvalidated_value(
+    left, right, _seen: set[tuple[int, int]] | None = None
+) -> bool:
     """Compare identity values iteratively with exact types, treating NaN as equal to NaN."""
-    seen: set[tuple[int, int]] = set()
+    seen: set[tuple[int, int]] = set() if _seen is None else _seen
     stack = [(left, right)]
     while stack:
         a, b = stack.pop()
@@ -455,7 +457,21 @@ def _same_unvalidated_value(left, right) -> bool:
                     b_vals = b_groups.get(sig)
                     if b_vals is None or len(a_vals) != len(b_vals):
                         return False
-                    stack.extend(zip(a_vals, b_vals))
+                    if len(a_vals) == 1:
+                        stack.append((a_vals[0], b_vals[0]))
+                    else:
+                        unmatched = list(range(len(b_vals)))
+                        for a_val in a_vals:
+                            matched_pos = None
+                            for pos, b_idx in enumerate(unmatched):
+                                if _same_unvalidated_value(
+                                    a_val, b_vals[b_idx], _seen=seen.copy()
+                                ):
+                                    matched_pos = pos
+                                    break
+                            if matched_pos is None:
+                                return False
+                            unmatched.pop(matched_pos)
         else:
             return False
     return True
@@ -2961,7 +2977,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             scenario_path.write_text(
                 json.dumps(scenario, allow_nan=False), encoding="utf-8"
             )
-        except OSError:
+        except (OSError, ValueError):
             raise RuntimeError(
                 "Gazebo world worker setup failed (category=world_worker_setup_error)"
             ) from None

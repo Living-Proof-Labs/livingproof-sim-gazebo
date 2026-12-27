@@ -157,7 +157,11 @@ def test_simulator_sets_up_hallway_corner_0_3_0_with_start_places():
 
 
 def test_simulator_steps_hallway_corner_0_3_0_in_gazebo(tmp_path):
+    import shutil
+
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    if shutil.which("gz") is None:
+        pytest.skip("Gazebo CLI is not installed in this environment")
     document, digest = _load()
     sdf = _translate(document, digest)
     sdf_path = tmp_path / "corner.sdf"

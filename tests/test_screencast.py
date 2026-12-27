@@ -2209,16 +2209,17 @@ def test_render_capture_env_encoding_deadline_and_killpg_race(tmp_path, monkeypa
     class _FakeGz:
         def __init__(self, cmd, stdout=None, stderr=None, env=None, **_kw):
             self.cmd = cmd
-            self.pid = 4242 if cmd[1] == "sim" else 4243
+            sub = cmd[cmd.index("gz") + 1]
+            self.pid = 4242 if sub == "sim" else 4243
             envs.append(env)
             self._polls = 0
-            if cmd[1] == "sim" and stderr is not None:
+            if sub == "sim" and stderr is not None:
                 stderr.buffer.write(b"ogre2 \xff\xfe non-utf8 log")
                 stderr.buffer.flush()
 
         def poll(self):
             self._polls += 1
-            if self.cmd[1] == "sim" and self._polls == 1:
+            if self.cmd[self.cmd.index("gz") + 1] == "sim" and self._polls == 1:
                 return 1
             return None
 
@@ -2670,9 +2671,9 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
     class _BadPngGz:
         def __init__(self, cmd, **_kw):
             self.cmd = cmd
-            self.pid = 6001 if cmd[1] == "sim" else 6002
+            self.pid = 6001 if cmd[cmd.index("gz") + 1] == "sim" else 6002
             self.returncode = None
-            if cmd[1] == "sim":
+            if cmd[cmd.index("gz") + 1] == "sim":
                 import re
 
                 world_path = next(a for a in cmd if a.endswith("render.sdf"))
@@ -2714,9 +2715,9 @@ def test_ipc_strict_json_step0_entity_guards_and_media_hardening(
     class _ReapedSimGz:
         def __init__(self, cmd, stdout=None, stderr=None, **_kw):
             self.cmd = cmd
-            self.pid = 7001 if cmd[1] == "sim" else 7002
-            self.returncode = 1 if cmd[1] == "sim" else None
-            if cmd[1] == "sim" and stderr is not None:
+            self.pid = 7001 if cmd[cmd.index("gz") + 1] == "sim" else 7002
+            self.returncode = 1 if cmd[cmd.index("gz") + 1] == "sim" else None
+            if cmd[cmd.index("gz") + 1] == "sim" and stderr is not None:
                 stderr.write("stopped early")
                 stderr.flush()
 
@@ -2768,9 +2769,9 @@ def test_encoder_abort_suppresses_unlink_oserror_and_render_waits_for_iend(
     class _TruncPngGz:
         def __init__(self, cmd, **_kw):
             self.cmd = cmd
-            self.pid = 7201 if cmd[1] == "sim" else 7202
+            self.pid = 7201 if cmd[cmd.index("gz") + 1] == "sim" else 7202
             self.returncode = None
-            if cmd[1] == "sim":
+            if cmd[cmd.index("gz") + 1] == "sim":
                 world_path = next(a for a in cmd if a.endswith("render.sdf"))
                 text = type(tmp_path)(world_path).read_text(encoding="utf-8")
                 m = re.search(r"<save[^>]*>\s*<path>([^<]+)</path>", text)
@@ -2800,9 +2801,9 @@ def test_encoder_abort_suppresses_unlink_oserror_and_render_waits_for_iend(
     class _PartialThenFullGz:
         def __init__(self, cmd, **_kw):
             self.cmd = cmd
-            self.pid = 7301 if cmd[1] == "sim" else 7302
+            self.pid = 7301 if cmd[cmd.index("gz") + 1] == "sim" else 7302
             self.returncode = None
-            if cmd[1] == "sim":
+            if cmd[cmd.index("gz") + 1] == "sim":
                 world_path = next(a for a in cmd if a.endswith("render.sdf"))
                 text = type(tmp_path)(world_path).read_text(encoding="utf-8")
                 m = re.search(r"<save[^>]*>\s*<path>([^<]+)</path>", text)
@@ -4460,10 +4461,10 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     assert "preexec_fn" not in echo_kw
     if sys.platform == "linux":
         assert echo_cmd[0] == sys.executable
-        assert echo_cmd[1] == "-c"
-        assert "prctl(1, int(signal.SIGKILL)" in echo_cmd[2]
-        assert echo_cmd[3] == str(os.getpid())
-        assert echo_cmd[4] == "/cam/trampoline"
+        assert echo_cmd[1:3] == ["-I", "-c"]
+        assert "prctl(1, int(signal.SIGKILL)" in echo_cmd[3]
+        assert echo_cmd[4] == str(os.getpid())
+        assert echo_cmd[5:] == ["gz", "topic", "-e", "-t", "/cam/trampoline"]
 
     # 6. ScreencastRecorder.abort() closes CameraFeed.
     abort_feeds = []
@@ -4474,3 +4475,54 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     rec_abort._encoder = types.SimpleNamespace(abort=lambda: None)
     rec_abort.abort()
     assert abort_feeds == [True]
+
+    # 7. read_saved_frame() rejects partial/non-PNG files before calling av.open.
+    from livingproof_sim_gazebo import screencast
+
+    av_called = []
+    fake_av = types.SimpleNamespace(
+        open=lambda *_a, **_kw: av_called.append(True),
+        error=types.SimpleNamespace(FFmpegError=RuntimeError),
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    bad_magic = tmp_path / "bad_magic.png"
+    bad_magic.write_bytes(b"NOTPNG" + screencast.PNG_IEND)
+    trunc_png = tmp_path / "trunc.png"
+    trunc_png.write_bytes(screencast.PNG_SIGNATURE + b"partial")
+    assert screencast.read_saved_frame(bad_magic) is None
+    assert screencast.read_saved_frame(trunc_png) is None
+    assert av_called == []
+
+    # 8. ScreencastRecorder.finish() calls _on_teardown() before unlink, abort,
+    #    _stop_topic_echo, and feed.close when SIGTERM interrupts result write.
+    events = []
+    promoted = tmp_path / "trial.webm"
+    promoted.write_bytes(b"webm")
+
+    class _TeardownResultPath:
+        def write_text(self, *_a, **_kw):
+            events.append("write_text")
+            raise SystemExit(143)
+
+    rec_fin = object.__new__(rw.ScreencastRecorder)
+    rec_fin._done = False
+    rec_fin._ticks = 1
+    rec_fin._frames_dir = None
+    rec_fin._result_path = _TeardownResultPath()
+    rec_fin._on_teardown = lambda: events.append("mask_sigterm")
+    rec_fin._encoder = types.SimpleNamespace(
+        frames=1,
+        _directory=tmp_path,
+        finish=lambda: {"path": "trial.webm"},
+        abort=lambda: events.append("encoder_abort"),
+    )
+    rec_fin._stop_topic_echo = lambda: events.append("stop_echo")
+    rec_fin._feed = types.SimpleNamespace(close=lambda: events.append("feed_close"))
+    with pytest.raises(SystemExit):
+        rec_fin.finish()
+    assert not promoted.exists()
+    assert events[0] == "write_text"
+    assert events[1] == "mask_sigterm"
+    assert "encoder_abort" in events
+    assert "stop_echo" in events
+    assert "feed_close" in events
