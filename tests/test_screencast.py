@@ -1964,6 +1964,9 @@ def test_finish_with_screencast_isolates_broken_pipe_flushes(monkeypatch):
     from livingproof_sim_gazebo import _robot_worker as rw
 
     class _BrokenStdout:
+        def write(self, _s):
+            raise BrokenPipeError("broken stdout")
+
         def flush(self):
             raise BrokenPipeError("broken stdout")
 
@@ -2021,9 +2024,13 @@ def test_finish_with_screencast_isolates_broken_pipe_flushes(monkeypatch):
     with pytest.raises(RuntimeError, match="not paused"):
         rw._finish_with_screencast(_NonPausedFailCast(), object())
 
+    stdout_written = []
     stdout_flushed = []
 
     class _TrackStdout:
+        def write(self, s):
+            stdout_written.append(s)
+
         def flush(self):
             stdout_flushed.append(True)
 
@@ -2039,7 +2046,10 @@ def test_finish_with_screencast_isolates_broken_pipe_flushes(monkeypatch):
     with pytest.raises(SystemExit) as exc1b:
         rw._finish_with_screencast(_FailingCast(), object())
     assert exc1b.value.code == 1
-    assert stdout_flushed == [True]
+    assert json.loads("".join(stdout_written))["category"] == (
+        "worker_error:RuntimeError"
+    )
+    assert stdout_flushed == [True, True]
     assert exits == [1, 0, 1]
 
 
@@ -3978,3 +3988,262 @@ def test_robot_worker_main_emits_screencast_error_category(tmp_path, monkeypatch
     frame = json.loads(out.getvalue())
     assert frame["category"] == "screencast_no_image"
     assert "/secret/local/path" not in out.getvalue()
+
+
+def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
+    tmp_path, monkeypatch
+):
+    import json
+    import os
+    import sys
+    import types
+    from contextlib import contextmanager
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast, simulator
+
+    # 1. _emit_worker_error suppresses OSError/BrokenPipeError on write and flush.
+    class _BrokenStream:
+        def write(self, _s):
+            raise BrokenPipeError("broken stdout")
+
+        def flush(self):
+            raise BrokenPipeError("broken stdout")
+
+    rw._emit_worker_error(_BrokenStream(), "worker_error:RuntimeError")
+
+    # 2. Encoder.finish refuses _close_failed and hashes partial before os.replace.
+    enc = object.__new__(screencast.Encoder)
+    enc._directory = tmp_path
+    enc.name = "bad.webm"
+    enc._partial = tmp_path / ".bad.webm.partial"
+    enc._partial.write_bytes(b"corrupt")
+    enc.frames = 1
+    enc._container = None
+    enc._stream = None
+    enc._close_failed = True
+    with pytest.raises(RuntimeError, match="failed to close"):
+        enc.finish()
+    assert not enc._partial.exists()
+    assert not (tmp_path / "bad.webm").exists()
+
+    target = tmp_path / "good.webm"
+    target.write_bytes(b"existing-target")
+    enc_ok = object.__new__(screencast.Encoder)
+    enc_ok._directory = tmp_path
+    enc_ok.name = "good.webm"
+    enc_ok._partial = tmp_path / ".good.webm.partial"
+    enc_ok._partial.write_bytes(b"new-video-bytes")
+    enc_ok.frames = 2
+    enc_ok._last_pts = 80
+    enc_ok._container = None
+    enc_ok._stream = None
+    enc_ok._close_failed = False
+    order = []
+    real_replace = screencast.os.replace
+    orig_read_bytes = screencast.Path.read_bytes
+
+    def _track_replace(src, dst):
+        order.append(("replace", orig_read_bytes(Path(dst))))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(screencast.os, "replace", _track_replace)
+
+    def _track_read(self):
+        order.append(("read", self.name))
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(screencast.Path, "read_bytes", _track_read)
+    ref = enc_ok.finish()
+    assert order == [("read", ".good.webm.partial"), ("replace", b"existing-target")]
+    assert ref is not None and ref["bytes"] == len(b"new-video-bytes")
+    monkeypatch.setattr(screencast.os, "replace", real_replace)
+    monkeypatch.setattr(screencast.Path, "read_bytes", orig_read_bytes)
+
+    # read_bytes() failure in finish() marks _close_failed and unlinks partial so abort()
+    # cannot overwrite an existing target.
+    keep_target = tmp_path / "keep.webm"
+    keep_target.write_bytes(b"original-video")
+    enc_rfail = object.__new__(screencast.Encoder)
+    enc_rfail._directory = tmp_path
+    enc_rfail.name = "keep.webm"
+    enc_rfail._partial = tmp_path / ".keep.webm.partial"
+    enc_rfail._partial.write_bytes(b"unreadable-partial")
+    enc_rfail.frames = 2
+    enc_rfail._container = None
+    enc_rfail._stream = None
+    enc_rfail._close_failed = False
+
+    def _fail_read_partial(self):
+        if self == enc_rfail._partial:
+            raise OSError("disk read error")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(screencast.Path, "read_bytes", _fail_read_partial)
+    with pytest.raises(OSError, match="disk read error"):
+        enc_rfail.finish()
+    enc_rfail.abort()
+    assert enc_rfail._close_failed is True
+    assert not enc_rfail._partial.exists()
+    assert orig_read_bytes(keep_target) == b"original-video"
+    monkeypatch.setattr(screencast.Path, "read_bytes", orig_read_bytes)
+
+    # 3. CameraFeed rejects non-RGB_INT8 pixel_format_type when enum is present.
+    captured = {}
+
+    class _FakeNode:
+        def subscribe(self, _cls, _topic, cb):
+            captured["cb"] = cb
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_img = types.ModuleType("gz.msgs10.image_pb2")
+    gz_img.Image = object
+    gz_img.RGB_INT8 = 3
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _FakeNode
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.image_pb2", gz_img),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    feed = screencast.CameraFeed("/cam-fmt")
+    header = types.SimpleNamespace(stamp=types.SimpleNamespace(sec=1, nsec=0))
+    payload = b"\x02" * (screencast.WIDTH * screencast.HEIGHT * 3)
+    captured["cb"](
+        types.SimpleNamespace(
+            header=header,
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=8,  # BGR_INT8
+            data=payload,
+        )
+    )
+    assert feed.count() == 0
+    captured["cb"](
+        types.SimpleNamespace(
+            header=header,
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=3,  # RGB_INT8
+            data=payload,
+        )
+    )
+    assert feed.count() == 1
+
+    # 4. _RobotWorkerSession.close() retains allowlisted worker error category
+    #    and _robot_loop surfaces it instead of generic worker_exit.
+    rfd, wfd = os.pipe()
+    try:
+        os.write(
+            wfd,
+            (
+                json.dumps(
+                    {
+                        "ok": False,
+                        "category": "screencast_no_image",
+                        "error": "screencast_no_image",
+                    }
+                )
+                + "\n"
+            ).encode("utf-8"),
+        )
+    finally:
+        os.close(wfd)
+    stdout_fh = os.fdopen(rfd, "rb", buffering=0)
+
+    class _StdinStub:
+        closed = False
+
+        def write(self, _data):
+            return 0
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _ProcStub:
+        def __init__(self):
+            self.stdin = _StdinStub()
+            self.stdout = stdout_fh
+            self.stderr = None
+            self.pid = 999999
+            self.returncode = None
+
+        def wait(self, timeout=None):
+            self.returncode = 1
+            return 1
+
+    err_log = tmp_path / "worker.log"
+    err_log.write_text("", encoding="utf-8")
+    session = simulator._RobotWorkerSession(_ProcStub(), err_log)
+    try:
+        session.close()
+    finally:
+        stdout_fh.close()
+    assert session.last_error_category == "screencast_no_image"
+    assert stdout_fh.closed
+
+    @contextmanager
+    def _fake_open(_sdf, _meta):
+        class _LoopSession:
+            returncode = 1
+            _killed = False
+            _close_timed_out = False
+            last_error_category = "screencast_no_image"
+
+            def read_observation(self):
+                return {
+                    "sensors": {},
+                    "joints": {},
+                    "base_pose": {
+                        "position": [0.0, 0.0, 0.0],
+                        "quaternion": [1.0, 0.0, 0.0, 0.0],
+                    },
+                    "contacts": [],
+                }
+
+        yield _LoopSession()
+
+    real_open = simulator._open_robot_session
+    sim = object.__new__(simulator.GazeboSimulator)
+    monkeypatch.setattr(simulator, "_open_robot_session", _fake_open)
+    monkeypatch.setattr(simulator, "validate_values", lambda _v: None)
+    with pytest.raises(RuntimeError, match="category=screencast_no_image"):
+        sim._robot_loop(
+            "<sdf/>",
+            {"screencast": {"media_dir": str(tmp_path), "file_name": "t.webm"}},
+            0,
+            {},
+            None,
+        )
+    monkeypatch.setattr(simulator, "_open_robot_session", real_open)
+
+    # 5. _open_robot_session respects explicit LIBGL_ALWAYS_SOFTWARE=0.
+    seen_envs = []
+
+    def _capture_popen(*_a, **kw):
+        seen_envs.append(kw["env"])
+        raise OSError("stop after env capture")
+
+    monkeypatch.setattr(simulator.subprocess, "Popen", _capture_popen)
+    monkeypatch.setenv("LIBGL_ALWAYS_SOFTWARE", "0")
+    with (
+        pytest.raises(RuntimeError, match="worker_launch_error"),
+        simulator._open_robot_session("<sdf/>", {"screencast": {"x": 1}}),
+    ):
+        pass
+    assert seen_envs[-1]["LIBGL_ALWAYS_SOFTWARE"] == "0"
+    monkeypatch.delenv("LIBGL_ALWAYS_SOFTWARE", raising=False)
+    with (
+        pytest.raises(RuntimeError, match="worker_launch_error"),
+        simulator._open_robot_session("<sdf/>", {"screencast": {"x": 1}}),
+    ):
+        pass
+    assert seen_envs[-1]["LIBGL_ALWAYS_SOFTWARE"] == "1"

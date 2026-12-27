@@ -127,6 +127,7 @@ class _RobotWorkerSession:
         self._stdout_buf = bytearray()
         self.returncode: int | None = None
         self.last_stderr: str = ""
+        self.last_error_category: str | None = None
 
     def _stderr_tail(self) -> str:
         return _read_tail_text(self._stderr_path)
@@ -145,7 +146,7 @@ class _RobotWorkerSession:
         self.last_stderr = self._stderr_tail().strip()
         return rc
 
-    def _read_stdout_line(self) -> str | None:
+    def _read_stdout_line(self, timeout_s: float | None = None) -> str | None:
         nl = self._stdout_buf.find(b"\n")
         if nl != -1:
             if nl >= MAX_IPC_LINE_BYTES:
@@ -163,7 +164,8 @@ class _RobotWorkerSession:
         except (AttributeError, OSError, ValueError) as exc:
             raise _ReadIOError("stdout has no valid fd") from exc
 
-        deadline = time.monotonic() + STEP_TIMEOUT_S
+        wait_s = STEP_TIMEOUT_S if timeout_s is None else timeout_s
+        deadline = time.monotonic() + wait_s
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(fd, selectors.EVENT_READ)
@@ -317,6 +319,22 @@ class _RobotWorkerSession:
                         self.returncode = self._proc.wait(timeout=5)
                     raise
             if self.returncode != 0:
+                if (
+                    not getattr(self, "_aborted", False)
+                    and not self._killed
+                    and not self._close_timed_out
+                    and self.returncode is not None
+                    and getattr(self._proc, "stdout", None) is not None
+                    and not getattr(self._proc.stdout, "closed", True)
+                ):
+                    with suppress(_ReadTimeout, _ReadIOError, OSError, ValueError):
+                        line = self._read_stdout_line(timeout_s=1.0)
+                        if line is not None:
+                            payload = _strict_json_loads(line)
+                            if isinstance(payload, dict) and payload.get("ok") is False:
+                                self.last_error_category = _safe_worker_error_category(
+                                    payload
+                                )
                 self.last_stderr = self._stderr_tail().strip()
         finally:
             for stream_name in ("stdin", "stdout", "stderr"):
@@ -343,10 +361,10 @@ def _open_robot_session(
             meta_path.write_text(encoded_meta, encoding="utf-8")
             stderr_path = tmp_path / "worker.log"
             if meta.get("screencast"):
-                env = _transport_env(
-                    "screencast",
-                    {"LIBGL_ALWAYS_SOFTWARE": "1", "DISPLAY": ""},
-                )
+                extra_env = {"DISPLAY": ""}
+                if not os.environ.get("LIBGL_ALWAYS_SOFTWARE"):
+                    extra_env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+                env = _transport_env("screencast", extra_env)
             else:
                 env = _transport_env("robot")
             stderr_file = stderr_path.open("w", encoding="utf-8")
@@ -694,9 +712,10 @@ class GazeboSimulator:
                 "(category=worker_timeout)"
             )
         if rc not in (None, 0):
+            category = getattr(session, "last_error_category", None) or "worker_exit"
             raise RuntimeError(
                 f"Gazebo robot worker exited with rc={rc}{context} "
-                "(category=worker_exit)"
+                f"(category={category})"
             )
         return observations
 

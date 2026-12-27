@@ -49,9 +49,35 @@ def capture(output: Path, deadline: float):
         if not env.get("GZ_IP"):
             env["GZ_IP"] = "127.0.0.1"
         processes = []
+        spawning = False
+        stopped_signal = None
+        max_topic_restarts = 5
 
         def interrupt(number, _frame):
+            nonlocal stopped_signal
+            if spawning:
+                if stopped_signal is None:
+                    stopped_signal = number
+                return
             raise RenderInterrupted(number)
+
+        def _spawn_tracked(factory, replace_index=None):
+            nonlocal spawning
+            spawning = True
+            try:
+                proc = factory()
+                if replace_index is None:
+                    processes.append(proc)
+                else:
+                    processes[replace_index] = proc
+            except (OSError, ValueError, TypeError):
+                if stopped_signal is not None:
+                    raise RenderInterrupted(stopped_signal) from None
+                raise
+            finally:
+                spawning = False
+            if stopped_signal is not None:
+                raise RenderInterrupted(stopped_signal)
 
         previous = {}
         try:
@@ -63,8 +89,8 @@ def capture(output: Path, deadline: float):
                 ) as log,
                 open(os.devnull, "w", encoding="utf-8") as null,
             ):
-                processes.append(
-                    subprocess.Popen(
+                _spawn_tracked(
+                    lambda: subprocess.Popen(
                         [
                             "gz",
                             "sim",
@@ -91,34 +117,51 @@ def capture(output: Path, deadline: float):
                         start_new_session=True,
                     )
 
-                processes.append(subscribe())
+                _spawn_tracked(subscribe)
+                topic_restarts = 0
                 while time.monotonic() < deadline:
-                    if processes[1].poll() is not None:
-                        processes[1] = subscribe()
                     images = sorted(frames.glob("*.png"))
-                    image_ready = False
-                    if images:
+                    has_non_empty = False
+                    for image in images:
                         with suppress(OSError):
-                            image_ready = images[0].stat().st_size > 0
-                    if image_ready:
+                            if image.stat().st_size > 0:
+                                has_non_empty = True
+                                break
+                    if has_non_empty:
                         # ImageSaver writes synchronously; wait briefly for the write to finish.
                         time.sleep(0.2)
-                        try:
-                            frame_bytes = images[0].read_bytes()
-                        except OSError:
-                            frame_bytes = None
-                        if frame_bytes is not None and len(frame_bytes) >= 8:
-                            if frame_bytes[:8] != _PNG_SIGNATURE:
-                                raise RuntimeError("camera output was not a PNG")
-                            if frame_bytes.endswith(_PNG_IEND):
-                                write_atomic_bytes(output, frame_bytes)
-                                return
+                        for image in images:
+                            try:
+                                frame_bytes = image.read_bytes()
+                            except OSError:
+                                continue
+                            if len(frame_bytes) >= 8:
+                                if frame_bytes[:8] != _PNG_SIGNATURE:
+                                    raise RuntimeError("camera output was not a PNG")
+                                if frame_bytes.endswith(_PNG_IEND):
+                                    if time.monotonic() >= deadline:
+                                        raise TimeoutError(
+                                            "Gazebo camera did not produce a frame before the deadline"
+                                        )
+                                    write_atomic_bytes(output, frame_bytes)
+                                    return
                     if processes[0].poll() is not None:
                         log.flush()
                         raise RuntimeError(
                             "Gazebo stopped before producing a camera image: "
                             + read_tail_text(root / "server.log")
                         )
+                    if processes[1].poll() is not None:
+                        topic_restarts += 1
+                        if topic_restarts > max_topic_restarts:
+                            log.flush()
+                            raise RuntimeError(
+                                "Gazebo camera topic subscriber stopped repeatedly: "
+                                + read_tail_text(root / "server.log")
+                            )
+                        _spawn_tracked(subscribe, replace_index=1)
+                        time.sleep(min(0.1 * topic_restarts, 0.5))
+                        continue
                     time.sleep(0.1)
                 raise TimeoutError(
                     "Gazebo camera did not produce a frame before the deadline"

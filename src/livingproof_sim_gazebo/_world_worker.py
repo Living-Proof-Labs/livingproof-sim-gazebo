@@ -68,6 +68,8 @@ def world_aabb(local_box, pose):
     quat = tuple(quat_list(pose))
     if not all(math.isfinite(v) for v in (*lo, *hi, *pos, *quat)):
         raise ValueError("non-finite bounding box or pose")
+    if any(lo[i] > hi[i] for i in range(3)):
+        raise ValueError("inverted bounding box")
     if max(abs(v) for v in quat) == 0.0:
         raise ValueError("invalid pose quaternion")
     q_unit = _normalize_quat_float(quat)

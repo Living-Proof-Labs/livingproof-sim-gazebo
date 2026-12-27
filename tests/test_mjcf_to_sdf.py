@@ -5064,3 +5064,95 @@ def test_mjcf_include_limits_toctou_and_worldbody_qpos(tmp_path, monkeypatch):
     assert t_reord.initial_joint_positions == pytest.approx(
         {"j_parent": 0.25, "j_child": 0.75}
     )
+
+
+def test_fixed_base_anchors_to_world_and_quat_from_z_to_precision(tmp_path):
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    xml = """<mujoco model="fixed_with_collision">
+  <worldbody>
+    <body name="base" pos="0 0 1">
+      <geom name="g" type="box" size="0.1 0.1 0.1"/>
+      <body name="fixed_world_base" pos="0 0 0.2">
+        <joint name="j1" type="hinge" axis="0 1 0" range="-1 1"/>
+        <geom name="g2" type="sphere" size="0.05"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    xml_path = tmp_path / "fixed_world.xml"
+    xml_path.write_text(xml, encoding="utf-8")
+    translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(xml_path),
+            "sha256": hashlib.sha256(xml_path.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert (
+        '<joint name="fixed_world_base__joint" type="fixed">'
+        "<parent>world</parent><child>base</child></joint>"
+    ) in translated.sdf
+
+    # XML-escaped base_name emits valid escaped joint attributes and child text.
+    xml_esc = """<mujoco model="fixed_esc">
+  <worldbody>
+    <body name="base&amp;1" pos="0 0 1">
+      <geom name="g" type="box" size="0.1 0.1 0.1"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    esc_path = tmp_path / "fixed_esc.xml"
+    esc_path.write_text(xml_esc, encoding="utf-8")
+    esc_translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(esc_path),
+            "sha256": hashlib.sha256(esc_path.read_bytes()).hexdigest(),
+            "base_body": "base&1",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert (
+        '<joint name="fixed_world_base&amp;1" type="fixed">'
+        "<parent>world</parent><child>base&amp;1</child></joint>"
+    ) in esc_translated.sdf
+
+    # Free-base robots must not emit a fixed_world_* anchor joint.
+    xml_free = """<mujoco model="free_base">
+  <worldbody>
+    <body name="base" pos="0 0 1">
+      <freejoint/>
+      <geom name="g" type="box" size="0.1 0.1 0.1"/>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    free_path = tmp_path / "free_base.xml"
+    free_path.write_text(xml_free, encoding="utf-8")
+    free_translated = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(free_path),
+            "sha256": hashlib.sha256(free_path.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert "fixed_world_" not in free_translated.sdf
+    assert "<parent>world</parent>" not in free_translated.sdf
+
+    # Near +z tilts must retain sub-1e-9 precision instead of snapping to identity.
+    q = mjcf_to_sdf._quat_from_z_to((1e-5, 0.0, 1.0))
+    assert q[2] == pytest.approx(0.5e-5, rel=1e-6)
+    assert mjcf_to_sdf._quat_from_z_to((0.0, 0.0, 1.0)) == (1.0, 0.0, 0.0, 0.0)
+    z_q = mjcf_to_sdf._quat_from_z_to((0.0, 0.0, 0.0))
+    assert z_q == (1.0, 0.0, 0.0, 0.0)
+    assert math.copysign(1.0, z_q[1]) == 1.0

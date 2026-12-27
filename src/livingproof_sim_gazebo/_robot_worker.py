@@ -4834,11 +4834,12 @@ class ScreencastRecorder:
 
 def _emit_worker_error(stdout: Any, category: str) -> None:
     safe_category = normalize_worker_error_category(category)
-    stdout.write(
-        json.dumps({"ok": False, "category": safe_category, "error": safe_category})
-        + "\n"
-    )
-    stdout.flush()
+    with suppress(OSError):
+        stdout.write(
+            json.dumps({"ok": False, "category": safe_category, "error": safe_category})
+            + "\n"
+        )
+        stdout.flush()
 
 
 _MAX_IPC_LINE_BYTES = 16 * 1024 * 1024
@@ -5151,6 +5152,12 @@ def _finish_with_screencast(cast: ScreencastRecorder, server: Any) -> None:
         paused_started = cast.finish(server)
     except BaseException as exc:
         if cast.paused_server_started:
+            category = (
+                exc.category
+                if isinstance(exc, _CategorizedWorkerError)
+                else worker_exception_category("worker_error", exc)
+            )
+            _emit_worker_error(sys.stdout, category)
             with suppress(OSError):
                 sys.stderr.write(f"screencast_finish_failed: {type(exc).__name__}\n")
             with suppress(OSError):

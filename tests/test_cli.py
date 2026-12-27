@@ -879,7 +879,7 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
     assert list(tmp_path.glob("*.tmp")) == []
 
 
-def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
+def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch, capsys):
     import signal
     import sys
 
@@ -909,16 +909,14 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
             raise OSError("boom")
         return real_popen(*args, **kwargs)
 
-    import pytest
-
     monkeypatch.setattr(cli.signal, "signal", _spy_signal)
     monkeypatch.setattr(cli.subprocess, "Popen", _spy_popen)
     monkeypatch.setattr(cli, "identity", lambda *_a, **_kw: {"gazebo": "8.0.0"})
     monkeypatch.setattr(
         sys, "argv", ["livingproof-sim-gazebo", "--output", str(tmp_path / "o.json")]
     )
-    with pytest.raises(OSError, match="boom"):
-        cli.main()
+    assert cli.main() == 2
+    assert "Gazebo worker could not be started: boom" in capsys.readouterr().err
     popen_idx = events.index(("popen",))
     sig_events_before = [e[1] for e in events[:popen_idx] if e[0] == "signal"]
     assert signal.SIGINT in sig_events_before
@@ -963,3 +961,217 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch):
     assert terminated[0] == (12345, signal.SIGTERM)
     assert signal.getsignal(signal.SIGINT) is prior_sigint
     assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+
+def test_write_atomic_bytes_char_device_and_cli_directory_and_popen_guards(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import signal
+    from pathlib import Path
+
+    from livingproof_sim_gazebo import _worker_errors, cli
+
+    # /dev/null is written directly rather than via mkstemp + os.replace.
+    def _forbid(*_a, **_kw):
+        raise AssertionError("atomic temp replace must not run on char device/FIFO")
+
+    monkeypatch.setattr(_worker_errors.tempfile, "mkstemp", _forbid)
+    monkeypatch.setattr(_worker_errors.os, "replace", _forbid)
+    _worker_errors.write_atomic_bytes(Path("/dev/null"), b'{"ok": true}\n')
+
+    # Directory targets and is_dir OSError are rejected before identity() or Popen.
+    called = []
+    monkeypatch.setattr(cli, "identity", lambda _t: called.append("identity") or {})
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda *a, **kw: called.append("popen")
+    )
+    out_dir = tmp_path / "out_dir"
+    out_dir.mkdir()
+    for flag in ("--output", "--render-output"):
+        monkeypatch.setattr(
+            sys, "argv", ["livingproof-sim-gazebo", "--steps", "1", flag, str(out_dir)]
+        )
+        assert cli.main() == 2
+        assert "is a directory" in capsys.readouterr().err
+    real_is_dir = Path.is_dir
+
+    def _deny_is_dir(self):
+        if self.name == "denied.json":
+            raise PermissionError("permission denied")
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _deny_is_dir)
+    for flag, msg in (
+        ("--output", "Cannot write evidence"),
+        ("--render-output", "Headless camera capture failed"),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "livingproof-sim-gazebo",
+                "--steps",
+                "1",
+                flag,
+                str(tmp_path / "denied.json"),
+            ],
+        )
+        assert cli.main() == 2
+        assert msg in capsys.readouterr().err
+    monkeypatch.setattr(Path, "is_dir", real_is_dir)
+    assert called == []
+
+    # Popen OSError returns exit code 2 without traceback.
+    monkeypatch.setattr(cli, "identity", lambda _t: {"gazebo": "8.0.0"})
+
+    def _fail_popen(*_a, **_kw):
+        raise OSError("cannot exec worker")
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _fail_popen)
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    assert cli.main() == 2
+    assert "could not be started" in capsys.readouterr().err
+
+    # Signal arriving during a failing Popen preserves 128 + signal.
+    prior_sigint = signal.getsignal(signal.SIGINT)
+    prior_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _signal_then_fail_popen(*_a, **_kw):
+        handler = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)
+        raise OSError("exec failed after signal")
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _signal_then_fail_popen)
+    assert cli.main() == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGINT) is prior_sigint
+    assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+    # FIFO target is written directly and stays a FIFO (mkstemp/replace still forbidden).
+    if hasattr(os, "mkfifo"):
+        import stat
+
+        fifo = tmp_path / "out.fifo"
+        os.mkfifo(fifo)
+        rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            _worker_errors.write_atomic_bytes(fifo, b"fifo-data")
+            assert os.read(rfd, 64) == b"fifo-data"
+            assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+        finally:
+            os.close(rfd)
+
+
+def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
+    tmp_path, monkeypatch
+):
+    import signal
+    import time
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import render
+
+    prior_sigint = signal.getsignal(signal.SIGINT)
+    prior_sigterm = signal.getsignal(signal.SIGTERM)
+    terminated = []
+    monkeypatch.setattr(render.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        render,
+        "signal_process_group",
+        lambda proc, sig: terminated.append((proc.pid, sig)) or True,
+    )
+
+    class _Proc:
+        def __init__(self, pid, dead=False):
+            self.pid = pid
+            self.returncode = None
+            self._dead = dead
+
+        def poll(self):
+            return 1 if self._dead else None
+
+        def wait(self, timeout=None):
+            return 0
+
+    # Signal arriving mid-Popen for gz topic is deferred until tracked and cleaned up.
+    spawn_count = {"n": 0}
+
+    def _signal_on_topic(cmd, **_kw):
+        spawn_count["n"] += 1
+        if cmd[1] == "topic":
+            handler = signal.getsignal(signal.SIGTERM)
+            handler(signal.SIGTERM, None)
+            return _Proc(702)
+        return _Proc(701)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _signal_on_topic)
+    with pytest.raises(render.RenderInterrupted) as exc_info:
+        render.capture(tmp_path / "frame.png", time.monotonic() + 5.0)
+    assert exc_info.value.number == signal.SIGTERM
+    assert terminated == [(701, signal.SIGTERM), (702, signal.SIGTERM)]
+    assert signal.getsignal(signal.SIGINT) is prior_sigint
+    assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+    # Signal arriving during a failing Popen still raises RenderInterrupted.
+    terminated.clear()
+
+    def _signal_then_fail_sim(_cmd, **_kw):
+        handler = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)
+        raise OSError("gz sim exec failed")
+
+    monkeypatch.setattr(render.subprocess, "Popen", _signal_then_fail_sim)
+    with pytest.raises(render.RenderInterrupted) as exc_fail:
+        render.capture(tmp_path / "frame_fail.png", time.monotonic() + 5.0)
+    assert exc_fail.value.number == signal.SIGTERM
+    assert signal.getsignal(signal.SIGINT) is prior_sigint
+    assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+    # Repeated gz topic exits stop after the retry cap instead of looping forever.
+    topic_spawns = {"n": 0}
+
+    def _dead_topic(cmd, **_kw):
+        if cmd[1] == "sim":
+            return _Proc(801, dead=False)
+        topic_spawns["n"] += 1
+        return _Proc(810 + topic_spawns["n"], dead=True)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _dead_topic)
+    with pytest.raises(RuntimeError, match="stopped repeatedly"):
+        render.capture(tmp_path / "frame2.png", time.monotonic() + 30.0)
+    assert topic_spawns["n"] == 6  # initial launch + 5 restarts
+
+    # Truncated images[0] does not block a complete images[1].
+    valid_png = render._PNG_SIGNATURE + b"payload" + render._PNG_IEND
+
+    def _write_two_pngs(cmd, **_kw):
+        if cmd[1] == "sim":
+            world_path = Path(cmd[-1])
+            frames_dir = world_path.parent / "frames"
+            (frames_dir / "001.png").write_bytes(render._PNG_SIGNATURE + b"trunc")
+            (frames_dir / "002.png").write_bytes(valid_png)
+            return _Proc(901)
+        return _Proc(902)
+
+    out_png = tmp_path / "ok.png"
+    monkeypatch.setattr(render.subprocess, "Popen", _write_two_pngs)
+    render.capture(out_png, time.monotonic() + 5.0)
+    assert out_png.read_bytes() == valid_png
+
+    # Deadline expiry during the final 0.2s wait prevents writing output.
+    clock = {"now": 10.0}
+
+    def _fake_monotonic():
+        return clock["now"]
+
+    def _advance_clock(_s):
+        clock["now"] = 20.0
+
+    monkeypatch.setattr(render.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(render.time, "sleep", _advance_clock)
+    out_late = tmp_path / "late.png"
+    with pytest.raises(TimeoutError, match="before the deadline"):
+        render.capture(out_late, 15.0)
+    assert not out_late.exists()

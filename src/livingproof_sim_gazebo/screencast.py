@@ -249,19 +249,30 @@ class Encoder:
     def finish(self) -> dict[str, Any] | None:
         """Close the file; return its media reference, or None when no frame was encoded."""
         self._close()
+        if getattr(self, "_close_failed", False):
+            self._partial.unlink(missing_ok=True)
+            raise RuntimeError("screencast encoder failed to close")
         if not self.frames:
             self._partial.unlink(missing_ok=True)
             return None
-        target = self._directory / self.name
-        os.replace(self._partial, target)
-        content = target.read_bytes()
+        try:
+            content = self._partial.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            size = len(content)
+            target = self._directory / self.name
+            os.replace(self._partial, target)
+        except BaseException:
+            self._close_failed = True
+            with suppress(OSError):
+                self._partial.unlink(missing_ok=True)
+            raise
         return {
             "role": "video",
             "path": self.name,
             "media_type": MEDIA_TYPE,
             "codec": CODEC,
-            "sha256": hashlib.sha256(content).hexdigest(),
-            "bytes": len(content),
+            "sha256": digest,
+            "bytes": size,
             "width": WIDTH,
             "height": HEIGHT,
             "frames": self.frames,
@@ -289,8 +300,15 @@ class CameraFeed:
     """Latest camera image from Gazebo Transport, with its simulation stamp."""
 
     def __init__(self, topic: str = CAMERA_TOPIC) -> None:
-        from gz.msgs10.image_pb2 import Image
+        from gz.msgs10 import image_pb2
         from gz.transport13 import Node
+
+        Image = image_pb2.Image
+        rgb_int8 = getattr(image_pb2, "RGB_INT8", None)
+        if rgb_int8 is None:
+            rgb_int8 = getattr(
+                getattr(image_pb2, "PixelFormatType", None), "RGB_INT8", None
+            )
 
         self._lock = threading.Lock()
         self._latest: tuple[float, bytes] | None = None
@@ -302,6 +320,9 @@ class CameraFeed:
             width = getattr(msg, "width", 0)
             height = getattr(msg, "height", 0)
             if (width and width != WIDTH) or (height and height != HEIGHT):
+                return
+            pixel_format = getattr(msg, "pixel_format_type", 0)
+            if pixel_format and rgb_int8 is not None and pixel_format != rgb_int8:
                 return
             data = bytes(msg.data)
             if len(data) != WIDTH * HEIGHT * 3:

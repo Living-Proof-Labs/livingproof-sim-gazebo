@@ -333,6 +333,8 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
     """Return the Gazebo realization files shipped with this package."""
     root_path = Path(root)
     if not root_path.is_dir():
+        if root_path.exists() or root_path.is_symlink():
+            raise SpecError(f"{root_path} is not a directory.")
         return []
     loaded = []
     for path in sorted(root_path.glob("*.gazebo.json")):

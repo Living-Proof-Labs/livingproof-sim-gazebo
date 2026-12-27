@@ -18530,3 +18530,89 @@ def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
             pkg._world_worker = prev_attr
         elif hasattr(pkg, "_world_worker"):
             delattr(pkg, "_world_worker")
+
+
+def test_world_aabb_rejects_inverted_box_and_load_realizations_rejects_file(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+
+    if "gz" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "gz", types.ModuleType("gz"))
+        monkeypatch.setitem(sys.modules, "gz.math7", types.ModuleType("gz.math7"))
+        monkeypatch.setitem(sys.modules, "gz.msgs10", types.ModuleType("gz.msgs10"))
+        gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+        gz_contacts.Contacts = object
+        monkeypatch.setitem(sys.modules, "gz.msgs10.contacts_pb2", gz_contacts)
+        gz_transport = types.ModuleType("gz.transport13")
+        gz_transport.Node = object
+        monkeypatch.setitem(sys.modules, "gz.transport13", gz_transport)
+        gz_sim8 = types.ModuleType("gz.sim8")
+        gz_sim8.Joint = object
+        gz_sim8.Link = object
+        gz_sim8.Model = object
+        gz_sim8.TestFixture = object
+        gz_sim8.World = object
+        gz_sim8.world_entity = lambda _ecm: 0
+        monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    from livingproof_sim_gazebo import _world_worker as ww
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Quat:
+        def w(self):
+            return 1.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Pose:
+        def pos(self):
+            return _Vec(0.0, 0.0, 0.0)
+
+        def rot(self):
+            return _Quat()
+
+    class _Box:
+        def __init__(self, lo, hi):
+            self._lo = _Vec(*lo)
+            self._hi = _Vec(*hi)
+
+        def min(self):
+            return self._lo
+
+        def max(self):
+            return self._hi
+
+    with pytest.raises(ValueError, match="inverted bounding box"):
+        ww.world_aabb(_Box((1e308, 1e308, 1e308), (-1e308, -1e308, -1e308)), _Pose())
+
+    not_a_dir = tmp_path / "realizations.json"
+    not_a_dir.write_text("{}", encoding="utf-8")
+    with pytest.raises(realization.SpecError, match="not a directory"):
+        realization.load_realizations(not_a_dir)
+
+    broken_link = tmp_path / "broken_realizations"
+    broken_link.symlink_to(tmp_path / "missing_target")
+    with pytest.raises(realization.SpecError, match="not a directory"):
+        realization.load_realizations(broken_link)
+
+    assert realization.load_realizations(tmp_path / "does_not_exist") == []
