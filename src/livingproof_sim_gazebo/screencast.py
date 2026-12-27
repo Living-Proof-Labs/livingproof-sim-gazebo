@@ -222,6 +222,12 @@ def _validate_output_name(name: str) -> str:
         raise ValueError(
             f"screencast output name must be a plain filename, got {name!r}"
         )
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"screencast output name must be valid UTF-8, got {name!r}"
+        ) from exc
     return name
 
 
@@ -305,7 +311,7 @@ class Encoder:
         if partial is None or not getattr(self, "_owns_partial", True):
             return
         if (
-            getattr(self, "_partial_stat", None) is not None
+            isinstance(partial, (str, os.PathLike))
             and not self._owned_partial_matches()
         ):
             return

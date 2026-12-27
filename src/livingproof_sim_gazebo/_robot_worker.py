@@ -70,7 +70,11 @@ def _float_or_value_error(value: Any, label: str) -> float:
     try:
         return float(value)
     except OverflowError as exc:
-        raise ValueError(f"{label} must be finite, got {value!r}.") from exc
+        try:
+            rendered = repr(value)
+        except ValueError:
+            rendered = f"<{type(value).__name__} too large>"
+        raise ValueError(f"{label}, got {rendered}.") from exc
 
 
 def compute_actuator_force(

@@ -341,6 +341,10 @@ def main():
         cleaning_up = True
         _ignore_signals()
         if process is not None:
+            stdout_stream = getattr(process, "stdout", None)
+            if stdout_stream is not None and not getattr(stdout_stream, "closed", True):
+                with suppress(OSError):
+                    stdout_stream.close()
             signal_process_group(process, signal.SIGTERM)
             try:
                 process.wait(timeout=2)
@@ -365,7 +369,7 @@ def main():
         try:
             _ignore_signals()
             _close_streams()
-            if process is None or process.returncode:
+            if process is not None and process.returncode:
                 stderr_tail = (
                     read_tail_text(stderr_path, max_bytes=2000, limit=2000).strip()
                     if stderr_path is not None

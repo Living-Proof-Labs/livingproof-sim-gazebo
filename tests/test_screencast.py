@@ -5845,6 +5845,8 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
     ):
         with pytest.raises(ValueError, match="plain filename"):
             screencast.Encoder(tmp_path, bad_name)
+    with pytest.raises(ValueError, match="UTF-8"):
+        screencast.Encoder(tmp_path, "bad\ud800.webm")
 
     # 2. Encoder uses unique mkstemp partial file (0o600), ignores symlink at legacy path,
     #    and preserves foreign files on av.open() failure.
@@ -6035,6 +6037,10 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
     }
     with pytest.raises(ValueError, match="finite"):
         rw.compute_actuator_force(act, 10**400, 0.0, 0.0)
+    with pytest.raises(ValueError, match="finite") as exc_huge:
+        rw.compute_actuator_force(act, 10**5000, 0.0, 0.0)
+    assert "4300 digits" not in str(exc_huge.value)
+    assert "must be finite" not in str(exc_huge.value)
     with pytest.raises(ValueError, match="finite"):
         rw.compute_joint_torques([act], {"m": 10**400}, {"j": (0.0, 0.0)})
     with pytest.raises(ValueError, match="finite"):
@@ -6050,3 +6056,13 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
                 }
             ],
         )
+    # _unlink_owned_partial must not unlink a symlink even when _partial_stat is None.
+    sym_keep = tmp_path / ".sym_keep.webm.partial"
+    sym_keep.symlink_to(victim)
+    enc_sym_none = object.__new__(screencast.Encoder)
+    enc_sym_none._partial = sym_keep
+    enc_sym_none._owns_partial = True
+    enc_sym_none._partial_stat = None
+    enc_sym_none._unlink_owned_partial()
+    assert sym_keep.is_symlink()
+    assert victim.read_bytes() == b"keep-me"
