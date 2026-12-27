@@ -4657,7 +4657,11 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         enc._close = lambda: None
 
         def _spy_mask(how, mask):
-            if how == _signal.SIG_BLOCK and _signal.SIGTERM in mask:
+            if (
+                how == _signal.SIG_BLOCK
+                and _signal.SIGTERM in mask
+                and _signal.SIGINT in mask
+            ):
                 sigterm_blocked["active"] = True
             elif how == _signal.SIG_SETMASK and sigterm_blocked["active"]:
                 saw_promoted_before_unblock["ok"] = (
@@ -4677,3 +4681,67 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         assert enc._promoted_path == enc_dir / "trial.webm"
         assert saw_blocked_replace["ok"] is True
         assert saw_promoted_before_unblock["ok"] is True
+
+
+def test_screencast_recorder_keyboard_interrupt_and_sigint_mask(tmp_path, monkeypatch):
+    """KeyboardInterrupt during paused server.run() marks server started; result write masks SIGINT+SIGTERM."""
+    import signal as _signal
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    class _InterruptServer:
+        def run(self, *_args):
+            raise KeyboardInterrupt
+
+    class _StubEncoder:
+        frames = 0
+
+        def abort(self):
+            pass
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._ticks = 0
+    rec._encoder = _StubEncoder()
+    rec._paused_server_started = False
+    with pytest.raises(KeyboardInterrupt):
+        rec.finish(server=_InterruptServer())
+    assert rec._paused_server_started is True
+
+    if hasattr(_signal, "pthread_sigmask"):
+        seen_masks: list[set[int]] = []
+        real_mask = _signal.pthread_sigmask
+        result_path = tmp_path / "media.json"
+
+        class _OkEncoder:
+            frames = 1
+            _directory = tmp_path
+
+            def finish(self):
+                return {"path": "ok.webm"}
+
+            def abort(self):
+                pass
+
+        class _DummyFeed:
+            def latest(self):
+                return None
+
+        rec2 = object.__new__(rw.ScreencastRecorder)
+        rec2._done = False
+        rec2._ticks = 1
+        rec2._encoder = _OkEncoder()
+        rec2._feed = _DummyFeed()
+        rec2._frames_dir = None
+        rec2._result_path = result_path
+        rec2._paused_server_started = False
+
+        def _spy_mask(how, mask):
+            if how == _signal.SIG_BLOCK:
+                seen_masks.append(set(mask))
+            return real_mask(how, mask)
+
+        monkeypatch.setattr(_signal, "pthread_sigmask", _spy_mask)
+        rec2.finish(server=None)
+        assert any(_signal.SIGINT in m and _signal.SIGTERM in m for m in seen_masks)
+        assert result_path.exists()

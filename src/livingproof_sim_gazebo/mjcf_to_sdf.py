@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import UserString
@@ -28,6 +29,25 @@ from livingproof_sim_gazebo.realization import _number, _safe_repr
 
 ROBOT_MODEL_NAME = "robot"
 _EPS = 1e-12
+_STRICT_INT_RE = re.compile(r"^[+-]?[0-9]+$", re.ASCII)
+_STRICT_FLOAT_RE = re.compile(
+    r"^(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?(?:inf(?:inity)?|nan))$",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def _parse_strict_int(text: str) -> int:
+    stripped = text.strip()
+    if not _STRICT_INT_RE.match(stripped):
+        raise ValueError(f"invalid MJCF integer literal: {text!r}")
+    return int(stripped)
+
+
+def _parse_strict_float(text: str) -> float:
+    stripped = text.strip()
+    if not _STRICT_FLOAT_RE.match(stripped):
+        raise ValueError(f"invalid MJCF float literal: {text!r}")
+    return float(stripped)
 
 
 @dataclass(frozen=True)
@@ -52,7 +72,7 @@ def _floats(text: str | None, expected: int | None = None) -> list[float]:
         if expected is not None:
             raise ValueError(f"expected {expected} numbers, got 0: {text!r}")
         return []
-    values = [float(tok) for tok in text.split()]
+    values = [_parse_strict_float(tok) for tok in text.split()]
     if expected is not None and len(values) != expected:
         raise ValueError(f"expected {expected} numbers, got {len(values)}: {text!r}")
     return values
@@ -510,7 +530,7 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -
             "<ixy>0</ixy><ixz>0</ixz><iyz>0</iyz></inertia></inertial>"
         )
     attrs = inertial.attrib
-    mass = float(attrs.get("mass", "0.001"))
+    mass = _parse_strict_float(attrs.get("mass", "0.001"))
     if not math.isfinite(mass) or mass < 0.0:
         raise ValueError(
             f"MJCF inertial requires finite non-negative mass, got {mass!r}."
@@ -586,8 +606,8 @@ def _geom_spec(
         return False, "", None
     if gtype not in ("capsule", "cylinder") and "fromto" not in geom_el.attrib:
         attrs = _merged_attrs(geom_el, _GEOM_NO_FROMTO_TAG, defaults, active_class)
-    contype = int(attrs.get("contype", "1"))
-    conaffinity = int(attrs.get("conaffinity", "1"))
+    contype = _parse_strict_int(attrs.get("contype", "1"))
+    conaffinity = _parse_strict_int(attrs.get("conaffinity", "1"))
     # Match livingproof-sim-mujoco (#406 / PR #412): world geoms carry bits 0 and 1
     # (contype=3, conaffinity=3) and robot geoms with contype="0" conaffinity="0"
     # are given conaffinity=2, so supported primitives collide with the world iff
@@ -917,6 +937,24 @@ def translate_robot(
     )
 
     defaults = _collect_defaults(root)
+    worldbody = root.find("worldbody")
+    if worldbody is not None:
+        if worldbody.find(".//frame") is not None:
+            raise ContractValidationError(
+                f"MJCF <frame> elements are not supported in {model_path}.",
+                key="robot_model",
+            )
+        all_world_body_names: set[str] = set()
+        for body in worldbody.iter("body"):
+            bname = body.get("name")
+            if bname:
+                if bname in all_world_body_names:
+                    raise ContractValidationError(
+                        f"duplicate MJCF body name {bname!r} in {model_path}.",
+                        key="robot_model",
+                    )
+                all_world_body_names.add(bname)
+
     base_name = robot_model["base_body"]
     base_el, base_inherited_class, base_ancestors = _find_body_with_ancestors(
         root, base_name, model_path
@@ -926,6 +964,15 @@ def translate_robot(
             f"base_body {base_name!r} not found in MJCF {model_path}.",
             key="robot_model",
         )
+    for anc_el in base_ancestors:
+        anc_name = anc_el.get("name") or "<unnamed>"
+        if any(c.tag in ("freejoint", "joint") for c in anc_el):
+            raise ContractValidationError(
+                f"MJCF ancestor body {anc_name!r} of base body {base_name!r} "
+                "has a joint; movable joints on ancestors of base_body are not "
+                "supported.",
+                key="robot_model",
+            )
 
     links_xml: list[str] = []
     joints_xml: list[str] = []
@@ -942,7 +989,20 @@ def translate_robot(
     seen_site_names: set[str] = set()
     seen_joint_names: set[str] = set()
     seen_geom_names: set[str] = set()
-    robot_geom_names = {g.get("name") for g in base_el.iter("geom") if g.get("name")}
+    robot_geom_names: set[str] = set()
+    if worldbody is not None:
+
+        def _collect_robot_geom_names(b_el: ET.Element, inherited_cls: str) -> None:
+            cur_cls = b_el.get("childclass") or inherited_cls
+            for g_el in b_el.findall("geom"):
+                g_name = _merged_attrs(g_el, "geom", defaults, cur_cls).get("name")
+                if g_name:
+                    robot_geom_names.add(g_name)
+            for child_b in b_el.findall("body"):
+                _collect_robot_geom_names(child_b, cur_cls)
+
+        for top_body in worldbody.findall("body"):
+            _collect_robot_geom_names(top_body, "")
     used_geom_names: set[str] = set(robot_geom_names)
     external_pair_overrides = _collect_external_pair_overrides(
         root, defaults, robot_geom_names
@@ -1120,7 +1180,8 @@ def translate_robot(
         collision_parts: list[str] = []
         visual_parts: list[str] = []
         for idx, geom_el in enumerate(body_el.findall("geom")):
-            gname = geom_el.get("name")
+            g_attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
+            gname = g_attrs.get("name")
             if gname:
                 if gname in seen_geom_names:
                     raise ContractValidationError(
@@ -1277,13 +1338,13 @@ def translate_robot(
                 raise ValueError(
                     f"MJCF joint {jname!r} requires finite pos, got {tuple(jpos)!r}."
                 )
-            damping = float(j_attrs.get("damping", "0.0"))
+            damping = _parse_strict_float(j_attrs.get("damping", "0.0"))
             if not math.isfinite(damping) or damping < 0.0:
                 raise ValueError(
                     f"MJCF joint {jname!r} requires finite non-negative damping, got "
                     f"{damping!r}."
                 )
-            friction = float(j_attrs.get("frictionloss", "0.0"))
+            friction = _parse_strict_float(j_attrs.get("frictionloss", "0.0"))
             if not math.isfinite(friction) or friction < 0.0:
                 raise ValueError(
                     f"MJCF joint {jname!r} requires finite non-negative frictionloss, "
@@ -1379,8 +1440,12 @@ def translate_robot(
         kind = act_el.tag
         if kind not in supported_actuator_kinds:
             continue
-        kp = float(attrs.get("kp", "1.0" if kind == "position" else "0.0"))
-        kv = float(attrs.get("kv", "1.0" if kind == "velocity" else "0.0"))
+        kp = _parse_strict_float(
+            attrs.get("kp", "1.0" if kind == "position" else "0.0")
+        )
+        kv = _parse_strict_float(
+            attrs.get("kv", "1.0" if kind == "velocity" else "0.0")
+        )
         if not math.isfinite(kp):
             raise ValueError(f"MJCF actuator {aname!r} has non-finite kp: {kp!r}.")
         if not math.isfinite(kv):
@@ -1580,7 +1645,7 @@ def translate_robot(
                     cutoff_raw = s_attrs.get("cutoff")
                     if cutoff_raw is not None:
                         try:
-                            cutoff = float(cutoff_raw)
+                            cutoff = _parse_strict_float(cutoff_raw)
                         except (OverflowError, ValueError) as exc:
                             raise ValueError(
                                 f"MJCF rangefinder sensor {sname!r} requires finite "

@@ -2681,3 +2681,22 @@ def test_worker_sets_devnull_and_abort_keeps_fallback_kill_disabled(
     monkeypatch.setattr(subprocess, "Popen", _spy_popen)
     assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
     assert popen_kwargs[0]["stdin"] is subprocess.DEVNULL
+
+
+def test_worker_setup_sanitizes_encoding_and_type_errors():
+    """Unencodable or non-str SDF inputs raise sanitized setup categories; non-finite meta still raises ValueError."""
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    for bad_sdf in ("\ud800", None):
+        with (
+            pytest.raises(RuntimeError, match="category=worker_setup_error"),
+            sim_mod._open_robot_session(bad_sdf, {"ok": True}),  # type: ignore[arg-type]
+        ):
+            pass
+        with pytest.raises(RuntimeError, match="category=trial_worker_setup_error"):
+            sim_mod._worker(bad_sdf, 1, 1)  # type: ignore[arg-type]
+    with (
+        pytest.raises(ValueError),
+        sim_mod._open_robot_session("<sdf/>", {"x": float("inf")}),
+    ):
+        pass

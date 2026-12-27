@@ -271,7 +271,9 @@ class Encoder:
             target = self._directory / self.name
             prev_mask = None
             if hasattr(signal, "pthread_sigmask"):
-                prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+                prev_mask = signal.pthread_sigmask(
+                    signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
+                )
             try:
                 os.replace(self._partial, target)
                 self._promoted_path = target

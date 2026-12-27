@@ -380,7 +380,7 @@ def _open_robot_session(
             else:
                 env = _transport_env("robot")
             stderr_file = stderr_path.open("w", encoding="utf-8")
-        except OSError:
+        except (OSError, ValueError, TypeError):
             raise RuntimeError(
                 "Gazebo robot worker setup failed (category=worker_setup_error)"
             ) from None
@@ -1087,7 +1087,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             path = Path(tmp_dir.name) / "world.sdf"
             path.write_text(sdf, encoding="utf-8")
             env = _transport_env("trial")
-        except OSError:
+        except (OSError, ValueError, TypeError):
             raise RuntimeError(
                 "Gazebo trial worker setup failed (category=trial_worker_setup_error)"
             ) from None
