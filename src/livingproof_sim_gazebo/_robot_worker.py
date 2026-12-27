@@ -5024,6 +5024,8 @@ class ScreencastRecorder:
         attempted_paused_run = False
         promoted_path: Path | None = None
         promoted_stat: tuple[int, int] | None = None
+        promoted_dir_stat: tuple[int, int] | None = None
+        promoted_dir_lstat: tuple[int, int] | None = None
         result_written = False
         teardown_called = False
 
@@ -5045,15 +5047,47 @@ class ScreencastRecorder:
                 return raw
             return None
 
-        def _unlink_promoted(path: Path, expected_stat: tuple[int, int] | None) -> None:
+        def _read_dir_stats() -> tuple[
+            bool, tuple[int, int] | None, tuple[int, int] | None
+        ]:
+            raw_dir_stat = getattr(self._encoder, "_dir_stat", None)
+            raw_dir_lstat = getattr(self._encoder, "_dir_lstat", None)
+            dir_stat = None if raw_dir_stat is None else _valid_stat(raw_dir_stat)
+            dir_lstat = None if raw_dir_lstat is None else _valid_stat(raw_dir_lstat)
+            if (raw_dir_stat is not None and dir_stat is None) or (
+                raw_dir_lstat is not None and dir_lstat is None
+            ):
+                return False, None, None
+            return True, dir_stat, dir_lstat
+
+        def _unlink_promoted(
+            path: Path,
+            expected_stat: tuple[int, int],
+            *,
+            expected_dir_stat: tuple[int, int] | None = None,
+            expected_dir_lstat: tuple[int, int] | None = None,
+        ) -> None:
             sc_mod = getattr(self, "_sc", None)
             helper = getattr(sc_mod, "unlink_regular_if_matches", None)
             if callable(helper):
-                helper(path, expected_stat)
+                if expected_dir_stat is not None or expected_dir_lstat is not None:
+                    helper(
+                        path,
+                        expected_stat,
+                        expected_dir_stat=expected_dir_stat,
+                        expected_dir_lstat=expected_dir_lstat,
+                    )
+                else:
+                    helper(path, expected_stat)
                 return
             from livingproof_sim_gazebo.screencast import unlink_regular_if_matches
 
-            unlink_regular_if_matches(path, expected_stat)
+            unlink_regular_if_matches(
+                path,
+                expected_stat,
+                expected_dir_stat=expected_dir_stat,
+                expected_dir_lstat=expected_dir_lstat,
+            )
 
         try:
             if not self._encoder.frames and self._ticks == 0 and server is not None:
@@ -5121,21 +5155,19 @@ class ScreencastRecorder:
                 )
             reference = self._encoder.finish()
             with mask_stop_signals():
-                encoder_dir = getattr(self._encoder, "_directory", None)
-                next_promoted = (
-                    encoder_dir / reference["path"]
-                    if isinstance(encoder_dir, Path)
-                    and isinstance(reference, dict)
-                    and isinstance(reference.get("path"), str)
-                    else None
-                )
                 enc_promoted = getattr(self._encoder, "_promoted_path", None)
-                next_stat = (
-                    _valid_stat(getattr(self._encoder, "_promoted_stat", None))
-                    if next_promoted is not None and enc_promoted == next_promoted
-                    else None
-                )
-                promoted_path, promoted_stat = next_promoted, next_stat
+                enc_stat = _valid_stat(getattr(self._encoder, "_promoted_stat", None))
+                dirs_ok, enc_dir_stat, enc_dir_lstat = _read_dir_stats()
+                if dirs_ok and isinstance(enc_promoted, Path) and enc_stat is not None:
+                    promoted_path = enc_promoted
+                    promoted_stat = enc_stat
+                    promoted_dir_stat = enc_dir_stat
+                    promoted_dir_lstat = enc_dir_lstat
+                else:
+                    promoted_path = None
+                    promoted_stat = None
+                    promoted_dir_stat = None
+                    promoted_dir_lstat = None
             prev_sig_mask = None
             if hasattr(signal, "pthread_sigmask"):
                 prev_sig_mask = signal.pthread_sigmask(
@@ -5154,32 +5186,72 @@ class ScreencastRecorder:
         except BaseException:
             _run_teardown()
             with mask_stop_signals():
-                rolled_back: tuple[Path, tuple[int, int] | None] | None = None
+                rolled_back: (
+                    tuple[
+                        Path,
+                        tuple[int, int],
+                        tuple[int, int] | None,
+                        tuple[int, int] | None,
+                    ]
+                    | None
+                ) = None
                 if not result_written:
                     enc_promoted = getattr(self._encoder, "_promoted_path", None)
                     enc_stat = _valid_stat(
                         getattr(self._encoder, "_promoted_stat", None)
                     )
-                    if promoted_path is None:
-                        if isinstance(enc_promoted, Path):
-                            promoted_path, promoted_stat = enc_promoted, enc_stat
-                    elif promoted_stat is None and enc_promoted == promoted_path:
+                    dirs_ok, enc_dir_stat, enc_dir_lstat = _read_dir_stats()
+                    if (
+                        promoted_path is None
+                        and dirs_ok
+                        and isinstance(enc_promoted, Path)
+                        and enc_stat is not None
+                    ):
+                        promoted_path = enc_promoted
                         promoted_stat = enc_stat
-                    if promoted_path is not None:
+                        promoted_dir_stat = enc_dir_stat
+                        promoted_dir_lstat = enc_dir_lstat
+                    if promoted_path is not None and promoted_stat is not None:
                         with suppress(OSError):
-                            _unlink_promoted(promoted_path, promoted_stat)
-                        rolled_back = (promoted_path, promoted_stat)
+                            _unlink_promoted(
+                                promoted_path,
+                                promoted_stat,
+                                expected_dir_stat=promoted_dir_stat,
+                                expected_dir_lstat=promoted_dir_lstat,
+                            )
+                        rolled_back = (
+                            promoted_path,
+                            promoted_stat,
+                            promoted_dir_stat,
+                            promoted_dir_lstat,
+                        )
                 with suppress(BaseException):
                     self._encoder.abort()
                 if not result_written:
                     enc_promoted = getattr(self._encoder, "_promoted_path", None)
-                    if isinstance(enc_promoted, Path):
-                        enc_stat = _valid_stat(
-                            getattr(self._encoder, "_promoted_stat", None)
+                    enc_stat = _valid_stat(
+                        getattr(self._encoder, "_promoted_stat", None)
+                    )
+                    dirs_ok, enc_dir_stat, enc_dir_lstat = _read_dir_stats()
+                    if (
+                        dirs_ok
+                        and isinstance(enc_promoted, Path)
+                        and enc_stat is not None
+                    ):
+                        candidate = (
+                            enc_promoted,
+                            enc_stat,
+                            enc_dir_stat,
+                            enc_dir_lstat,
                         )
-                        if (enc_promoted, enc_stat) != rolled_back:
+                        if candidate != rolled_back:
                             with suppress(OSError):
-                                _unlink_promoted(enc_promoted, enc_stat)
+                                _unlink_promoted(
+                                    enc_promoted,
+                                    enc_stat,
+                                    expected_dir_stat=enc_dir_stat,
+                                    expected_dir_lstat=enc_dir_lstat,
+                                )
             raise
         finally:
             try:
