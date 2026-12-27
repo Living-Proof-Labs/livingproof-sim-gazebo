@@ -492,8 +492,15 @@ def _collect_defaults(
             raise ValueError(
                 "Nested MJCF <default> element must specify a non-empty class attribute."
             )
-        if cls != "" and cls not in parents and parent_cls is not None:
-            parents[cls] = parent_cls
+        if cls != "" and parent_cls is not None:
+            if cls in parents:
+                cur: str | None = parent_cls
+                while cur is not None:
+                    if cur == cls:
+                        raise ValueError(f"MJCF default class cycle involving {cls!r}.")
+                    cur = parents.get(cur)
+            else:
+                parents[cls] = parent_cls
         own = own_by_class.setdefault(cls, {})
         for child in node:
             if child.tag == "default":
@@ -929,6 +936,8 @@ def translate_robot(
         )
 
     root = ET.fromstring(raw_model)
+    if root.tag != "mujoco":
+        raise ValueError(f"MJCF root element must be 'mujoco', got {root.tag!r}.")
     _expand_includes(root, model_path.parent, frozenset({model_path.resolve()}))
 
     compiler_attrs: dict[str, str] = {}
@@ -1006,6 +1015,11 @@ def translate_robot(
         for body in worldbody.iter("body"):
             bname = body.get("name")
             if bname:
+                if bname == "world":
+                    raise ContractValidationError(
+                        f"MJCF body name 'world' is reserved in {model_path}.",
+                        key="robot_model",
+                    )
                 if bname in all_world_body_names:
                     raise ContractValidationError(
                         f"duplicate MJCF body name {bname!r} in {model_path}.",
@@ -1049,13 +1063,48 @@ def translate_robot(
     seen_geom_names: set[str] = set()
     robot_geom_names: set[str] = set()
     if worldbody is not None:
+        seen_world_geom_names: set[str] = set()
+        seen_world_site_names: set[str] = set()
+        seen_world_joint_names: set[str] = set()
 
         def _collect_robot_geom_names(b_el: ET.Element, inherited_cls: str) -> None:
             cur_cls = b_el.get("childclass") or inherited_cls
             for g_el in b_el.findall("geom"):
                 g_name = _merged_attrs(g_el, "geom", defaults, cur_cls).get("name")
                 if g_name:
+                    if g_name in seen_world_geom_names:
+                        raise ContractValidationError(
+                            f"duplicate MJCF geom name {g_name!r} in {model_path}.",
+                            key="robot_model",
+                        )
+                    seen_world_geom_names.add(g_name)
                     robot_geom_names.add(g_name)
+            for s_el in b_el.findall("site"):
+                s_name = s_el.get("name")
+                if s_name:
+                    if s_name in seen_world_site_names:
+                        raise ContractValidationError(
+                            f"duplicate MJCF site name {s_name!r} in {model_path}.",
+                            key="robot_model",
+                        )
+                    seen_world_site_names.add(s_name)
+            for j_el in b_el:
+                if j_el.tag == "freejoint":
+                    j_name = j_el.get("name") or ""
+                elif j_el.tag == "joint":
+                    j_name = (
+                        _merged_attrs(j_el, "joint", defaults, cur_cls).get("name")
+                        or ""
+                    )
+                else:
+                    continue
+                if j_name:
+                    if j_name in seen_world_joint_names:
+                        raise ContractValidationError(
+                            f"duplicate MJCF joint name {j_name!r} in {model_path}.",
+                            key="robot_model",
+                        )
+                    seen_world_joint_names.add(j_name)
             for child_b in b_el.findall("body"):
                 _collect_robot_geom_names(child_b, cur_cls)
 
@@ -1303,9 +1352,9 @@ def translate_robot(
 
         def _accept_free_joint(free_name: str) -> None:
             nonlocal base_has_freejoint
-            # MuJoCo only allows a free joint on a top-level body. On a nested
-            # body it would leave the child link disconnected from its parent,
-            # and its keyframe qpos would overwrite the base pose.
+            # MuJoCo only allows a free joint on a top-level body. Nested
+            # base_body free joints remain accepted here because
+            # test_translate_robot_inherits_ancestor_childclass pins that shape.
             if not is_base:
                 raise ContractValidationError(
                     f"MJCF free joint {free_name!r} on body {name!r} is not on the "
@@ -1652,14 +1701,20 @@ def translate_robot(
             ):
                 objtype = s_attrs.get("objtype", "site")
                 if objtype == "site":
-                    objname = s_attrs.get("objname")
-                    if objname is None:
-                        objname = s_attrs.get("site")
+                    if "objname" not in s_el.attrib and "site" in s_el.attrib:
+                        objname = s_el.attrib["site"]
+                    else:
+                        objname = s_attrs.get("objname")
+                        if objname is None:
+                            objname = s_attrs.get("site")
                     target = sites_by_name.get(objname or "")
                 elif objtype in ("body", "xbody"):
-                    objname = s_attrs.get("objname")
-                    if objname is None:
-                        objname = s_attrs.get("body")
+                    if "objname" not in s_el.attrib and "body" in s_el.attrib:
+                        objname = s_el.attrib["body"]
+                    else:
+                        objname = s_attrs.get("objname")
+                        if objname is None:
+                            objname = s_attrs.get("body")
                     target = (
                         world_frame_spec
                         if objname == "world"

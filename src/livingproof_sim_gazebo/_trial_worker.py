@@ -39,16 +39,11 @@ def _require_entity(entity, kind: str, name: str):
 
 
 def _total_steps(periods, period_steps) -> int:
-    if isinstance(periods, bool) or not isinstance(periods, int) or periods < 0:
+    if type(periods) is not int or periods < 0:
         raise ValueError(
             f"trial periods {_safe_repr(periods)} must be a non-negative integer."
         )
-    if (
-        isinstance(period_steps, bool)
-        or not isinstance(period_steps, int)
-        or period_steps < 1
-        or period_steps > MAX_UINT64
-    ):
+    if type(period_steps) is not int or period_steps < 1 or period_steps > MAX_UINT64:
         raise ValueError(
             f"trial period_steps {_safe_repr(period_steps)} must be an integer in "
             f"[1, {MAX_UINT64}]."
@@ -60,7 +55,7 @@ def _total_steps(periods, period_steps) -> int:
 
 
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) != 3:
         raise SystemExit("usage: _trial_worker <world.sdf> <request-json>")
     path = Path(sys.argv[1])
     try:
@@ -69,8 +64,8 @@ def main():
         raise SystemExit(f"invalid trial request JSON: {exc}") from exc
     if (
         not isinstance(request, dict)
-        or "periods" not in request
-        or "period_steps" not in request
+        or not all(type(k) is str for k in request)
+        or set(request) != {"periods", "period_steps"}
     ):
         raise SystemExit(
             "invalid trial request JSON: expected object with periods and period_steps"
@@ -118,6 +113,8 @@ def main():
             raise RuntimeError(
                 "Gazebo server.run() returned False before completing trial steps"
             )
+    if len(samples) != periods:
+        raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
     print(json.dumps({"samples": samples}, allow_nan=False))
 
 

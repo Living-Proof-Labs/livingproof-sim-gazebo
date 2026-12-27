@@ -472,6 +472,14 @@ def main():
         return reset_main(path, scenario)
     names = scenario["models"]
     run = scenario.get("run")
+    if run is None and "dt" in scenario:
+        dt_val = scenario["dt"]
+        if not _finite_number(dt_val):
+            raise ValueError(
+                f"probe dt {_safe_repr(dt_val)} s must be a finite number."
+            )
+        if float(dt_val) <= 0.0:
+            raise ValueError(f"probe dt {_safe_repr(dt_val)} s must be > 0.")
     settle_steps = (
         0
         if run is None
@@ -497,6 +505,11 @@ def main():
         run_speed = _finite_float(run.get("speed"), "probe run speed")
         if run.get("target") is not None:
             run_target = _finite_float(run["target"], "probe run target")
+    elif run:
+        if run.get("speed") is not None:
+            _finite_float(run["speed"], "probe run speed")
+        if run.get("target") is not None:
+            _finite_float(run["target"], "probe run target")
     fixture = TestFixture(str(path))
     state = {"enabled": False, "samples": [], "read": None, "error": None}
     contacts, lock = set(), threading.Lock()

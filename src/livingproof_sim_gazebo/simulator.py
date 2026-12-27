@@ -44,6 +44,9 @@ from livingproof_sim.contract import (
 
 from livingproof_sim_gazebo import mjcf_to_sdf, realization, screencast
 from livingproof_sim_gazebo._worker_errors import (
+    linux_pdeathsig_command as _linux_pdeathsig_command,
+)
+from livingproof_sim_gazebo._worker_errors import (
     read_tail_text as _read_tail_text,
 )
 from livingproof_sim_gazebo._worker_errors import (
@@ -396,13 +399,15 @@ def _open_robot_session(
             ) from None
         try:
             proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "livingproof_sim_gazebo._robot_worker",
-                    str(sdf_path),
-                    str(meta_path),
-                ],
+                _linux_pdeathsig_command(
+                    [
+                        sys.executable,
+                        "-m",
+                        "livingproof_sim_gazebo._robot_worker",
+                        str(sdf_path),
+                        str(meta_path),
+                    ]
+                ),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=stderr_file,
@@ -1116,13 +1121,15 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             ) from None
         try:
             proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "livingproof_sim_gazebo._trial_worker",
-                    str(path),
-                    request,
-                ],
+                _linux_pdeathsig_command(
+                    [
+                        sys.executable,
+                        "-m",
+                        "livingproof_sim_gazebo._trial_worker",
+                        str(path),
+                        request,
+                    ]
+                ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

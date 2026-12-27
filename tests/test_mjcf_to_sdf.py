@@ -5478,3 +5478,100 @@ def test_mjcf_include_root_tag_inertia_conflict_and_trailing_tokens(
     ):
         with pytest.raises(ValueError, match=pattern):
             _translate_xml(tmp_path, bad_xml)
+
+
+def test_mjcf_root_world_cycle_frame_and_world_duplicates(tmp_path):
+    # 1. frame* sensor prefers explicit site/body over inherited <default> objname.
+    tr_frame = _translate_xml(
+        tmp_path,
+        '<mujoco><default><framepos objtype="body" objname="base"/></default>'
+        '<worldbody><body name="base">'
+        '<site name="imu" pos="1 0 0"/>'
+        '<site name="base" pos="9 9 9"/>'
+        '<body name="b_alt" pos="2 0 0"/>'
+        "</body></worldbody>"
+        "<sensor>"
+        '<framepos name="s_site" objtype="site" site="imu"/>'
+        '<framepos name="s_body" objtype="body" body="b_alt"/>'
+        "</sensor></mujoco>",
+        sensors=["s_site", "s_body"],
+    )
+    by_name = {s["name"]: s for s in tr_frame.sensors}
+    assert by_name["s_site"]["link"] == "base"
+    assert by_name["s_site"]["local_pos"] == pytest.approx([1.0, 0.0, 0.0])
+    assert by_name["s_body"]["link"] == "b_alt"
+    assert by_name["s_body"]["local_pos"] == pytest.approx([0.0, 0.0, 0.0])
+
+    # 2. Main MJCF root element must be <mujoco>.
+    with pytest.raises(ValueError, match="root element must be 'mujoco'"):
+        _translate_xml(
+            tmp_path,
+            '<notmujoco><worldbody><body name="base">'
+            '<geom name="g" type="sphere" size="0.1"/></body></worldbody></notmujoco>',
+        )
+
+    # 3. Reserved <body name="world"> fails.
+    world_xml = tmp_path / "world_body.xml"
+    world_xml.write_text(
+        '<mujoco><worldbody><body name="world">'
+        '<geom name="g" type="sphere" size="0.1"/></body></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(ContractValidationError, match="reserved"):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(world_xml),
+                "sha256": hashlib.sha256(world_xml.read_bytes()).hexdigest(),
+                "base_body": "world",
+                "keyframe": None,
+                "actuators": [],
+                "sensors": [],
+                "control_dt_s": 0.02,
+            }
+        )
+
+    # 5. Cyclic <default> class redeclaration fails.
+    with pytest.raises(ValueError, match="cycle"):
+        _translate_xml(
+            tmp_path,
+            "<mujoco>"
+            '<default class="a"><joint damping="1.0"/>'
+            '<default class="b"><joint damping="2.0"/></default></default>'
+            '<default class="b"><default class="a"><joint frictionloss="0.5"/></default></default>'
+            '<worldbody><body name="base">'
+            '<geom name="g" type="sphere" size="0.1"/></body></worldbody></mujoco>',
+        )
+
+    # 6. Duplicate geom, site, and joint names across sibling bodies outside base_body fail.
+    for dup_xml, pattern in (
+        (
+            (
+                "<mujoco><worldbody>"
+                '<body name="other"><geom name="dup_g" type="sphere" size="0.1"/></body>'
+                '<body name="base"><geom name="dup_g" type="sphere" size="0.1"/></body>'
+                "</worldbody></mujoco>"
+            ),
+            "duplicate MJCF geom name 'dup_g'",
+        ),
+        (
+            (
+                "<mujoco><worldbody>"
+                '<body name="other"><site name="dup_s"/></body>'
+                '<body name="base"><site name="dup_s"/></body>'
+                "</worldbody></mujoco>"
+            ),
+            "duplicate MJCF site name 'dup_s'",
+        ),
+        (
+            (
+                "<mujoco><worldbody>"
+                '<body name="other"><body name="oc"><joint name="dup_j" type="hinge" axis="0 0 1"/></body></body>'
+                '<body name="base"><body name="bc"><joint name="dup_j" type="hinge" axis="0 0 1"/></body></body>'
+                "</worldbody></mujoco>"
+            ),
+            "duplicate MJCF joint name 'dup_j'",
+        ),
+    ):
+        with pytest.raises(ContractValidationError, match=pattern):
+            _translate_xml(tmp_path, dup_xml)
