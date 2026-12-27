@@ -420,26 +420,18 @@ def _expand_includes(
             is_symlink = raw_inc.is_symlink()
             if not is_symlink:
                 if rel_path.is_absolute():
-                    norm_abs = Path(os.path.normpath(rel))
-                    try:
-                        resolved_abs = raw_inc.resolve(strict=False)
-                    except (OSError, RuntimeError) as exc:
-                        raise OSError(
-                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
-                        ) from exc
-                    if resolved_abs != norm_abs:
-                        is_symlink = True
+                    cur, parts = Path(rel_path.anchor), rel_path.parts[1:]
                 else:
-                    cur = base_dir
-                    for part in rel_path.parts:
-                        cur = cur / part
-                        try:
-                            st = os.lstat(cur)
-                        except FileNotFoundError:
-                            break
-                        if stat.S_ISLNK(st.st_mode):
-                            is_symlink = True
-                            break
+                    cur, parts = base_dir, rel_path.parts
+                for part in parts:
+                    cur = cur / part
+                    try:
+                        st = os.lstat(cur)
+                    except FileNotFoundError:
+                        break
+                    if stat.S_ISLNK(st.st_mode):
+                        is_symlink = True
+                        break
             if is_symlink:
                 raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc))
             inc_path = raw_inc.resolve()
@@ -527,13 +519,13 @@ def _collect_defaults_with_hierarchy(
     dict[str, dict[str, dict[str, str]]],
     dict[str, str],
     dict[str, list[tuple[str, dict[str, str]]]],
-    dict[str, tuple[list[tuple[str, dict[str, str], int]], tuple[int, int] | None]],
+    dict[str, tuple[list[tuple[str, dict[str, str], int]], dict[int, int] | None]],
 ]:
     """Build resolved defaults, per-class own attributes, parent links, ordered actuator entries, and block-scoped history."""
     own_by_class: dict[str, dict[str, dict[str, str]]] = {"": {}}
     actuator_entries_by_class: dict[str, list[tuple[str, dict[str, str]]]] = {"": []}
     tag_history_by_class: dict[str, list[tuple[str, dict[str, str], int]]] = {"": []}
-    parent_block_cutoff: dict[str, tuple[int, int]] = {}
+    parent_block_cutoff: dict[str, dict[int, int]] = {}
     parents: dict[str, str] = {}
     all_parent_edges: dict[str, set[str]] = {}
     next_block_id = 0
@@ -572,8 +564,12 @@ def _collect_defaults_with_hierarchy(
         for child in node:
             if child.tag == "default":
                 child_cls = child.get("class", "")
-                if child_cls != "" and child_cls not in parents:
-                    parent_block_cutoff[child_cls] = (block_id, len(hist))
+                if child_cls != "" and (
+                    child_cls not in parents or parents[child_cls] == cls
+                ):
+                    parent_block_cutoff.setdefault(child_cls, {}).setdefault(
+                        block_id, len(hist)
+                    )
                 walk(child, cls)
                 continue
             attrib_copy = dict(child.attrib)
@@ -615,20 +611,19 @@ def _collect_defaults_with_hierarchy(
         chain = _class_chain(cls)
         # Walk root -> leaf; when supplying a parent to a direct child, skip entries
         # written later inside that same <default> block after the child was declared,
-        # while still letting separate later top-level/redeclared blocks propagate.
+        # while still letting separate later top-level/parent-only redeclared blocks propagate.
         for pos in range(len(chain) - 1, -1, -1):
             level = chain[pos]
             child_level = chain[pos - 1] if pos > 0 else None
-            cutoff = (
+            cutoffs = (
                 parent_block_cutoff.get(child_level)
                 if child_level is not None
                 else None
             )
-            cutoff_blk, cutoff_idx = cutoff if cutoff is not None else (-1, 0)
             for idx, (tag, entry_attrs, blk) in enumerate(
                 tag_history_by_class.get(level, ())
             ):
-                if cutoff is not None and blk == cutoff_blk and idx >= cutoff_idx:
+                if cutoffs is not None and blk in cutoffs and idx >= cutoffs[blk]:
                     continue
                 _update_attrs(merged.setdefault(tag, {}), entry_attrs)
                 if tag == "geom":
@@ -682,7 +677,7 @@ def _actuator_attrs(
     actuator_entries_by_class: dict[str, list[tuple[str, dict[str, str]]]]
     | None = None,
     scoped_history: dict[
-        str, tuple[list[tuple[str, dict[str, str], int]], tuple[int, int] | None]
+        str, tuple[list[tuple[str, dict[str, str], int]], dict[int, int] | None]
     ]
     | None = None,
 ) -> dict[str, str]:
@@ -711,14 +706,13 @@ def _actuator_attrs(
             child_level = chain[pos - 1] if pos > 0 else None
             if scoped_history is not None:
                 level_hist, _unused = scoped_history.get(level, ([], None))
-                cutoff = (
+                cutoffs = (
                     scoped_history.get(child_level, ([], None))[1]
                     if child_level is not None
                     else None
                 )
-                cutoff_blk, cutoff_idx = cutoff if cutoff is not None else (-1, 0)
                 for idx, (tag, entry_attrs, blk) in enumerate(level_hist):
-                    if cutoff is not None and blk == cutoff_blk and idx >= cutoff_idx:
+                    if cutoffs is not None and blk in cutoffs and idx >= cutoffs[blk]:
                         continue
                     if tag in ("general", element.tag):
                         _update_attrs(base, entry_attrs)

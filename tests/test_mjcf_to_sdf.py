@@ -6453,6 +6453,67 @@ def test_include_intermediate_symlink_and_non_regular_file_errors(tmp_path):
             )
         assert exc_fifo.value.errno == errno.EINVAL
 
+    # Absolute symlink/../part.xml sharing parent dir must still raise ELOOP.
+    local_part = model_dir / "part.xml"
+    local_part.write_text(
+        '<mujocoinclude><worldbody><body name="base"><freejoint/></body>'
+        "</worldbody></mujocoinclude>",
+        encoding="utf-8",
+    )
+    abs_dotdot_xml = model_dir / "abs_sym_dotdot.xml"
+    abs_dotdot_xml.write_text(
+        f'<mujoco><include file="{(model_dir / "link_dir" / ".." / "part.xml").as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(OSError) as exc_dotdot:
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(abs_dotdot_xml),
+                "sha256": hashlib.sha256(abs_dotdot_xml.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+    assert exc_dotdot.value.errno == errno.ELOOP
+
+    # Valid absolute path with double leading slash and zero symlinks succeeds.
+    abs_double_slash_xml = model_dir / "abs_double_slash.xml"
+    abs_double_slash_xml.write_text(
+        f'<mujoco><include file="/{local_part.resolve().as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    tr_double = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(abs_double_slash_xml),
+            "sha256": hashlib.sha256(abs_double_slash_xml.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert tr_double.base_body == "base"
+
+    # Absolute path traversing a regular file as a directory raises NotADirectoryError.
+    abs_file_dir_xml = model_dir / "abs_file_dir.xml"
+    abs_file_dir_xml.write_text(
+        f'<mujoco><include file="{(local_part.resolve() / "child.xml").as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(NotADirectoryError):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(abs_file_dir_xml),
+                "sha256": hashlib.sha256(abs_file_dir_xml.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+
 
 def test_same_block_trailing_defaults_and_geom_fromto_clear(tmp_path):
     xml = (
@@ -6480,6 +6541,30 @@ def test_same_block_trailing_defaults_and_geom_fromto_clear(tmp_path):
     mu_text = sdf_root.findtext(".//collision[@name='g_c']/surface/friction/ode/mu")
     assert mu_text is not None
     assert float(mu_text) == pytest.approx(0.4)
+
+    # Redeclared parent block re-nesting the same child still excludes trailing entries in block 2.
+    redecl_cutoff_xml = (
+        "<mujoco><default>"
+        '<default class="p">'
+        '<geom friction="0.4"/>'
+        '<default class="c"><geom size="0.1"/></default>'
+        '<geom friction="0.9"/>'
+        "</default>"
+        '<default class="p">'
+        '<geom friction="0.2"/>'
+        '<default class="c"><geom size="0.15"/></default>'
+        '<geom friction="0.8"/>'
+        "</default></default>"
+        '<worldbody><body name="base" pos="0 0 0.2"><freejoint/>'
+        '<geom name="g_c" class="c" type="sphere"/>'
+        "</body></worldbody></mujoco>"
+    )
+    tr_redecl = _translate_xml(tmp_path, redecl_cutoff_xml)
+    mu_redecl = ET.fromstring(tr_redecl.sdf).findtext(
+        ".//collision[@name='g_c']/surface/friction/ode/mu"
+    )
+    assert mu_redecl is not None
+    assert float(mu_redecl) == pytest.approx(0.2)
 
     # Once pos clears an inherited fromto in <default><geom>, sphere and capsule match.
     ft_xml = (
