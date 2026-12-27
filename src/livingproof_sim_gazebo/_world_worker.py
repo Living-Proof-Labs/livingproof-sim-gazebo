@@ -562,7 +562,7 @@ def main():
             )
             probe = Model(probe_ent)
             vx = vy = 0.0
-            if coord is not None and info.iterations >= settle_steps:
+            if coord is not None and info.iterations > settle_steps:
                 if run_target is None:
                     v = run_speed
                 else:

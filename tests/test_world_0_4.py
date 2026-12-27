@@ -10355,8 +10355,8 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
                 for i in range(11, _steps + 1):
                     callbacks["post"](_Info(i), None)
             else:
-                # Iteration 0 precedes the first post sample so state["samples"] is still empty.
-                callbacks["pre"](_Info(0), None)
+                # Iteration 1 precedes stride=10 so state["samples"] is still empty.
+                callbacks["pre"](_Info(1), None)
                 if probe_pose[0] is None:
                     probe_pose[0] = (0.0, 0.0, 0.1)
                 for i in range(1, _steps + 1):
@@ -17952,7 +17952,7 @@ def test_world_worker_pre_settle_cutoff_matches_step_count(monkeypatch, tmp_path
         def run(self, _blocking, iterations, _paused):
             for i in range(1, iterations + 1):
                 captured["pre"](
-                    types.SimpleNamespace(iterations=i - 1, paused=False), object()
+                    types.SimpleNamespace(iterations=i, paused=False), object()
                 )
                 captured["post"](
                     types.SimpleNamespace(iterations=i, paused=False), object()
@@ -19897,8 +19897,7 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
     assert inv_normal == pytest.approx((0.0, 0.0, 1.0), abs=1e-12)
     assert snapped_inv == pytest.approx(inv_pt, abs=1e-12)
 
-    # 2. _world_worker.main() checks pose/vel independently, rejects None/short runs,
-    #    and drives from iteration 0 when settle=0.0.
+    # 2. _world_worker.main() checks pose/vel independently and rejects None/short/over runs.
     callbacks = {}
     velocities = {"x": [], "y": []}
     worker_cfg = {"pose": (0.0, 0.0, 0.1), "vel": (0.0, 0.0, 0.0), "emit_steps": None}
@@ -20046,7 +20045,7 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
         out_one = json.loads(capsys.readouterr().out)
         assert out_one["steps"] == 1
         assert len(out_one["samples"]) == 1
-        assert velocities["x"] == [0.25]
+        assert velocities["x"] == [0.0]
         assert velocities["y"] == [0.0]
 
         for pose, vel, match in (
