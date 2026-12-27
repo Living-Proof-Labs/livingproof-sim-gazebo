@@ -3788,13 +3788,18 @@ def test_screencast_finish_cleanup_zero_quat_bool_cutoff_strict_utf8_and_close_b
     rec._encoder = _PromoterEncoder()
     rec._stop_topic_echo = lambda: None
 
-    class _FailPath:
-        def write_text(self, *_a, **_kw):
-            raise OSError("media write failed")
+    rec._result_path = tmp_path / "media_fail.json"
+    real_write_atomic = rw.write_atomic_bytes
 
-    rec._result_path = _FailPath()
+    def _fail_write_atomic(target, data, **kw):
+        if target == rec._result_path:
+            raise OSError("media write failed")
+        return real_write_atomic(target, data, **kw)
+
+    monkeypatch.setattr(rw, "write_atomic_bytes", _fail_write_atomic)
     with pytest.raises(OSError, match="media write failed"):
         rec.finish()
+    monkeypatch.setattr(rw, "write_atomic_bytes", real_write_atomic)
     assert not video_path.exists()
 
     # 2. rangefinder rejects bool cutoff.
@@ -4077,18 +4082,21 @@ def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
 
     monkeypatch.setattr(screencast.os, "replace", _track_replace)
 
-    def _track_read(self):
-        order.append(("read", self.name))
-        return orig_read_bytes(self)
+    orig_open = screencast.Path.open
 
-    monkeypatch.setattr(screencast.Path, "read_bytes", _track_read)
+    def _track_open(self, *args, **kwargs):
+        if self == enc_ok._partial:
+            order.append(("read", self.name))
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(screencast.Path, "open", _track_open)
     ref = enc_ok.finish()
     assert order == [("read", ".good.webm.partial"), ("replace", b"existing-target")]
     assert ref is not None and ref["bytes"] == len(b"new-video-bytes")
     monkeypatch.setattr(screencast.os, "replace", real_replace)
-    monkeypatch.setattr(screencast.Path, "read_bytes", orig_read_bytes)
+    monkeypatch.setattr(screencast.Path, "open", orig_open)
 
-    # read_bytes() failure in finish() marks _close_failed and unlinks partial so abort()
+    # open() failure in finish() marks _close_failed and unlinks partial so abort()
     # cannot overwrite an existing target.
     keep_target = tmp_path / "keep.webm"
     keep_target.write_bytes(b"original-video")
@@ -4528,16 +4536,20 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     promoted = tmp_path / "trial.webm"
     promoted.write_bytes(b"webm")
 
-    class _TeardownResultPath:
-        def write_text(self, *_a, **_kw):
-            events.append("write_text")
-            raise SystemExit(143)
-
     rec_fin = object.__new__(rw.ScreencastRecorder)
     rec_fin._done = False
     rec_fin._ticks = 1
     rec_fin._frames_dir = None
-    rec_fin._result_path = _TeardownResultPath()
+    rec_fin._result_path = tmp_path / "teardown_media.json"
+    real_write_atomic = rw.write_atomic_bytes
+
+    def _sigterm_write_atomic(target, data, **kw):
+        if target == rec_fin._result_path:
+            events.append("write_text")
+            raise SystemExit(143)
+        return real_write_atomic(target, data, **kw)
+
+    monkeypatch.setattr(rw, "write_atomic_bytes", _sigterm_write_atomic)
     rec_fin._on_teardown = lambda: events.append("mask_sigterm")
     rec_fin._encoder = types.SimpleNamespace(
         frames=1,
@@ -4549,6 +4561,7 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     rec_fin._feed = types.SimpleNamespace(close=lambda: events.append("feed_close"))
     with pytest.raises(SystemExit):
         rec_fin.finish()
+    monkeypatch.setattr(rw, "write_atomic_bytes", real_write_atomic)
     assert not promoted.exists()
     assert events[0] == "write_text"
     assert events[1] == "mask_sigterm"
@@ -4639,15 +4652,19 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
             return _signal.SIG_DFL
         return real_signal(sig, handler)
 
-    class _DiskFullResult:
-        def write_text(self, *_a, **_kw):
-            raise OSError("disk full")
-
     rec_retry = object.__new__(rw.ScreencastRecorder)
     rec_retry._done = False
     rec_retry._ticks = 1
     rec_retry._frames_dir = None
-    rec_retry._result_path = _DiskFullResult()
+    rec_retry._result_path = tmp_path / "retry_media.json"
+    real_write_atomic_retry = rw.write_atomic_bytes
+
+    def _disk_full_write_atomic(target, data, **kw):
+        if target == rec_retry._result_path:
+            raise OSError("disk full")
+        return real_write_atomic_retry(target, data, **kw)
+
+    monkeypatch.setattr(rw, "write_atomic_bytes", _disk_full_write_atomic)
     rec_retry._on_teardown = ignore_cb
     rec_retry._encoder = types.SimpleNamespace(
         frames=1,
@@ -4660,6 +4677,7 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     monkeypatch.setattr(_signal, "signal", _flaky_signal)
     with pytest.raises(OSError, match="disk full"):
         rec_retry.finish()
+    monkeypatch.setattr(rw, "write_atomic_bytes", real_write_atomic_retry)
     assert sig_calls["n"] >= 2
     assert not promoted_retry.exists()
 
@@ -4896,6 +4914,8 @@ def test_screencast_validation_encoding_and_frame_guards(tmp_path, monkeypatch):
         (float("nan"), 0.0, 0.0),
         (0.0, float("inf"), 0.0),
         (True, 0.0, 0.0),
+        ("1.0", 0.0, 0.0),
+        (10**400, 0.0, 0.0),
     ):
         with pytest.raises(ValueError, match="3 finite numbers"):
             screencast.add_camera(base_sdf, bad_start)
@@ -5002,10 +5022,19 @@ def test_screencast_validation_encoding_and_frame_guards(tmp_path, monkeypatch):
     ):
         monkeypatch.setitem(sys.modules, name, mod)
     feed = screencast.CameraFeed("/cam-nsec")
-    for bad_nsec in (-1, 1_000_000_000, True):
+    for bad_sec, bad_nsec in (
+        (1, -1),
+        (1, 1_000_000_000),
+        (1, True),
+        (1.5, 0),
+        (1, 2.5),
+        (10**400, 0),
+    ):
         captured["cb"](
             SimpleNamespace(
-                header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nsec=bad_nsec)),
+                header=SimpleNamespace(
+                    stamp=SimpleNamespace(sec=bad_sec, nsec=bad_nsec)
+                ),
                 width=screencast.WIDTH,
                 height=screencast.HEIGHT,
                 pixel_format_type=3,

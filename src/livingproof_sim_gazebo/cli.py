@@ -139,9 +139,11 @@ def main():
             return 2
 
     def _check_output_target(path: Path, prefix: str, dir_message: str) -> str | None:
+        if "\x00" in os.fspath(path):
+            return f"{prefix}: embedded null character in path."
         try:
             is_dir = path.is_dir()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return f"{prefix}: {exc}"
         if is_dir:
             return f"{prefix}: {dir_message}"
@@ -151,12 +153,12 @@ def main():
             except FileNotFoundError:
                 try:
                     lst = os.lstat(parent)
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 if stat.S_ISLNK(lst.st_mode):
                     return f"{prefix}: parent path {parent} is a broken symlink."
                 continue
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return f"{prefix}: {exc}"
             if not stat.S_ISDIR(pst.st_mode):
                 return f"{prefix}: parent path {parent} is not a directory."

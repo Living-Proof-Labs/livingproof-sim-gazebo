@@ -4452,7 +4452,7 @@ def compute_collider_contacts(
                         )
                     if best_depth is None or hit_depth > best_depth:
                         best_depth = hit_depth
-            if best_depth is not None and col["name"] != geom_name:
+            if best_depth is not None:
                 geom_a, geom_b = sorted((col["name"], geom_name))
                 found.append(
                     {"geom_a": geom_a, "geom_b": geom_b, "depth": max(0.0, best_depth)}
@@ -4620,16 +4620,19 @@ class ScreencastRecorder:
             frames_dir = config.get("frames_dir")
             self._frames_dir = Path(frames_dir) if frames_dir else None
             raw_period = config["period_s"]
-            if (
-                isinstance(raw_period, bool)
-                or not isinstance(raw_period, (int, float))
-                or not math.isfinite(float(raw_period))
-                or float(raw_period) <= 0.0
+            period_s = None
+            if not isinstance(raw_period, bool) and isinstance(
+                raw_period, (int, float)
             ):
+                with suppress(OverflowError):
+                    candidate = float(raw_period)
+                    if math.isfinite(candidate) and candidate > 0.0:
+                        period_s = candidate
+            if period_s is None:
                 raise ValueError(
                     f"screencast period_s must be finite and positive, got {raw_period!r}"
                 )
-            self._period_s = float(raw_period)
+            self._period_s = period_s
             self._transport_missed = False
             self._ticks = 0
             self._first_frame_wait_s = 0.0

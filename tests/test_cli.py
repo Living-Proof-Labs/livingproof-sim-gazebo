@@ -2150,9 +2150,29 @@ def test_strict_png_validation_render_guards_and_cli_nul_pdeathsig(
         _png(ihdr_1x1_rgb, [(b"IDAT", zlib.compress(b"\x00"))]),
         _png(ihdr_1x1_rgb, [(b"IDAT", zlib.compress(b"\x63\x01\x02\x03"))]),
         _png(ihdr_1x1_rgb, [(b"IDAT", z_full + b"GARB")]),
+        _png(ihdr_1x1_rgb, [(b"IDAT", b"")]),
+        _png(
+            struct.pack(">IIBBBBB", 1, 1, 8, 4, 0, 0, 0),
+            [(b"PLTE", b"\x00\x00\x00"), (b"IDAT", zlib.compress(b"\x00\x00\x00"))],
+        ),
+        _png(
+            struct.pack(">IIBBBBB", 1, 1, 1, 3, 0, 0, 0),
+            [(b"PLTE", b"\x00\x00\x00" * 3), (b"IDAT", zlib.compress(b"\x00\x00"))],
+        ),
     ]
     for payload in bad_cases:
         assert render._classify_png(payload) == "invalid"
+
+    # Empty IDAT alongside real IDAT and split inside Adler-32 trailer are valid.
+    assert (
+        render._classify_png(
+            _png(
+                ihdr_1x1_rgb,
+                [(b"IDAT", b""), (b"IDAT", z_full[:-2]), (b"IDAT", z_full[-2:])],
+            )
+        )
+        == "valid"
+    )
 
     # Oversized chunk header under max_bytes classifies as "invalid" instead of "incomplete".
     huge_header = we.PNG_SIGNATURE + struct.pack(">I", 0x7FFFFFFF) + b"IDAT"
@@ -2181,7 +2201,7 @@ def test_strict_png_validation_render_guards_and_cli_nul_pdeathsig(
             frames, tmp_path / "out.png", 1e12, allow_wait=False
         )
 
-    # Embedded NUL byte in --render-output returns exit code 2 instead of crashing.
+    # Embedded NUL byte in --render-output returns exit code 2 (both paired and solo).
     monkeypatch.setattr(
         sys,
         "argv",
@@ -2195,6 +2215,13 @@ def test_strict_png_validation_render_guards_and_cli_nul_pdeathsig(
     )
     assert cli.main() == 2
     assert "Cannot resolve output paths" in capsys.readouterr().err
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--render-output", "bad\x00dir/out.png"],
+    )
+    assert cli.main() == 2
+    assert "embedded null" in capsys.readouterr().err
 
     # cli.main() wraps _worker with linux_pdeathsig_command on Linux.
     seen_cmds = []

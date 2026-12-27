@@ -33,6 +33,8 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from livingproof_sim_gazebo._worker_errors import (
+    PNG_IEND,  # noqa: F401 -- retained for tests
+    PNG_SIGNATURE,  # noqa: F401 -- retained for tests
     classify_png,
     read_regular_file_bytes,
     read_tail_text,
@@ -149,13 +151,27 @@ def add_camera(
         save = '<save enabled="true"><path>' + xml_escape(save_dir) + "</path></save>"
         camera = camera.replace("</clip>", "</clip>" + save, 1)
     if start is not None:
-        if len(start) != 3 or any(
-            isinstance(v, bool) or not math.isfinite(float(v)) for v in start
-        ):
+        coords: list[float] = []
+        valid_start = len(start) == 3
+        if valid_start:
+            for v in start:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    valid_start = False
+                    break
+                try:
+                    fv = float(v)
+                except OverflowError:
+                    valid_start = False
+                    break
+                if not math.isfinite(fv):
+                    valid_start = False
+                    break
+                coords.append(fv)
+        if not valid_start:
             raise ValueError(
                 f"screencast camera start must be 3 finite numbers, got {start!r}"
             )
-        pose = tracking_pose((float(start[0]), float(start[1]), float(start[2])))
+        pose = tracking_pose((coords[0], coords[1], coords[2]))
         x, y, z, qw, qx, qy, qz = pose
         roll, pitch, yaw = _rpy(qw, qx, qy, qz)
         camera = camera.replace(
@@ -375,13 +391,16 @@ class CameraFeed:
             if (
                 isinstance(sec, bool)
                 or isinstance(nsec, bool)
-                or not isinstance(sec, (int, float))
-                or not isinstance(nsec, (int, float))
+                or not isinstance(sec, int)
+                or not isinstance(nsec, int)
                 or nsec < 0
                 or nsec >= 1_000_000_000
             ):
                 return
-            stamp = sec + nsec * 1e-9
+            try:
+                stamp = sec + nsec * 1e-9
+            except OverflowError:
+                return
             if not math.isfinite(stamp) or stamp < 0.0:
                 return
             width = getattr(msg, "width", 0)

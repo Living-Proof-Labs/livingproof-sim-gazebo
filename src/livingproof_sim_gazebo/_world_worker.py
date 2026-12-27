@@ -418,7 +418,7 @@ def _load_scenario(raw: str) -> dict:
         type(name) is str for name in scenario["markers"]
     ):
         raise SystemExit("expected scenario.markers to be a list of strings")
-    if "run" in scenario:
+    if "run" in scenario and scenario["run"] is not None:
         run = scenario["run"]
         if not isinstance(run, dict):
             raise SystemExit("expected scenario.run to be an object")
@@ -453,7 +453,7 @@ def _load_scenario(raw: str) -> dict:
                 raise SystemExit(
                     f"expected scenario.reset.{key} when scenario.reset is provided"
                 )
-        if "run" in scenario:
+        if scenario.get("run") is not None:
             raise SystemExit("scenario cannot specify both 'reset' and 'run'")
     return scenario
 

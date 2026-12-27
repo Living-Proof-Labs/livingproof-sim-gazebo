@@ -418,7 +418,7 @@ def _expand_includes(
             if not inc_path.is_file():
                 raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
             inc_bytes = read_regular_file_bytes(
-                inc_path, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=True
+                inc_path, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
             )
             inc_root = ET.fromstring(inc_bytes)
             if inc_root.tag not in ("mujoco", "mujocoinclude"):

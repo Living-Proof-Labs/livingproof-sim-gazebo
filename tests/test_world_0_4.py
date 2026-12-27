@@ -18952,10 +18952,30 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
     import os
     import subprocess
     import sys
+    import types
 
     from livingproof_sim_gazebo import _worker_errors as we
-    from livingproof_sim_gazebo import _world_worker as ww
     from livingproof_sim_gazebo import realization
+
+    if "gz" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "gz", types.ModuleType("gz"))
+        monkeypatch.setitem(sys.modules, "gz.math7", types.ModuleType("gz.math7"))
+        monkeypatch.setitem(sys.modules, "gz.msgs10", types.ModuleType("gz.msgs10"))
+        gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+        gz_contacts.Contacts = object
+        monkeypatch.setitem(sys.modules, "gz.msgs10.contacts_pb2", gz_contacts)
+        gz_transport = types.ModuleType("gz.transport13")
+        gz_transport.Node = object
+        monkeypatch.setitem(sys.modules, "gz.transport13", gz_transport)
+        gz_sim8 = types.ModuleType("gz.sim8")
+        gz_sim8.Joint = object
+        gz_sim8.Link = object
+        gz_sim8.Model = object
+        gz_sim8.TestFixture = object
+        gz_sim8.World = object
+        gz_sim8.world_entity = lambda _ecm: 0
+        monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    from livingproof_sim_gazebo import _world_worker as ww
 
     # 1. read_regular_file_text rejects symlinks and files exceeding max_bytes.
     outside = tmp_path / "outside.json"
@@ -18969,14 +18989,15 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
     with pytest.raises(ValueError, match="exceeds maximum size"):
         we.read_regular_file_text(big, max_bytes=32)
 
-    # 2. read_tail_text returns "" on FIFOs without blocking and on max_bytes <= 0.
+    # 2. read_tail_text returns "" on FIFOs without blocking and on max_bytes/limit <= 0.
     if hasattr(os, "mkfifo"):
         fifo = tmp_path / "log.fifo"
         os.mkfifo(fifo)
         assert we.read_tail_text(fifo) == ""
     assert we.read_tail_text(outside, max_bytes=0) == ""
+    assert we.read_tail_text(outside, limit=0) == ""
 
-    # 3. _current_umask restores umask even on BaseException.
+    # 3. _current_umask restores umask even when a BaseException fires after reading old umask.
     orig_read_text = we.Path.read_text
 
     def _no_proc(self, *a, **kw):
@@ -18996,6 +19017,20 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
     monkeypatch.setattr(we.os, "umask", _spy_umask)
     assert we._current_umask() == expected_umask
     assert calls == [0o077, expected_umask]
+    calls.clear()
+
+    def _boom_then_restore(val):
+        calls.append(val)
+        res = real_umask(val)
+        if len(calls) == 1:
+            return res
+        raise KeyboardInterrupt("restore interrupted")
+
+    monkeypatch.setattr(we.os, "umask", _boom_then_restore)
+    with pytest.raises(KeyboardInterrupt, match="restore interrupted"):
+        we._current_umask()
+    assert calls == [0o077, expected_umask]
+    assert real_umask(expected_umask) == expected_umask
 
     # 4. load_realizations does not leak raw ValueError text behind path.name.
     rdir = tmp_path / "rdir"
@@ -19012,15 +19047,24 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
     assert "/private/secret/path" not in str(exc_info.value)
     assert "ValueError" in str(exc_info.value)
 
-    # 5. sdf_check anchors "Valid" to line start (rejects "Not Valid" even on rc=0).
+    # 5. sdf_check requires an exact "Valid" or "Valid." line on rc=0.
+    for bad_out in ("Not Valid\n", "Valid? No\n", "Validation failed\n"):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _out=bad_out, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_out, stderr=""
+            ),
+        )
+        assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "FAIL"
     monkeypatch.setattr(
         realization.subprocess,
         "run",
         lambda *_a, **_kw: subprocess.CompletedProcess(
-            [], 0, stdout="Not Valid\n", stderr=""
+            [], 0, stdout="Valid.\n", stderr=""
         ),
     )
-    assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "FAIL"
+    assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "PASS"
 
     # 6. realization._worker wraps _world_worker with linux_pdeathsig_command on Linux.
     seen_cmds = []
@@ -19044,21 +19088,26 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
         assert seen_cmds[0][:3] == [sys.executable, "-I", "-c"]
         assert "prctl" in seen_cmds[0][3]
 
-    # 7. _world_worker rejects unknown top-level keys, run:null, bad run.name, extra argv, and bad stride on reset.
+    # 7. _world_worker rejects unknown top-level keys, bad run.name, extra argv, and bad stride on reset,
+    #    while preserving existing run:null compatibility.
     for bad_scenario in (
         {"models": [], "markers": [], "rnu": {}},
-        {"models": [], "markers": [], "run": None},
         {"models": [], "markers": [], "dt": 0.001, "run": {"settle": 0.1, "name": 123}},
-        {
-            "models": [],
-            "markers": [],
-            "dt": 0.001,
-            "run": None,
-            "reset": {"seconds": 0.1, "speed": 0.2},
-        },
     ):
         with pytest.raises(SystemExit):
             ww._load_scenario(json.dumps(bad_scenario))
+    parsed_null = ww._load_scenario(
+        json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": None,
+                "reset": {"seconds": 0.1, "speed": 0.2},
+            }
+        )
+    )
+    assert parsed_null["run"] is None
 
     monkeypatch.setattr(sys, "argv", ["_world_worker", "w.sdf", "{}", "extra"])
     with pytest.raises(SystemExit, match="usage:"):

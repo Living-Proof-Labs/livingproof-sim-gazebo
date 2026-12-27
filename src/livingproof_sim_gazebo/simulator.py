@@ -153,10 +153,7 @@ class _RobotWorkerSession:
                 raise _ReadIOError("line too large")
             raw_line = bytes(self._stdout_buf[: nl + 1])
             del self._stdout_buf[: nl + 1]
-            try:
-                return raw_line.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise _ReadIOError("stdout invalid UTF-8") from exc
+            return raw_line.decode("utf-8", errors="replace")
         if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
             raise _ReadIOError("line too large")
 
@@ -188,10 +185,7 @@ class _RobotWorkerSession:
                             return None
                         raw_line = bytes(self._stdout_buf)
                         self._stdout_buf.clear()
-                        try:
-                            return raw_line.decode("utf-8")
-                        except UnicodeDecodeError as exc:
-                            raise _ReadIOError("stdout invalid UTF-8") from exc
+                        return raw_line.decode("utf-8", errors="replace")
                     prev_len = len(self._stdout_buf)
                     self._stdout_buf.extend(chunk)
                     nl = self._stdout_buf.find(b"\n", prev_len)
@@ -200,10 +194,7 @@ class _RobotWorkerSession:
                             raise _ReadIOError("line too large")
                         raw_line = bytes(self._stdout_buf[: nl + 1])
                         del self._stdout_buf[: nl + 1]
-                        try:
-                            return raw_line.decode("utf-8")
-                        except UnicodeDecodeError as exc:
-                            raise _ReadIOError("stdout invalid UTF-8") from exc
+                        return raw_line.decode("utf-8", errors="replace")
                     if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
                         raise _ReadIOError("line too large")
         except (OSError, ValueError) as exc:

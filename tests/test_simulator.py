@@ -2810,12 +2810,13 @@ def test_simulator_ipc_close_interrupt_actuators_and_contact_guards():
     from livingproof_sim_gazebo import _robot_worker as rw
     from livingproof_sim_gazebo import simulator as sim_mod
 
-    # 1. _read_stdout_line rejects invalid UTF-8 bytes with _ReadIOError.
+    # 1. Invalid UTF-8 bytes decode with replacement and surface invalid_json.
     sess_utf8 = object.__new__(sim_mod._RobotWorkerSession)
     sess_utf8._stdout_buf = bytearray(b"\xff\xfe\n")
-    sess_utf8._proc = SimpleNamespace(stdout=None)
-    with pytest.raises(sim_mod._ReadIOError, match="UTF-8"):
-        sess_utf8._read_stdout_line()
+    sess_utf8._proc = SimpleNamespace(stdout=object())
+    sess_utf8._stderr_tail = lambda: ""
+    with pytest.raises(RuntimeError, match="category=invalid_json"):
+        sess_utf8.read_observation()
 
     # 2. read_observation ignores non-string payload['error'].
     sess_err = object.__new__(sim_mod._RobotWorkerSession)
@@ -2922,7 +2923,7 @@ def test_simulator_ipc_close_interrupt_actuators_and_contact_guards():
         with pytest.raises(ValueError):
             rw.compute_actuator_force(bad_act, 0.5, 0.0, 0.0)
 
-    # 6. compute_collider_contacts skips self-named collider/world pairs and rejects non-finite depth.
+    # 6. compute_collider_contacts preserves same-name contacts and rejects non-finite depth.
     world_geom = [
         {
             "name": "floor",
@@ -2941,14 +2942,13 @@ def test_simulator_ipc_close_interrupt_actuators_and_contact_guards():
             "local_quat": [1.0, 0.0, 0.0, 0.0],
         }
     ]
-    assert (
-        rw.compute_collider_contacts(
-            same_name_col,
-            {"base": {"pos": [0.0, 0.0, 0.05], "quat": [1.0, 0.0, 0.0, 0.0]}},
-            world_geom,
-        )
-        == []
+    hits = rw.compute_collider_contacts(
+        same_name_col,
+        {"base": {"pos": [0.0, 0.0, 0.05], "quat": [1.0, 0.0, 0.0, 0.0]}},
+        world_geom,
     )
+    assert len(hits) == 1
+    assert hits[0]["geom_a"] == "floor" and hits[0]["geom_b"] == "floor"
     huge_col = [
         {
             "name": "big",
