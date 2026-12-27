@@ -2975,3 +2975,65 @@ def test_simulator_ipc_close_interrupt_actuators_and_contact_guards():
         )
         == []
     )
+
+
+def test_simulator_worker_launches_use_pdeathsig_on_linux(monkeypatch):
+    import sys
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    seen_cmds: list[list[str]] = []
+
+    class _DummyStream:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _DummyProc:
+        def __init__(self, args):
+            self.args = args
+            self.pid = 5151
+            self.returncode = 0
+            self.stdin = _DummyStream()
+            self.stdout = _DummyStream()
+            self.stderr = _DummyStream()
+
+        def communicate(self, timeout=None):
+            return '{"samples": [[0.0, 0.0, 0.5]]}\n', ""
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _capture_popen(cmd, **_kw):
+        seen_cmds.append(list(cmd))
+        return _DummyProc(cmd)
+
+    monkeypatch.setattr(sim_mod.subprocess, "Popen", _capture_popen)
+    monkeypatch.setattr(
+        sim_mod, "_transport_env", lambda _prefix, _extra=None: {"GZ_IP": "127.0.0.1"}
+    )
+    assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
+
+    monkeypatch.setattr(
+        sim_mod,
+        "_RobotWorkerSession",
+        lambda proc, _stderr: type(
+            "_S", (), {"close": lambda self: None, "abort": lambda self: None}
+        )(),
+    )
+    with sim_mod._open_robot_session("<sdf/>", {"ok": True}):
+        pass
+
+    assert len(seen_cmds) == 2
+    assert "livingproof_sim_gazebo._trial_worker" in seen_cmds[0]
+    assert "livingproof_sim_gazebo._robot_worker" in seen_cmds[1]
+    if sys.platform == "linux":
+        for cmd in seen_cmds:
+            assert cmd[:3] == [sys.executable, "-I", "-c"]
+            assert "prctl" in cmd[3]
+    seen_cmds.clear()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
+    assert seen_cmds[0][0] == sys.executable
+    assert "livingproof_sim_gazebo._trial_worker" in seen_cmds[0]

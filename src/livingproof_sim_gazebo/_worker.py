@@ -40,15 +40,19 @@ def _require_entity(entity, kind: str, name: str):
 
 
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) != 3:
         raise SystemExit("usage: _worker <world.sdf> <positive-steps>")
     path = Path(sys.argv[1])
+    raw_steps = sys.argv[2]
+    if not raw_steps.isascii() or not raw_steps.isdigit():
+        raise SystemExit("steps must be a positive integer")
     try:
-        steps = int(sys.argv[2])
-    except ValueError as exc:
-        raise SystemExit("steps must be a positive integer") from exc
+        steps = int(raw_steps)
+    except ValueError:
+        raise SystemExit("steps must be a positive integer") from None
     if steps < 1 or steps > MAX_UINT64:
         raise SystemExit(f"steps must be a positive integer from 1 to {MAX_UINT64}")
+    world_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
     fixture = TestFixture(str(path))
     samples = []
     state = {"error": None}
@@ -92,7 +96,7 @@ def main():
     print(
         json.dumps(
             {
-                "world_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "world_sha256": world_sha256,
                 "steps": steps,
                 "timestep_seconds": 0.001,
                 "simulation_time_seconds": steps * 0.001,

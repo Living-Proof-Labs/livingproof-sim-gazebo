@@ -21,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections import UserString
 from collections.abc import Collection, Sequence
@@ -30,6 +31,7 @@ from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 from livingproof_sim_gazebo._worker_errors import (
+    MAX_WAIT_SLICE,
     linux_pdeathsig_command,
     read_regular_file_text,
     signal_process_group,
@@ -3173,6 +3175,10 @@ def _kill_worker_group(proc: subprocess.Popen[str]) -> None:
 
 
 def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
+    if not _finite_number(timeout) or timeout <= 0:
+        raise ValueError(
+            f"world worker timeout {_safe_repr(timeout)} must be a finite positive number."
+        )
     env = os.environ.copy()
     if not env.get("GZ_IP"):
         env["GZ_IP"] = "127.0.0.1"
@@ -3219,7 +3225,24 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 "(category=world_worker_launch_error)"
             ) from None
         try:
-            stdout, _stderr = proc.communicate(timeout=timeout)
+            remaining = float(timeout)
+            if remaining <= MAX_WAIT_SLICE:
+                stdout, _stderr = proc.communicate(timeout=remaining)
+            else:
+                deadline = time.monotonic() + remaining
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(
+                            getattr(proc, "args", "world_worker"), timeout
+                        )
+                    slice_timeout = min(left, MAX_WAIT_SLICE)
+                    try:
+                        stdout, _stderr = proc.communicate(timeout=slice_timeout)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if slice_timeout == left or time.monotonic() >= deadline:
+                            raise
         except subprocess.TimeoutExpired:
             with suppress(OSError):
                 _kill_worker_group(proc)

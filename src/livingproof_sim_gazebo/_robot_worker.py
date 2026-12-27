@@ -923,31 +923,121 @@ def compute_sensor_values(
                 out[spec["name"]] = list(rot)
         elif stype == "accelerometer":
             neg_gravity = (-gravity[0], -gravity[1], -gravity[2])
+            raw_angacc = (
+                link_states[spec["link"]].get("angacc")
+                if spec["link"] is not None
+                else None
+            )
+            langacc = tuple(raw_angacc) if raw_angacc is not None else (0.0, 0.0, 0.0)
+            has_lever = any(v != 0.0 for v in local_pos)
+            has_cent = has_lever and any(v != 0.0 for v in lang)
+            has_tang = (
+                has_lever and raw_angacc is not None and any(v != 0.0 for v in langacc)
+            )
+            acc_site = linacc
+            acc_err = 0.0
+            acc_needs_exact = False
+            off_err = 0.0
+            if has_cent or has_tang:
+                if not _all_finite(lquat_raw, local_pos, lang, langacc) or (
+                    _frame_off_needs_exact(lquat_raw, lquat, local_pos, off)
+                ):
+                    acc_needs_exact = True
+                else:
+                    off_err = _frame_off_err(lquat_raw, local_pos, off)
+            if has_cent:
+                cent = _cross(lang, _vel_off)
+                acc_next = (
+                    acc_site[0] + cent[0],
+                    acc_site[1] + cent[1],
+                    acc_site[2] + cent[2],
+                )
+                if not acc_needs_exact:
+                    vr_err = _cross_err(lang, off, _vel_off, b_err=off_err)
+                    cent_err = (
+                        None
+                        if vr_err is None
+                        else _cross_err(lang, _vel_off, cent, b_err=vr_err)
+                    )
+                    if cent_err is None or _vec_sum_needs_exact(
+                        acc_site, cent, acc_next, a_err=acc_err, b_err=cent_err
+                    ):
+                        acc_needs_exact = True
+                    else:
+                        acc_err = _add_up(
+                            _add_up(acc_err, cent_err), _vec_sum_err(acc_site, cent)
+                        )
+                acc_site = acc_next
+            if has_tang:
+                tang = _cross(langacc, off)
+                acc_next = (
+                    acc_site[0] + tang[0],
+                    acc_site[1] + tang[1],
+                    acc_site[2] + tang[2],
+                )
+                if not acc_needs_exact:
+                    tang_err = _cross_err(langacc, off, tang, b_err=off_err)
+                    if tang_err is None or _vec_sum_needs_exact(
+                        acc_site, tang, acc_next, a_err=acc_err, b_err=tang_err
+                    ):
+                        acc_needs_exact = True
+                    else:
+                        acc_err = _add_up(
+                            _add_up(acc_err, tang_err), _vec_sum_err(acc_site, tang)
+                        )
+                acc_site = acc_next
             proper = (
-                linacc[0] - gravity[0],
-                linacc[1] - gravity[1],
-                linacc[2] - gravity[2],
+                acc_site[0] - gravity[0],
+                acc_site[1] - gravity[1],
+                acc_site[2] - gravity[2],
             )
             rot = quat_rotate(quat_conj(quat), proper)
             needs_exact = (
-                not (_all_finite(proper) and _all_finite(rot))
-                or _vec_sum_needs_exact(linacc, neg_gravity, proper)
+                acc_needs_exact
+                or not (
+                    _all_finite(acc_site) and _all_finite(proper) and _all_finite(rot)
+                )
+                or _vec_sum_needs_exact(acc_site, neg_gravity, proper, a_err=acc_err)
                 or _frame_quat_needs_exact(
                     lquat_raw, lquat, local_quat, spec_lquat, gquat_raw, quat
                 )
             )
             if not needs_exact:
                 proper_err = (
-                    _vec_sum_err(linacc, neg_gravity)
-                    if _all_finite(linacc, gravity, proper)
+                    _add_up(acc_err, _vec_sum_err(acc_site, neg_gravity))
+                    if _all_finite(acc_site, gravity, proper)
                     else 0.0
                 )
                 needs_exact = _rot_needs_exact(has_rot, proper, rot, vec_err=proper_err)
-            if needs_exact and _all_finite(linacc, gravity, lquat_raw, local_quat):
+            if (
+                needs_exact
+                and _all_finite(linacc, gravity, lquat_raw, local_quat)
+                and (
+                    not (has_cent or has_tang) or _all_finite(local_pos, lang, langacc)
+                )
+            ):
+                acc_f = _vec_to_fraction(linacc)
+                if has_cent or has_tang:
+                    off_f = _frame_off_exact(lquat_raw, local_pos)
+                    if has_cent:
+                        lang_f = _vec_to_fraction(lang)
+                        cent_f = _cross_exact(lang_f, _cross_exact(lang_f, off_f))
+                        acc_f = (
+                            acc_f[0] + cent_f[0],
+                            acc_f[1] + cent_f[1],
+                            acc_f[2] + cent_f[2],
+                        )
+                    if has_tang:
+                        tang_f = _cross_exact(_vec_to_fraction(langacc), off_f)
+                        acc_f = (
+                            acc_f[0] + tang_f[0],
+                            acc_f[1] + tang_f[1],
+                            acc_f[2] + tang_f[2],
+                        )
                 proper_f = (
-                    Fraction(linacc[0]) - Fraction(gravity[0]),
-                    Fraction(linacc[1]) - Fraction(gravity[1]),
-                    Fraction(linacc[2]) - Fraction(gravity[2]),
+                    acc_f[0] - Fraction(gravity[0]),
+                    acc_f[1] - Fraction(gravity[1]),
+                    acc_f[2] - Fraction(gravity[2]),
                 )
                 q_f = _frame_quat_exact(lquat_raw, local_quat)
                 out[spec["name"]] = _rotate_by_inv_quat_exact(q_f, proper_f)
