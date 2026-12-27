@@ -52,6 +52,7 @@ from livingproof_sim.contract import (
 from livingproof_sim_gazebo import mjcf_to_sdf, realization, screencast
 from livingproof_sim_gazebo._worker_errors import (
     MAX_JSON_FILE_BYTES,
+    MAX_WAIT_SLICE,
     _write_nonblocking_with_deadline,
 )
 from livingproof_sim_gazebo._worker_errors import (
@@ -246,16 +247,20 @@ class _RobotWorkerSession:
 
         wait_s = STEP_TIMEOUT_S if timeout_s is None else timeout_s
         deadline = time.monotonic() + wait_s
+        selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
         try:
-            with selectors.DefaultSelector() as selector:
+            with selector_cls() as selector:
                 selector.register(fd, selectors.EVENT_READ)
                 while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise _ReadTimeout
-                    events = selector.select(timeout=remaining)
+                    slice_timeout = min(remaining, MAX_WAIT_SLICE)
+                    events = selector.select(timeout=slice_timeout)
                     if not events:
-                        raise _ReadTimeout
+                        if slice_timeout == remaining or time.monotonic() >= deadline:
+                            raise _ReadTimeout
+                        continue
                     try:
                         chunk = os.read(fd, 65536)
                     except BlockingIOError:
@@ -627,6 +632,27 @@ class GazeboSimulator:
         gravity = tuple(float(v) for v in extension["physics"]["gravity"])
         if robot_model is not None:
             translated = mjcf_to_sdf.translate_robot(robot_model, start_pose=start_pose)
+            world_geom_names = {
+                name
+                for item in spec["geometry"]
+                for name in (
+                    (
+                        item["name"],
+                        *(
+                            step["name"]
+                            for step in realization.stepped_ramp_steps(item)
+                        ),
+                    )
+                    if realization.is_stepped_ramp(item)
+                    else (item["name"],)
+                )
+            }
+            for col in translated.colliders:
+                if col["name"] in world_geom_names:
+                    raise ContractValidationError(
+                        f"robot collider name {col['name']!r} collides with world geometry.",
+                        key="robot_model",
+                    )
             raw_control_dt_s = robot_model["control_dt_s"]
             if (
                 not realization._finite_number(raw_control_dt_s)

@@ -1419,8 +1419,8 @@ def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
         def select(self, timeout=None):
             return []
 
-    real_selector = selectors.DefaultSelector
-    monkeypatch.setattr(selectors, "DefaultSelector", _EmptySelector)
+    real_selector = getattr(selectors, "PollSelector", selectors.SelectSelector)
+    monkeypatch.setattr(selectors, "PollSelector", _EmptySelector)
 
     from types import SimpleNamespace
 
@@ -1450,7 +1450,7 @@ def test_session_timeout_and_eof_omit_raw_stderr_and_skip_graceful_wait(
     assert sim_mod.CLOSE_WAIT_TIMEOUT_S not in tp.wait_timeouts
 
     # EOF path classifies worker_exit without leaking raw stderr.
-    monkeypatch.setattr(selectors, "DefaultSelector", real_selector)
+    monkeypatch.setattr(selectors, "PollSelector", real_selector)
     r_fd, w_fd = os.pipe()
     os.close(w_fd)
     r_file = os.fdopen(r_fd, "rb")
@@ -2273,8 +2273,8 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
         def select(self, timeout=None):
             raise ValueError("fd out of range")
 
-    real_selector = selectors.DefaultSelector
-    monkeypatch.setattr(selectors, "DefaultSelector", _ErrSelector)
+    real_selector = getattr(selectors, "PollSelector", selectors.SelectSelector)
+    monkeypatch.setattr(selectors, "PollSelector", _ErrSelector)
     p_sel = _SessionProc(_PipeReader(b""))
     sess_sel = sim_mod._RobotWorkerSession(p_sel, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=worker_io_error, rc=0"):
@@ -2283,7 +2283,7 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
     assert p_sel.wait_timeouts == [5]
 
     # os.read OSError -> worker_io_error.
-    monkeypatch.setattr(selectors, "DefaultSelector", real_selector)
+    monkeypatch.setattr(selectors, "PollSelector", real_selector)
     real_os_read = os.read
     monkeypatch.setattr(
         os, "read", lambda *_a: (_ for _ in ()).throw(OSError("bad read"))
@@ -2310,7 +2310,7 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
         def select(self, timeout=None):
             return []
 
-    monkeypatch.setattr(selectors, "DefaultSelector", _EmptySelector)
+    monkeypatch.setattr(selectors, "PollSelector", _EmptySelector)
     p_to = _SessionProc(_PipeReader(b""), wait_rc=-9)
     sess_to = sim_mod._RobotWorkerSession(p_to, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=worker_timeout"):
@@ -2341,7 +2341,7 @@ def test_robot_session_kill_and_screencast_setup_guards(monkeypatch, tmp_path):
     assert p_cl_os.stdin.closed and p_cl_os.stdout.closed and p_cl_os.stderr.closed
 
     # Truthy non-bool ok and non-dict values are rejected.
-    monkeypatch.setattr(selectors, "DefaultSelector", real_selector)
+    monkeypatch.setattr(selectors, "PollSelector", real_selector)
     p_ok = _SessionProc(_PipeReader(b'{"ok": 1, "values": {}}\n'))
     sess_ok = sim_mod._RobotWorkerSession(p_ok, stderr_path)
     with pytest.raises(RuntimeError, match=r"category=worker_error"):
@@ -3302,3 +3302,115 @@ def test_ipc_strict_utf8_wait_s_killed_abort_wait_failed_and_bounded_stdout(
     sess4 = sim_mod._RobotWorkerSession(_WaitErrProc(), tmp_path / "missing.log")
     sess4.close()
     assert sess4._wait_failed is True
+
+
+def test_setup_rejects_robot_collider_matching_world_geometry(tmp_path):
+    from livingproof_sim_gazebo import realization
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    spec_path = Path("tests/fixtures/worlds-0.4/stepped-ramp.json")
+    raw = spec_path.read_bytes()
+    spec = json.loads(raw.decode("utf-8"))
+    digest = hashlib.sha256(raw).hexdigest()
+    stepped = next(g for g in spec["geometry"] if realization.is_stepped_ramp(g))
+    step_name = realization.stepped_ramp_steps(stepped)[0]["name"]
+
+    for collider_name in ("floor-first", stepped["name"], step_name):
+        xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            f'<geom name="{collider_name}" type="sphere" size="0.1"/>'
+            '<body name="leg"><joint name="j" type="hinge"/>'
+            '<geom name="foot_ok" type="sphere" size="0.05"/></body>'
+            "</body></worldbody>"
+            '<actuator><motor name="m" joint="j"/></actuator></mujoco>'
+        )
+        mjcf_path = tmp_path / f"{collider_name}.xml"
+        mjcf_path.write_text(xml, encoding="utf-8")
+        robot_model = {
+            "format": "mjcf",
+            "path": str(mjcf_path),
+            "sha256": hashlib.sha256(mjcf_path.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "keyframe": None,
+            "actuators": ["m"],
+            "sensors": [],
+            "control_dt_s": 0.02,
+        }
+        sim = sim_mod.GazeboSimulator()
+        with pytest.raises(
+            ContractValidationError, match="collides with world geometry"
+        ) as exc:
+            sim.setup(
+                {
+                    "trial": "collide-check",
+                    "world": {"spec": spec, "sha256": digest},
+                    "robot": None,
+                    "robot_model": robot_model,
+                }
+            )
+        assert exc.value.key == "robot_model"
+
+
+def test_read_stdout_line_poll_selector_and_slicing(tmp_path, monkeypatch):
+    import os
+    import selectors
+    import tempfile
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    # Regular file fds succeed via PollSelector (EpollSelector fails with EPERM on Linux).
+    with tempfile.TemporaryFile() as tmp_file:
+        tmp_file.write(b'{"ok": true}\n')
+        tmp_file.seek(0)
+
+        class _FileProc:
+            stdout = tmp_file
+            stdin = None
+            stderr = None
+            returncode = 0
+
+        sess = sim_mod._RobotWorkerSession(_FileProc(), tmp_path / "missing.log")
+        assert sess._read_stdout_line(timeout_s=5.0) == '{"ok": true}\n'
+
+    # Timeouts above MAX_WAIT_SLICE are sliced to <= MAX_WAIT_SLICE.
+    seen_timeouts: list[float] = []
+
+    class _SliceSelector:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def register(self, *_a, **_kw):
+            pass
+
+        def select(self, timeout=None):
+            seen_timeouts.append(timeout)
+            if len(seen_timeouts) == 1:
+                return []
+            return [(None, selectors.EVENT_READ)]
+
+    monkeypatch.setattr(selectors, "PollSelector", _SliceSelector)
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b'{"ok": true}\n')
+    os.close(w_fd)
+    r_file = os.fdopen(r_fd, "rb")
+    try:
+
+        class _PipeProc:
+            stdout = r_file
+            stdin = None
+            stderr = None
+            returncode = 0
+
+        sess2 = sim_mod._RobotWorkerSession(_PipeProc(), tmp_path / "missing.log")
+        assert (
+            sess2._read_stdout_line(timeout_s=sim_mod.MAX_WAIT_SLICE + 10.0)
+            == '{"ok": true}\n'
+        )
+        assert len(seen_timeouts) == 2
+        assert seen_timeouts[0] == sim_mod.MAX_WAIT_SLICE
+        assert 0 < seen_timeouts[1] <= sim_mod.MAX_WAIT_SLICE
+    finally:
+        r_file.close()
