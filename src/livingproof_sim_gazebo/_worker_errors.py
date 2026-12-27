@@ -8,10 +8,13 @@ import errno
 import json
 import math
 import os
+import selectors
 import signal
 import stat
+import sys
 import tempfile
 import threading
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -21,6 +24,38 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+
+
+def linux_pdeathsig_command(argv: list[str]) -> list[str]:
+    """Wrap argv in an isolated single-threaded PR_SET_PDEATHSIG(SIGKILL) trampoline on Linux."""
+    if sys.platform != "linux":
+        return list(argv)
+    # Run PR_SET_PDEATHSIG in a fresh isolated single-threaded process before
+    # execvp rather than via preexec_fn after gz.sim/gz.transport spawn threads.
+    trampoline = (
+        "import ctypes, os, signal, sys\n"
+        "parent_pid = int(sys.argv[1])\n"
+        "argv = sys.argv[2:]\n"
+        "try:\n"
+        "    libc = ctypes.CDLL('libc.so.6')\n"
+        "    prctl = libc.prctl\n"
+        "    prctl.argtypes = (\n"
+        "        ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,\n"
+        "        ctypes.c_ulong, ctypes.c_ulong,\n"
+        "    )\n"
+        "    prctl.restype = ctypes.c_int\n"
+        "    prctl(1, int(signal.SIGKILL), 0, 0, 0)\n"
+        "except (ImportError, OSError, AttributeError):\n"
+        "    pass\n"
+        "if os.getppid() != parent_pid:\n"
+        "    os._exit(1)\n"
+        "os.execvp(argv[0], argv)\n"
+    )
+    return [sys.executable, "-I", "-c", trampoline, str(os.getpid()), *argv]
+
 
 DEFAULT_WORKER_ERROR_CATEGORY = "worker_error"
 
@@ -212,13 +247,45 @@ def _target_file_mode(target: Path) -> int:
     return 0o666 & ~_current_umask()
 
 
-def write_atomic_bytes(target: Path, data: bytes) -> None:
+def _write_nonblocking_with_deadline(
+    raw_fd: int, data: bytes, target: Path, deadline: float
+) -> None:
+    view = memoryview(data)
+    selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
+    while view:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"timed out writing to {target}")
+        try:
+            written = os.write(raw_fd, view)
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            with selector_cls() as sel:
+                sel.register(raw_fd, selectors.EVENT_WRITE)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not sel.select(remaining):
+                    raise TimeoutError(f"timed out writing to {target}") from None
+            continue
+        if written == 0:
+            raise OSError(errno.EIO, f"short write to {target}")
+        view = view[written:]
+
+
+def write_atomic_bytes(
+    target: Path, data: bytes, *, deadline: float | None = None
+) -> None:
     """Atomically write ``data`` to ``target``, preserving regular-file mode.
 
     Existing non-symlink character devices (such as ``/dev/null``) and FIFOs
     are written directly so non-root callers succeed and device nodes are never
-    replaced with regular files.
+    replaced with regular files. When ``deadline`` (``time.monotonic()``) is
+    provided, an already-expired deadline fails before writing any file and
+    special-file writes keep ``O_NONBLOCK`` set and fail with ``TimeoutError``
+    if a connected reader stalls past ``deadline``.
     """
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError(f"timed out writing to {target}")
     try:
         st = os.lstat(target)
     except OSError:
@@ -232,11 +299,10 @@ def write_atomic_bytes(target: Path, data: bytes) -> None:
             fst = os.fstat(raw_fd)
             if not (stat.S_ISCHR(fst.st_mode) or stat.S_ISFIFO(fst.st_mode)):
                 raise OSError(f"{target} changed file type during write")
-            if (
-                stat.S_ISFIFO(fst.st_mode)
-                and fcntl is not None
-                and hasattr(os, "O_NONBLOCK")
-            ):
+            if deadline is not None and hasattr(os, "O_NONBLOCK"):
+                _write_nonblocking_with_deadline(raw_fd, data, target, deadline)
+                return
+            if fcntl is not None and hasattr(os, "O_NONBLOCK"):
                 cur_flags = fcntl.fcntl(raw_fd, fcntl.F_GETFL)
                 fcntl.fcntl(raw_fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
             fh = os.fdopen(raw_fd, "wb")
@@ -295,20 +361,20 @@ def write_atomic_bytes(target: Path, data: bytes) -> None:
         try:
             os.replace(tmp_path, target)
             tmp_path = None
+            if hasattr(os, "O_DIRECTORY") and hasattr(os, "fsync"):
+                dir_fd: int | None = None
+                try:
+                    dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+                finally:
+                    if dir_fd is not None:
+                        with suppress(OSError):
+                            os.close(dir_fd)
         finally:
             if prev_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
-        if hasattr(os, "O_DIRECTORY") and hasattr(os, "fsync"):
-            dir_fd: int | None = None
-            try:
-                dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-                os.fsync(dir_fd)
-            except OSError:
-                pass
-            finally:
-                if dir_fd is not None:
-                    with suppress(OSError):
-                        os.close(dir_fd)
     finally:
         if fd is not None:
             with suppress(OSError):

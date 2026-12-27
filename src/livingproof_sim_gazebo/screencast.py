@@ -18,6 +18,7 @@ only when media is requested.
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import os
 import re
@@ -29,7 +30,11 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from livingproof_sim_gazebo._worker_errors import read_tail_text
+from livingproof_sim_gazebo._worker_errors import (
+    PNG_IEND,
+    PNG_SIGNATURE,
+    read_tail_text,
+)
 
 FPS = 25
 WIDTH = 640
@@ -438,7 +443,17 @@ def read_saved_frame(path: Path) -> bytes | None:
     import av
 
     try:
-        with av.open(str(path)) as container:
+        raw_png = path.read_bytes()
+    except OSError:
+        return None
+    if (
+        len(raw_png) < len(PNG_SIGNATURE) + len(PNG_IEND)
+        or raw_png[: len(PNG_SIGNATURE)] != PNG_SIGNATURE
+        or not raw_png.endswith(PNG_IEND)
+    ):
+        return None
+    try:
+        with av.open(io.BytesIO(raw_png)) as container:
             if not container.streams.video:
                 return None
             frame = next(container.decode(video=0))

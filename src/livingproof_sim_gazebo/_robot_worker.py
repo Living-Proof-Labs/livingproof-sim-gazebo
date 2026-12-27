@@ -22,6 +22,7 @@ from typing import Any
 
 from livingproof_sim_gazebo._worker_errors import (
     is_valid_entity,
+    linux_pdeathsig_command,
     normalize_worker_error_category,
     strict_json_loads,
     worker_exception_category,
@@ -4627,37 +4628,9 @@ class ScreencastRecorder:
         """Subscribe with gz topic, as the headless camera capture does."""
         import subprocess
 
-        if sys.platform == "linux":
-            # Run PR_SET_PDEATHSIG in a fresh single-threaded process before execvp
-            # rather than via preexec_fn after gz.sim/gz.transport spawn threads.
-            trampoline = (
-                "import ctypes, os, signal, sys\n"
-                "parent_pid = int(sys.argv[1])\n"
-                "topic = sys.argv[2]\n"
-                "try:\n"
-                "    libc = ctypes.CDLL('libc.so.6')\n"
-                "    prctl = libc.prctl\n"
-                "    prctl.argtypes = (\n"
-                "        ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,\n"
-                "        ctypes.c_ulong, ctypes.c_ulong,\n"
-                "    )\n"
-                "    prctl.restype = ctypes.c_int\n"
-                "    prctl(1, int(signal.SIGKILL), 0, 0, 0)\n"
-                "except (ImportError, OSError, AttributeError):\n"
-                "    pass\n"
-                "if os.getppid() != parent_pid:\n"
-                "    os._exit(1)\n"
-                "os.execvp('gz', ['gz', 'topic', '-e', '-t', topic])\n"
-            )
-            cmd = [
-                sys.executable,
-                "-c",
-                trampoline,
-                str(os.getpid()),
-                str(self._sc.CAMERA_TOPIC),
-            ]
-        else:
-            cmd = ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC]
+        cmd = linux_pdeathsig_command(
+            ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC]
+        )
         try:
             return subprocess.Popen(
                 cmd,
@@ -4850,16 +4823,25 @@ class ScreencastRecorder:
                     json.dumps(reference, allow_nan=False), encoding="utf-8"
                 )
             except BaseException:
+                on_teardown = getattr(self, "_on_teardown", None)
+                if on_teardown is not None:
+                    on_teardown()
                 if promoted_path is not None:
                     with suppress(OSError):
                         promoted_path.unlink(missing_ok=True)
                 raise
             return paused_server_started
         except BaseException:
+            on_teardown = getattr(self, "_on_teardown", None)
+            if on_teardown is not None:
+                on_teardown()
             with suppress(BaseException):
                 self._encoder.abort()
             raise
         finally:
+            on_teardown = getattr(self, "_on_teardown", None)
+            if on_teardown is not None:
+                on_teardown()
             self._stop_topic_echo()
             feed = getattr(self, "_feed", None)
             if feed is not None and hasattr(feed, "close"):
@@ -5464,6 +5446,7 @@ def main() -> None:
 
             prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
             installed_sigterm = True
+            cast._on_teardown = lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN)
     try:
         try:
             stopped_cleanly = run_command_loop(

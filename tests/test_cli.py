@@ -526,11 +526,11 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
     class _RenderProc:
         def __init__(self, cmd, **_kw):
             self.cmd = cmd
-            self.pid = 601 if cmd[1] == "sim" else 602
+            self.pid = 601 if cmd[cmd.index("gz") + 1] == "sim" else 602
             self.returncode = None
 
         def poll(self):
-            return 1 if self.cmd[1] == "sim" else None
+            return 1 if self.cmd[self.cmd.index("gz") + 1] == "sim" else None
 
         def wait(self, timeout=None):
             waits.append((self.pid, timeout))
@@ -626,11 +626,11 @@ def test_cli_normal_exit_ignores_signals_while_closing_and_render_retries_sig_ig
     class _EarlyExitGz:
         def __init__(self, cmd, **_kw):
             self.cmd = cmd
-            self.pid = 711 if cmd[1] == "sim" else 712
+            self.pid = 711 if cmd[cmd.index("gz") + 1] == "sim" else 712
             self.returncode = None
 
         def poll(self):
-            return 1 if self.cmd[1] == "sim" else None
+            return 1 if self.cmd[self.cmd.index("gz") + 1] == "sim" else None
 
         def wait(self, timeout=None):
             return 0
@@ -1103,7 +1103,7 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
 
     def _signal_on_topic(cmd, **_kw):
         spawn_count["n"] += 1
-        if cmd[1] == "topic":
+        if cmd[cmd.index("gz") + 1] == "topic":
             handler = signal.getsignal(signal.SIGTERM)
             handler(signal.SIGTERM, None)
             return _Proc(702)
@@ -1136,7 +1136,7 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
     topic_spawns = {"n": 0}
 
     def _dead_topic(cmd, **_kw):
-        if cmd[1] == "sim":
+        if cmd[cmd.index("gz") + 1] == "sim":
             return _Proc(801, dead=False)
         topic_spawns["n"] += 1
         return _Proc(810 + topic_spawns["n"], dead=True)
@@ -1150,7 +1150,7 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
     valid_png = render._PNG_SIGNATURE + b"payload" + render._PNG_IEND
 
     def _write_two_pngs(cmd, **_kw):
-        if cmd[1] == "sim":
+        if cmd[cmd.index("gz") + 1] == "sim":
             world_path = Path(cmd[-1])
             frames_dir = world_path.parent / "frames"
             (frames_dir / "001.png").write_bytes(render._PNG_SIGNATURE + b"trunc")
@@ -1351,7 +1351,7 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
 
     def _magic_and_reglob_popen(cmd, **kw):
         assert kw.get("stdin") is subprocess.DEVNULL
-        if cmd[1] == "sim":
+        if cmd[cmd.index("gz") + 1] == "sim":
             frames_dir = Path(cmd[-1]).parent / "frames"
             (frames_dir / "001.png").write_bytes(b"NOT_A_PNG")
             p = _RenderProc(111, frames_dir=frames_dir, write_on_sleep=True)
@@ -1382,7 +1382,7 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
 
     def _trunc_popen(cmd, **kw):
         assert kw.get("stdin") is subprocess.DEVNULL
-        if cmd[1] == "sim":
+        if cmd[cmd.index("gz") + 1] == "sim":
             frames_dir = Path(cmd[-1]).parent / "frames"
             (frames_dir / "001.png").write_bytes(render._PNG_SIGNATURE + b"trunc")
         return _RenderProc(113)
@@ -1393,3 +1393,217 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
         render.capture(out_clamped, 100.05)
     assert not out_clamped.exists()
     assert len(slept) == 1 and abs(slept[0] - 0.05) < 1e-9
+
+
+def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import signal
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import _worker_errors, cli, render
+
+    # 1. Connected-but-stalled FIFO reader times out when deadline is supplied
+    #    (while an active draining reader completes > 64 KiB cleanly under deadline).
+    if hasattr(os, "mkfifo"):
+        stalled_fifo = tmp_path / "stalled.fifo"
+        os.mkfifo(stalled_fifo)
+        rfd = os.open(stalled_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            started = time.monotonic()
+            with pytest.raises(TimeoutError, match="timed out writing"):
+                _worker_errors.write_atomic_bytes(
+                    stalled_fifo,
+                    b"Z" * (512 * 1024),
+                    deadline=started + 0.15,
+                )
+            assert (time.monotonic() - started) < 2.0
+        finally:
+            os.close(rfd)
+
+        active_fifo = tmp_path / "active.fifo"
+        os.mkfifo(active_fifo)
+        payload = b"A" * (128 * 1024)
+        chunks = []
+        rfd2 = os.open(active_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        done = threading.Event()
+
+        def _drain():
+            import select
+
+            try:
+                while len(b"".join(chunks)) < len(payload):
+                    ready, _, _ = select.select([rfd2], [], [], 2.0)
+                    if not ready:
+                        break
+                    chunk = os.read(rfd2, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            finally:
+                done.set()
+
+        threading.Thread(target=_drain, daemon=True).start()
+        try:
+            _worker_errors.write_atomic_bytes(
+                active_fifo, payload, deadline=time.monotonic() + 5.0
+            )
+            assert done.wait(timeout=5.0)
+            assert b"".join(chunks) == payload
+        finally:
+            os.close(rfd2)
+
+    # 2. Without deadline, O_NONBLOCK is cleared for S_ISCHR as well as S_ISFIFO.
+    if _worker_errors.fcntl is not None and hasattr(os, "O_NONBLOCK"):
+        cleared_fds = []
+        real_fcntl = _worker_errors.fcntl.fcntl
+
+        def _spy_fcntl(fd, cmd, *args):
+            if cmd == _worker_errors.fcntl.F_SETFL:
+                cleared_fds.append(args[0])
+            return real_fcntl(fd, cmd, *args)
+
+        monkeypatch.setattr(_worker_errors.fcntl, "fcntl", _spy_fcntl)
+        _worker_errors.write_atomic_bytes(Path("/dev/null"), b"ok")
+        assert cleared_fds and all(not (flags & os.O_NONBLOCK) for flags in cleared_fds)
+        monkeypatch.setattr(_worker_errors.fcntl, "fcntl", real_fcntl)
+
+    # 3. cli.main() passes deadline to write_atomic_bytes and maps TimeoutError -> 124
+    #    and SIGTERM -> 143 with handlers restored.
+    class _OkProc:
+        pid = 123
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return '{"steps": 1}\n', ""
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    seen_deadlines = []
+
+    def _timeout_write(_target, _data, *, deadline=None):
+        seen_deadlines.append(deadline)
+        raise TimeoutError("stalled")
+
+    monkeypatch.setattr(cli, "identity", lambda _t: {"version": "0.0.0"})
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _OkProc())
+    monkeypatch.setattr(cli, "write_atomic_bytes", _timeout_write)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--timeout",
+            "30",
+            "--output",
+            str(tmp_path / "out.json"),
+        ],
+    )
+    assert cli.main() == 124
+    assert seen_deadlines and seen_deadlines[0] is not None
+    assert "exceeded 30s while writing evidence" in capsys.readouterr().err
+    assert signal.getsignal(signal.SIGINT) is prev_int
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+
+    def _sigterm_write(_target, _data, *, deadline=None):
+        handler = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)
+
+    monkeypatch.setattr(cli, "write_atomic_bytes", _sigterm_write)
+    assert cli.main() == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGINT) is prev_int
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+
+    # Signal arriving while switching to SIG_IGN retries cleanly and restores handlers.
+    real_sig = signal.signal
+    flaky_done = {"done": False}
+
+    def _flaky_write_sig(num, handler):
+        if (
+            handler is signal.SIG_IGN
+            and num == signal.SIGTERM
+            and not flaky_done["done"]
+        ):
+            flaky_done["done"] = True
+            cur = signal.getsignal(signal.SIGTERM)
+            cur(signal.SIGTERM, None)
+        return real_sig(num, handler)
+
+    monkeypatch.setattr(cli.signal, "signal", _flaky_write_sig)
+    monkeypatch.setattr(cli, "write_atomic_bytes", _timeout_write)
+    assert cli.main() == 124
+    assert flaky_done["done"] is True
+    assert signal.getsignal(signal.SIGINT) is prev_int
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+    monkeypatch.setattr(cli.signal, "signal", real_sig)
+
+    # 4. render.capture() wraps gz sim and gz topic with isolated PR_SET_PDEATHSIG on Linux
+    #    and keeps polling when images[0] is invalid magic while images[1] is a 4-byte
+    #    PNG signature prefix or an incomplete PNG without IEND.
+    monkeypatch.undo()
+    seen_cmds = []
+    valid_png = render._PNG_SIGNATURE + b"ok" + render._PNG_IEND
+    frames_ref = {}
+    sleeps = {"n": 0}
+    render_deadlines = []
+    real_write_atomic = render.write_atomic_bytes
+
+    def _spy_write(target, data, *, deadline=None):
+        render_deadlines.append(deadline)
+        return real_write_atomic(target, data, deadline=deadline)
+
+    class _SimProc:
+        def __init__(self, pid):
+            self.pid = pid
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _popen(cmd, **_kw):
+        seen_cmds.append(cmd)
+        if cmd[cmd.index("gz") + 1] == "sim":
+            frames_dir = Path(cmd[-1]).parent / "frames"
+            frames_ref["dir"] = frames_dir
+            (frames_dir / "001.png").write_bytes(b"NOT_A_PNG")
+            (frames_dir / "002.png").write_bytes(render._PNG_SIGNATURE[:4])
+            return _SimProc(901)
+        return _SimProc(902)
+
+    def _sleep(_secs):
+        sleeps["n"] += 1
+        if sleeps["n"] == 2:
+            (frames_ref["dir"] / "002.png").write_bytes(
+                render._PNG_SIGNATURE + b"writing"
+            )
+        elif sleeps["n"] == 4:
+            (frames_ref["dir"] / "002.png").write_bytes(valid_png)
+
+    monkeypatch.setattr(render, "write_atomic_bytes", _spy_write)
+    monkeypatch.setattr(render.subprocess, "Popen", _popen)
+    monkeypatch.setattr(render.time, "sleep", _sleep)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    out_png = tmp_path / "mixed.png"
+    target_deadline = time.monotonic() + 5.0
+    render.capture(out_png, target_deadline)
+    assert out_png.read_bytes() == valid_png
+    assert render_deadlines == [target_deadline]
+    assert sleeps["n"] >= 4
+    if sys.platform == "linux":
+        for cmd in seen_cmds:
+            assert cmd[0] == sys.executable
+            assert cmd[1:3] == ["-I", "-c"]
+            assert "prctl(1, int(signal.SIGKILL)" in cmd[3]

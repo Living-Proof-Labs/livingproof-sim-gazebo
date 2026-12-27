@@ -13,13 +13,17 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from livingproof_sim_gazebo._worker_errors import (
+    PNG_IEND as _PNG_IEND,
+)
+from livingproof_sim_gazebo._worker_errors import (
+    PNG_SIGNATURE as _PNG_SIGNATURE,
+)
+from livingproof_sim_gazebo._worker_errors import (
+    linux_pdeathsig_command,
     read_tail_text,
     signal_process_group,
     write_atomic_bytes,
 )
-
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
 
 class RenderInterrupted(Exception):
@@ -99,16 +103,18 @@ def capture(output: Path, deadline: float) -> str:
             ):
                 _spawn_tracked(
                     lambda: subprocess.Popen(
-                        [
-                            "gz",
-                            "sim",
-                            "-s",
-                            "-r",
-                            "--headless-rendering",
-                            "--iterations",
-                            "1000",
-                            str(world),
-                        ],
+                        linux_pdeathsig_command(
+                            [
+                                "gz",
+                                "sim",
+                                "-s",
+                                "-r",
+                                "--headless-rendering",
+                                "--iterations",
+                                "1000",
+                                str(world),
+                            ]
+                        ),
                         stdin=subprocess.DEVNULL,
                         stdout=log,
                         stderr=log,
@@ -119,7 +125,7 @@ def capture(output: Path, deadline: float) -> str:
 
                 def subscribe():
                     return subprocess.Popen(
-                        ["gz", "topic", "-e", "-t", topic],
+                        linux_pdeathsig_command(["gz", "topic", "-e", "-t", topic]),
                         stdin=subprocess.DEVNULL,
                         stdout=null,
                         stderr=log,
@@ -142,6 +148,7 @@ def capture(output: Path, deadline: float) -> str:
                         _sleep_until(0.2, deadline)
                         images = sorted(frames.glob("*.png"))
                         saw_invalid_png = False
+                        saw_incomplete_png = False
                         for image in images:
                             try:
                                 frame_bytes = image.read_bytes()
@@ -156,9 +163,14 @@ def capture(output: Path, deadline: float) -> str:
                                         raise TimeoutError(
                                             "Gazebo camera did not produce a frame before the deadline"
                                         )
-                                    write_atomic_bytes(output, frame_bytes)
+                                    write_atomic_bytes(
+                                        output, frame_bytes, deadline=deadline
+                                    )
                                     return hashlib.sha256(frame_bytes).hexdigest()
-                        if saw_invalid_png:
+                                saw_incomplete_png = True
+                            elif frame_bytes and _PNG_SIGNATURE.startswith(frame_bytes):
+                                saw_incomplete_png = True
+                        if saw_invalid_png and not saw_incomplete_png:
                             raise RuntimeError("camera output was not a PNG")
                     if processes[0].poll() is not None:
                         log.flush()

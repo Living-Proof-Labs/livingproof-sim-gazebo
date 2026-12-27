@@ -376,7 +376,7 @@ def _load_scenario(raw: str) -> dict:
         except OSError as exc:
             raise SystemExit(
                 f"could not read scenario file {scenario_file.name}: "
-                f"{exc.strerror or exc}"
+                f"{exc.strerror or type(exc).__name__}"
             ) from exc
     else:
         text = raw

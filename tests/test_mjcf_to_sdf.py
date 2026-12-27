@@ -4279,7 +4279,7 @@ def test_joint_limited_and_autolimits_parity(tmp_path):
         ('limited="   " range="-1 1"', "limited must be 'true', 'false', or 'auto'"),
         ('limited="yes" range="-1 1"', "limited must be 'true', 'false', or 'auto'"),
         ('limited="0" range="-1 1"', "limited must be 'true', 'false', or 'auto'"),
-        ('limited="false" range=""', "not enough values to unpack"),
+        ('limited="false" range=""', "expected 2 numbers, got 0"),
         ('limited="false" range="2 -2"', "requires finite range lo <= hi"),
         ('limited="false" range="nan 1"', "requires finite range lo <= hi"),
     ):
@@ -5156,3 +5156,64 @@ def test_fixed_base_anchors_to_world_and_quat_from_z_to_precision(tmp_path):
     z_q = mjcf_to_sdf._quat_from_z_to((0.0, 0.0, 0.0))
     assert z_q == (1.0, 0.0, 0.0, 0.0)
     assert math.copysign(1.0, z_q[1]) == 1.0
+
+
+def test_empty_floats_and_sensor_defaults(tmp_path):
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    # 1. _floats("", expected=N) raises ValueError instead of returning [].
+    with pytest.raises(ValueError, match="expected 3 numbers, got 0"):
+        mjcf_to_sdf._floats("", 3)
+    with pytest.raises(ValueError, match="expected 3 numbers, got 0"):
+        mjcf_to_sdf._floats(None, 3)
+    assert mjcf_to_sdf._floats(None) == []
+
+    for xml in (
+        (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<site name="s" pos=""/></body></worldbody></mujoco>'
+        ),
+        (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<body name="c" pos=""/></body></worldbody></mujoco>'
+        ),
+        (
+            '<mujoco><worldbody><body name="base" pos=""><freejoint/>'
+            "</body></worldbody></mujoco>"
+        ),
+    ):
+        with pytest.raises(ValueError, match="expected 3 numbers, got 0"):
+            _translate_xml(tmp_path, xml)
+
+    # 2. <sensor> (including rangefinder) inherits MJCF <default> / class attributes.
+    xml_sensor = """<mujoco>
+  <default>
+    <rangefinder cutoff="5.0"/>
+    <default class="rf_cls">
+      <rangefinder site="s1" cutoff="2.5"/>
+    </default>
+    <default class="imu_cls">
+      <accelerometer site="s1"/>
+    </default>
+  </default>
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <freejoint/>
+      <site name="s1" pos="0.1 0 0"/>
+    </body>
+  </worldbody>
+  <sensor>
+    <rangefinder name="rf_root" site="s1"/>
+    <rangefinder name="rf_cls" class="rf_cls"/>
+    <accelerometer name="acc_cls" class="imu_cls"/>
+  </sensor>
+</mujoco>
+"""
+    tr_sensor = _translate_xml(
+        tmp_path, xml_sensor, sensors=["rf_root", "rf_cls", "acc_cls"]
+    )
+    by_sensor = {s["name"]: s for s in tr_sensor.sensors}
+    assert by_sensor["rf_root"]["cutoff"] == pytest.approx(5.0)
+    assert by_sensor["rf_cls"]["cutoff"] == pytest.approx(2.5)
+    assert by_sensor["rf_cls"]["local_pos"] == pytest.approx([0.1, 0.0, 0.0])
+    assert by_sensor["acc_cls"]["local_pos"] == pytest.approx([0.1, 0.0, 0.0])
