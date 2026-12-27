@@ -91,6 +91,16 @@ def _validate_evidence(
     return True
 
 
+def _split_ascii_lines(text: str) -> list[str]:
+    """Split text strictly on LF (stripping trailing CR), avoiding Unicode line separators."""
+    if not text:
+        return []
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [part.removesuffix("\r") for part in parts]
+
+
 def identity(timeout=10):
     display, package, source = current_version(
         Consumer("livingproof-sim-gazebo", Path(__file__).parent)
@@ -99,15 +109,16 @@ def identity(timeout=10):
         common = version("livingproof-common")
     except PackageNotFoundError:
         common = "unavailable"
-    engine = subprocess.run(
+    raw_stdout = subprocess.run(
         ["gz", "sim", "--version"],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors="strict",
         timeout=timeout,
         check=True,
-    ).stdout.splitlines()[0]
+    ).stdout
+    engine = _split_ascii_lines(raw_stdout)[0]
     if not engine.startswith("Gazebo Sim, version 8."):
         raise ValueError(f"expected Gazebo Sim 8, got {engine}")
     return {
@@ -393,11 +404,11 @@ def main():
             process, left, MAX_WORKER_STDOUT_BYTES, label="worker"
         )
         cleaning_up = True
-        stdout = (
-            raw_stdout.decode("utf-8", errors="strict")
-            if isinstance(raw_stdout, (bytes, bytearray))
-            else raw_stdout
-        )
+        if isinstance(raw_stdout, (bytes, bytearray)):
+            stdout = raw_stdout.decode("utf-8", errors="strict")
+        else:
+            raw_stdout.encode("utf-8", errors="strict")
+            stdout = raw_stdout
     except BaseException as exc:
         cleaning_up = True
         _ignore_signals()
@@ -421,7 +432,7 @@ def main():
                 file=sys.stderr,
             )
             return 124
-        if isinstance(exc, (WorkerStdoutLimitError, UnicodeDecodeError)):
+        if isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
             print("Gazebo returned invalid evidence.", file=sys.stderr)
             return 2
         raise
@@ -451,7 +462,7 @@ def main():
             file=sys.stderr,
         )
         return 2
-    lines = stdout.strip().splitlines()
+    lines = [line for line in _split_ascii_lines(stdout) if line.strip(" \t")]
     if not lines:
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2

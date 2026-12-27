@@ -3717,12 +3717,15 @@ def test_encoder_baseexception_and_encode_failure_and_camerafeed_dims(
     assert not (tmp_path / "base_abort.webm").exists()
 
     # 3. Encoder.__init__() cleans up .partial and re-raises BaseException.
-    partial_init = tmp_path / ".init_base.webm.partial"
+    seen_init_fhs = []
 
     class _FakeAv:
         @staticmethod
-        def open(path, **_kw):
-            Path(path).write_bytes(b"opened")
+        def open(target_fh, **_kw):
+            assert target_fh.seekable() and target_fh.writable()
+            target_fh.write(b"opened")
+            target_fh.flush()
+            seen_init_fhs.append(target_fh)
             return types.SimpleNamespace(
                 add_stream=lambda *_a, **_k: (_ for _ in ()).throw(
                     KeyboardInterrupt("stop")
@@ -3733,7 +3736,9 @@ def test_encoder_baseexception_and_encode_failure_and_camerafeed_dims(
     monkeypatch.setitem(sys.modules, "av", _FakeAv)
     with pytest.raises(KeyboardInterrupt):
         screencast.Encoder(tmp_path, "init_base.webm")
-    assert not partial_init.exists()
+    assert len(seen_init_fhs) == 1
+    assert seen_init_fhs[0].closed
+    assert not list(tmp_path.glob(".*.partial"))
 
     # 4. CameraFeed ignores mismatched width/height messages even with matching byte len.
     captured_cb = {}
@@ -4589,6 +4594,7 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     assert not promoted.exists()
     assert events[0] == "write_text"
     assert events[1] == "mask_sigterm"
+    assert events.count("mask_sigterm") == 1
     assert "encoder_abort" in events
     assert "stop_echo" in events
     assert "feed_close" in events
@@ -5857,28 +5863,31 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
     with pytest.raises(ValueError, match="UTF-8"):
         screencast.Encoder(tmp_path, "bad\ud800.webm")
 
-    # 2. Encoder uses unique mkstemp partial file (0o600), ignores symlink at legacy path,
-    #    and preserves foreign files on av.open() failure.
+    # 2. Encoder uses dir_fd + fixed short partial file (0o600), ignores symlink at legacy path,
+    #    passes a seekable w+b file object to av.open(), and preserves foreign files on failure.
     victim = tmp_path / "victim.txt"
     victim.write_bytes(b"keep-me")
     legacy_partial = tmp_path / ".clip.webm.partial"
     legacy_partial.symlink_to(victim)
-    seen_paths = []
+    seen_fhs = []
 
     class _FailAv:
         @staticmethod
-        def open(path, **_kw):
-            seen_paths.append(Path(path))
-            mode = stat.S_IMODE(os.lstat(path).st_mode)
+        def open(target_fh, **_kw):
+            seen_fhs.append(target_fh)
+            assert (
+                target_fh.seekable() and target_fh.writable() and target_fh.readable()
+            )
+            mode = stat.S_IMODE(os.fstat(target_fh.fileno()).st_mode)
             assert mode == 0o600
             raise OSError("boom")
 
     monkeypatch.setitem(sys.modules, "av", _FailAv)
     with pytest.raises(RuntimeError, match="boom"):
         screencast.Encoder(tmp_path, "clip.webm")
-    assert len(seen_paths) == 1
-    assert seen_paths[0] != legacy_partial
-    assert not seen_paths[0].exists()
+    assert len(seen_fhs) == 1
+    assert seen_fhs[0].closed
+    assert list(tmp_path.glob(".*.partial")) == [legacy_partial]
     assert legacy_partial.is_symlink()
     assert victim.read_bytes() == b"keep-me"
 
@@ -5920,8 +5929,9 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
         enc_sym.finish()
     assert victim.read_bytes() == b"keep-me"
 
-    # 4. Encoder.abort refuses symlinked partial and sets _promoted_path on regular promotion;
-    #    ScreencastRecorder.finish removes a file promoted by abort() when result_written is False.
+    # 4. Encoder.abort refuses symlinked partial and sets _promoted_path/_promoted_stat
+    #    while clearing _partial on regular promotion; ScreencastRecorder.finish removes
+    #    a file promoted by abort() when result_written is False.
     enc_abort = object.__new__(screencast.Encoder)
     enc_abort._directory = tmp_path
     enc_abort.name = "abort_ok.webm"
@@ -5932,12 +5942,16 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
     enc_abort._owns_partial = True
     enc_abort._partial_stat = (rst.st_dev, rst.st_ino)
     enc_abort._promoted_path = None
+    enc_abort._promoted_stat = None
     enc_abort._container = None
     enc_abort._stream = None
     enc_abort._close_failed = False
     enc_abort.frames = 1
     enc_abort.abort()
     assert enc_abort._promoted_path == tmp_path / "abort_ok.webm"
+    assert enc_abort._promoted_stat == (rst.st_dev, rst.st_ino)
+    assert enc_abort._partial is None
+    assert enc_abort._owns_partial is False
     assert (tmp_path / "abort_ok.webm").read_bytes() == b"frames"
 
     orphan = tmp_path / "orphan.webm"
@@ -6075,3 +6089,175 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
     enc_sym_none._unlink_owned_partial()
     assert sym_keep.is_symlink()
     assert victim.read_bytes() == b"keep-me"
+
+
+def test_encoder_dirfd_name_max_clearing_and_inode_guarded_rollback(
+    tmp_path, monkeypatch
+):
+    import errno
+    import os
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    # 1. Fixed short partial prefix allows a valid 255-byte NAME_MAX filename,
+    #    clears _partial after promotion, records _promoted_stat, and closes _dir_fd.
+    max_name = "a" * 250 + ".webm"
+    assert len(max_name.encode("utf-8")) == 255
+    enc_state: dict[str, object] = {}
+
+    class _StubContainer:
+        def __init__(self, fh, close_fh=False):
+            self._fh = fh
+            self._close_fh = close_fh
+
+        def add_stream(self, *_a, **_kw):
+            return types.SimpleNamespace(
+                width=0,
+                height=0,
+                pix_fmt="",
+                codec_context=types.SimpleNamespace(time_base=None),
+                options={},
+                encode=lambda *_a: [],
+            )
+
+        def mux(self, _packet):
+            pass
+
+        def close(self):
+            self._fh.write(b"webm-payload")
+            self._fh.flush()
+            if self._close_fh:
+                self._fh.close()
+
+    def _make_stub_av(close_fh=False):
+        def _open(target_fh, mode=None, format=None):
+            assert mode == "w" and format == "webm"
+            assert (
+                target_fh.seekable() and target_fh.writable() and target_fh.readable()
+            )
+            enc_state["fh"] = target_fh
+            return _StubContainer(target_fh, close_fh=close_fh)
+
+        return types.SimpleNamespace(open=_open)
+
+    monkeypatch.setitem(sys.modules, "av", _make_stub_av(close_fh=False))
+    enc = screencast.Encoder(tmp_path, max_name)
+    assert enc._partial_name is not None
+    assert enc._partial_name.startswith(".lp-sc-")
+    assert enc._partial_name.endswith(".partial")
+    assert len(enc._partial_name.encode("utf-8")) == 27
+    tracked_dir_fd = enc._dir_fd
+    expected_stat = enc._partial_stat
+    enc.frames = 1
+    enc._last_pts = 40
+    ref = enc.finish()
+    assert ref is not None and ref["path"] == max_name
+    assert ref["bytes"] == len(b"webm-payload")
+    assert ref["sha256"] == hashlib.sha256(b"webm-payload").hexdigest()
+    assert enc._partial is None
+    assert enc._partial_name is None
+    assert enc._owns_partial is False
+    assert enc._partial_stat is None
+    assert enc._partial_fh is None
+    assert enc._dir_fd is None
+    assert enc._promoted_stat == expected_stat
+    assert enc_state["fh"].closed
+    if os.name == "posix" and hasattr(os, "O_DIRECTORY"):
+        assert screencast._SUPPORTS_DIR_FD is True
+        assert tracked_dir_fd is not None
+    if tracked_dir_fd is not None:
+        with pytest.raises(OSError) as fd_exc:
+            os.fstat(tracked_dir_fd)
+        assert fd_exc.value.errno == errno.EBADF
+    assert (tmp_path / max_name).read_bytes() == b"webm-payload"
+    # abort() after finish() must leave the promoted file untouched.
+    enc.abort()
+    assert (tmp_path / max_name).read_bytes() == b"webm-payload"
+
+    # 2. If container.close() closes fh, finish() falls back to _open_partial_for_read() via dir_fd.
+    monkeypatch.setitem(sys.modules, "av", _make_stub_av(close_fh=True))
+    enc_closed = screencast.Encoder(tmp_path, "closed_by_av.webm")
+    enc_closed.frames = 1
+    enc_closed._last_pts = 40
+    ref_closed = enc_closed.finish()
+    assert ref_closed is not None and ref_closed["bytes"] == len(b"webm-payload")
+    assert enc_closed._dir_fd is None
+    assert enc_closed._partial is None
+
+    # 3. Over-NAME_MAX ASCII and multi-byte UTF-8 names fail before creating partial files.
+    for too_long in ("b" * 251 + ".webm", "é" * 128):
+        assert len(too_long.encode("utf-8")) > 255
+        with pytest.raises(ValueError, match="NAME_MAX"):
+            screencast.Encoder(tmp_path, too_long)
+    assert not list(tmp_path.glob(".*.partial"))
+
+    # 4. Tiny PC_NAME_MAX fails cleanly and closes dir_fd.
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "fpathconf", lambda _fd, _name: 16)
+        with pytest.raises(ValueError, match="NAME_MAX"):
+            screencast.Encoder(tmp_path, "ok.webm")
+    assert not list(tmp_path.glob(".*.partial"))
+
+    # 5. unlink_regular_if_matches refuses symlinks and mismatched inodes, unlinks matching file.
+    foreign = tmp_path / "foreign.webm"
+    foreign.write_bytes(b"foreign")
+    foreign_stat = os.lstat(foreign)
+    sym = tmp_path / "sym.webm"
+    sym.symlink_to(foreign)
+    assert screencast.unlink_regular_if_matches(sym, None) is False
+    assert sym.is_symlink()
+    assert (
+        screencast.unlink_regular_if_matches(
+            foreign, (foreign_stat.st_dev, foreign_stat.st_ino + 99999)
+        )
+        is False
+    )
+    assert foreign.read_bytes() == b"foreign"
+    assert (
+        screencast.unlink_regular_if_matches(
+            foreign, (foreign_stat.st_dev, foreign_stat.st_ino)
+        )
+        is True
+    )
+    assert not foreign.exists()
+
+    # 6. ScreencastRecorder.finish() calls _on_teardown once on failure and refuses to unlink
+    #    a promoted path whose inode was replaced before rollback.
+    replaced = tmp_path / "replaced.webm"
+    replaced.write_bytes(b"foreign-replacement")
+    rst = os.lstat(replaced)
+    teardown_calls = []
+
+    class _ReplacedEncoder:
+        _directory = tmp_path
+        _promoted_path = replaced
+        _promoted_stat = (rst.st_dev, rst.st_ino + 12345)
+        frames = 1
+
+        def finish(self):
+            return {"path": "replaced.webm"}
+
+        def abort(self):
+            pass
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._ticks = 1
+    rec._frames_dir = None
+    rec._result_path = tmp_path / "media_replaced.json"
+    rec._on_teardown = lambda: teardown_calls.append(True)
+    rec._encoder = _ReplacedEncoder()
+    rec._stop_topic_echo = lambda: None
+    rec._feed = types.SimpleNamespace(close=lambda: None)
+
+    def _fail_write(*_a, **_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rw, "write_atomic_bytes", _fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        rec.finish()
+    assert teardown_calls == [True]
+    assert replaced.read_bytes() == b"foreign-replacement"
