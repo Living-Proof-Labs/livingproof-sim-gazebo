@@ -3785,18 +3785,22 @@ def test_screencast_finish_cleanup_zero_quat_bool_cutoff_strict_utf8_and_close_b
     tmp_path, monkeypatch
 ):
     import io
+    import os
     from types import SimpleNamespace
 
     from livingproof_sim_gazebo import _robot_worker as rw
     from livingproof_sim_gazebo import simulator
 
-    # 1. ScreencastRecorder.finish() unlinks promoted .webm when media.json write fails.
+    # 1. ScreencastRecorder.finish() unlinks proven promoted .webm when media.json write fails.
     video_path = tmp_path / "rec.webm"
     video_path.write_bytes(b"webm")
+    video_st = os.lstat(video_path)
 
     class _PromoterEncoder:
         frames = 1
         _directory = tmp_path
+        _promoted_path = video_path
+        _promoted_stat = (video_st.st_dev, video_st.st_ino)
 
         def finish(self):
             return {"role": "video", "path": "rec.webm"}
@@ -4580,9 +4584,12 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
 
     monkeypatch.setattr(rw, "write_atomic_bytes", _sigterm_write_atomic)
     rec_fin._on_teardown = lambda: events.append("mask_sigterm")
+    promoted_st = os.lstat(promoted)
     rec_fin._encoder = types.SimpleNamespace(
         frames=1,
         _directory=tmp_path,
+        _promoted_path=promoted,
+        _promoted_stat=(promoted_st.st_dev, promoted_st.st_ino),
         finish=lambda: {"path": "trial.webm"},
         abort=lambda: events.append("encoder_abort"),
     )
@@ -4643,9 +4650,12 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         frames = 1
         _directory = tmp_path
         _promoted_path = None
+        _promoted_stat = None
 
         def finish(self):
+            ost = os.lstat(orphan)
             self._promoted_path = orphan
+            self._promoted_stat = (ost.st_dev, ost.st_ino)
             raise SystemExit(143)
 
         def abort(self):
@@ -4697,9 +4707,12 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
 
     monkeypatch.setattr(rw, "write_atomic_bytes", _disk_full_write_atomic)
     rec_retry._on_teardown = ignore_cb
+    promoted_retry_st = os.lstat(promoted_retry)
     rec_retry._encoder = types.SimpleNamespace(
         frames=1,
         _directory=tmp_path,
+        _promoted_path=promoted_retry,
+        _promoted_stat=(promoted_retry_st.st_dev, promoted_retry_st.st_ino),
         finish=lambda: {"path": "retry.webm"},
         abort=lambda: None,
     )
@@ -5959,6 +5972,7 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
     class _PromotingAbortEncoder:
         _directory = tmp_path
         _promoted_path = None
+        _promoted_stat = None
         frames = 1
 
         def finish(self):
@@ -5966,7 +5980,9 @@ def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeyp
 
         def abort(self):
             orphan.write_bytes(b"orphan-video")
+            ost = os.lstat(orphan)
             self._promoted_path = orphan
+            self._promoted_stat = (ost.st_dev, ost.st_ino)
 
     rec_orphan = object.__new__(rw.ScreencastRecorder)
     rec_orphan._done = False
@@ -6409,5 +6425,337 @@ def test_encoder_dirfd_name_max_clearing_and_inode_guarded_rollback(
     rec_mm._feed = types.SimpleNamespace(close=lambda: None)
     with pytest.raises(OSError, match="disk full"):
         rec_mm.finish()
-    assert not ref_target.exists()
+    assert ref_target.read_bytes() == b"keep-ref-target"
     assert not real_promoted.exists()
+
+
+def test_screencast_ownership_rollback_and_directory_identity(tmp_path, monkeypatch):
+    import os
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    class _StubContainer:
+        def __init__(self, fh):
+            self._fh = fh
+
+        def add_stream(self, *_a, **_kw):
+            return types.SimpleNamespace(
+                width=0,
+                height=0,
+                pix_fmt="",
+                codec_context=types.SimpleNamespace(time_base=None),
+                options={},
+                encode=lambda *_a: [],
+            )
+
+        def mux(self, _packet):
+            pass
+
+        def close(self):
+            self._fh.write(b"webm-payload")
+            self._fh.flush()
+
+    def _open(target_fh, mode=None, format=None):
+        assert mode == "w" and format == "webm"
+        return _StubContainer(target_fh)
+
+    monkeypatch.setitem(sys.modules, "av", types.SimpleNamespace(open=_open))
+
+    def _fail_write(*_a, **_kw):
+        raise OSError("disk full")
+
+    # 1. Rollback skips files when ownership is unproven (_promoted_path None or _promoted_stat None).
+    monkeypatch.setattr(rw, "write_atomic_bytes", _fail_write)
+    unproven = tmp_path / "unproven.webm"
+    unproven.write_bytes(b"keep-unproven")
+    unproven_st = os.lstat(unproven)
+
+    for promoted_path, promoted_stat in (
+        (None, None),
+        (unproven, None),
+        (unproven, (unproven_st.st_dev, unproven_st.st_ino + 12345)),
+    ):
+
+        class _UnprovenEncoder:
+            _directory = tmp_path
+            _promoted_path = promoted_path
+            _promoted_stat = promoted_stat
+            frames = 1
+
+            def finish(self):
+                return {"path": "unproven.webm"}
+
+            def abort(self):
+                pass
+
+        rec = object.__new__(rw.ScreencastRecorder)
+        rec._done = False
+        rec._ticks = 1
+        rec._frames_dir = None
+        rec._result_path = tmp_path / "media_unproven.json"
+        rec._on_teardown = lambda: None
+        rec._encoder = _UnprovenEncoder()
+        rec._stop_topic_echo = lambda: None
+        rec._feed = types.SimpleNamespace(close=lambda: None)
+        with pytest.raises(OSError, match="disk full"):
+            rec.finish()
+        assert unproven.read_bytes() == b"keep-unproven"
+
+    # 2. abort() returning _promoted_path without _promoted_stat also skips rollback.
+    abort_unproven = tmp_path / "abort_unproven.webm"
+    abort_unproven.write_bytes(b"keep-abort-unproven")
+
+    class _AbortNoStatEncoder:
+        _directory = tmp_path
+        _promoted_path = None
+        _promoted_stat = None
+        frames = 1
+
+        def finish(self):
+            raise RuntimeError("boom")
+
+        def abort(self):
+            self._promoted_path = abort_unproven
+
+    rec_ab = object.__new__(rw.ScreencastRecorder)
+    rec_ab._done = False
+    rec_ab._ticks = 1
+    rec_ab._frames_dir = None
+    rec_ab._result_path = tmp_path / "media_ab.json"
+    rec_ab._on_teardown = None
+    rec_ab._encoder = _AbortNoStatEncoder()
+    rec_ab._stop_topic_echo = lambda: None
+    rec_ab._feed = types.SimpleNamespace(close=lambda: None)
+    with pytest.raises(RuntimeError, match="boom"):
+        rec_ab.finish()
+    assert abort_unproven.read_bytes() == b"keep-abort-unproven"
+
+    # 3. Rollback skips unlinking if media_dir was replaced after Encoder.finish().
+    roll_dir = tmp_path / "roll_dir"
+    roll_dir.mkdir()
+    roll_dir_moved = tmp_path / "roll_dir_moved"
+    enc_roll = screencast.Encoder(roll_dir, "clip.webm")
+    enc_roll.frames = 1
+    enc_roll._last_pts = 40
+    enc_roll.finish()
+    roll_dir.rename(roll_dir_moved)
+    roll_dir.mkdir()
+    unrelated_new = roll_dir / "clip.webm"
+    unrelated_new.write_bytes(b"foreign-new-dir")
+    # Even if a hardlink shares the same inode, expected_dir_stat rejects the replaced dir.
+    hardlinked = roll_dir / "hard.webm"
+    os.link(roll_dir_moved / "clip.webm", hardlinked)
+    old_st = os.lstat(roll_dir_moved / "clip.webm")
+    assert (
+        screencast.unlink_regular_if_matches(
+            roll_dir / "clip.webm",
+            (old_st.st_dev, old_st.st_ino),
+            expected_dir_stat=enc_roll._dir_stat,
+            expected_dir_lstat=enc_roll._dir_lstat,
+        )
+        is False
+    )
+    assert (
+        screencast.unlink_regular_if_matches(
+            hardlinked,
+            (old_st.st_dev, old_st.st_ino),
+            expected_dir_stat=enc_roll._dir_stat,
+            expected_dir_lstat=enc_roll._dir_lstat,
+        )
+        is False
+    )
+    assert unrelated_new.read_bytes() == b"foreign-new-dir"
+    assert hardlinked.read_bytes() == b"webm-payload"
+    assert (roll_dir_moved / "clip.webm").read_bytes() == b"webm-payload"
+
+    # 4. Encoder.finish() rejects pre-promotion directory replacement (new dir & symlink to moved dir).
+    pre_dir = tmp_path / "pre_dir"
+    pre_dir.mkdir()
+    pre_old = tmp_path / "pre_dir_old"
+    enc_pre = screencast.Encoder(pre_dir, "out.webm")
+    enc_pre.frames = 1
+    enc_pre._last_pts = 40
+    pre_partial = enc_pre._partial_name
+    assert pre_partial is not None
+    pre_dir.rename(pre_old)
+    pre_dir.mkdir()
+    pre_foreign = pre_dir / "out.webm"
+    pre_foreign.write_bytes(b"foreign-pre")
+    with pytest.raises(OSError, match="directory was replaced"):
+        enc_pre.finish()
+    assert pre_foreign.read_bytes() == b"foreign-pre"
+    assert not (pre_old / "out.webm").exists()
+    assert not (pre_old / pre_partial).exists()
+    assert enc_pre._promoted_path is None
+    assert enc_pre._promoted_stat is None
+    assert enc_pre._dir_fd is None
+
+    sym_dir = tmp_path / "sym_dir"
+    sym_dir.mkdir()
+    sym_old = tmp_path / "sym_dir_old"
+    enc_sym_dir = screencast.Encoder(sym_dir, "sym.webm")
+    enc_sym_dir.frames = 1
+    enc_sym_dir._last_pts = 40
+    sym_partial = enc_sym_dir._partial_name
+    assert sym_partial is not None
+    sym_dir.rename(sym_old)
+    sym_dir.symlink_to(sym_old)
+    with pytest.raises(OSError, match="directory was replaced"):
+        enc_sym_dir.finish()
+    assert not (sym_old / "sym.webm").exists()
+    assert not (sym_old / sym_partial).exists()
+    assert enc_sym_dir._promoted_path is None
+    assert enc_sym_dir._promoted_stat is None
+
+    # 5. Encoder.finish() rejects post-promotion directory replacement, cleaning only the pinned output.
+    post_dir = tmp_path / "post_dir"
+    post_dir.mkdir()
+    post_old = tmp_path / "post_dir_old"
+    enc_post = screencast.Encoder(post_dir, "post.webm")
+    enc_post.frames = 1
+    enc_post._last_pts = 40
+    real_replace = screencast.os.replace
+
+    def _swap_dir_after_replace(src, dst, **kwargs):
+        real_replace(src, dst, **kwargs)
+        post_dir.rename(post_old)
+        post_dir.mkdir()
+        (post_dir / "post.webm").write_bytes(b"foreign-post")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "replace", _swap_dir_after_replace)
+        with pytest.raises(OSError, match="directory was replaced"):
+            enc_post.finish()
+    assert (post_dir / "post.webm").read_bytes() == b"foreign-post"
+    assert not (post_old / "post.webm").exists()
+    assert enc_post._promoted_path is None
+    assert enc_post._promoted_stat is None
+    assert enc_post._dir_fd is None
+
+    # 6. Encoder.finish() rejects post-promotion target replacement, preserving the foreign entry.
+    swap_tgt_dir = tmp_path / "swap_tgt_dir"
+    swap_tgt_dir.mkdir()
+    enc_tgt = screencast.Encoder(swap_tgt_dir, "tgt.webm")
+    enc_tgt.frames = 1
+    enc_tgt._last_pts = 40
+
+    def _swap_target_after_replace(src, dst, **kwargs):
+        real_replace(src, dst, **kwargs)
+        foreign_tmp = swap_tgt_dir / "foreign.tmp"
+        foreign_tmp.write_bytes(b"foreign-target")
+        real_replace(foreign_tmp, swap_tgt_dir / "tgt.webm")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "replace", _swap_target_after_replace)
+        with pytest.raises(OSError, match="output file was replaced"):
+            enc_tgt.finish()
+    assert (swap_tgt_dir / "tgt.webm").read_bytes() == b"foreign-target"
+    assert enc_tgt._promoted_path is None
+    assert enc_tgt._promoted_stat is None
+
+    # 7. _SUPPORTS_DIR_FD=False rejects directory replacement and skips rollback safely.
+    nodir_dir = tmp_path / "nodir_dir"
+    nodir_dir.mkdir()
+    nodir_old = tmp_path / "nodir_old"
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast, "_SUPPORTS_DIR_FD", False)
+        enc_nd = screencast.Encoder(nodir_dir, "nd.webm")
+        enc_nd.frames = 1
+        enc_nd._last_pts = 40
+        nodir_dir.rename(nodir_old)
+        nodir_dir.mkdir()
+        (nodir_dir / "nd.webm").write_bytes(b"foreign-nodir")
+        with pytest.raises(OSError, match="directory was replaced"):
+            enc_nd.finish()
+        assert (nodir_dir / "nd.webm").read_bytes() == b"foreign-nodir"
+        assert (
+            screencast.unlink_regular_if_matches(
+                nodir_dir / "nd.webm",
+                None,
+                expected_dir_stat=enc_nd._dir_stat,
+                expected_dir_lstat=enc_nd._dir_lstat,
+            )
+            is False
+        )
+        assert (nodir_dir / "nd.webm").read_bytes() == b"foreign-nodir"
+
+    # 8. Encoder.__init__ rejects a directory swap between open() and lstat().
+    init_dir = tmp_path / "init_dir"
+    init_dir.mkdir()
+    init_old = tmp_path / "init_old"
+    real_lstat = screencast.os.lstat
+    swapped = {"done": False}
+
+    def _swap_during_init(path):
+        if Path(path) == init_dir and not swapped["done"]:
+            swapped["done"] = True
+            init_dir.rename(init_old)
+            init_dir.mkdir()
+        return real_lstat(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "lstat", _swap_during_init)
+        with pytest.raises(OSError, match="directory was replaced"):
+            screencast.Encoder(init_dir, "init.webm")
+    assert not list(init_old.glob(".*.partial"))
+    assert not list(init_dir.glob(".*.partial"))
+
+    # 9. Valid symlinked media_dir still works when unchanged and rejects retargeting.
+    real_media = tmp_path / "real_media"
+    real_media.mkdir()
+    other_media = tmp_path / "other_media"
+    other_media.mkdir()
+    sym_media = tmp_path / "sym_media"
+    sym_media.symlink_to(real_media)
+    enc_sym_ok = screencast.Encoder(sym_media, "ok.webm")
+    enc_sym_ok.frames = 1
+    enc_sym_ok._last_pts = 40
+    ref_ok = enc_sym_ok.finish()
+    assert (
+        ref_ok is not None and (real_media / "ok.webm").read_bytes() == b"webm-payload"
+    )
+
+    enc_sym_retarget = screencast.Encoder(sym_media, "retarget.webm")
+    enc_sym_retarget.frames = 1
+    enc_sym_retarget._last_pts = 40
+    sym_media.unlink()
+    sym_media.symlink_to(other_media)
+    (other_media / "retarget.webm").write_bytes(b"foreign-retarget")
+    with pytest.raises(OSError, match="directory was replaced"):
+        enc_sym_retarget.finish()
+    assert (other_media / "retarget.webm").read_bytes() == b"foreign-retarget"
+    assert not (real_media / "retarget.webm").exists()
+    assert enc_sym_retarget._promoted_path is None
+    assert enc_sym_retarget._promoted_stat is None
+
+    # 10. ScreencastRecorder.finish() skips rollback when media_dir was replaced after Encoder.finish().
+    rec_dir = tmp_path / "rec_dir"
+    rec_dir.mkdir()
+    rec_old = tmp_path / "rec_old"
+    enc_r = screencast.Encoder(rec_dir, "rec_swap.webm")
+    enc_r.frames = 1
+    enc_r._last_pts = 40
+    real_finish = enc_r.finish
+
+    def _finish_then_swap():
+        ref = real_finish()
+        rec_dir.rename(rec_old)
+        rec_dir.symlink_to(rec_old)
+        return ref
+
+    enc_r.finish = _finish_then_swap
+    rec_swap = object.__new__(rw.ScreencastRecorder)
+    rec_swap._done = False
+    rec_swap._ticks = 1
+    rec_swap._frames_dir = None
+    rec_swap._result_path = tmp_path / "media_rec_swap.json"
+    rec_swap._on_teardown = lambda: None
+    rec_swap._encoder = enc_r
+    rec_swap._stop_topic_echo = lambda: None
+    rec_swap._feed = types.SimpleNamespace(close=lambda: None)
+    with pytest.raises(OSError, match="disk full"):
+        rec_swap.finish()
+    assert (rec_old / "rec_swap.webm").read_bytes() == b"webm-payload"
