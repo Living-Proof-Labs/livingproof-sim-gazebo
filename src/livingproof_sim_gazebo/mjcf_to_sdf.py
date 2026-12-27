@@ -680,7 +680,7 @@ def _geom_spec(
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} has empty size {attrs.get('size')!r}."
             )
-        if len(sizes) > 3 or not all(math.isfinite(v) for v in sizes):
+        if len(sizes) > 3:
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
             )
@@ -702,7 +702,7 @@ def _geom_spec(
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} has empty size {attrs.get('size')!r}."
             )
-        if len(sizes) > 3 or not all(math.isfinite(v) for v in sizes):
+        if len(sizes) > 3:
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
             )
@@ -765,6 +765,10 @@ def _geom_spec(
         params = {"radius": radius, "length": length}
     else:
         return False, "", None
+    if not all(math.isfinite(v) for v in sizes):
+        raise ValueError(
+            f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
+        )
 
     pair_friction = _floats(pair_attrs.get("friction")) if pair_attrs else []
     if pair_attrs and "friction" in pair_attrs and not pair_friction:
