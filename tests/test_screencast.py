@@ -2215,6 +2215,8 @@ def test_render_capture_env_encoding_deadline_and_killpg_race(tmp_path, monkeypa
     prev_sigint = signal.getsignal(signal.SIGINT)
     envs = []
 
+    fallback_calls = []
+
     class _FakeGz:
         def __init__(self, cmd, stdout=None, stderr=None, env=None, **_kw):
             self.cmd = cmd
@@ -2235,6 +2237,12 @@ def test_render_capture_env_encoding_deadline_and_killpg_race(tmp_path, monkeypa
         def wait(self, timeout=None):
             return 0
 
+        def send_signal(self, sig):
+            fallback_calls.append((self.pid, sig))
+
+        def kill(self):
+            fallback_calls.append((self.pid, signal.SIGKILL))
+
     killpg_calls = []
 
     def _race_killpg(pid, sig):
@@ -2247,6 +2255,7 @@ def test_render_capture_env_encoding_deadline_and_killpg_race(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match="ogre2 .* non-utf8 log"):
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
     assert killpg_calls == [(4242, signal.SIGTERM), (4243, signal.SIGTERM)]
+    assert fallback_calls == [(4242, signal.SIGTERM), (4243, signal.SIGTERM)]
     assert envs[0]["GZ_IP"] == "127.0.0.1"
     assert signal.getsignal(signal.SIGINT) is prev_sigint
 
