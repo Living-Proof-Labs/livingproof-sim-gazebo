@@ -396,24 +396,37 @@ _MAX_EXPANDED_ELEMENTS = 100_000
 
 _SUPPORTS_INCLUDE_DIR_FD = (
     os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
     and hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "O_DIRECTORY")
 )
 
 
+def _split_include_path(
+    base_dir: Path, rel: str, rel_path: Path
+) -> tuple[Path, list[str], str | None]:
+    """Split an MJCF <include> path without collapsing trailing '/' or '/.'."""
+    sep_pat = r"[/\\]+" if os.sep == "\\" else r"/+"
+    if rel_path.is_absolute():
+        anchor = Path(rel_path.anchor)
+        tail = rel[len(rel_path.anchor) :]
+    else:
+        anchor = base_dir
+        tail = rel
+    has_trailing_sep = tail.endswith("/") or (os.sep != "/" and tail.endswith(os.sep))
+    raw_parts = [p for p in re.split(sep_pat, tail) if p]
+    if has_trailing_sep or not raw_parts:
+        return anchor, raw_parts, None
+    return anchor, raw_parts[:-1], raw_parts[-1]
+
+
 def _open_include_no_symlink(
     base_dir: Path, rel: str, rel_path: Path, raw_inc: Path
 ) -> int:
-    """Open an MJCF <include> file without following symlinks in any component of rel_path."""
-    if not rel_path.parts or rel.endswith(("/", os.sep)):
-        raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
-    if rel_path.is_absolute():
-        anchor = Path(rel_path.anchor)
-        parts = rel_path.parts[1:]
-    else:
-        anchor = base_dir
-        parts = rel_path.parts
-    if not parts:
+    """Open an MJCF <include> file without following symlinks in any component of rel."""
+    anchor, dir_parts, final_part = _split_include_path(base_dir, rel, rel_path)
+    if not dir_parts and final_part is None:
         raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
     cloexec = getattr(os, "O_CLOEXEC", 0)
     nonblock = getattr(os, "O_NONBLOCK", 0)
@@ -422,7 +435,7 @@ def _open_include_no_symlink(
     file_flags = os.O_RDONLY | os.O_NOFOLLOW | nonblock | cloexec
     cur_fd: int | None = os.open(anchor, dir_flags)
     try:
-        for part in parts[:-1]:
+        for part in dir_parts:
             try:
                 next_fd = os.open(part, step_flags, dir_fd=cur_fd)
             except OSError as exc:
@@ -439,7 +452,9 @@ def _open_include_no_symlink(
             old_fd = cur_fd
             cur_fd = next_fd
             os.close(old_fd)
-        return os.open(parts[-1], file_flags, dir_fd=cur_fd)
+        if final_part is None or final_part in (".", ".."):
+            raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
+        return os.open(final_part, file_flags, dir_fd=cur_fd)
     finally:
         if cur_fd is not None:
             try:
@@ -518,22 +533,39 @@ def _expand_includes(
                         f"file exceeds maximum size ({MAX_JSON_FILE_BYTES} bytes)"
                     )
             else:
-                is_symlink = raw_inc.is_symlink()
-                if not is_symlink:
-                    if rel_path.is_absolute():
-                        cur, parts = Path(rel_path.anchor), rel_path.parts[1:]
-                    else:
-                        cur, parts = base_dir, rel_path.parts
-                    for part in parts:
-                        cur = cur / part
-                        try:
-                            st = os.lstat(cur)
-                        except FileNotFoundError:
-                            break
-                        if stat.S_ISLNK(st.st_mode):
-                            is_symlink = True
-                            break
-                if is_symlink:
+                cur, dir_parts, final_part = _split_include_path(
+                    base_dir, rel, rel_path
+                )
+                for part in dir_parts:
+                    cur = cur / part
+                    try:
+                        st = os.lstat(cur)
+                    except FileNotFoundError:
+                        raise FileNotFoundError(
+                            errno.ENOENT,
+                            f"MJCF include file not found: {rel!r}",
+                            str(raw_inc),
+                        ) from None
+                    if stat.S_ISLNK(st.st_mode):
+                        raise OSError(
+                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                        )
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise NotADirectoryError(
+                            errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(raw_inc)
+                        )
+                if final_part is None or final_part in (".", ".."):
+                    raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
+                cur = cur / final_part
+                try:
+                    final_st = os.lstat(cur)
+                except FileNotFoundError:
+                    raise FileNotFoundError(
+                        errno.ENOENT,
+                        f"MJCF include file not found: {rel!r}",
+                        str(raw_inc),
+                    ) from None
+                if stat.S_ISLNK(final_st.st_mode):
                     raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc))
                 inc_path = raw_inc.resolve()
                 if inc_path in _active:
@@ -547,8 +579,6 @@ def _expand_includes(
                     raise ValueError(
                         f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
                     )
-                if not inc_path.exists():
-                    raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
                 inc_bytes = read_regular_file_bytes(
                     raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
                 )
@@ -586,10 +616,14 @@ _KNOWN_ACTUATOR_TAGS = frozenset(
         "position",
         "velocity",
         "intvelocity",
+        "orientation",
+        "pid",
         "damper",
         "cylinder",
         "muscle",
         "adhesion",
+        "dcmotor",
+        "plugin",
     }
 )
 
@@ -1260,19 +1294,7 @@ def _geom_spec(
             f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
         )
 
-    pair_friction = _floats(pair_attrs.get("friction")) if pair_attrs else []
-    if pair_attrs and "friction" in pair_attrs and not pair_friction:
-        raise ValueError(
-            f"MJCF contact pair for geom {name!r} has empty friction "
-            f"{pair_attrs.get('friction')!r}."
-        )
-    if len(pair_friction) > 5 or not all(
-        math.isfinite(v) and v >= 0.0 for v in pair_friction
-    ):
-        raise ValueError(
-            f"MJCF contact pair for geom {name!r} requires at most 5 finite non-negative "
-            f"friction values, got {pair_friction!r}."
-        )
+    pair_mu = _pair_friction_mu(pair_attrs, name) if pair_attrs else None
     geom_friction = _floats(attrs.get("friction"))
     if "friction" in attrs and not geom_friction:
         raise ValueError(
@@ -1285,9 +1307,8 @@ def _geom_spec(
             f"MJCF {gtype} geom {name!r} requires at most 3 finite non-negative friction "
             f"values, got {geom_friction!r}."
         )
-    if pair_friction:
-        mu = pair_friction[0]
-        mu2 = pair_friction[1] if len(pair_friction) >= 2 else pair_friction[0]
+    if pair_mu is not None:
+        mu, mu2 = pair_mu
     elif pair_attrs is not None:
         mu = 1.0
         mu2 = 1.0
