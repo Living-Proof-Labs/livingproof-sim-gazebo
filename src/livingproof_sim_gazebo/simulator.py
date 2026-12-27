@@ -231,11 +231,11 @@ class _RobotWorkerSession:
 
         try:
             payload = _strict_json_loads(line)
-        except ValueError as exc:
+        except ValueError:
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
-            ) from exc
+            ) from None
         if not isinstance(payload, dict):
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
@@ -257,24 +257,43 @@ class _RobotWorkerSession:
             )
         return payload["values"]
 
+    def _read_error_category(self, timeout_s: float = 1.0) -> str | None:
+        stdout = getattr(self._proc, "stdout", None)
+        if stdout is None or getattr(stdout, "closed", True):
+            return None
+        with suppress(_ReadTimeout, _ReadIOError, OSError, ValueError):
+            line = self._read_stdout_line(timeout_s=timeout_s)
+            if line is not None:
+                payload = _strict_json_loads(line)
+                if isinstance(payload, dict) and payload.get("ok") is False:
+                    return _safe_worker_error_category(payload)
+        return None
+
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
         assert self._proc.stdin is not None
         encoded = json.dumps({"cmd": "step", "targets": targets}, allow_nan=False)
         try:
             self._proc.stdin.write((encoded + "\n").encode("utf-8"))
             self._proc.stdin.flush()
-        except OSError as exc:
+        except OSError:
             rc = self._abort_and_wait()
+            if not getattr(self, "_aborted", False):
+                category = self._read_error_category(timeout_s=1.0)
+                if category is not None:
+                    self.last_error_category = category
+                    raise RuntimeError(
+                        f"Gazebo robot worker error (category={category})"
+                    ) from None
             raise RuntimeError(
                 f"Gazebo robot worker exited unexpectedly "
                 f"(category=worker_pipe_closed, rc={rc})"
-            ) from exc
+            ) from None
         return self.read_observation()
 
     def abort(self) -> None:
         self._aborted = True
         stdin = getattr(self._proc, "stdin", None)
-        if stdin is not None and not stdin.closed:
+        if stdin is not None and not getattr(stdin, "closed", True):
             with suppress(OSError):
                 stdin.write(b'{"cmd": "abort"}\n')
                 stdin.flush()
@@ -284,7 +303,7 @@ class _RobotWorkerSession:
     def close(self) -> None:
         try:
             stdin = getattr(self._proc, "stdin", None)
-            if stdin is not None and not stdin.closed:
+            if stdin is not None and not getattr(stdin, "closed", True):
                 if not getattr(self, "_aborted", False):
                     with suppress(OSError):
                         stdin.write(b'{"cmd": "stop"}\n')
@@ -324,22 +343,15 @@ class _RobotWorkerSession:
                     and not self._killed
                     and not self._close_timed_out
                     and self.returncode is not None
-                    and getattr(self._proc, "stdout", None) is not None
-                    and not getattr(self._proc.stdout, "closed", True)
                 ):
-                    with suppress(_ReadTimeout, _ReadIOError, OSError, ValueError):
-                        line = self._read_stdout_line(timeout_s=1.0)
-                        if line is not None:
-                            payload = _strict_json_loads(line)
-                            if isinstance(payload, dict) and payload.get("ok") is False:
-                                self.last_error_category = _safe_worker_error_category(
-                                    payload
-                                )
+                    category = self._read_error_category(timeout_s=1.0)
+                    if category is not None:
+                        self.last_error_category = category
                 self.last_stderr = self._stderr_tail().strip()
         finally:
             for stream_name in ("stdin", "stdout", "stderr"):
                 stream = getattr(self._proc, stream_name, None)
-                if stream is not None and not stream.closed:
+                if stream is not None and not getattr(stream, "closed", True):
                     with suppress(OSError):
                         stream.close()
 
@@ -1149,11 +1161,11 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         )
     try:
         data = _strict_json_loads(lines[-1])
-    except ValueError as exc:
+    except ValueError:
         raise RuntimeError(
             "Gazebo trial worker returned invalid JSON "
             "(category=trial_worker_invalid_json)"
-        ) from exc
+        ) from None
     if not isinstance(data, dict) or not isinstance(data.get("samples"), list):
         raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
             "Gazebo trial worker returned invalid JSON payload "

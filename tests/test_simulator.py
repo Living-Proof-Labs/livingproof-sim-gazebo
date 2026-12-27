@@ -887,6 +887,7 @@ def test_read_observation_invalid_json_omits_raw_stderr_and_stdout(tmp_path):
         with pytest.raises(RuntimeError, match="category=invalid_json") as exc_info:
             session.read_observation()
         assert secret not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
         assert secret in session.last_stderr
     finally:
         r_file.close()
@@ -2530,3 +2531,105 @@ def test_session_selector_buffering_bounds_and_worker_validation(tmp_path, monke
         with pytest.raises(RuntimeError, match=r"category=trial_worker_invalid_json"):
             sim_mod._worker("<sdf/>", 1, 1)
     assert all(kw["stderr"] is subprocess.DEVNULL for kw in seen_kwargs)
+
+
+def test_worker_session_pipe_error_recovery_cause_sanitization_and_stream_closed(
+    tmp_path, monkeypatch
+):
+    import json
+    import os
+    import subprocess
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    # 1. step() recovers an already-emitted categorized error frame on BrokenPipeError.
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("", encoding="utf-8")
+    r_fd, w_fd = os.pipe()
+    os.write(
+        w_fd,
+        (
+            json.dumps(
+                {
+                    "ok": False,
+                    "category": "screencast_no_image",
+                    "error": "screencast_no_image",
+                }
+            )
+            + "\n"
+        ).encode(),
+    )
+    os.close(w_fd)
+    r_file = os.fdopen(r_fd, "rb")
+
+    class _BrokenStdin:
+        closed = False
+
+        def write(self, _data):
+            raise BrokenPipeError("worker exited")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _Proc:
+        stdin = _BrokenStdin()
+        stdout = r_file
+        stderr = None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 1
+
+    try:
+        session = sim_mod._RobotWorkerSession(_Proc(), stderr_path)  # type: ignore[arg-type]
+        with pytest.raises(
+            RuntimeError, match="category=screencast_no_image"
+        ) as exc_step:
+            session.step({})
+        assert exc_step.value.__cause__ is None
+        assert session.last_error_category == "screencast_no_image"
+    finally:
+        r_file.close()
+
+    # 2. abort() and close() tolerate streams lacking a .closed attribute.
+    class _NoClosed:
+        pass
+
+    class _NoClosedProc:
+        stdin = _NoClosed()
+        stdout = _NoClosed()
+        stderr = _NoClosed()
+
+        def wait(self, timeout=None):
+            return 0
+
+    nc_session = sim_mod._RobotWorkerSession(_NoClosedProc(), stderr_path)  # type: ignore[arg-type]
+    nc_session.abort()
+    nc_session.close()
+
+    # 3. _worker() invalid JSON drops __cause__ so raw stdout isn't leaked via JSONDecodeError.doc.
+    secret = "SECRET_TRIAL_STDOUT_8821"
+
+    class _BadJsonTrialProc:
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return (f"bad-json {secret}\n", "")
+
+    monkeypatch.setattr(
+        sim_mod, "_transport_env", lambda _prefix: {"GZ_IP": "127.0.0.1"}
+    )
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: _BadJsonTrialProc())
+    with pytest.raises(
+        RuntimeError, match="category=trial_worker_invalid_json"
+    ) as exc_trial:
+        sim_mod._worker("<sdf/>", 1, 1)
+    assert secret not in str(exc_trial.value)
+    assert exc_trial.value.__cause__ is None

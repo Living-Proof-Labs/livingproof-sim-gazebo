@@ -248,14 +248,16 @@ class Encoder:
 
     def finish(self) -> dict[str, Any] | None:
         """Close the file; return its media reference, or None when no frame was encoded."""
-        self._close()
-        if getattr(self, "_close_failed", False):
-            self._partial.unlink(missing_ok=True)
-            raise RuntimeError("screencast encoder failed to close")
-        if not self.frames:
-            self._partial.unlink(missing_ok=True)
-            return None
         try:
+            self._close()
+            if getattr(self, "_close_failed", False):
+                with suppress(OSError):
+                    self._partial.unlink(missing_ok=True)
+                raise RuntimeError("screencast encoder failed to close")
+            if not self.frames:
+                with suppress(OSError):
+                    self._partial.unlink(missing_ok=True)
+                return None
             content = self._partial.read_bytes()
             digest = hashlib.sha256(content).hexdigest()
             size = len(content)
@@ -313,29 +315,52 @@ class CameraFeed:
         self._lock = threading.Lock()
         self._latest: tuple[float, bytes] | None = None
         self._count = 0
+        self._topic = topic
         self._node = Node()
+        expected_bytes = WIDTH * HEIGHT * 3
 
         def cb(msg: Any) -> None:
             stamp = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
+            if not math.isfinite(stamp) or stamp < 0.0:
+                return
             width = getattr(msg, "width", 0)
             height = getattr(msg, "height", 0)
-            if (width and width != WIDTH) or (height and height != HEIGHT):
+            if width != WIDTH or height != HEIGHT:
                 return
             pixel_format = getattr(msg, "pixel_format_type", 0)
-            if pixel_format and rgb_int8 is not None and pixel_format != rgb_int8:
+            if rgb_int8 is not None and (
+                isinstance(pixel_format, bool) or pixel_format != rgb_int8
+            ):
                 return
-            data = bytes(msg.data)
-            if len(data) != WIDTH * HEIGHT * 3:
+            raw = msg.data
+            if hasattr(raw, "__len__") and len(raw) != expected_bytes:
+                return
+            data = bytes(raw)
+            if len(data) != expected_bytes:
                 return
             with self._lock:
+                if self._latest is not None and stamp < self._latest[0]:
+                    return
                 self._latest = (stamp, data)
                 self._count += 1
 
         self._cb = cb
         if not self._node.subscribe(Image, topic, cb):
+            self._node = None
+            self._cb = None
             raise RuntimeError(
                 f"cannot subscribe to the screencast camera topic {topic}"
             )
+
+    def close(self) -> None:
+        """Unsubscribe from Gazebo Transport and break the callback reference cycle."""
+        node, self._node = getattr(self, "_node", None), None
+        self._cb = None
+        if node is not None:
+            unsub = getattr(node, "unsubscribe", None)
+            if callable(unsub):
+                with suppress(Exception):
+                    unsub(getattr(self, "_topic", CAMERA_TOPIC))
 
     def latest(self) -> tuple[float, bytes] | None:
         with self._lock:
@@ -348,8 +373,11 @@ class CameraFeed:
     def wait_new(self, before: int, timeout: float = FRAME_WAIT_S):
         """Wait for an image published after the feed had received ``before`` images."""
         deadline = time.monotonic() + timeout
-        while self.count() <= before and time.monotonic() < deadline:
-            time.sleep(0.005)
+        while self.count() <= before:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.005, remaining))
         return self.latest()
 
     def wait_after(self, count_marker: float, timeout: float = FRAME_WAIT_S):
@@ -359,9 +387,10 @@ class CameraFeed:
             latest = self.latest()
             if latest is not None and latest[0] + 1e-6 >= count_marker:
                 return latest
-            if time.monotonic() > deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return latest
-            time.sleep(0.005)
+            time.sleep(min(0.005, remaining))
 
 
 class CameraMover:

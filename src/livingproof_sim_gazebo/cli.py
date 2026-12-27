@@ -7,6 +7,7 @@ import json
 import math
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -134,29 +135,43 @@ def main():
                 file=sys.stderr,
             )
             return 2
-    if args.output:
+
+    def _check_output_target(path: Path, prefix: str) -> str | None:
         try:
-            output_is_dir = args.output.is_dir()
+            is_dir = path.is_dir()
         except OSError as exc:
-            print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
-            return 2
-        if output_is_dir:
-            print(
-                f"Cannot write evidence to {args.output}: path is a directory.",
-                file=sys.stderr,
+            return f"{prefix}: {exc}"
+        if is_dir:
+            return (
+                f"{prefix}: {path} is a directory."
+                if prefix.startswith("Headless")
+                else f"{prefix}: path is a directory."
             )
+        for parent in (path.parent, *path.parent.parents):
+            try:
+                pst = os.stat(parent)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                return f"{prefix}: {exc}"
+            if not stat.S_ISDIR(pst.st_mode):
+                return f"{prefix}: parent path {parent} is not a directory."
+            break
+        return None
+
+    if args.output:
+        error = _check_output_target(
+            args.output, f"Cannot write evidence to {args.output}"
+        )
+        if error is not None:
+            print(error, file=sys.stderr)
             return 2
     if args.render_output:
-        try:
-            render_is_dir = args.render_output.is_dir()
-        except OSError as exc:
-            print(f"Headless camera capture failed: {exc}", file=sys.stderr)
-            return 2
-        if render_is_dir:
-            print(
-                f"Headless camera capture failed: {args.render_output} is a directory.",
-                file=sys.stderr,
-            )
+        error = _check_output_target(
+            args.render_output, "Headless camera capture failed"
+        )
+        if error is not None:
+            print(error, file=sys.stderr)
             return 2
     started = time.monotonic()
     try:
@@ -241,6 +256,7 @@ def main():
                     str(world),
                     str(args.steps),
                 ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -258,11 +274,26 @@ def main():
                 file=sys.stderr,
             )
             return 2
+        except BaseException:
+            if stopped_signal is not None:
+                raise Stopped(stopped_signal) from None
+            raise
         finally:
             spawning = False
         if stopped_signal is not None:
             raise Stopped(stopped_signal)
-        stdout, stderr = process.communicate(timeout=remaining)
+        deadline = started + args.timeout
+        max_wait_slice = 2_000_000.0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(process.args, args.timeout)
+            try:
+                stdout, stderr = process.communicate(timeout=min(left, max_wait_slice))
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    raise
     except BaseException as exc:
         _ignore_signals()
         if process is not None:
@@ -313,20 +344,18 @@ def main():
         from .render import RenderInterrupted, capture
 
         try:
-            capture(args.render_output, started + args.timeout)
+            render_sha256 = capture(args.render_output, started + args.timeout)
         except RenderInterrupted as exc:
             return 128 + exc.number
         except TimeoutError as exc:
             print(f"Headless camera capture timed out: {exc}", file=sys.stderr)
             return 124
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
             print(f"Headless camera capture failed: {exc}", file=sys.stderr)
             return 2
         try:
             evidence["render_output"] = str(args.render_output)
-            evidence["render_sha256"] = hashlib.sha256(
-                args.render_output.read_bytes()
-            ).hexdigest()
+            evidence["render_sha256"] = render_sha256
             evidence["render_world_sha256"] = hashlib.sha256(
                 (Path(__file__).parent / "models/render.sdf").read_bytes()
             ).hexdigest()

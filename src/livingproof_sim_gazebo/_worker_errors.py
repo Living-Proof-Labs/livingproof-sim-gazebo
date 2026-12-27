@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import builtins
+import errno
 import json
 import math
 import os
@@ -15,6 +16,11 @@ from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_WORKER_ERROR_CATEGORY = "worker_error"
 
@@ -218,12 +224,21 @@ def write_atomic_bytes(target: Path, data: bytes) -> None:
     except OSError:
         st = None
     if st is not None and (stat.S_ISCHR(st.st_mode) or stat.S_ISFIFO(st.st_mode)):
-        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
         raw_fd = os.open(target, flags)
         try:
             fst = os.fstat(raw_fd)
             if not (stat.S_ISCHR(fst.st_mode) or stat.S_ISFIFO(fst.st_mode)):
                 raise OSError(f"{target} changed file type during write")
+            if (
+                stat.S_ISFIFO(fst.st_mode)
+                and fcntl is not None
+                and hasattr(os, "O_NONBLOCK")
+            ):
+                cur_flags = fcntl.fcntl(raw_fd, fcntl.F_GETFL)
+                fcntl.fcntl(raw_fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
             fh = os.fdopen(raw_fd, "wb")
             raw_fd = None
         finally:
@@ -233,6 +248,15 @@ def write_atomic_bytes(target: Path, data: bytes) -> None:
         with fh:
             fh.write(data)
         return
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        try:
+            target_st = os.stat(target)
+        except OSError:
+            target_st = None
+        if target_st is not None and stat.S_ISDIR(target_st.st_mode):
+            raise IsADirectoryError(
+                errno.EISDIR, os.strerror(errno.EISDIR), str(target)
+            )
     target.parent.mkdir(parents=True, exist_ok=True)
     mode = _target_file_mode(target)
     block_sigs = (
@@ -262,6 +286,9 @@ def write_atomic_bytes(target: Path, data: bytes) -> None:
                 os.fchmod(tmp_file.fileno(), mode)
             else:
                 os.chmod(tmp_path, mode)
+            tmp_file.flush()
+            if hasattr(os, "fsync"):
+                os.fsync(tmp_file.fileno())
         prev_mask = None
         if block_sigs is not None:
             prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
@@ -271,6 +298,17 @@ def write_atomic_bytes(target: Path, data: bytes) -> None:
         finally:
             if prev_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+        if hasattr(os, "O_DIRECTORY") and hasattr(os, "fsync"):
+            dir_fd: int | None = None
+            try:
+                dir_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                if dir_fd is not None:
+                    with suppress(OSError):
+                        os.close(dir_fd)
     finally:
         if fd is not None:
             with suppress(OSError):
