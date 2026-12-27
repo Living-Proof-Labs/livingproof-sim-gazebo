@@ -416,14 +416,17 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
 
-    # render_output read_bytes OSError returns exit 2 instead of a raw traceback.
+    # render.capture() or render.sdf read_bytes() OSError returns exit 2 instead of a raw traceback.
     monkeypatch.setattr(cli.signal, "signal", real_signal)
     monkeypatch.setattr(
         cli.subprocess, "Popen", lambda *a, **kw: _FakeProc('{"steps": 1}\n')
     )
     from livingproof_sim_gazebo import render as render_mod
 
-    monkeypatch.setattr(render_mod, "capture", lambda *_a, **_kw: None)
+    def _fail_capture(*_a, **_kw):
+        raise OSError("missing render frame")
+
+    monkeypatch.setattr(render_mod, "capture", _fail_capture)
     missing_render = cli.Path("/nonexistent/render-missing.png")
     monkeypatch.setattr(
         sys,

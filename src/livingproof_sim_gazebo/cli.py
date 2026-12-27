@@ -294,11 +294,12 @@ def main():
             left = deadline - time.monotonic()
             if left <= 0:
                 raise subprocess.TimeoutExpired(process.args, args.timeout)
+            slice_timeout = min(left, max_wait_slice)
             try:
-                stdout, stderr = process.communicate(timeout=min(left, max_wait_slice))
+                stdout, stderr = process.communicate(timeout=slice_timeout)
                 break
             except subprocess.TimeoutExpired:
-                if time.monotonic() >= deadline:
+                if slice_timeout == left or time.monotonic() >= deadline:
                     raise
     except BaseException as exc:
         _ignore_signals()
