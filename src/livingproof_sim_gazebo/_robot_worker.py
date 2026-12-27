@@ -4814,7 +4814,11 @@ class ScreencastRecorder:
             self._result_path = Path(config["result_path"])
             self._done = False
             with mask_stop_signals() as newly_blocked:
-                self._topic_echo = self._start_topic_echo(unblock_signals=newly_blocked)
+                self._spawn_unblock_signals: Iterable[int] = newly_blocked
+                try:
+                    self._topic_echo = self._start_topic_echo()
+                finally:
+                    self._spawn_unblock_signals = ()
         except BaseException:
             if self._topic_echo is not None:
                 with suppress(BaseException):
@@ -4834,13 +4838,13 @@ class ScreencastRecorder:
     def paused_server_started(self) -> bool:
         return bool(getattr(self, "_paused_server_started", False))
 
-    def _start_topic_echo(self, *, unblock_signals: Iterable[int] = ()):
+    def _start_topic_echo(self):
         """Subscribe with gz topic, as the headless camera capture does."""
         import subprocess
 
         cmd = linux_pdeathsig_command(
             ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC],
-            unblock_signals=unblock_signals,
+            unblock_signals=getattr(self, "_spawn_unblock_signals", ()),
         )
         try:
             return subprocess.Popen(
