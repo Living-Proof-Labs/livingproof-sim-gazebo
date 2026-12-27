@@ -78,7 +78,7 @@ TRAVERSAL_PLACE_TYPES = {
     "finish": "segment",
 }
 RESERVED_MODEL_NAMES = frozenset(
-    {"places", "probe", "robot", "livingproof_screencast_camera"}
+    {"places", "probe", "robot", "livingproof_screencast_camera", "world"}
 )
 WORLD_KEYS = {
     "format",

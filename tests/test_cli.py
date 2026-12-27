@@ -25,10 +25,18 @@ def _make_test_png(width: int = 320, height: int = 240) -> bytes:
 
 
 def _valid_evidence_json(steps: int = 1) -> str:
+    import hashlib
+    from pathlib import Path
+
+    from livingproof_sim_gazebo import cli
+
+    world_sha = hashlib.sha256(
+        (Path(cli.__file__).parent / "models/falling.sdf").read_bytes()
+    ).hexdigest()
     return (
         json.dumps(
             {
-                "world_sha256": "0" * 64,
+                "world_sha256": world_sha,
                 "steps": steps,
                 "timestep_seconds": 0.001,
                 "simulation_time_seconds": steps * 0.001,
@@ -431,6 +439,12 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
             self.timeouts.append(timeout)
             raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
 
+        def send_signal(self, sig):
+            self.timeouts.append(("send_signal", sig))
+
+        def kill(self):
+            self.timeouts.append(("kill", signal.SIGKILL))
+
     timeout_proc = _TimeoutProc()
     prev_sigint = signal.getsignal(signal.SIGINT)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -447,7 +461,12 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
     assert cli.main() == 124
     assert killpg_calls == [(999998, signal.SIGTERM), (999998, signal.SIGKILL)]
-    assert timeout_proc.timeouts[1:] == [2, 5]
+    assert timeout_proc.timeouts[1:] == [
+        ("send_signal", signal.SIGTERM),
+        2,
+        ("kill", signal.SIGKILL),
+        5,
+    ]
     assert any(handler is signal.SIG_IGN for _num, handler in signal_events)
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
@@ -518,6 +537,12 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
             self.timeouts.append(timeout)
             return 0
 
+        def send_signal(self, sig):
+            self.timeouts.append(("send_signal", sig))
+
+        def kill(self):
+            self.timeouts.append(("kill", signal.SIGKILL))
+
     # Non-timeout communicate error still terminates worker group and restores signals.
     monkeypatch.setattr(cli, "identity", lambda _t: {"version": "0.0.0"})
     err_proc = _ErrorProc(500)
@@ -531,7 +556,8 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
 
-    # Non-leader pid and already-reaped returncode must never trigger os.killpg.
+    # Non-leader pid and already-reaped returncode must never trigger os.killpg;
+    # unreaped non-leader falls back to send_signal(SIGTERM).
     for pid, rc in ((501, None), (500, 0)):
         killed.clear()
         proc = _ErrorProc(pid, returncode=rc)
@@ -539,6 +565,8 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
         with pytest.raises(OSError, match="synthetic communicate error"):
             cli.main()
         assert killed == []
+        expected = [("send_signal", signal.SIGTERM), 2] if rc is None else [2]
+        assert proc.timeouts[1:] == expected
 
     # render.capture restores signals when opening server.log fails.
     real_open = render.Path.open
@@ -563,6 +591,8 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
         render.os, "killpg", lambda pid, sig: render_killed.append((pid, sig))
     )
 
+    render_fallback = []
+
     class _RenderProc:
         def __init__(self, cmd, **_kw):
             self.cmd = cmd
@@ -580,10 +610,17 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
                 raise subprocess.TimeoutExpired(cmd=self.cmd, timeout=2)
             return 0
 
+        def send_signal(self, sig):
+            render_fallback.append((self.pid, sig))
+
+        def kill(self):
+            render_fallback.append((self.pid, signal.SIGKILL))
+
     monkeypatch.setattr(render.subprocess, "Popen", _RenderProc)
     with pytest.raises(RuntimeError, match="Gazebo stopped before producing"):
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
     assert render_killed == [(602, signal.SIGTERM), (602, signal.SIGKILL)]
+    assert render_fallback == [(601, signal.SIGTERM), (601, signal.SIGKILL)]
     assert waits == [(601, 2), (601, 5), (602, 2), (602, 5)]
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
@@ -1014,10 +1051,10 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch, capsys
     monkeypatch.setattr(
         cli,
         "signal_process_group",
-        lambda proc, sig: terminated.append((proc.pid, sig)) or True,
+        lambda proc, sig, **kw: terminated.append((proc.pid, sig, kw)) or True,
     )
     assert cli.main() == 128 + signal.SIGTERM
-    assert terminated[0] == (12345, signal.SIGTERM)
+    assert terminated[0] == (12345, signal.SIGTERM, {"fallback_kill": True})
     assert signal.getsignal(signal.SIGINT) is prior_sigint
     assert signal.getsignal(signal.SIGTERM) is prior_sigterm
 
@@ -1139,7 +1176,7 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
     monkeypatch.setattr(
         render,
         "signal_process_group",
-        lambda proc, sig: terminated.append((proc.pid, sig)) or True,
+        lambda proc, sig, **_kw: terminated.append((proc.pid, sig)) or True,
     )
 
     class _Proc:
@@ -1440,7 +1477,7 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
     monkeypatch.setattr(render.subprocess, "Popen", _magic_and_reglob_popen)
     monkeypatch.setattr(render.time, "monotonic", lambda: clock["now"])
     monkeypatch.setattr(render.time, "sleep", _sleep_writes_valid)
-    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s, **_kw: True)
     out_png = tmp_path / "reglob.png"
     assert render.capture(out_png, 105.0) == expected_sha
     assert out_png.read_bytes() == valid_png
@@ -1665,7 +1702,7 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
     monkeypatch.setattr(render, "write_atomic_bytes", _spy_write)
     monkeypatch.setattr(render.subprocess, "Popen", _popen)
     monkeypatch.setattr(render.time, "sleep", _sleep)
-    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s, **_kw: True)
     out_png = tmp_path / "mixed.png"
     target_deadline = time.monotonic() + 5.0
     render.capture(out_png, target_deadline)
@@ -1888,7 +1925,7 @@ def test_render_capture_short_non_png_fails_fast(tmp_path, monkeypatch):
 
     monkeypatch.setattr(render.subprocess, "Popen", _popen)
     monkeypatch.setattr(render.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s, **_kw: True)
     with pytest.raises(RuntimeError, match="camera output was not a PNG"):
         render.capture(tmp_path / "bad.png", time.monotonic() + 5.0)
 
@@ -1962,7 +1999,7 @@ def test_render_capture_nan_deadline_png_chunks_races_and_home_fallback(
         + render._PNG_IEND,
     ]
     monkeypatch.setattr(render.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s, **_kw: True)
     for idx, payload in enumerate(bad_payloads):
 
         def _bad_popen(cmd, _payload=payload, **_kw):
@@ -2323,7 +2360,7 @@ def test_cli_bounds_stdout_preserves_sig_ign_and_handles_deep_json(
 
         monkeypatch.setattr(cli, "MAX_WORKER_STDOUT_BYTES", 8)
         monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _BigProc())
-        monkeypatch.setattr(cli, "signal_process_group", lambda *_a: True)
+        monkeypatch.setattr(cli, "signal_process_group", lambda *_a, **_kw: True)
         assert cli.main() == 2
         assert "invalid evidence" in capsys.readouterr().err
     finally:
@@ -2746,7 +2783,7 @@ def test_render_size_sig_ign_fallback_kill_and_signal_helpers(tmp_path, monkeypa
         "signal",
         lambda n, h: installed.append((n, h)) or real_signal(n, h),
     )
-    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: False)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s, **_kw: False)
     monkeypatch.setattr(render.subprocess, "Popen", _KillableProc)
     with pytest.raises(RuntimeError, match="Gazebo stopped before producing"):
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
@@ -2777,4 +2814,141 @@ def test_render_size_sig_ign_fallback_kill_and_signal_helpers(tmp_path, monkeypa
     assert sent == [
         ("send_signal", signal.SIGTERM),
         ("kill", signal.SIGKILL),
+    ]
+
+
+def test_evidence_semantics_and_cleanup_signal_guards(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import signal
+    import subprocess
+    import time
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli, render
+
+    expected_sha = hashlib.sha256(
+        (Path(cli.__file__).parent / "models/falling.sdf").read_bytes()
+    ).hexdigest()
+    good = {
+        "world_sha256": expected_sha,
+        "steps": 2,
+        "timestep_seconds": 0.001,
+        "simulation_time_seconds": 0.002,
+        "trajectory": [{"step": 1, "z_m": 1.0}, {"step": 2, "z_m": 0.99}],
+    }
+    assert cli._validate_evidence(good, 2, expected_sha) is True
+    assert (
+        cli._validate_evidence({**good, "world_sha256": "0" * 64}, 2, expected_sha)
+        is False
+    )
+    assert (
+        cli._validate_evidence({**good, "timestep_seconds": 999.0}, 2, expected_sha)
+        is False
+    )
+    assert (
+        cli._validate_evidence(
+            {**good, "simulation_time_seconds": 0.0001}, 2, expected_sha
+        )
+        is False
+    )
+    assert (
+        cli._validate_evidence(
+            {
+                **good,
+                "trajectory": [{"step": 5, "z_m": 1.0}, {"step": 10**4298, "z_m": 0.5}],
+            },
+            2,
+            expected_sha,
+        )
+        is False
+    )
+
+    # cli.main passes fallback_kill=True on both SIGTERM and SIGKILL, and a
+    # second signal delivered right after stop() raises is suppressed.
+    sig_calls = []
+
+    class _StubbornProc:
+        args = ("_worker",)
+        pid = 950
+        returncode = None
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            h = signal.getsignal(signal.SIGTERM)
+            try:
+                h(signal.SIGTERM, None)
+            except BaseException:
+                # Re-entrant signal arriving before except block enters must be ignored.
+                h(signal.SIGTERM, None)
+                raise
+
+        def wait(self, timeout=None):
+            if timeout == 2:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    monkeypatch.setattr(cli, "identity", lambda _timeout=None: {"version": "0.0.0"})
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _StubbornProc())
+    monkeypatch.setattr(
+        cli,
+        "signal_process_group",
+        lambda _p, sig, **kw: sig_calls.append((sig, kw.get("fallback_kill"))) or True,
+    )
+    assert cli.main() == 128 + signal.SIGTERM
+    assert sig_calls == [(signal.SIGTERM, True), (signal.SIGKILL, True)]
+    capsys.readouterr()
+
+    # render.capture suppresses a second signal after interrupt() and passes
+    # fallback_kill=True on both SIGTERM and SIGKILL.
+    render_calls = []
+
+    class _RenderStubborn:
+        def __init__(self, pid):
+            self.pid = pid
+            self.returncode = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            if timeout == 2:
+                raise subprocess.TimeoutExpired(("gz",), timeout)
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    r_pids = iter([961, 962])
+
+    def _r_popen(_cmd, **_kw):
+        return _RenderStubborn(next(r_pids))
+
+    def _r_sleep(_s):
+        h = signal.getsignal(signal.SIGTERM)
+        try:
+            h(signal.SIGTERM, None)
+        except render.RenderInterrupted:
+            # Must be suppressed because cleaning_up was already set.
+            h(signal.SIGTERM, None)
+            raise
+
+    monkeypatch.setattr(render.subprocess, "Popen", _r_popen)
+    monkeypatch.setattr(render.time, "sleep", _r_sleep)
+    monkeypatch.setattr(
+        render,
+        "signal_process_group",
+        lambda p, sig, **kw: (
+            render_calls.append((p.pid, sig, kw.get("fallback_kill"))) or True
+        ),
+    )
+    with pytest.raises(render.RenderInterrupted):
+        render.capture(tmp_path / "sig.png", time.monotonic() + 5.0)
+    assert render_calls == [
+        (961, signal.SIGTERM, True),
+        (962, signal.SIGTERM, True),
+        (961, signal.SIGKILL, True),
+        (962, signal.SIGKILL, True),
     ]

@@ -1848,6 +1848,7 @@ def test_reserved_model_names_rejected(tmp_path: Path):
 
     assert ROBOT_MODEL_NAME in realization.RESERVED_MODEL_NAMES
     assert CAMERA_MODEL in realization.RESERVED_MODEL_NAMES
+    assert "world" in realization.RESERVED_MODEL_NAMES
 
     spec_04, _ = _load_fixture("obstacles.json")
     ext_04 = _write_realization(tmp_path, spec_04)

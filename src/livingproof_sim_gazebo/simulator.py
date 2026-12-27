@@ -495,11 +495,12 @@ class _RobotWorkerSession:
                         self.last_error_category = category
                 self.last_stderr = self._stderr_tail().strip()
         finally:
-            for stream_name in ("stdin", "stdout", "stderr"):
-                stream = getattr(self._proc, stream_name, None)
-                if stream is not None and not getattr(stream, "closed", True):
-                    with suppress(OSError):
-                        stream.close()
+            with _mask_stop_signals():
+                for stream_name in ("stdin", "stdout", "stderr"):
+                    stream = getattr(self._proc, stream_name, None)
+                    if stream is not None and not getattr(stream, "closed", True):
+                        with suppress(OSError):
+                            stream.close()
 
 
 @contextmanager
@@ -565,26 +566,31 @@ def _open_robot_session(
                         _kill_process_group(proc)
                     with suppress(subprocess.TimeoutExpired, OSError, ValueError):
                         proc.wait(timeout=5)
-                for stream_name in ("stdin", "stdout", "stderr"):
-                    stream = getattr(proc, stream_name, None)
-                    if stream is not None and not getattr(stream, "closed", True):
-                        with suppress(OSError):
-                            stream.close()
+                    for stream_name in ("stdin", "stdout", "stderr"):
+                        stream = getattr(proc, stream_name, None)
+                        if stream is not None and not getattr(stream, "closed", True):
+                            with suppress(OSError):
+                                stream.close()
             raise
+        aborted = True
         try:
             yield session
+            aborted = False
         except BaseException:
             session.abort()
             raise
         finally:
+            if aborted:
+                session._aborted = True
             session.close()
     finally:
-        if stderr_file is not None:
-            with suppress(OSError):
-                stderr_file.close()
-        if tmp_dir is not None:
-            with suppress(OSError):
-                tmp_dir.cleanup()
+        with _mask_stop_signals():
+            if stderr_file is not None:
+                with suppress(OSError):
+                    stderr_file.close()
+            if tmp_dir is not None:
+                with suppress(OSError):
+                    tmp_dir.cleanup()
 
 
 class GazeboSimulator:
@@ -1363,15 +1369,17 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 raise
         finally:
             if proc is not None:
-                for stream_name in ("stdout", "stderr"):
-                    stream = getattr(proc, stream_name, None)
-                    if stream is not None and not getattr(stream, "closed", True):
-                        with suppress(OSError):
-                            stream.close()
+                with _mask_stop_signals():
+                    for stream_name in ("stdout", "stderr"):
+                        stream = getattr(proc, stream_name, None)
+                        if stream is not None and not getattr(stream, "closed", True):
+                            with suppress(OSError):
+                                stream.close()
     finally:
-        if tmp_dir is not None:
-            with suppress(OSError):
-                tmp_dir.cleanup()
+        with _mask_stop_signals():
+            if tmp_dir is not None:
+                with suppress(OSError):
+                    tmp_dir.cleanup()
     if proc.returncode != 0:
         raise RuntimeError(
             f"Gazebo trial worker failed "

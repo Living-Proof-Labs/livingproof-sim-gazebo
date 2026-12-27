@@ -51,7 +51,11 @@ def _is_real_number(value: object) -> bool:
         return False
 
 
-def _validate_evidence(evidence: object, expected_steps: int) -> bool:
+def _validate_evidence(
+    evidence: object,
+    expected_steps: int,
+    expected_world_sha256: str | None = None,
+) -> bool:
     """Return True when ``evidence`` matches the schema emitted by ``_worker.py``."""
     if not isinstance(evidence, dict) or set(evidence.keys()) != _EVIDENCE_KEYS:
         return False
@@ -60,6 +64,8 @@ def _validate_evidence(evidence: object, expected_steps: int) -> bool:
         return False
     if any(ch not in _HEX_LOWER for ch in digest):
         return False
+    if expected_world_sha256 is not None and digest != expected_world_sha256:
+        return False
     steps = evidence["steps"]
     if isinstance(steps, bool) or not isinstance(steps, int) or steps != expected_steps:
         return False
@@ -67,17 +73,19 @@ def _validate_evidence(evidence: object, expected_steps: int) -> bool:
     sim_t = evidence["simulation_time_seconds"]
     if not (_is_real_number(dt) and dt > 0 and _is_real_number(sim_t) and sim_t > 0):
         return False
+    if not math.isclose(dt, 0.001, rel_tol=0.0, abs_tol=1e-12):
+        return False
+    if not math.isclose(sim_t, steps * dt, rel_tol=1e-12, abs_tol=1e-12):
+        return False
     trajectory = evidence["trajectory"]
     if not isinstance(trajectory, list) or len(trajectory) != expected_steps:
         return False
-    prev_step = 0
-    for sample in trajectory:
+    for idx, sample in enumerate(trajectory, start=1):
         if not isinstance(sample, dict) or set(sample.keys()) != {"step", "z_m"}:
             return False
         step = sample["step"]
-        if isinstance(step, bool) or not isinstance(step, int) or step <= prev_step:
+        if isinstance(step, bool) or not isinstance(step, int) or step != idx:
             return False
-        prev_step = step
         if not _is_real_number(sample["z_m"]):
             return False
     return True
@@ -283,13 +291,14 @@ def main():
     stopped_signal = None
 
     def stop(number, _frame):
-        nonlocal stopped_signal
+        nonlocal cleaning_up, stopped_signal
         if spawning:
             if stopped_signal is None:
                 stopped_signal = number
             return
         if cleaning_up:
             return
+        cleaning_up = True
         raise Stopped(number)
 
     def _ignore_signals():
@@ -378,6 +387,7 @@ def main():
         deadline = started + args.timeout
         left = deadline - time.monotonic()
         if left <= 0:
+            cleaning_up = True
             raise subprocess.TimeoutExpired(process.args, args.timeout)
         raw_stdout = read_bounded_worker_stdout(
             process, left, MAX_WORKER_STDOUT_BYTES, label="worker"
@@ -396,11 +406,11 @@ def main():
             if stdout_stream is not None and not getattr(stdout_stream, "closed", True):
                 with suppress(OSError):
                     stdout_stream.close()
-            signal_process_group(process, signal.SIGTERM)
+            signal_process_group(process, signal.SIGTERM, fallback_kill=True)
             try:
                 process.wait(timeout=2)
             except (subprocess.TimeoutExpired, OSError, ValueError):
-                signal_process_group(process, signal.SIGKILL)
+                signal_process_group(process, signal.SIGKILL, fallback_kill=True)
                 with suppress(subprocess.TimeoutExpired, OSError, ValueError):
                     process.wait(timeout=5)
         if isinstance(exc, Stopped):
@@ -450,7 +460,12 @@ def main():
     except ValueError:
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
-    if not _validate_evidence(evidence, args.steps):
+    try:
+        expected_world_sha256 = hashlib.sha256(world.read_bytes()).hexdigest()
+    except OSError as exc:
+        print(f"Cannot read bundled world model {world}: {exc}", file=sys.stderr)
+        return 2
+    if not _validate_evidence(evidence, args.steps, expected_world_sha256):
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
     evidence.update(metadata)
@@ -501,8 +516,10 @@ def main():
         cleaning_up_write = False
 
         def _stop_write(number: int, _frame: object) -> None:
+            nonlocal cleaning_up_write
             if cleaning_up_write:
                 return
+            cleaning_up_write = True
             raise _WriteStopped(number)
 
         old_write_handlers = {}

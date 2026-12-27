@@ -29,7 +29,11 @@ if __name__ == "__main__":
 import gz.math7  # noqa: F401 -- registers Pose3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
-from livingproof_sim_gazebo._worker_errors import is_valid_entity
+from livingproof_sim_gazebo._worker_errors import (
+    MAX_JSON_FILE_BYTES,
+    is_valid_entity,
+    read_regular_file_bytes,
+)
 from livingproof_sim_gazebo.realization import MAX_UINT64
 
 
@@ -52,7 +56,11 @@ def main():
         raise SystemExit("steps must be a positive integer") from None
     if steps < 1 or steps > MAX_UINT64:
         raise SystemExit(f"steps must be a positive integer from 1 to {MAX_UINT64}")
-    world_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    world_sha256 = hashlib.sha256(
+        read_regular_file_bytes(
+            path, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=True
+        )
+    ).hexdigest()
     fixture = TestFixture(str(path))
     samples = []
     state = {"error": None}
@@ -76,6 +84,11 @@ def main():
             if not math.isfinite(z):
                 raise RuntimeError(
                     f"non-finite ball z position at iteration {info.iterations}"
+                )
+            expected_iteration = len(samples) + 1
+            if info.iterations != expected_iteration:
+                raise RuntimeError(
+                    f"expected iteration {expected_iteration}, got {info.iterations}"
                 )
             samples.append({"step": info.iterations, "z_m": z})
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
