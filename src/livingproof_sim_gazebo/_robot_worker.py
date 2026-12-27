@@ -16,7 +16,7 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
@@ -25,6 +25,7 @@ from typing import Any
 from livingproof_sim_gazebo._worker_errors import (
     is_valid_entity,
     linux_pdeathsig_command,
+    mask_stop_signals,
     normalize_worker_error_category,
     strict_json_loads,
     worker_exception_category,
@@ -4812,7 +4813,8 @@ class ScreencastRecorder:
             self._mover_failed = 0
             self._result_path = Path(config["result_path"])
             self._done = False
-            self._topic_echo = self._start_topic_echo()
+            with mask_stop_signals() as newly_blocked:
+                self._topic_echo = self._start_topic_echo(unblock_signals=newly_blocked)
         except BaseException:
             if self._topic_echo is not None:
                 with suppress(BaseException):
@@ -4832,12 +4834,13 @@ class ScreencastRecorder:
     def paused_server_started(self) -> bool:
         return bool(getattr(self, "_paused_server_started", False))
 
-    def _start_topic_echo(self):
+    def _start_topic_echo(self, *, unblock_signals: Iterable[int] = ()):
         """Subscribe with gz topic, as the headless camera capture does."""
         import subprocess
 
         cmd = linux_pdeathsig_command(
-            ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC]
+            ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC],
+            unblock_signals=unblock_signals,
         )
         try:
             return subprocess.Popen(

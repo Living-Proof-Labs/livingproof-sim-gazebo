@@ -19,7 +19,9 @@ from pathlib import Path
 from livingproof_common.versioning import Consumer, current_version
 
 from livingproof_sim_gazebo._worker_errors import (
+    WorkerStdoutLimitError,
     linux_pdeathsig_command,
+    mask_stop_signals,
     read_bounded_worker_stdout,
     read_tail_text,
     signal_process_group,
@@ -28,6 +30,54 @@ from livingproof_sim_gazebo._worker_errors import (
 )
 
 MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
+_EVIDENCE_KEYS = frozenset(
+    {
+        "world_sha256",
+        "steps",
+        "timestep_seconds",
+        "simulation_time_seconds",
+        "trajectory",
+    }
+)
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def _is_real_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _validate_evidence(evidence: object, expected_steps: int) -> bool:
+    """Return True when ``evidence`` matches the schema emitted by ``_worker.py``."""
+    if not isinstance(evidence, dict) or set(evidence.keys()) != _EVIDENCE_KEYS:
+        return False
+    digest = evidence["world_sha256"]
+    if not isinstance(digest, str) or len(digest) != 64:
+        return False
+    if any(ch not in _HEX_LOWER for ch in digest):
+        return False
+    steps = evidence["steps"]
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps != expected_steps:
+        return False
+    dt = evidence["timestep_seconds"]
+    sim_t = evidence["simulation_time_seconds"]
+    if not (_is_real_number(dt) and dt > 0 and _is_real_number(sim_t) and sim_t > 0):
+        return False
+    trajectory = evidence["trajectory"]
+    if not isinstance(trajectory, list) or len(trajectory) != expected_steps:
+        return False
+    for sample in trajectory:
+        if not isinstance(sample, dict) or set(sample.keys()) != {"step", "z_m"}:
+            return False
+        step = sample["step"]
+        if isinstance(step, bool) or not isinstance(step, int) or step < 1:
+            return False
+        if not _is_real_number(sample["z_m"]):
+            return False
+    return True
 
 
 def identity(timeout=10):
@@ -252,7 +302,6 @@ def main():
     stderr_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     stderr_file = None
     stderr_path: Path | None = None
-    stdout_overflow = False
 
     def _close_streams():
         if process is not None:
@@ -267,11 +316,13 @@ def main():
 
     old = {}
     try:
-        for number in (signal.SIGINT, signal.SIGTERM):
-            prev_handler = signal.getsignal(number)
-            if prev_handler is signal.SIG_IGN:
-                continue
-            old[number] = signal.signal(number, stop)
+        with mask_stop_signals():
+            for number in (signal.SIGINT, signal.SIGTERM):
+                prev_handler = signal.getsignal(number)
+                if prev_handler is signal.SIG_IGN:
+                    continue
+                old[number] = prev_handler
+                signal.signal(number, stop)
         try:
             stderr_tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-cli-")
             stderr_path = Path(stderr_tmp_dir.name) / "stderr.log"
@@ -285,23 +336,25 @@ def main():
             return 2
         spawning = True
         try:
-            process = subprocess.Popen(
-                linux_pdeathsig_command(
-                    [
-                        sys.executable,
-                        "-m",
-                        "livingproof_sim_gazebo._worker",
-                        str(world),
-                        str(args.steps),
-                    ]
-                ),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=stderr_file,
-                text=False,
-                env=env,
-                start_new_session=True,
-            )
+            with mask_stop_signals() as newly_blocked:
+                process = subprocess.Popen(
+                    linux_pdeathsig_command(
+                        [
+                            sys.executable,
+                            "-m",
+                            "livingproof_sim_gazebo._worker",
+                            str(world),
+                            str(args.steps),
+                        ],
+                        unblock_signals=newly_blocked,
+                    ),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file,
+                    text=False,
+                    env=env,
+                    start_new_session=True,
+                )
         except (OSError, ValueError, TypeError) as exc:
             if stopped_signal is not None:
                 raise Stopped(stopped_signal) from None
@@ -323,17 +376,12 @@ def main():
         left = deadline - time.monotonic()
         if left <= 0:
             raise subprocess.TimeoutExpired(process.args, args.timeout)
-        try:
-            raw_stdout = read_bounded_worker_stdout(
-                process, left, MAX_WORKER_STDOUT_BYTES, label="worker"
-            )
-        except ValueError as exc:
-            if "exceeded size limit" in str(exc):
-                stdout_overflow = True
-            raise
+        raw_stdout = read_bounded_worker_stdout(
+            process, left, MAX_WORKER_STDOUT_BYTES, label="worker"
+        )
         cleaning_up = True
         stdout = (
-            raw_stdout.decode("utf-8", errors="replace")
+            raw_stdout.decode("utf-8", errors="strict")
             if isinstance(raw_stdout, (bytes, bytearray))
             else raw_stdout
         )
@@ -360,7 +408,7 @@ def main():
                 file=sys.stderr,
             )
             return 124
-        if stdout_overflow:
+        if isinstance(exc, (WorkerStdoutLimitError, UnicodeDecodeError)):
             print("Gazebo returned invalid evidence.", file=sys.stderr)
             return 2
         raise
@@ -381,8 +429,9 @@ def main():
                 with suppress(OSError):
                     stderr_tmp_dir.cleanup()
         finally:
-            for number, handler in old.items():
-                signal.signal(number, handler)
+            with mask_stop_signals():
+                for number, handler in old.items():
+                    signal.signal(number, handler)
     if process.returncode:
         print(
             f"Gazebo worker failed (exit {process.returncode}): {stderr_tail}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
@@ -398,7 +447,7 @@ def main():
     except ValueError:
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
-    if not isinstance(evidence, dict):
+    if not _validate_evidence(evidence, args.steps):
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
     evidence.update(metadata)
@@ -465,8 +514,13 @@ def main():
                     continue
 
         try:
-            for number in (signal.SIGINT, signal.SIGTERM):
-                old_write_handlers[number] = signal.signal(number, _stop_write)
+            with mask_stop_signals():
+                for number in (signal.SIGINT, signal.SIGTERM):
+                    prev_handler = signal.getsignal(number)
+                    if prev_handler is signal.SIG_IGN:
+                        continue
+                    old_write_handlers[number] = prev_handler
+                    signal.signal(number, _stop_write)
             write_atomic_bytes(
                 args.output,
                 full_json.encode("utf-8"),
@@ -494,8 +548,9 @@ def main():
         finally:
             cleaning_up_write = True
             _ignore_write_signals()
-            for number, handler in old_write_handlers.items():
-                signal.signal(number, handler)
+            with mask_stop_signals():
+                for number, handler in old_write_handlers.items():
+                    signal.signal(number, handler)
     print(summary_json)
     return 0
 

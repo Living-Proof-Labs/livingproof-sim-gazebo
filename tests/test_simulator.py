@@ -3455,3 +3455,37 @@ def test_timeout_validation_rejects_invalid_and_huge_ints(tmp_path):
     for huge in (10**400, -(10**400)):
         with pytest.raises(ValueError, match="timeout_s"):
             we.read_bounded_worker_stdout(_BufProc(), huge, 16)
+
+
+def test_read_observation_records_last_error_category(tmp_path):
+    import io
+
+    import pytest
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    stderr_path = tmp_path / "robot.err"
+    stderr_path.write_text("", encoding="utf-8")
+
+    class _ErrProc:
+        pid = 901
+        returncode = 0
+        stdin = None
+        stderr = None
+
+        def __init__(self):
+            self.stdout = io.BytesIO()
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    sess = sim_mod._RobotWorkerSession(_ErrProc(), stderr_path)
+    sess._stdout_buf.extend(
+        b'{"ok": false, "category": "step_incomplete", "error": "boom"}\n'
+    )
+    with pytest.raises(RuntimeError, match="category=step_incomplete"):
+        sess.read_observation(timeout_s=1.0)
+    assert sess.last_error_category == "step_incomplete"
