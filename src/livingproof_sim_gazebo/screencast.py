@@ -436,15 +436,17 @@ class Encoder:
                     )
             else:
                 dir_st = os.stat(directory)
-                dir_lstat = os.lstat(directory)
                 if not stat.S_ISDIR(dir_st.st_mode):
                     raise OSError("screencast directory is not a directory")
-                if not stat.S_ISLNK(dir_lstat.st_mode) and (
-                    dir_lstat.st_dev,
-                    dir_lstat.st_ino,
-                ) != (dir_st.st_dev, dir_st.st_ino):
+                dir_stat = (dir_st.st_dev, dir_st.st_ino)
+                dir_lstat = os.lstat(directory)
+                if stat.S_ISLNK(dir_lstat.st_mode):
+                    resolved_st = os.stat(directory)
+                    if (resolved_st.st_dev, resolved_st.st_ino) != dir_stat:
+                        raise OSError("screencast directory was replaced")
+                elif (dir_lstat.st_dev, dir_lstat.st_ino) != dir_stat:
                     raise OSError("screencast directory was replaced")
-                self._dir_stat = (dir_st.st_dev, dir_st.st_ino)
+                self._dir_stat = dir_stat
                 self._dir_lstat = (dir_lstat.st_dev, dir_lstat.st_ino)
                 _validate_output_name(name, max_bytes=_DEFAULT_NAME_MAX)
                 fd, raw_partial = tempfile.mkstemp(
@@ -471,7 +473,8 @@ class Encoder:
                     os.unlink(partial_name, dir_fd=self._dir_fd)
             elif raw_partial is not None:
                 with suppress(OSError):
-                    os.unlink(raw_partial)
+                    if self._directory_matches_pinned():
+                        os.unlink(raw_partial)
             self._clear_partial()
             self._close_dir_fd()
             raise
@@ -521,6 +524,8 @@ class Encoder:
             if dir_fd is not None and partial_name is not None and _SUPPORTS_DIR_FD:
                 st = os.stat(partial_name, dir_fd=dir_fd, follow_symlinks=False)
             else:
+                if not self._directory_matches_pinned():
+                    return False
                 st = os.lstat(partial)
         except OSError:
             return False
@@ -540,6 +545,8 @@ class Encoder:
                 return
             with suppress(FileNotFoundError):
                 os.unlink(partial_name, dir_fd=dir_fd)
+            return
+        if not self._directory_matches_pinned():
             return
         if (
             isinstance(partial, (str, os.PathLike))
@@ -694,7 +701,7 @@ class Encoder:
             self._directory / self.name, expected_stat, dir_fd=dir_fd
         ):
             return
-        with suppress(FileNotFoundError):
+        with suppress(OSError):
             os.unlink(self.name, dir_fd=dir_fd)
 
     def _promote_partial(self) -> None:
@@ -729,12 +736,12 @@ class Encoder:
                 raise OSError("screencast directory was replaced")
             if dir_fd is None:
                 _fsync_dir(self._directory)
-            if not self._target_matches_stat(target, promoted_stat, dir_fd=None):
-                self._unlink_target_if_matches(dir_fd, promoted_stat)
-                raise OSError("screencast output file was replaced")
             if not self._directory_matches_pinned():
                 self._unlink_target_if_matches(dir_fd, promoted_stat)
                 raise OSError("screencast directory was replaced")
+            if not self._target_matches_stat(target, promoted_stat, dir_fd=None):
+                self._unlink_target_if_matches(dir_fd, promoted_stat)
+                raise OSError("screencast output file was replaced")
             self._promoted_path = target
             self._promoted_stat = promoted_stat
         finally:

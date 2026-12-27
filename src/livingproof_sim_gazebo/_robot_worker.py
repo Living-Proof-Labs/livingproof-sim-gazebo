@@ -5047,6 +5047,19 @@ class ScreencastRecorder:
                 return raw
             return None
 
+        def _read_dir_stats() -> tuple[
+            bool, tuple[int, int] | None, tuple[int, int] | None
+        ]:
+            raw_dir_stat = getattr(self._encoder, "_dir_stat", None)
+            raw_dir_lstat = getattr(self._encoder, "_dir_lstat", None)
+            dir_stat = None if raw_dir_stat is None else _valid_stat(raw_dir_stat)
+            dir_lstat = None if raw_dir_lstat is None else _valid_stat(raw_dir_lstat)
+            if (raw_dir_stat is not None and dir_stat is None) or (
+                raw_dir_lstat is not None and dir_lstat is None
+            ):
+                return False, None, None
+            return True, dir_stat, dir_lstat
+
         def _unlink_promoted(
             path: Path,
             expected_stat: tuple[int, int],
@@ -5144,9 +5157,8 @@ class ScreencastRecorder:
             with mask_stop_signals():
                 enc_promoted = getattr(self._encoder, "_promoted_path", None)
                 enc_stat = _valid_stat(getattr(self._encoder, "_promoted_stat", None))
-                enc_dir_stat = _valid_stat(getattr(self._encoder, "_dir_stat", None))
-                enc_dir_lstat = _valid_stat(getattr(self._encoder, "_dir_lstat", None))
-                if isinstance(enc_promoted, Path) and enc_stat is not None:
+                dirs_ok, enc_dir_stat, enc_dir_lstat = _read_dir_stats()
+                if dirs_ok and isinstance(enc_promoted, Path) and enc_stat is not None:
                     promoted_path = enc_promoted
                     promoted_stat = enc_stat
                     promoted_dir_stat = enc_dir_stat
@@ -5188,14 +5200,10 @@ class ScreencastRecorder:
                     enc_stat = _valid_stat(
                         getattr(self._encoder, "_promoted_stat", None)
                     )
-                    enc_dir_stat = _valid_stat(
-                        getattr(self._encoder, "_dir_stat", None)
-                    )
-                    enc_dir_lstat = _valid_stat(
-                        getattr(self._encoder, "_dir_lstat", None)
-                    )
+                    dirs_ok, enc_dir_stat, enc_dir_lstat = _read_dir_stats()
                     if (
                         promoted_path is None
+                        and dirs_ok
                         and isinstance(enc_promoted, Path)
                         and enc_stat is not None
                     ):
@@ -5224,13 +5232,12 @@ class ScreencastRecorder:
                     enc_stat = _valid_stat(
                         getattr(self._encoder, "_promoted_stat", None)
                     )
-                    enc_dir_stat = _valid_stat(
-                        getattr(self._encoder, "_dir_stat", None)
-                    )
-                    enc_dir_lstat = _valid_stat(
-                        getattr(self._encoder, "_dir_lstat", None)
-                    )
-                    if isinstance(enc_promoted, Path) and enc_stat is not None:
+                    dirs_ok, enc_dir_stat, enc_dir_lstat = _read_dir_stats()
+                    if (
+                        dirs_ok
+                        and isinstance(enc_promoted, Path)
+                        and enc_stat is not None
+                    ):
                         candidate = (
                             enc_promoted,
                             enc_stat,
