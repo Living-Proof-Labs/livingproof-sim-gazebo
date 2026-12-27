@@ -294,10 +294,10 @@ def reset_main(path, scenario):
         try:
             world = World(_require_entity(world_entity(ecm), "world", "world"))
             phase = state["phase"]
-            if phase == "before" and phase not in state:
+            if phase == "before" and info.iterations >= 3:
                 read = read_back(world, ecm, names, markers)
                 if read is not None:
-                    state[phase] = read  # first complete read of the phase
+                    state[phase] = read  # retain latest complete pre-drive read
             elif phase == "drive":
                 probe_ent = _require_entity(
                     world.model_by_name(ecm, "probe"), "model", "probe"
@@ -307,10 +307,10 @@ def reset_main(path, scenario):
                 )
                 pose = Link(ball_ent).world_pose(ecm)
                 if pose is not None:
-                    x = pose.pos().x()
-                    if not math.isfinite(x):
+                    xyz = vec(pose.pos())
+                    if not all(math.isfinite(coord) for coord in xyz):
                         raise RuntimeError("non-finite probe state")
-                    state["driven_x"] = x
+                    state["driven_x"] = xyz[0]
                 state["drive_left"] -= 1
                 if state["drive_left"] <= 0:
                     state["phase"] = "hold"
@@ -356,11 +356,26 @@ def reset_main(path, scenario):
     print(json.dumps({"before": state["before"], "moved_x": moved}, allow_nan=False))
 
 
+_RUN_KEYS = frozenset({"name", "settle", "seconds", "axis", "speed", "target"})
+_RESET_KEYS = frozenset({"seconds", "speed"})
+
+
 def _load_scenario(raw: str) -> dict:
     if raw.startswith("@"):
         if len(raw) == 1:
             raise SystemExit("expected scenario file path after '@'")
-        text = Path(raw[1:]).read_text(encoding="utf-8")
+        scenario_file = Path(raw[1:])
+        try:
+            text = scenario_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise SystemExit(
+                f"scenario file {scenario_file.name} is not valid UTF-8: {exc.reason}"
+            ) from exc
+        except OSError as exc:
+            raise SystemExit(
+                f"could not read scenario file {scenario_file.name}: "
+                f"{exc.strerror or exc}"
+            ) from exc
     else:
         text = raw
     try:
@@ -388,6 +403,12 @@ def _load_scenario(raw: str) -> dict:
         run = scenario["run"]
         if not isinstance(run, dict):
             raise SystemExit("expected scenario.run to be an object")
+        for key in run:
+            if type(key) is not str or key not in _RUN_KEYS:
+                raise SystemExit(
+                    f"unexpected scenario.run key {_safe_repr(key)}; "
+                    f"expected keys from {sorted(_RUN_KEYS)}"
+                )
         if "dt" not in scenario:
             raise SystemExit("expected scenario.dt when scenario.run is provided")
         if "settle" not in run:
@@ -398,6 +419,12 @@ def _load_scenario(raw: str) -> dict:
         reset = scenario["reset"]
         if not isinstance(reset, dict):
             raise SystemExit("expected scenario.reset to be an object")
+        for key in reset:
+            if type(key) is not str or key not in _RESET_KEYS:
+                raise SystemExit(
+                    f"unexpected scenario.reset key {_safe_repr(key)}; "
+                    f"expected keys from {sorted(_RESET_KEYS)}"
+                )
         if "dt" not in scenario:
             raise SystemExit("expected scenario.dt when scenario.reset is provided")
         for key in ("seconds", "speed"):
@@ -481,7 +508,8 @@ def main():
                         "link",
                         f"{n}/link",
                     )
-                    Link(link_ent).enable_bounding_box_checks(ecm, True)
+                    if not run:
+                        Link(link_ent).enable_bounding_box_checks(ecm, True)
                 if run:
                     probe_ent = _require_entity(
                         world.model_by_name(ecm, "probe"), "model", "probe"

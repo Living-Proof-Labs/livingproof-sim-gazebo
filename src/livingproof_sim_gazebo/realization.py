@@ -27,7 +27,10 @@ from fractions import Fraction
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
-from livingproof_sim_gazebo._worker_errors import strict_json_loads
+from livingproof_sim_gazebo._worker_errors import (
+    signal_process_group,
+    strict_json_loads,
+)
 
 REALIZATIONS = Path(__file__).parent / "realizations"
 SUPPORTED_FORMAT = "livingproof-world/0.1"
@@ -210,6 +213,19 @@ class SpecMismatch(Exception):
                 "Keep only one matching *.gazebo.json realization file for the "
                 f"received world id and version in {location}."
             )
+        elif reason == "invalid_identity_file":
+            message = (
+                "the registered Gazebo realization has a missing or invalid "
+                "world_id or world_version, so Gazebo was not started: expected id "
+                f"{_safe_repr(expected['id'])}, "
+                f"version {_safe_repr(expected['version'])}, "
+                f"format {_safe_repr(expected['format'])}; "
+                f"received id {_safe_repr(received['id'])}, "
+                f"version {_safe_repr(received['version'])}, "
+                f"format {_safe_repr(received['format'])}. "
+                "Set world_id and world_version to non-empty strings in that "
+                f"*.gazebo.json realization file in {location}."
+            )
         elif reason == "invalid_format":
             message = (
                 "the registered Gazebo realization has a missing or invalid "
@@ -324,6 +340,10 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
             raise SpecError(f"{path.name} is not valid UTF-8: {exc.reason}.") from exc
+        except OSError as exc:
+            raise SpecError(
+                f"{path.name} could not be read: {exc.strerror or exc}."
+            ) from exc
         try:
             data = strict_json_loads(text)
         except json.JSONDecodeError as exc:
@@ -333,6 +353,10 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
         if not isinstance(data, dict):
             raise SpecError(
                 f"{path.name} must contain a JSON object, got {type(data).__name__}."
+            )
+        if "_path" in data:
+            raise SpecError(
+                f"{path.name} must not define reserved internal key '_path'."
             )
         data["_path"] = path.name
         loaded.append(data)
@@ -476,13 +500,21 @@ def _declared_expected_and_reason(
         item = declared[0]
     else:
         return _identity(world_id, content_version, None), "unregistered"
+    world_id_val = item.get("world_id")
+    world_version_val = item.get("world_version")
     world_format = item.get("world_format")
-    reason = (
-        "invalid_format" if type(world_format) is not str or not world_format else None
-    )
-    return _identity(
-        item.get("world_id"), item.get("world_version"), world_format
-    ), reason
+    if (
+        type(world_id_val) is not str
+        or not world_id_val
+        or type(world_version_val) is not str
+        or not world_version_val
+    ):
+        reason = "invalid_identity_file"
+    elif type(world_format) is not str or not world_format:
+        reason = "invalid_format"
+    else:
+        reason = None
+    return _identity(world_id_val, world_version_val, world_format), reason
 
 
 def default_realization(
@@ -2377,6 +2409,9 @@ def supported(world: dict, extension: dict) -> None:
                     compiled_names.add(step_name)
             else:
                 compiled_names.add(geom_name)
+        # Stepped-ramp expanded names are excluded because they are not emitted
+        # as Gazebo model/link names and neither livingproof-worlds nor MuJoCo
+        # reserves them against places.
         problem = _world_04_places_problem(
             world.get("places"), float(wall_height), reserved_names=seen_names
         )
@@ -2904,20 +2939,7 @@ def sdf_check(path: Path) -> dict:
 
 def _kill_worker_group(proc: subprocess.Popen[str]) -> None:
     """Best-effort kill of a worker process group on timeout."""
-    if getattr(proc, "returncode", None) is not None:
-        return
-    pid = getattr(proc, "pid", None)
-    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-        try:
-            if os.getpgid(pid) == pid:
-                os.killpg(pid, signal.SIGKILL)
-                return
-        except OSError:
-            pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
+    signal_process_group(proc, signal.SIGKILL, fallback_kill=True)
 
 
 def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
@@ -2954,7 +2976,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             stdout, stderr = proc.communicate(timeout=timeout)
         except BaseException:
             _kill_worker_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError):
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise
         finally:

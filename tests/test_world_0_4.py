@@ -16814,8 +16814,8 @@ def test_world_worker_transport_isolation_and_run_guards(
             if isinstance(ret, list):
                 ret = ret[min(self.calls - 1, len(ret) - 1)]
             if server_cfg["swallow"]:
-                callbacks["pre"](_Info(1), None)
-                callbacks["post"](_Info(1), None)
+                callbacks["pre"](_Info(3), None)
+                callbacks["post"](_Info(3), None)
             return ret
 
     class _Fixture:
@@ -18068,3 +18068,465 @@ def test_realization_rejects_geometry_place_collision_and_duplicate_boundary_edg
     }
     with pytest.raises(Unsupported, match="is duplicated"):
         supported(dup_edge, ext)
+
+
+def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_path):
+    import signal
+    import subprocess
+    from unittest.mock import patch
+
+    from livingproof_sim_gazebo import realization
+
+    # 1. load_realizations() rejects reserved internal key "_path".
+    spoof_dir = tmp_path / "spoof"
+    spoof_dir.mkdir()
+    (spoof_dir / "custom-0.1.0.gazebo.json").write_text(
+        json.dumps(
+            {
+                "world_id": "custom",
+                "world_version": "0.1.0",
+                "world_format": "livingproof-world/0.4",
+                "_path": "spoofed",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(realization.SpecError, match="reserved internal key '_path'"):
+        realization.load_realizations(spoof_dir)
+
+    # 2. load_realizations() wraps OSError (e.g. directory named *.gazebo.json).
+    dir_err_root = tmp_path / "dir_err"
+    (dir_err_root / "entry.gazebo.json").mkdir(parents=True)
+    with pytest.raises(realization.SpecError, match="could not be read"):
+        realization.load_realizations(dir_err_root)
+
+    # 3. accept() reports invalid_identity_file for empty/non-string world_id or world_version.
+    for bad_id, bad_ver, req_id, req_ver in (
+        ("", "0.1.0", "", "0.1.0"),
+        ("w", "", "w", ""),
+        (None, "0.1.0", None, "0.1.0"),
+        (123, "0.1.0", 123, "0.1.0"),
+        (True, "0.1.0", True, "0.1.0"),
+        ("", "0.1.0", "hallway-open", "0.1.0"),
+    ):
+        bad_root = (
+            tmp_path / f"bad_id_{type(bad_id).__name__}_{bad_id}_{bad_ver}_{req_id}"
+        )
+        bad_root.mkdir()
+        (bad_root / "bad.gazebo.json").write_text(
+            json.dumps(
+                {
+                    "world_id": bad_id,
+                    "world_version": bad_ver,
+                    "world_format": "livingproof-world/0.4",
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(realization.SpecMismatch) as exc_info:
+            realization.accept(
+                {
+                    "id": req_id,
+                    "content_version": req_ver,
+                    "format": "livingproof-world/0.4",
+                },
+                sha256="0" * 64,
+                world_id=req_id,
+                content_version=req_ver,
+                root=bad_root,
+            )
+        assert exc_info.value.reason == "invalid_identity_file"
+        assert "world_id and world_version to non-empty strings" in str(exc_info.value)
+
+    # Duplicate empty world_id files report duplicate_request rather than invalid_identity_file.
+    dup_empty_root = tmp_path / "dup_empty"
+    dup_empty_root.mkdir()
+    for name in ("a.gazebo.json", "b.gazebo.json"):
+        (dup_empty_root / name).write_text(
+            json.dumps(
+                {
+                    "world_id": "",
+                    "world_version": "0.1.0",
+                    "world_format": "livingproof-world/0.4",
+                }
+            ),
+            encoding="utf-8",
+        )
+    with pytest.raises(realization.SpecMismatch) as dup_exc:
+        realization.accept(
+            {"id": "", "content_version": "0.1.0", "format": "livingproof-world/0.4"},
+            sha256="0" * 64,
+            world_id="",
+            content_version="0.1.0",
+            root=dup_empty_root,
+        )
+    assert dup_exc.value.reason == "duplicate_request"
+
+    # 4. _kill_worker_group delegates to signal_process_group(..., SIGKILL, fallback_kill=True).
+    seen_calls = []
+    fake_proc = object()
+    with patch.object(
+        realization,
+        "signal_process_group",
+        side_effect=lambda proc, sig, *, fallback_kill=False: (
+            seen_calls.append((proc, sig, fallback_kill)) or True
+        ),
+    ):
+        realization._kill_worker_group(fake_proc)
+    assert seen_calls == [(fake_proc, signal.SIGKILL, True)]
+
+    # 5. _worker() suppresses ValueError and UnicodeError during cleanup communicate()
+    #    and still closes stdout/stderr in finally.
+    for cleanup_exc in (
+        ValueError("closed pipe"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
+    ):
+        calls = {"count": 0}
+        closed = []
+
+        class _FakeStream:
+            closed = False
+
+            def __init__(self, stream_name, closed_log):
+                self._name = stream_name
+                self._closed_log = closed_log
+
+            def close(self):
+                self._closed_log.append(self._name)
+                self.closed = True
+
+        def _make_cleanup_popen(counter, exc, closed_log, stream_cls=_FakeStream):
+            class _CleanupPopen:
+                returncode = None
+                pid = 12345
+
+                def __init__(self):
+                    self.stdout = stream_cls("stdout", closed_log)
+                    self.stderr = stream_cls("stderr", closed_log)
+
+                def communicate(self, timeout=None):
+                    counter["count"] += 1
+                    if counter["count"] == 1:
+                        raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout)
+                    raise exc
+
+            return _CleanupPopen()
+
+        with (
+            monkeypatch.context() as mp,
+            patch.object(realization, "_kill_worker_group") as kill_mock,
+        ):
+            mp.setattr(
+                subprocess,
+                "Popen",
+                lambda *_a, _c=calls, _e=cleanup_exc, _log=closed, **_kw: (
+                    _make_cleanup_popen(_c, _e, _log)
+                ),
+            )
+            with pytest.raises(subprocess.TimeoutExpired):
+                realization._worker("<sdf/>", {"models": [], "markers": []})
+        kill_mock.assert_called_once()
+        assert closed == ["stdout", "stderr"]
+
+
+def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
+    monkeypatch, tmp_path, capsys
+):
+    import importlib
+    import sys
+    import types
+    from unittest.mock import patch
+
+    import livingproof_sim_gazebo as pkg
+
+    callbacks = {}
+    bbox_calls = []
+    probe_xyz = {"val": (0.0, 0.0, 0.1)}
+    drive_xyz = {"val": (0.25, 0.0, 0.1)}
+    phase_state = {"in_drive": False}
+    iter_box = {"val": 0}
+
+    class _Vec:
+        def __init__(self, x, y=0.0, z=0.0):
+            self._x, self._y, self._z = x, y, z
+
+        def x(self):
+            return self._x
+
+        def y(self):
+            return self._y
+
+        def z(self):
+            return self._z
+
+    class _Pose:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def pos(self):
+            return _Vec(*self._xyz)
+
+    class _FakeLink:
+        def __init__(self, ent):
+            self._ent = ent
+
+        def enable_bounding_box_checks(self, _ecm, enabled):
+            bbox_calls.append((self._ent, enabled))
+
+        def enable_velocity_checks(self, _ecm, _enabled):
+            pass
+
+        def world_pose(self, _ecm):
+            return _Pose(
+                drive_xyz["val"] if phase_state["in_drive"] else probe_xyz["val"]
+            )
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _FakeJoint:
+        def __init__(self, _ent):
+            pass
+
+        def set_velocity(self, _ecm, _vals):
+            pass
+
+    class _FakeModel:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _FakeWorld:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Info:
+        def __init__(self, iterations, paused=False):
+            self.iterations = iterations
+            self.paused = paused
+
+    class _FakeServer:
+        def run(self, _blocking, total, _paused):
+            if total == 5:
+                phase_state["in_drive"] = False
+                for i in range(1, 6):
+                    iter_box["val"] = i
+                    callbacks["pre"](_Info(i), None)
+                    callbacks["post"](_Info(i), None)
+            else:
+                phase_state["in_drive"] = True
+                for i in range(1, total + 1):
+                    callbacks["pre"](_Info(i), None)
+                    callbacks["post"](_Info(i), None)
+            return True
+
+    class _FakeFixture:
+        def __init__(self, _path):
+            pass
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _FakeServer()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_msgs10 = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Joint = _FakeJoint
+    gz_sim8.Link = _FakeLink
+    gz_sim8.Model = _FakeModel
+    gz_sim8.TestFixture = _FakeFixture
+    gz_sim8.World = _FakeWorld
+    gz_sim8.world_entity = lambda _ecm: 1
+    gz_transport13 = types.ModuleType("gz.transport13")
+    gz_transport13.Node = type(
+        "_Node", (), {"subscribe": lambda self, *_a, **_kw: True}
+    )
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math7),
+        ("gz.msgs10", gz_msgs10),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim8),
+        ("gz.transport13", gz_transport13),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+
+        # 1. @scenario UTF-8 and OSError handling (including filename).
+        bad_utf8 = tmp_path / "bad_utf8.json"
+        bad_utf8.write_bytes(b"\xff\xfe")
+        with pytest.raises(SystemExit, match=r"bad_utf8\.json is not valid UTF-8"):
+            worker._load_scenario(f"@{bad_utf8}")
+        with pytest.raises(
+            SystemExit, match=r"could not read scenario file missing\.json"
+        ):
+            worker._load_scenario(f"@{tmp_path / 'missing.json'}")
+
+        # 2. Unknown run/reset keys rejected with allowed keys while run.name remains accepted.
+        with pytest.raises(
+            SystemExit, match=r"unexpected scenario\.run key.*expected keys from"
+        ):
+            worker._load_scenario(
+                '{"models": [], "markers": [], "dt": 0.001, '
+                '"run": {"settle": 0.0, "stride": 2}}'
+            )
+        with pytest.raises(
+            SystemExit, match=r"unexpected scenario\.reset key.*expected keys from"
+        ):
+            worker._load_scenario(
+                '{"models": [], "markers": [], "dt": 0.001, '
+                '"reset": {"seconds": 0.1, "speed": 0.2, "extra": 1}}'
+            )
+        parsed = worker._load_scenario(
+            '{"models": [], "markers": [], "dt": 0.001, '
+            '"run": {"name": "floor", "settle": 0.1, "axis": null}}'
+        )
+        assert parsed["run"]["name"] == "floor"
+
+        # 3. Non-str subclass key rejected in run and reset.
+        class _StrSub(str):
+            pass
+
+        with (
+            patch.object(
+                worker,
+                "strict_json_loads",
+                return_value={
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.001,
+                    "run": {_StrSub("settle"): 0.0},
+                },
+            ),
+            pytest.raises(SystemExit, match="unexpected scenario.run key"),
+        ):
+            worker._load_scenario("{}")
+        with (
+            patch.object(
+                worker,
+                "strict_json_loads",
+                return_value={
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.001,
+                    "reset": {_StrSub("seconds"): 0.1, "speed": 0.2},
+                },
+            ),
+            pytest.raises(SystemExit, match="unexpected scenario.reset key"),
+        ):
+            worker._load_scenario("{}")
+
+        # 4. reset_main() reads before at iteration >= 3 (retaining latest read through iter 5).
+        seen_iters = []
+        monkeypatch.setattr(
+            worker,
+            "read_back",
+            lambda *_a, **_kw: (
+                seen_iters.append(iter_box["val"])
+                or {
+                    "boxes": {},
+                    "rotation_deg": {},
+                    "rotation_quat": {},
+                    "places": {},
+                    "gravity": [0.0, 0.0, -9.81],
+                    "probe": [float(iter_box["val"]) * 0.01, 0.0, 0.1],
+                }
+            ),
+        )
+        drive_xyz["val"] = (0.30, 0.0, 0.1)
+        worker.reset_main(
+            tmp_path / "w.sdf",
+            {
+                "models": ["floor"],
+                "markers": [],
+                "dt": 0.01,
+                "reset": {"seconds": 0.02, "speed": 0.25},
+            },
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert seen_iters == [3, 4, 5]
+        assert payload["before"]["probe"] == [0.05, 0.0, 0.1]
+        assert payload["moved_x"] == pytest.approx(0.25, abs=1e-12)
+
+        # 5. reset_main() rejects non-finite y and z during drive.
+        for bad_drive in ((0.25, float("nan"), 0.1), (0.25, 0.0, float("inf"))):
+            drive_xyz["val"] = bad_drive
+            with pytest.raises(RuntimeError, match="non-finite probe state"):
+                worker.reset_main(
+                    tmp_path / "w.sdf",
+                    {
+                        "models": ["floor"],
+                        "markers": [],
+                        "dt": 0.01,
+                        "reset": {"seconds": 0.02, "speed": 0.25},
+                    },
+                )
+
+        # 6. main() skips enable_bounding_box_checks() in run mode and keeps it in readback mode.
+        bbox_calls.clear()
+        drive_xyz["val"] = (0.0, 0.0, 0.1)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(tmp_path / "w.sdf"),
+                json.dumps(
+                    {
+                        "models": ["floor"],
+                        "markers": [],
+                        "dt": 0.01,
+                        "run": {"settle": 0.0, "seconds": 0.02},
+                    }
+                ),
+            ],
+        )
+        worker.main()
+        _ = capsys.readouterr()
+        assert bbox_calls == []
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(tmp_path / "w.sdf"),
+                json.dumps({"models": ["floor"], "markers": []}),
+            ],
+        )
+        worker.main()
+        _ = capsys.readouterr()
+        assert bbox_calls == [("link", True)]
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")
