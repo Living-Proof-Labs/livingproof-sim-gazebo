@@ -207,7 +207,20 @@ def _target_file_mode(target: Path) -> int:
 
 
 def write_atomic_bytes(target: Path, data: bytes) -> None:
-    """Atomically write ``data`` to ``target``, preserving regular-file mode."""
+    """Atomically write ``data`` to ``target``, preserving regular-file mode.
+
+    Existing non-symlink character devices (such as ``/dev/null``) and FIFOs
+    are written directly so non-root callers succeed and device nodes are never
+    replaced with regular files.
+    """
+    try:
+        st = os.lstat(target)
+    except OSError:
+        st = None
+    if st is not None and (stat.S_ISCHR(st.st_mode) or stat.S_ISFIFO(st.st_mode)):
+        with target.open("wb") as fh:
+            fh.write(data)
+        return
     target.parent.mkdir(parents=True, exist_ok=True)
     mode = _target_file_mode(target)
     block_sigs = (

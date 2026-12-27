@@ -134,6 +134,18 @@ def main():
                 file=sys.stderr,
             )
             return 2
+    if args.output and args.output.is_dir():
+        print(
+            f"Cannot write evidence to {args.output}: path is a directory.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.render_output and args.render_output.is_dir():
+        print(
+            f"Headless camera capture failed: {args.render_output} is a directory.",
+            file=sys.stderr,
+        )
+        return 2
     started = time.monotonic()
     try:
         metadata = identity(min(10, args.timeout))
@@ -225,6 +237,15 @@ def main():
                 env=env,
                 start_new_session=True,
             )
+        except (OSError, ValueError, TypeError) as exc:
+            if stopped_signal is not None:
+                raise Stopped(stopped_signal) from None
+            print(
+                f"Gazebo worker could not be started: {exc}. "
+                "Install Gazebo Harmonic and its Python bindings, then retry.",
+                file=sys.stderr,
+            )
+            return 2
         finally:
             spawning = False
         if stopped_signal is not None:
