@@ -4552,10 +4552,12 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     rec_false._done = False
     rec_false._ticks = 0
     rec_false._frames_dir = None
+    rec_false._sc = types.SimpleNamespace(FRAME_WAIT_S=0.0)
     rec_false._result_path = tmp_path / "media_false.json"
     rec_false._encoder = types.SimpleNamespace(frames=0, abort=lambda: None)
     rec_false._stop_topic_echo = lambda: None
-    rec_false._feed = types.SimpleNamespace(close=lambda: None)
+    rec_false._feed = types.SimpleNamespace(latest=lambda: None, close=lambda: None)
+    rec_false._missing_image_error = lambda: "no image"
     with pytest.raises(rw._CategorizedWorkerError):
         rec_false.finish(_FalseServer())
     assert rec_false._paused_server_started is False
