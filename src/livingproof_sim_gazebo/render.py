@@ -70,6 +70,10 @@ def capture(output: Path, deadline: float):
                     processes.append(proc)
                 else:
                     processes[replace_index] = proc
+            except (OSError, ValueError, TypeError):
+                if stopped_signal is not None:
+                    raise RenderInterrupted(stopped_signal) from None
+                raise
             finally:
                 spawning = False
             if stopped_signal is not None:

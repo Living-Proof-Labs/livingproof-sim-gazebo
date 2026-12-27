@@ -218,7 +218,19 @@ def write_atomic_bytes(target: Path, data: bytes) -> None:
     except OSError:
         st = None
     if st is not None and (stat.S_ISCHR(st.st_mode) or stat.S_ISFIFO(st.st_mode)):
-        with target.open("wb") as fh:
+        flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        raw_fd = os.open(target, flags)
+        try:
+            fst = os.fstat(raw_fd)
+            if not (stat.S_ISCHR(fst.st_mode) or stat.S_ISFIFO(fst.st_mode)):
+                raise OSError(f"{target} changed file type during write")
+            fh = os.fdopen(raw_fd, "wb")
+            raw_fd = None
+        finally:
+            if raw_fd is not None:
+                with suppress(OSError):
+                    os.close(raw_fd)
+        with fh:
             fh.write(data)
         return
     target.parent.mkdir(parents=True, exist_ok=True)

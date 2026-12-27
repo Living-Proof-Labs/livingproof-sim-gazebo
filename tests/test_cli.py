@@ -973,9 +973,14 @@ def test_write_atomic_bytes_char_device_and_cli_directory_and_popen_guards(
     from livingproof_sim_gazebo import _worker_errors, cli
 
     # /dev/null is written directly rather than via mkstemp + os.replace.
+    def _forbid(*_a, **_kw):
+        raise AssertionError("atomic temp replace must not run on char device/FIFO")
+
+    monkeypatch.setattr(_worker_errors.tempfile, "mkstemp", _forbid)
+    monkeypatch.setattr(_worker_errors.os, "replace", _forbid)
     _worker_errors.write_atomic_bytes(Path("/dev/null"), b'{"ok": true}\n')
 
-    # Directory targets are rejected before calling identity() or Popen.
+    # Directory targets and is_dir OSError are rejected before identity() or Popen.
     called = []
     monkeypatch.setattr(cli, "identity", lambda _t: called.append("identity") or {})
     monkeypatch.setattr(
@@ -989,6 +994,32 @@ def test_write_atomic_bytes_char_device_and_cli_directory_and_popen_guards(
         )
         assert cli.main() == 2
         assert "is a directory" in capsys.readouterr().err
+    real_is_dir = Path.is_dir
+
+    def _deny_is_dir(self):
+        if self.name == "denied.json":
+            raise PermissionError("permission denied")
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _deny_is_dir)
+    for flag, msg in (
+        ("--output", "Cannot write evidence"),
+        ("--render-output", "Headless camera capture failed"),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "livingproof-sim-gazebo",
+                "--steps",
+                "1",
+                flag,
+                str(tmp_path / "denied.json"),
+            ],
+        )
+        assert cli.main() == 2
+        assert msg in capsys.readouterr().err
+    monkeypatch.setattr(Path, "is_dir", real_is_dir)
     assert called == []
 
     # Popen OSError returns exit code 2 without traceback.
@@ -1016,14 +1047,17 @@ def test_write_atomic_bytes_char_device_and_cli_directory_and_popen_guards(
     assert signal.getsignal(signal.SIGINT) is prior_sigint
     assert signal.getsignal(signal.SIGTERM) is prior_sigterm
 
-    # FIFO target is written directly (non-blocking reader/writer fd check).
+    # FIFO target is written directly and stays a FIFO (mkstemp/replace still forbidden).
     if hasattr(os, "mkfifo"):
+        import stat
+
         fifo = tmp_path / "out.fifo"
         os.mkfifo(fifo)
         rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
         try:
             _worker_errors.write_atomic_bytes(fifo, b"fifo-data")
             assert os.read(rfd, 64) == b"fifo-data"
+            assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
         finally:
             os.close(rfd)
 
@@ -1077,6 +1111,21 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
         render.capture(tmp_path / "frame.png", time.monotonic() + 5.0)
     assert exc_info.value.number == signal.SIGTERM
     assert terminated == [(701, signal.SIGTERM), (702, signal.SIGTERM)]
+    assert signal.getsignal(signal.SIGINT) is prior_sigint
+    assert signal.getsignal(signal.SIGTERM) is prior_sigterm
+
+    # Signal arriving during a failing Popen still raises RenderInterrupted.
+    terminated.clear()
+
+    def _signal_then_fail_sim(_cmd, **_kw):
+        handler = signal.getsignal(signal.SIGTERM)
+        handler(signal.SIGTERM, None)
+        raise OSError("gz sim exec failed")
+
+    monkeypatch.setattr(render.subprocess, "Popen", _signal_then_fail_sim)
+    with pytest.raises(render.RenderInterrupted) as exc_fail:
+        render.capture(tmp_path / "frame_fail.png", time.monotonic() + 5.0)
+    assert exc_fail.value.number == signal.SIGTERM
     assert signal.getsignal(signal.SIGINT) is prior_sigint
     assert signal.getsignal(signal.SIGTERM) is prior_sigterm
 

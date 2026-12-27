@@ -255,11 +255,17 @@ class Encoder:
         if not self.frames:
             self._partial.unlink(missing_ok=True)
             return None
-        content = self._partial.read_bytes()
-        digest = hashlib.sha256(content).hexdigest()
-        size = len(content)
-        target = self._directory / self.name
-        os.replace(self._partial, target)
+        try:
+            content = self._partial.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            size = len(content)
+            target = self._directory / self.name
+            os.replace(self._partial, target)
+        except BaseException:
+            self._close_failed = True
+            with suppress(OSError):
+                self._partial.unlink(missing_ok=True)
+            raise
         return {
             "role": "video",
             "path": self.name,

@@ -175,7 +175,7 @@ def _quat_from_z_to(
     if unit is None:
         return (math.nan, math.nan, math.nan, math.nan)
     dx, dy, dz = unit
-    if dx == 0.0 and dy == 0.0 and dz > 0.0:
+    if dx == 0.0 and dy == 0.0 and dz >= 0.0:
         return (1.0, 0.0, 0.0, 0.0)
     if dz < -1.0 + 1e-9:
         return (0.0, 1.0, 0.0, 0.0)

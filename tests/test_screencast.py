@@ -4060,6 +4060,34 @@ def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
     monkeypatch.setattr(screencast.os, "replace", real_replace)
     monkeypatch.setattr(screencast.Path, "read_bytes", orig_read_bytes)
 
+    # read_bytes() failure in finish() marks _close_failed and unlinks partial so abort()
+    # cannot overwrite an existing target.
+    keep_target = tmp_path / "keep.webm"
+    keep_target.write_bytes(b"original-video")
+    enc_rfail = object.__new__(screencast.Encoder)
+    enc_rfail._directory = tmp_path
+    enc_rfail.name = "keep.webm"
+    enc_rfail._partial = tmp_path / ".keep.webm.partial"
+    enc_rfail._partial.write_bytes(b"unreadable-partial")
+    enc_rfail.frames = 2
+    enc_rfail._container = None
+    enc_rfail._stream = None
+    enc_rfail._close_failed = False
+
+    def _fail_read_partial(self):
+        if self == enc_rfail._partial:
+            raise OSError("disk read error")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(screencast.Path, "read_bytes", _fail_read_partial)
+    with pytest.raises(OSError, match="disk read error"):
+        enc_rfail.finish()
+    enc_rfail.abort()
+    assert enc_rfail._close_failed is True
+    assert not enc_rfail._partial.exists()
+    assert orig_read_bytes(keep_target) == b"original-video"
+    monkeypatch.setattr(screencast.Path, "read_bytes", orig_read_bytes)
+
     # 3. CameraFeed rejects non-RGB_INT8 pixel_format_type when enum is present.
     captured = {}
 
@@ -4110,20 +4138,22 @@ def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
     # 4. _RobotWorkerSession.close() retains allowlisted worker error category
     #    and _robot_loop surfaces it instead of generic worker_exit.
     rfd, wfd = os.pipe()
-    os.write(
-        wfd,
-        (
-            json.dumps(
-                {
-                    "ok": False,
-                    "category": "screencast_no_image",
-                    "error": "screencast_no_image",
-                }
-            )
-            + "\n"
-        ).encode("utf-8"),
-    )
-    os.close(wfd)
+    try:
+        os.write(
+            wfd,
+            (
+                json.dumps(
+                    {
+                        "ok": False,
+                        "category": "screencast_no_image",
+                        "error": "screencast_no_image",
+                    }
+                )
+                + "\n"
+            ).encode("utf-8"),
+        )
+    finally:
+        os.close(wfd)
     stdout_fh = os.fdopen(rfd, "rb", buffering=0)
 
     class _StdinStub:
@@ -4153,7 +4183,10 @@ def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
     err_log = tmp_path / "worker.log"
     err_log.write_text("", encoding="utf-8")
     session = simulator._RobotWorkerSession(_ProcStub(), err_log)
-    session.close()
+    try:
+        session.close()
+    finally:
+        stdout_fh.close()
     assert session.last_error_category == "screencast_no_image"
     assert stdout_fh.closed
 
