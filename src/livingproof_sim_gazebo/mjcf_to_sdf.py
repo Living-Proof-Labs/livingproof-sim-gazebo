@@ -485,6 +485,20 @@ def _collect_defaults(
     """Build class_name -> tag -> merged attributes from all <default> trees."""
     own_by_class: dict[str, dict[str, dict[str, str]]] = {"": {}}
     parents: dict[str, str] = {}
+    all_parent_edges: dict[str, set[str]] = {}
+
+    def _can_reach(start: str, target: str) -> bool:
+        stack = [start]
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == target:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(all_parent_edges.get(cur, ()))
+        return False
 
     def walk(node: ET.Element, parent_cls: str | None) -> None:
         cls = node.get("class", "")
@@ -493,13 +507,10 @@ def _collect_defaults(
                 "Nested MJCF <default> element must specify a non-empty class attribute."
             )
         if cls != "" and parent_cls is not None:
-            if cls in parents:
-                cur: str | None = parent_cls
-                while cur is not None:
-                    if cur == cls:
-                        raise ValueError(f"MJCF default class cycle involving {cls!r}.")
-                    cur = parents.get(cur)
-            else:
+            if _can_reach(parent_cls, cls):
+                raise ValueError(f"MJCF default class cycle involving {cls!r}.")
+            all_parent_edges.setdefault(cls, set()).add(parent_cls)
+            if cls not in parents:
                 parents[cls] = parent_cls
         own = own_by_class.setdefault(cls, {})
         for child in node:
@@ -1108,6 +1119,24 @@ def translate_robot(
             for child_b in b_el.findall("body"):
                 _collect_robot_geom_names(child_b, cur_cls)
 
+        for g_el in worldbody.findall("geom"):
+            g_name = _merged_attrs(g_el, "geom", defaults, "").get("name")
+            if g_name:
+                if g_name in seen_world_geom_names:
+                    raise ContractValidationError(
+                        f"duplicate MJCF geom name {g_name!r} in {model_path}.",
+                        key="robot_model",
+                    )
+                seen_world_geom_names.add(g_name)
+        for s_el in worldbody.findall("site"):
+            s_name = s_el.get("name")
+            if s_name:
+                if s_name in seen_world_site_names:
+                    raise ContractValidationError(
+                        f"duplicate MJCF site name {s_name!r} in {model_path}.",
+                        key="robot_model",
+                    )
+                seen_world_site_names.add(s_name)
         for top_body in worldbody.findall("body"):
             _collect_robot_geom_names(top_body, "")
     used_geom_names: set[str] = set(robot_geom_names)

@@ -46,7 +46,10 @@ def main():
     raw_steps = sys.argv[2]
     if not raw_steps.isascii() or not raw_steps.isdigit():
         raise SystemExit("steps must be a positive integer")
-    steps = int(raw_steps)
+    try:
+        steps = int(raw_steps)
+    except ValueError:
+        raise SystemExit("steps must be a positive integer") from None
     if steps < 1 or steps > MAX_UINT64:
         raise SystemExit(f"steps must be a positive integer from 1 to {MAX_UINT64}")
     world_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()

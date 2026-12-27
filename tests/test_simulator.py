@@ -3032,3 +3032,8 @@ def test_simulator_worker_launches_use_pdeathsig_on_linux(monkeypatch):
         for cmd in seen_cmds:
             assert cmd[:3] == [sys.executable, "-I", "-c"]
             assert "prctl" in cmd[3]
+    seen_cmds.clear()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
+    assert seen_cmds[0][0] == sys.executable
+    assert "livingproof_sim_gazebo._trial_worker" in seen_cmds[0]

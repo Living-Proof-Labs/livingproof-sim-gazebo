@@ -19180,7 +19180,29 @@ def test_world_worker_timeout_slicing_and_worker_validation(tmp_path, monkeypatc
         "<sdf/>", {"models": [], "markers": []}, timeout=1e9
     ) == {"ok": True}
     assert len(seen_timeouts) == 2
+    assert seen_timeouts[0] == we.MAX_WAIT_SLICE
+    assert min(seen_timeouts) > 0
     assert max(seen_timeouts) <= we.MAX_WAIT_SLICE
+
+    # Final-slice TimeoutExpired propagates as world_worker_timeout.
+    class _AlwaysTimeoutProc:
+        def __init__(self, args):
+            self.args = args
+            self.pid = 4243
+            self.returncode = -9
+            self.stdout = None
+            self.stderr = None
+
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired(self.args, timeout)
+
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        lambda args, **_kw: _AlwaysTimeoutProc(args),
+    )
+    with pytest.raises(RuntimeError, match="category=world_worker_timeout"):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=0.05)
 
     # 3. _world_worker rejects invalid dt when run is omitted/None and invalid speed/target when axis is None.
     gz_mod = types.ModuleType("gz")
@@ -19230,82 +19252,107 @@ def test_world_worker_timeout_slicing_and_worker_validation(tmp_path, monkeypatc
 
     import importlib
 
-    ww = importlib.import_module("livingproof_sim_gazebo._world_worker")
-    importlib.reload(ww)
-    for bad_dt_scenario, match in (
-        ({"models": [], "markers": [], "dt": "not-a-number"}, "probe dt"),
-        ({"models": [], "markers": [], "dt": -1, "run": None}, "probe dt"),
-        (
-            {
-                "models": [],
-                "markers": [],
-                "dt": 0.001,
-                "run": {"settle": 0.0, "seconds": 0.0, "speed": "bad"},
-            },
-            "probe run speed",
-        ),
-        (
-            {
-                "models": [],
-                "markers": [],
-                "dt": 0.001,
-                "run": {"settle": 0.0, "seconds": 0.0, "axis": None, "target": "bad"},
-            },
-            "probe run target",
-        ),
-    ):
+    import livingproof_sim_gazebo as pkg
+
+    saved_mods = {}
+    saved_attrs = {}
+    for sub in ("_world_worker", "_trial_worker", "_worker"):
+        full = f"livingproof_sim_gazebo.{sub}"
+        saved_mods[full] = sys.modules.pop(full, None)
+        saved_attrs[sub] = (hasattr(pkg, sub), getattr(pkg, sub, None))
+    try:
+        ww = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        for bad_dt_scenario, match in (
+            ({"models": [], "markers": [], "dt": "not-a-number"}, "probe dt"),
+            ({"models": [], "markers": [], "dt": -1, "run": None}, "probe dt"),
+            (
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.001,
+                    "run": {"settle": 0.0, "seconds": 0.0, "speed": "bad"},
+                },
+                "probe run speed",
+            ),
+            (
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.001,
+                    "run": {
+                        "settle": 0.0,
+                        "seconds": 0.0,
+                        "axis": None,
+                        "target": "bad",
+                    },
+                },
+                "probe run target",
+            ),
+        ):
+            monkeypatch.setattr(
+                sys, "argv", ["_world_worker", "w.sdf", json.dumps(bad_dt_scenario)]
+            )
+            with pytest.raises(ValueError, match=match):
+                ww.main()
+
+        # 4. _trial_worker tightens exact int, argv count, request keys, and sample count.
+        tw = importlib.import_module("livingproof_sim_gazebo._trial_worker")
+
+        class _IntSub(int):
+            pass
+
+        with pytest.raises(ValueError, match="trial periods"):
+            tw._total_steps(_IntSub(2), 3)
+        with pytest.raises(ValueError, match="trial period_steps"):
+            tw._total_steps(2, _IntSub(3))
         monkeypatch.setattr(
-            sys, "argv", ["_world_worker", "w.sdf", json.dumps(bad_dt_scenario)]
+            sys,
+            "argv",
+            ["_trial_worker", "w.sdf", '{"periods": 1, "period_steps": 1}', "extra"],
         )
-        with pytest.raises(ValueError, match=match):
-            ww.main()
+        with pytest.raises(SystemExit, match="usage:"):
+            tw.main()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_trial_worker",
+                "w.sdf",
+                '{"periods": 1, "period_steps": 1, "extra": 1}',
+            ],
+        )
+        with pytest.raises(
+            SystemExit, match="expected object with periods and period_steps"
+        ):
+            tw.main()
+        monkeypatch.setattr(
+            sys, "argv", ["_trial_worker", "w.sdf", '{"periods": 2, "period_steps": 1}']
+        )
+        with pytest.raises(RuntimeError, match="expected 2 samples, got 0"):
+            tw.main()
 
-    # 4. _trial_worker tightens exact int, argv count, request keys, and sample count.
-    tw = importlib.import_module("livingproof_sim_gazebo._trial_worker")
-    importlib.reload(tw)
-
-    class _IntSub(int):
-        pass
-
-    with pytest.raises(ValueError, match="trial periods"):
-        tw._total_steps(_IntSub(2), 3)
-    with pytest.raises(ValueError, match="trial period_steps"):
-        tw._total_steps(2, _IntSub(3))
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["_trial_worker", "w.sdf", '{"periods": 1, "period_steps": 1}', "extra"],
-    )
-    with pytest.raises(SystemExit, match="usage:"):
-        tw.main()
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["_trial_worker", "w.sdf", '{"periods": 1, "period_steps": 1, "extra": 1}'],
-    )
-    with pytest.raises(
-        SystemExit, match="expected object with periods and period_steps"
-    ):
-        tw.main()
-    monkeypatch.setattr(
-        sys, "argv", ["_trial_worker", "w.sdf", '{"periods": 2, "period_steps": 1}']
-    )
-    with pytest.raises(RuntimeError, match="expected 2 samples, got 0"):
-        tw.main()
-
-    # 5. _worker tightens argv count, strict ASCII steps, and hashes world bytes pre-run.
-    wk = importlib.import_module("livingproof_sim_gazebo._worker")
-    importlib.reload(wk)
-    sdf_path = tmp_path / "demo.sdf"
-    original_bytes = b"<sdf>original</sdf>"
-    sdf_path.write_bytes(original_bytes)
-    monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "1", "extra"])
-    with pytest.raises(SystemExit, match="usage:"):
-        wk.main()
-    for bad_steps in ("+1_0", " 1 ", "1_0", "²", "0"):
-        monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), bad_steps])
-        with pytest.raises(SystemExit, match="steps must be a positive integer"):
+        # 5. _worker tightens argv count and strict ASCII steps (including >4300 digits).
+        wk = importlib.import_module("livingproof_sim_gazebo._worker")
+        sdf_path = tmp_path / "demo.sdf"
+        sdf_path.write_bytes(b"<sdf>original</sdf>")
+        monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "1", "extra"])
+        with pytest.raises(SystemExit, match="usage:"):
             wk.main()
+        for bad_steps in ("+1_0", " 1 ", "1_0", "²", "0", "9" * 5000):
+            monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), bad_steps])
+            with pytest.raises(SystemExit, match="steps must be a positive integer"):
+                wk.main()
+    finally:
+        for full, prev in saved_mods.items():
+            if prev is None:
+                sys.modules.pop(full, None)
+            else:
+                sys.modules[full] = prev
+        for sub, (had, val) in saved_attrs.items():
+            if had:
+                setattr(pkg, sub, val)
+            elif hasattr(pkg, sub):
+                delattr(pkg, sub)
 
 
 def test_worker_hashes_world_before_run(tmp_path, monkeypatch, capsys):
@@ -19313,6 +19360,8 @@ def test_worker_hashes_world_before_run(tmp_path, monkeypatch, capsys):
     import importlib
     import sys
     import types
+
+    import livingproof_sim_gazebo as pkg
 
     gz_mod = types.ModuleType("gz")
     gz_math7 = types.ModuleType("gz.math7")
@@ -19323,68 +19372,83 @@ def test_worker_hashes_world_before_run(tmp_path, monkeypatch, capsys):
     for name, mod in (("gz", gz_mod), ("gz.math7", gz_math7), ("gz.sim8", gz_sim8)):
         monkeypatch.setitem(sys.modules, name, mod)
 
-    wk = importlib.import_module("livingproof_sim_gazebo._worker")
-    importlib.reload(wk)
-    sdf_path = tmp_path / "demo.sdf"
-    original_bytes = b"<sdf>original</sdf>"
-    sdf_path.write_bytes(original_bytes)
+    prev_wk = sys.modules.pop("livingproof_sim_gazebo._worker", None)
+    had_wk = hasattr(pkg, "_worker")
+    prev_wk_attr = getattr(pkg, "_worker", None)
+    try:
+        wk = importlib.import_module("livingproof_sim_gazebo._worker")
+        sdf_path = tmp_path / "demo.sdf"
+        original_bytes = b"<sdf>original</sdf>"
+        sdf_path.write_bytes(original_bytes)
 
-    class _MutatingServer:
-        def __init__(self, post_cb):
-            self._post_cb = post_cb
+        class _MutatingServer:
+            def __init__(self, post_cb):
+                self._post_cb = post_cb
 
-        def run(self, *_a):
-            sdf_path.write_bytes(b"<sdf>mutated</sdf>")
-            self._post_cb(type("_Info", (), {"iterations": 1, "paused": False})(), None)
-            return True
+            def run(self, *_a):
+                sdf_path.write_bytes(b"<sdf>mutated</sdf>")
+                self._post_cb(
+                    type("_Info", (), {"iterations": 1, "paused": False})(), None
+                )
+                return True
 
-    class _MutatingFixture:
-        def __init__(self, _path):
-            self._post_cb = None
+        class _MutatingFixture:
+            def __init__(self, _path):
+                self._post_cb = None
 
-        def on_post_update(self, cb):
-            self._post_cb = cb
+            def on_post_update(self, cb):
+                self._post_cb = cb
 
-        def finalize(self):
-            pass
+            def finalize(self):
+                pass
 
-        def server(self):
-            return _MutatingServer(self._post_cb)
+            def server(self):
+                return _MutatingServer(self._post_cb)
 
-    monkeypatch.setattr(wk, "TestFixture", _MutatingFixture)
-    monkeypatch.setattr(
-        wk,
-        "Link",
-        lambda _ent: type(
-            "_L",
-            (),
-            {
-                "world_pose": lambda self, _ecm: type(
-                    "_Pose",
-                    (),
-                    {"pos": lambda self: type("_P", (), {"z": lambda self: 0.5})()},
-                )()
-            },
-        )(),
-    )
-    monkeypatch.setattr(
-        wk,
-        "Model",
-        lambda _ent: type("_M", (), {"link_by_name": lambda self, _e, _n: 2})(),
-    )
-    monkeypatch.setattr(
-        wk,
-        "World",
-        lambda _ent: type("_W", (), {"model_by_name": lambda self, _e, _n: 3})(),
-    )
-    monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "1"])
-    wk.main()
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["world_sha256"] == hashlib.sha256(original_bytes).hexdigest()
+        monkeypatch.setattr(wk, "TestFixture", _MutatingFixture)
+        monkeypatch.setattr(
+            wk,
+            "Link",
+            lambda _ent: type(
+                "_L",
+                (),
+                {
+                    "world_pose": lambda self, _ecm: type(
+                        "_Pose",
+                        (),
+                        {"pos": lambda self: type("_P", (), {"z": lambda self: 0.5})()},
+                    )()
+                },
+            )(),
+        )
+        monkeypatch.setattr(
+            wk,
+            "Model",
+            lambda _ent: type("_M", (), {"link_by_name": lambda self, _e, _n: 2})(),
+        )
+        monkeypatch.setattr(
+            wk,
+            "World",
+            lambda _ent: type("_W", (), {"model_by_name": lambda self, _e, _n: 3})(),
+        )
+        monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "1"])
+        wk.main()
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["world_sha256"] == hashlib.sha256(original_bytes).hexdigest()
+    finally:
+        if prev_wk is None:
+            sys.modules.pop("livingproof_sim_gazebo._worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._worker"] = prev_wk
+        if had_wk:
+            pkg._worker = prev_wk_attr
+        elif hasattr(pkg, "_worker"):
+            delattr(pkg, "_worker")
 
 
 def test_accelerometer_lever_arm_and_exact_fallback():
     import math
+    from fractions import Fraction
 
     from livingproof_sim_gazebo import _robot_worker as rw
 
@@ -19412,7 +19476,8 @@ def test_accelerometer_lever_arm_and_exact_fallback():
         [-50.0, 0.0, 9.81]
     )
 
-    # +90 deg about z: site-frame proper acceleration remains (-50, 0, 9.81).
+    # +90 deg about z on link AND +90 deg about z on site: site x aligns with link y,
+    # so (-50, 0, 9.81) in link frame reads (0, 50, 9.81) in site frame.
     s = math.sqrt(0.5)
     st_rot = {
         "b": {
@@ -19423,18 +19488,35 @@ def test_accelerometer_lever_arm_and_exact_fallback():
     assert rw.compute_sensor_values(sensors, st_rot, gravity)["acc"] == pytest.approx(
         [-50.0, 0.0, 9.81]
     )
+    sensors_local_rot = [
+        {**sensors[0], "local_quat": [s, 0.0, 0.0, s]},
+    ]
+    assert rw.compute_sensor_values(sensors_local_rot, st_rot, gravity)[
+        "acc"
+    ] == pytest.approx([0.0, 50.0, 9.81])
 
-    # Optional tangential acceleration (alpha x r) when angacc is provided.
-    st_angacc = {
+    # Simultaneous centripetal and tangential acceleration (alpha x r) when angacc is provided.
+    st_both = {
         "b": {
             **st_id["b"],
-            "angvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 10.0],
             "angacc": [0.0, 0.0, 4.0],
         }
     }
-    assert rw.compute_sensor_values(sensors, st_angacc, gravity)[
-        "acc"
-    ] == pytest.approx([0.0, 2.0, 9.81])
+    assert rw.compute_sensor_values(sensors, st_both, gravity)["acc"] == pytest.approx(
+        [-50.0, 2.0, 9.81]
+    )
+
+    # Non-finite angacc propagates NaN cleanly without raising.
+    st_nan = {
+        "b": {
+            **st_id["b"],
+            "angvel": [0.0, 0.0, 0.0],
+            "angacc": [0.0, 0.0, math.nan],
+        }
+    }
+    nan_out = rw.compute_sensor_values(sensors, st_nan, gravity)["acc"]
+    assert math.isnan(nan_out[1])
 
     # Exact Fraction fallback when huge linacc cancels centripetal acceleration.
     st_cancel = {
@@ -19448,9 +19530,37 @@ def test_accelerometer_lever_arm_and_exact_fallback():
     out = rw.compute_sensor_values(sensors, st_cancel, gravity)["acc"]
     assert all(math.isfinite(v) for v in out)
     assert out[2] == pytest.approx(0.0)
-    # Compare against exact Fraction evaluation of linacc_x + (-omega_z^2 * r_x).
-    from fractions import Fraction
-
     wz = Fraction(st_cancel["b"]["angvel"][2])
     expected_x = float(Fraction(1e16) - wz * wz * Fraction(0.5))
-    assert out[0] == pytest.approx(expected_x, rel=1e-12, abs=1.0)
+    assert out[0] == expected_x
+
+    # Exact Fraction fallback when huge linacc cancels tangential acceleration.
+    st_tang_cancel = {
+        "b": {
+            **st_id["b"],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linacc": [0.0, -1e16, -9.81],
+            "angvel": [0.0, 0.0, 0.0],
+            "angacc": [0.0, 0.0, 2e16 + 0.5],
+        }
+    }
+    out_tang = rw.compute_sensor_values(sensors, st_tang_cancel, gravity)["acc"]
+    expected_y = float(
+        Fraction(-1e16) + Fraction(st_tang_cancel["b"]["angacc"][2]) * Fraction(0.5)
+    )
+    assert out_tang[1] == expected_y
+
+    # Exact Fraction fallback when centripetal term overflows float64 while linacc cancels it.
+    st_overflow = {
+        "b": {
+            **st_id["b"],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linacc": [1e308, 0.0, -9.81],
+            "angvel": [0.0, 0.0, 2e154],
+        }
+    }
+    out_ov = rw.compute_sensor_values(sensors, st_overflow, gravity)["acc"]
+    expected_ov_x = float(
+        Fraction(1e308) - Fraction(2e154) * Fraction(2e154) * Fraction(0.5)
+    )
+    assert out_ov[0] == expected_ov_x
