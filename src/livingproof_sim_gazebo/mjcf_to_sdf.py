@@ -894,6 +894,12 @@ def _inertial_sdf(
                 f"MJCF inertial diaginertia requires strictly positive values, got "
                 f"{(ixx, iyy, izz)!r}."
             )
+        a, b, c = Fraction(ixx), Fraction(iyy), Fraction(izz)
+        if a + b < c or a + c < b or b + c < a:
+            raise ValueError(
+                f"MJCF inertial diaginertia must satisfy the triangle inequality, got "
+                f"{(ixx, iyy, izz)!r}."
+            )
     elif "fullinertia" in attrs:
         ixx, iyy, izz, ixy, ixz, iyz = _floats(attrs["fullinertia"], 6)
         if not all(math.isfinite(v) for v in (ixx, iyy, izz, ixy, ixz, iyz)):
@@ -913,6 +919,26 @@ def _inertial_sdf(
         if minor2 <= 0 or minor3 <= 0:
             raise ValueError(
                 f"MJCF inertial fullinertia must be positive definite, got "
+                f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
+            )
+        # Triangle inequality on eigenvalues <=> M = tr(I)*I - 2*I is positive semidefinite
+        # <=> all seven principal minors (1x1, 2x2, and 3x3 determinant) are non-negative.
+        ma = b + c - a
+        mb = a + c - b
+        mc = a + b - c
+        m_ab = ma * mb - 4 * d * d
+        m_ac = ma * mc - 4 * e * e
+        m_bc = mb * mc - 4 * f * f
+        m_det = (
+            ma * mb * mc
+            - 4 * ma * f * f
+            - 4 * mb * e * e
+            - 4 * mc * d * d
+            - 16 * d * e * f
+        )
+        if ma < 0 or mb < 0 or mc < 0 or m_ab < 0 or m_ac < 0 or m_bc < 0 or m_det < 0:
+            raise ValueError(
+                f"MJCF inertial fullinertia must satisfy the triangle inequality, got "
                 f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
             )
         # In MuJoCo, fullinertia is expressed in the body frame and ignores inertial orientation attrs.

@@ -356,6 +356,7 @@ class _RobotWorkerSession:
             else:
                 self.last_stderr = tail or raw_error
             category = _safe_worker_error_category(payload)
+            self.last_error_category = category
             raise RuntimeError(f"Gazebo robot worker error (category={category})")
         if "values" not in payload or not isinstance(payload["values"], dict):
             self._abort_and_wait()
@@ -529,37 +530,36 @@ def _open_robot_session(
             raise RuntimeError(
                 "Gazebo robot worker setup failed (category=worker_setup_error)"
             ) from None
+        proc = None
         try:
-            proc = subprocess.Popen(
-                _linux_pdeathsig_command(
-                    [
-                        sys.executable,
-                        "-m",
-                        "livingproof_sim_gazebo._robot_worker",
-                        str(sdf_path),
-                        str(meta_path),
-                    ]
-                ),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=stderr_file,
-                text=False,
-                env=env,
-                start_new_session=True,
-            )
-        except (OSError, ValueError, TypeError):
-            raise RuntimeError(
-                "Gazebo robot worker could not be started "
-                "(category=worker_launch_error)"
-            ) from None
-        session: _RobotWorkerSession | None = None
-        try:
-            session = _RobotWorkerSession(proc, stderr_path)
-            yield session
+            with _mask_stop_signals() as newly_blocked:
+                try:
+                    proc = subprocess.Popen(
+                        _linux_pdeathsig_command(
+                            [
+                                sys.executable,
+                                "-m",
+                                "livingproof_sim_gazebo._robot_worker",
+                                str(sdf_path),
+                                str(meta_path),
+                            ],
+                            unblock_signals=newly_blocked,
+                        ),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=stderr_file,
+                        text=False,
+                        env=env,
+                        start_new_session=True,
+                    )
+                except (OSError, ValueError, TypeError):
+                    raise RuntimeError(
+                        "Gazebo robot worker could not be started "
+                        "(category=worker_launch_error)"
+                    ) from None
+                session = _RobotWorkerSession(proc, stderr_path)
         except BaseException:
-            if session is not None:
-                session.abort()
-            else:
+            if proc is not None:
                 with _mask_stop_signals():
                     with suppress(OSError):
                         _kill_process_group(proc)
@@ -571,9 +571,13 @@ def _open_robot_session(
                         with suppress(OSError):
                             stream.close()
             raise
+        try:
+            yield session
+        except BaseException:
+            session.abort()
+            raise
         finally:
-            if session is not None:
-                session.close()
+            session.close()
     finally:
         if stderr_file is not None:
             with suppress(OSError):
@@ -1291,71 +1295,79 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             raise RuntimeError(
                 "Gazebo trial worker setup failed (category=trial_worker_setup_error)"
             ) from None
+        proc = None
         try:
-            proc = subprocess.Popen(
-                _linux_pdeathsig_command(
-                    [
-                        sys.executable,
-                        "-m",
-                        "livingproof_sim_gazebo._trial_worker",
-                        str(path),
-                        request,
-                    ]
-                ),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=False,
-                env=env,
-                start_new_session=True,
-            )
-        except (OSError, ValueError, TypeError):
-            raise RuntimeError(
-                "Gazebo trial worker could not be started "
-                "(category=trial_worker_launch_error)"
-            ) from None
-        try:
-            raw_stdout = _shared_read_bounded_worker_stdout(
-                proc, WORKER_TIMEOUT_S, MAX_IPC_LINE_BYTES, label="trial worker"
-            )
-        except subprocess.TimeoutExpired:
-            with _mask_stop_signals():
-                with suppress(OSError):
-                    _kill_process_group(proc)
-                with suppress(
-                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
-                ):
-                    proc.wait(timeout=5)
-            raise RuntimeError(
-                f"Gazebo trial worker timed out after {WORKER_TIMEOUT_S:.0f}s "
-                "(category=trial_worker_timeout)"
-            ) from None
-        except (OSError, ValueError, UnicodeError):
-            with _mask_stop_signals():
-                with suppress(OSError):
-                    _kill_process_group(proc)
-                with suppress(
-                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
-                ):
-                    proc.wait(timeout=5)
-            raise RuntimeError(
-                "Gazebo trial worker I/O failed (category=trial_worker_io_error)"
-            ) from None
-        except BaseException:
-            with _mask_stop_signals():
-                with suppress(OSError):
-                    _kill_process_group(proc)
-                with suppress(
-                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
-                ):
-                    proc.wait(timeout=5)
-            raise
+            try:
+                with _mask_stop_signals() as newly_blocked:
+                    try:
+                        proc = subprocess.Popen(
+                            _linux_pdeathsig_command(
+                                [
+                                    sys.executable,
+                                    "-m",
+                                    "livingproof_sim_gazebo._trial_worker",
+                                    str(path),
+                                    request,
+                                ],
+                                unblock_signals=newly_blocked,
+                            ),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            text=False,
+                            env=env,
+                            start_new_session=True,
+                        )
+                    except (OSError, ValueError, TypeError):
+                        raise RuntimeError(
+                            "Gazebo trial worker could not be started "
+                            "(category=trial_worker_launch_error)"
+                        ) from None
+                raw_stdout = _shared_read_bounded_worker_stdout(
+                    proc, WORKER_TIMEOUT_S, MAX_IPC_LINE_BYTES, label="trial worker"
+                )
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    with _mask_stop_signals():
+                        with suppress(OSError):
+                            _kill_process_group(proc)
+                        with suppress(
+                            subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                        ):
+                            proc.wait(timeout=5)
+                raise RuntimeError(
+                    f"Gazebo trial worker timed out after {WORKER_TIMEOUT_S:.0f}s "
+                    "(category=trial_worker_timeout)"
+                ) from None
+            except (OSError, ValueError, UnicodeError):
+                if proc is not None:
+                    with _mask_stop_signals():
+                        with suppress(OSError):
+                            _kill_process_group(proc)
+                        with suppress(
+                            subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                        ):
+                            proc.wait(timeout=5)
+                raise RuntimeError(
+                    "Gazebo trial worker I/O failed (category=trial_worker_io_error)"
+                ) from None
+            except BaseException:
+                if proc is not None:
+                    with _mask_stop_signals():
+                        with suppress(OSError):
+                            _kill_process_group(proc)
+                        with suppress(
+                            subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                        ):
+                            proc.wait(timeout=5)
+                raise
         finally:
-            for stream_name in ("stdout", "stderr"):
-                stream = getattr(proc, stream_name, None)
-                if stream is not None and not getattr(stream, "closed", True):
-                    with suppress(OSError):
-                        stream.close()
+            if proc is not None:
+                for stream_name in ("stdout", "stderr"):
+                    stream = getattr(proc, stream_name, None)
+                    if stream is not None and not getattr(stream, "closed", True):
+                        with suppress(OSError):
+                            stream.close()
     finally:
         if tmp_dir is not None:
             with suppress(OSError):

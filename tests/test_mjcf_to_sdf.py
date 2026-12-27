@@ -2618,13 +2618,15 @@ def test_joint_attributes_and_inertial_signs_validated(tmp_path):
         with pytest.raises(ValueError, match=pat):
             _translate_xml(tmp_path, xml)
 
-    # Valid positive-definite fullinertia succeeds, including extreme diagonal ratios
-    # where isotropic float scaling previously underflowed Sylvester minors to 0.0.
+    # Valid positive-definite fullinertia satisfying the triangle inequality succeeds,
+    # including extreme ratios where isotropic float scaling previously underflowed
+    # Sylvester minors to 0.0.
     for fullinertia in (
         "2 2 2 0.5 0.1 0.2",
-        "1 1e-200 1e-200 0 0 0",
-        "1e308 5e-324 5e-324 0 0 0",
-        "1 1e-200 1e-200 5e-101 0 0",
+        "1 1 1e-200 0 0 0",
+        "1e308 1e308 5e-324 0 0 0",
+        "1 1 1e-200 1e-201 0 0",
+        "2 2 2 1 0 0",  # flat-plate boundary: eigenvalues (1, 2, 3)
     ):
         good_xml = (
             '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
@@ -2632,6 +2634,33 @@ def test_joint_attributes_and_inertial_signs_validated(tmp_path):
             "</body></worldbody></mujoco>"
         )
         assert _translate_xml(tmp_path, good_xml).base_body == "base"
+
+    # Flat-plate boundary for diaginertia is allowed.
+    flat_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<inertial pos="0 0 0" mass="1.0" diaginertia="1 1 2"/>'
+        "</body></worldbody></mujoco>"
+    )
+    assert _translate_xml(tmp_path, flat_xml).base_body == "base"
+
+    # Triangle-inequality violations must be rejected on both diaginertia and fullinertia,
+    # including rotated tensors whose diagonal M = tr(I)*I - 2*I entries are all positive.
+    for attr in (
+        'diaginertia="1 1 10"',
+        'fullinertia="1 1 10 0.1 0 0"',
+        'fullinertia="1 1e-200 1e-200 0 0 0"',
+        'fullinertia="1e308 5e-324 5e-324 0 0 0"',
+        'fullinertia="1 1 1e-200 5e-101 0 0"',
+        # Eigenvalues (1.0, 1.5, 3.0) rotated via Rx(pi/4) @ Ry(pi/4); diag(M) = (1.5, 2.0, 2.0) > 0.
+        'fullinertia="2.0 1.75 1.75 -0.7071067811865476 0.7071067811865476 -0.25"',
+    ):
+        bad_xml = (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            f'<inertial pos="0 0 0" mass="1.0" {attr}/>'
+            "</body></worldbody></mujoco>"
+        )
+        with pytest.raises(ValueError, match="triangle inequality"):
+            _translate_xml(tmp_path, bad_xml)
 
 
 def test_duplicate_joint_and_geom_names_rejected(tmp_path):

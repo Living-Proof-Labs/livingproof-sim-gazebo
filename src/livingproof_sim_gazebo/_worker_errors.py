@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -53,10 +53,41 @@ _ADAM7_PASSES = (
 )
 
 
-def linux_pdeathsig_command(argv: list[str]) -> list[str]:
-    """Wrap argv in an isolated single-threaded PR_SET_PDEATHSIG(SIGKILL) trampoline on Linux."""
+class WorkerStdoutLimitError(ValueError):
+    """Raised when a worker process emits more stdout bytes than allowed."""
+
+
+def linux_pdeathsig_command(
+    argv: list[str], *, unblock_signals: Iterable[int] = ()
+) -> list[str]:
+    """Wrap argv in an isolated single-threaded PR_SET_PDEATHSIG(SIGKILL) trampoline on Linux.
+
+    When ``unblock_signals`` is non-empty, those signals are unblocked right
+    before ``os.execvp`` without disturbing ``SIG_IGN`` dispositions (using a
+    minimal unblock-only trampoline on non-Linux POSIX).
+    """
+    unblock = tuple(sorted({int(sig) for sig in unblock_signals}))
+    unblock_snippet = ""
+    if unblock:
+        unblock_repr = repr(unblock)
+        unblock_snippet = (
+            f"_unblock = {unblock_repr}\n"
+            "if int(signal.SIGINT) in _unblock and "
+            "signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:\n"
+            "    signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+            "if hasattr(signal, 'pthread_sigmask'):\n"
+            "    signal.pthread_sigmask(signal.SIG_UNBLOCK, _unblock)\n"
+        )
     if sys.platform != "linux":
-        return list(argv)
+        if not unblock or not hasattr(signal, "pthread_sigmask"):
+            return list(argv)
+        trampoline = (
+            "import os, signal, sys\n"
+            "argv = sys.argv[1:]\n"
+            f"{unblock_snippet}"
+            "os.execvp(argv[0], argv)\n"
+        )
+        return [sys.executable, "-I", "-c", trampoline, *argv]
     # Run PR_SET_PDEATHSIG in a fresh isolated single-threaded process before
     # execvp rather than via preexec_fn after gz.sim/gz.transport spawn threads.
     trampoline = (
@@ -76,6 +107,7 @@ def linux_pdeathsig_command(argv: list[str]) -> list[str]:
         "    pass\n"
         "if os.getppid() != parent_pid:\n"
         "    os._exit(1)\n"
+        f"{unblock_snippet}"
         "os.execvp(argv[0], argv)\n"
     )
     return [sys.executable, "-I", "-c", trampoline, str(os.getpid()), *argv]
@@ -456,7 +488,8 @@ def is_valid_entity(entity: Any) -> bool:
 def signal_process_group(proc: Any, sig: int, *, fallback_kill: bool = False) -> bool:
     """Signal a worker's dedicated process group when it is still unreaped and a leader.
 
-    Returns True when a signal was sent (via ``os.killpg`` or ``proc.kill``).
+    Returns True when a signal was sent (via ``os.killpg`` or ``proc.kill`` /
+    ``proc.send_signal``).
     """
     if getattr(proc, "returncode", None) is not None:
         return False
@@ -470,7 +503,10 @@ def signal_process_group(proc: Any, sig: int, *, fallback_kill: bool = False) ->
             pass
     if fallback_kill:
         try:
-            proc.kill()
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.send_signal(sig)
         except OSError:
             return False
         return True
@@ -709,18 +745,29 @@ def write_atomic_bytes(
 
 
 @contextmanager
-def mask_stop_signals() -> Iterator[None]:
-    """Block SIGINT/SIGTERM while killing and reaping a child process."""
+def mask_stop_signals() -> Iterator[frozenset[int]]:
+    """Block SIGINT/SIGTERM while spawning, killing, or reaping a child process.
+
+    Yields the subset of ``{SIGINT, SIGTERM}`` that was not already blocked
+    before entering this context so callers can pass it to
+    ``linux_pdeathsig_command(..., unblock_signals=...)``.
+    """
     if not hasattr(signal, "pthread_sigmask"):
-        yield
+        yield frozenset()
         return
     sigs = {signal.SIGINT, signal.SIGTERM}
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
     try:
-        yield
+        newly_blocked = (
+            frozenset()
+            if old_mask is None
+            else frozenset(int(sig) for sig in sigs if sig not in old_mask)
+        )
+        yield newly_blocked
     finally:
-        with suppress(OSError, ValueError):
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        if old_mask is not None:
+            with suppress(OSError, ValueError):
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def read_bounded_worker_stdout(
@@ -784,7 +831,7 @@ def read_bounded_worker_stdout(
             else len(stdout.encode("utf-8"))
         )
         if size > max_bytes:
-            raise ValueError(f"{label} stdout exceeded size limit")
+            raise WorkerStdoutLimitError(f"{label} stdout exceeded size limit")
         return stdout
 
     deadline = time.monotonic() + timeout_s
@@ -810,7 +857,7 @@ def read_bounded_worker_stdout(
                 break
             buf.extend(chunk)
             if len(buf) > max_bytes:
-                raise ValueError(f"{label} stdout exceeded size limit")
+                raise WorkerStdoutLimitError(f"{label} stdout exceeded size limit")
     while True:
         remaining = max(0.0, deadline - time.monotonic())
         slice_timeout = min(remaining, MAX_WAIT_SLICE)

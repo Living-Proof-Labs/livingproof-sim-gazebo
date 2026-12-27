@@ -21,6 +21,7 @@ from livingproof_sim_gazebo._worker_errors import (
 from livingproof_sim_gazebo._worker_errors import (
     classify_png,
     linux_pdeathsig_command,
+    mask_stop_signals,
     read_regular_file_bytes,
     read_tail_text,
     signal_process_group,
@@ -28,6 +29,7 @@ from livingproof_sim_gazebo._worker_errors import (
 )
 
 MAX_RENDER_PNG_BYTES = 16 * 1024 * 1024
+RENDER_SIZE = (320, 240)
 
 
 class RenderInterrupted(Exception):
@@ -63,6 +65,10 @@ def _try_read_complete_frame(
         saw_incomplete_png = False
         saw_non_empty = False
         for image in images:
+            if not (deadline > time.monotonic()):
+                raise TimeoutError(
+                    "Gazebo camera did not produce a frame before the deadline"
+                )
             try:
                 frame_bytes = read_regular_file_bytes(
                     image, max_bytes=MAX_RENDER_PNG_BYTES, follow_symlinks=False
@@ -76,7 +82,11 @@ def _try_read_complete_frame(
             if not frame_bytes:
                 continue
             saw_non_empty = True
-            state = _classify_png(frame_bytes, max_bytes=MAX_RENDER_PNG_BYTES)
+            state = _classify_png(
+                frame_bytes,
+                max_bytes=MAX_RENDER_PNG_BYTES,
+                expected_size=RENDER_SIZE,
+            )
             if state == "valid":
                 if not (deadline > time.monotonic()):
                     raise TimeoutError(
@@ -105,8 +115,9 @@ def capture(output: Path, deadline: float) -> str:
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"
     if not (deadline > time.monotonic()):
         raise TimeoutError("Gazebo camera did not produce a frame before the deadline")
-    with tempfile.TemporaryDirectory(prefix="gazebo-render-") as temporary:
-        root = Path(temporary)
+    tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-render-")
+    try:
+        root = Path(tmp_dir.name)
         frames = root / "frames"
         frames.mkdir()
         world = root / "render.sdf"
@@ -149,11 +160,12 @@ def capture(output: Path, deadline: float) -> str:
             nonlocal spawning
             spawning = True
             try:
-                proc = factory()
-                if replace_index is None:
-                    processes.append(proc)
-                else:
-                    processes[replace_index] = proc
+                with mask_stop_signals() as newly_blocked:
+                    proc = factory(newly_blocked)
+                    if replace_index is None:
+                        processes.append(proc)
+                    else:
+                        processes[replace_index] = proc
             except BaseException:
                 if stopped_signal is not None:
                     raise RenderInterrupted(stopped_signal) from None
@@ -165,8 +177,14 @@ def capture(output: Path, deadline: float) -> str:
 
         previous = {}
         try:
-            for number in (signal.SIGINT, signal.SIGTERM):
-                previous[number] = signal.signal(number, interrupt)
+            with mask_stop_signals():
+                for number in (signal.SIGINT, signal.SIGTERM):
+                    prev_handler = signal.getsignal(number)
+                    if prev_handler is signal.SIG_IGN:
+                        continue
+                    previous_handler = prev_handler
+                    signal.signal(number, interrupt)
+                    previous[number] = previous_handler
             with (
                 (root / "server.log").open(
                     "w+", encoding="utf-8", errors="replace"
@@ -175,7 +193,7 @@ def capture(output: Path, deadline: float) -> str:
             ):
                 try:
                     _spawn_tracked(
-                        lambda: subprocess.Popen(
+                        lambda newly_blocked: subprocess.Popen(
                             linux_pdeathsig_command(
                                 [
                                     "gz",
@@ -186,7 +204,8 @@ def capture(output: Path, deadline: float) -> str:
                                     "--iterations",
                                     "1000",
                                     str(world),
-                                ]
+                                ],
+                                unblock_signals=newly_blocked,
                             ),
                             stdin=subprocess.DEVNULL,
                             stdout=log,
@@ -196,9 +215,12 @@ def capture(output: Path, deadline: float) -> str:
                         )
                     )
 
-                    def subscribe():
+                    def subscribe(newly_blocked):
                         return subprocess.Popen(
-                            linux_pdeathsig_command(["gz", "topic", "-e", "-t", topic]),
+                            linux_pdeathsig_command(
+                                ["gz", "topic", "-e", "-t", topic],
+                                unblock_signals=newly_blocked,
+                            ),
                             stdin=subprocess.DEVNULL,
                             stdout=null,
                             stderr=log,
@@ -239,24 +261,40 @@ def capture(output: Path, deadline: float) -> str:
                         "Gazebo camera did not produce a frame before the deadline"
                     )
                 finally:
-                    while True:
-                        try:
-                            for number in previous:
-                                signal.signal(number, signal.SIG_IGN)
-                            break
-                        except RenderInterrupted:
-                            continue
-                    for process in processes:
-                        signal_process_group(process, signal.SIGTERM)
-                    for process in processes:
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            signal_process_group(process, signal.SIGKILL)
-                            with suppress(subprocess.TimeoutExpired, OSError):
-                                process.wait(timeout=5)
-                        except OSError:
-                            pass
+                    with mask_stop_signals():
+                        while True:
+                            try:
+                                for number in previous:
+                                    signal.signal(number, signal.SIG_IGN)
+                                break
+                            except RenderInterrupted:
+                                continue
+                        for process in processes:
+                            with suppress(OSError):
+                                signal_process_group(process, signal.SIGTERM)
+                        for process in processes:
+                            try:
+                                process.wait(timeout=2)
+                            except (subprocess.TimeoutExpired, OSError, ValueError):
+                                try:
+                                    sent = signal_process_group(process, signal.SIGKILL)
+                                except OSError:
+                                    sent = False
+                                if (
+                                    not sent
+                                    and getattr(process, "returncode", None) is None
+                                    and hasattr(process, "kill")
+                                ):
+                                    with suppress(OSError):
+                                        process.kill()
+                                with suppress(
+                                    subprocess.TimeoutExpired, OSError, ValueError
+                                ):
+                                    process.wait(timeout=5)
         finally:
-            for number, handler in previous.items():
-                signal.signal(number, handler)
+            with mask_stop_signals():
+                for number, handler in previous.items():
+                    signal.signal(number, handler)
+    finally:
+        with suppress(OSError):
+            tmp_dir.cleanup()

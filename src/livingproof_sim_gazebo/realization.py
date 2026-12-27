@@ -3214,71 +3214,79 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             raise RuntimeError(
                 "Gazebo world worker setup failed (category=world_worker_setup_error)"
             ) from None
+        proc = None
         try:
-            proc = subprocess.Popen(
-                linux_pdeathsig_command(
-                    [
-                        sys.executable,
-                        "-m",
-                        "livingproof_sim_gazebo._world_worker",
-                        str(path),
-                        f"@{scenario_path}",
-                    ]
-                ),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=False,
-                env=env,
-                start_new_session=True,
-            )
-        except (OSError, ValueError, TypeError):
-            raise RuntimeError(
-                "Gazebo world worker could not be started "
-                "(category=world_worker_launch_error)"
-            ) from None
-        try:
-            raw_stdout = read_bounded_worker_stdout(
-                proc, float(timeout), MAX_JSON_FILE_BYTES, label="world worker"
-            )
-        except subprocess.TimeoutExpired:
-            with mask_stop_signals():
-                with suppress(OSError):
-                    _kill_worker_group(proc)
-                with suppress(
-                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
-                ):
-                    proc.wait(timeout=5)
-            raise RuntimeError(
-                f"Gazebo world worker timed out after {timeout:g}s "
-                "(category=world_worker_timeout)"
-            ) from None
-        except (OSError, ValueError, UnicodeError):
-            with mask_stop_signals():
-                with suppress(OSError):
-                    _kill_worker_group(proc)
-                with suppress(
-                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
-                ):
-                    proc.wait(timeout=5)
-            raise RuntimeError(
-                "Gazebo world worker I/O failed (category=world_worker_io_error)"
-            ) from None
-        except BaseException:
-            with mask_stop_signals():
-                with suppress(OSError):
-                    _kill_worker_group(proc)
-                with suppress(
-                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
-                ):
-                    proc.wait(timeout=5)
-            raise
+            try:
+                with mask_stop_signals() as newly_blocked:
+                    try:
+                        proc = subprocess.Popen(
+                            linux_pdeathsig_command(
+                                [
+                                    sys.executable,
+                                    "-m",
+                                    "livingproof_sim_gazebo._world_worker",
+                                    str(path),
+                                    f"@{scenario_path}",
+                                ],
+                                unblock_signals=newly_blocked,
+                            ),
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            text=False,
+                            env=env,
+                            start_new_session=True,
+                        )
+                    except (OSError, ValueError, TypeError):
+                        raise RuntimeError(
+                            "Gazebo world worker could not be started "
+                            "(category=world_worker_launch_error)"
+                        ) from None
+                raw_stdout = read_bounded_worker_stdout(
+                    proc, float(timeout), MAX_JSON_FILE_BYTES, label="world worker"
+                )
+            except subprocess.TimeoutExpired:
+                if proc is not None:
+                    with mask_stop_signals():
+                        with suppress(OSError):
+                            _kill_worker_group(proc)
+                        with suppress(
+                            subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                        ):
+                            proc.wait(timeout=5)
+                raise RuntimeError(
+                    f"Gazebo world worker timed out after {timeout:g}s "
+                    "(category=world_worker_timeout)"
+                ) from None
+            except (OSError, ValueError, UnicodeError):
+                if proc is not None:
+                    with mask_stop_signals():
+                        with suppress(OSError):
+                            _kill_worker_group(proc)
+                        with suppress(
+                            subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                        ):
+                            proc.wait(timeout=5)
+                raise RuntimeError(
+                    "Gazebo world worker I/O failed (category=world_worker_io_error)"
+                ) from None
+            except BaseException:
+                if proc is not None:
+                    with mask_stop_signals():
+                        with suppress(OSError):
+                            _kill_worker_group(proc)
+                        with suppress(
+                            subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                        ):
+                            proc.wait(timeout=5)
+                raise
         finally:
-            for stream_name in ("stdout", "stderr"):
-                stream = getattr(proc, stream_name, None)
-                if stream is not None and not getattr(stream, "closed", True):
-                    with suppress(OSError):
-                        stream.close()
+            if proc is not None:
+                for stream_name in ("stdout", "stderr"):
+                    stream = getattr(proc, stream_name, None)
+                    if stream is not None and not getattr(stream, "closed", True):
+                        with suppress(OSError):
+                            stream.close()
     finally:
         if tmp_dir is not None:
             with suppress(OSError):

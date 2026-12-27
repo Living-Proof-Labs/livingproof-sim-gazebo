@@ -2809,12 +2809,12 @@ def test_encoder_abort_suppresses_unlink_oserror_and_render_waits_for_iend(
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
 
-    _ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    _ihdr = struct.pack(">IIBBBBB", 320, 240, 8, 2, 0, 0, 0)
     out_ok = tmp_path / "complete.png"
     valid_png = (
         b"\x89PNG\r\n\x1a\n"
         + _png_chunk(b"IHDR", _ihdr)
-        + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+        + _png_chunk(b"IDAT", zlib.compress((b"\x00" + b"\x00\x00\x00" * 320) * 240))
         + _png_chunk(b"IEND", b"")
     )
     state = {"frame_path": None, "sleeps": 0}

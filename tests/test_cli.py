@@ -9,7 +9,7 @@ import sys
 import zlib
 
 
-def _make_test_png(width: int = 1, height: int = 1) -> bytes:
+def _make_test_png(width: int = 320, height: int = 240) -> bytes:
     def _chunk(ctype: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
@@ -21,6 +21,21 @@ def _make_test_png(width: int = 1, height: int = 1) -> bytes:
         + _chunk(b"IHDR", ihdr)
         + _chunk(b"IDAT", zlib.compress(raw * height))
         + _chunk(b"IEND", b"")
+    )
+
+
+def _valid_evidence_json(steps: int = 1) -> str:
+    return (
+        json.dumps(
+            {
+                "world_sha256": "0" * 64,
+                "steps": steps,
+                "timestep_seconds": 0.001,
+                "simulation_time_seconds": steps * 0.001,
+                "trajectory": [{"step": i, "z_m": 1.0} for i in range(1, steps + 1)],
+            }
+        )
+        + "\n"
     )
 
 
@@ -569,7 +584,7 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="Gazebo stopped before producing"):
         render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
     assert render_killed == [(602, signal.SIGTERM), (602, signal.SIGKILL)]
-    assert waits == [(601, 2), (602, 2), (602, 5)]
+    assert waits == [(601, 2), (601, 5), (602, 2), (602, 5)]
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
 
@@ -612,7 +627,7 @@ def test_cli_normal_exit_ignores_signals_while_closing_and_render_retries_sig_ig
             self.stderr = _Stream("stderr")
 
         def communicate(self, timeout=None):
-            return '{"steps": 1}\n', ""
+            return _valid_evidence_json(1), ""
 
     out_path = tmp_path / "traj.json"
     monkeypatch.setattr(cli, "identity", lambda _t: {"version": "0.0.0"})
@@ -716,7 +731,7 @@ def test_cli_help_stderr_cap_atomic_output_and_worker_steps_cap(
         returncode = 0
 
         def communicate(self, timeout=None):
-            return ('{"steps": 1}\n', "")
+            return (_valid_evidence_json(1), "")
 
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _OkProc())
     monkeypatch.setattr(
@@ -934,11 +949,13 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch, capsys
 
     real_popen = cli.subprocess.Popen
     observed_blocked = []
+    observed_cmds = []
 
     def _spy_popen(*args, **kwargs):
         cmd = args[0] if args else kwargs.get("args", ())
         if isinstance(cmd, (list, tuple)) and "livingproof_sim_gazebo._worker" in cmd:
             events.append(("popen",))
+            observed_cmds.append(cmd)
             if hasattr(signal, "pthread_sigmask"):
                 observed_blocked.append(
                     set(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
@@ -959,10 +976,10 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch, capsys
     assert signal.SIGINT in sig_events_before
     assert signal.SIGTERM in sig_events_before
     if hasattr(signal, "pthread_sigmask"):
-        assert observed_blocked == [
-            set(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
-            - {signal.SIGINT, signal.SIGTERM}
-        ]
+        initial_blocked = set(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+        assert observed_blocked == [initial_blocked | {signal.SIGINT, signal.SIGTERM}]
+        if not {signal.SIGINT, signal.SIGTERM}.issubset(initial_blocked):
+            assert observed_cmds and "SIG_UNBLOCK" in observed_cmds[0][3]
     assert signal.getsignal(signal.SIGINT) is prior_sigint
     assert signal.getsignal(signal.SIGTERM) is prior_sigterm
 
@@ -1339,7 +1356,7 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
             comm_calls["n"] += 1
             if comm_calls["n"] == 1:
                 raise subprocess.TimeoutExpired(self.args, timeout)
-            return ('{"steps": 1, "trajectory": []}\n', "")
+            return (_valid_evidence_json(1), "")
 
     def _ok_popen(*_a, **kw):
         seen_stdin.append(kw.get("stdin"))
@@ -1536,7 +1553,7 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
         stderr = None
 
         def communicate(self, timeout=None):
-            return '{"steps": 1}\n', ""
+            return _valid_evidence_json(1), ""
 
     prev_int = signal.getsignal(signal.SIGINT)
     prev_term = signal.getsignal(signal.SIGTERM)
@@ -2259,7 +2276,7 @@ def test_strict_png_validation_render_guards_and_cli_nul_pdeathsig(
         stderr = None
 
         def communicate(self, timeout=None):
-            return '{"trajectory": []}\n', ""
+            return _valid_evidence_json(1000), ""
 
     def _capture_popen(cmd, **_kw):
         seen_cmds.append(cmd)
@@ -2395,9 +2412,14 @@ def test_cli_closes_stdout_before_sigterm_wait_on_overflow(monkeypatch, capsys):
     )
     real_popen = subprocess.Popen
 
-    def _spawn_flooder(*_args, **kwargs):
+    def _spawn_flooder(cmd, **kwargs):
+        if cmd[:3] == [sys.executable, "-I", "-c"]:
+            prefix_len = 5 if "parent_pid = int(sys.argv[1])" in cmd[3] else 4
+            wrapped = [*cmd[:prefix_len], sys.executable, "-c", child_code]
+        else:
+            wrapped = [sys.executable, "-c", child_code]
         return real_popen(
-            [sys.executable, "-c", child_code],
+            wrapped,
             stdin=kwargs["stdin"],
             stdout=kwargs["stdout"],
             stderr=kwargs["stderr"],
@@ -2419,3 +2441,340 @@ def test_cli_closes_stdout_before_sigterm_wait_on_overflow(monkeypatch, capsys):
         f"expected clean BrokenPipe exit without 2s stall, took {elapsed:.3f}s"
     )
     assert "invalid evidence" in capsys.readouterr().err
+
+
+def test_mask_stop_signals_and_linux_pdeathsig_unblock_behavior(monkeypatch):
+    import signal
+
+    from livingproof_sim_gazebo._worker_errors import (
+        linux_pdeathsig_command,
+        mask_stop_signals,
+    )
+
+    if not hasattr(signal, "pthread_sigmask"):
+        return
+
+    inspect_code = (
+        "import json, signal\n"
+        "blocked = sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))\n"
+        "print(json.dumps({"
+        "'blocked': blocked, "
+        "'sigint_ign': signal.getsignal(signal.SIGINT) is signal.SIG_IGN, "
+        "'sigterm_ign': signal.getsignal(signal.SIGTERM) is signal.SIG_IGN"
+        "}))\n"
+    )
+
+    prev_int = signal.getsignal(signal.SIGINT)
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        # 1. Parent masks SIGINT/SIGTERM while spawning; trampoline unblocks newly_blocked.
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT, signal.SIGTERM})
+        with mask_stop_signals() as newly_blocked:
+            assert int(signal.SIGINT) in newly_blocked
+            assert int(signal.SIGTERM) in newly_blocked
+            cmd = linux_pdeathsig_command(
+                [sys.executable, "-c", inspect_code],
+                unblock_signals=newly_blocked,
+            )
+            out = subprocess.check_output(cmd, text=True, timeout=5)
+        info = json.loads(out)
+        assert int(signal.SIGINT) not in info["blocked"]
+        assert int(signal.SIGTERM) not in info["blocked"]
+
+        # 2. SIG_IGN dispositions stay ignored after unblocking in the child.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        with mask_stop_signals() as newly_blocked:
+            cmd = linux_pdeathsig_command(
+                [sys.executable, "-c", inspect_code],
+                unblock_signals=newly_blocked,
+            )
+            out = subprocess.check_output(cmd, text=True, timeout=5)
+        info = json.loads(out)
+        assert int(signal.SIGINT) not in info["blocked"]
+        assert int(signal.SIGTERM) not in info["blocked"]
+        assert info["sigint_ign"] is True
+        assert info["sigterm_ign"] is True
+
+        # 3. Caller-pre-blocked SIGTERM stays blocked in the child.
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+        with mask_stop_signals() as newly_blocked:
+            assert int(signal.SIGINT) in newly_blocked
+            assert int(signal.SIGTERM) not in newly_blocked
+            cmd = linux_pdeathsig_command(
+                [sys.executable, "-c", inspect_code],
+                unblock_signals=newly_blocked,
+            )
+            out = subprocess.check_output(cmd, text=True, timeout=5)
+        info = json.loads(out)
+        assert int(signal.SIGINT) not in info["blocked"]
+        assert int(signal.SIGTERM) in info["blocked"]
+    finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+
+    # 4. Non-Linux POSIX uses an unblock-only trampoline when unblock_signals is non-empty.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    cmd_unblock = linux_pdeathsig_command(
+        ["echo", "ok"], unblock_signals=(signal.SIGTERM,)
+    )
+    assert cmd_unblock[:3] == [sys.executable, "-I", "-c"]
+    assert "prctl" not in cmd_unblock[3]
+    assert "SIG_UNBLOCK" in cmd_unblock[3]
+    assert cmd_unblock[-2:] == ["echo", "ok"]
+    assert linux_pdeathsig_command(["echo", "ok"]) == ["echo", "ok"]
+
+
+def test_cli_evidence_validation_strict_utf8_limit_error_and_write_sig_ign(
+    tmp_path, monkeypatch, capsys
+):
+    import signal
+
+    from livingproof_sim_gazebo import cli
+    from livingproof_sim_gazebo._worker_errors import (
+        WorkerStdoutLimitError,
+        read_bounded_worker_stdout,
+    )
+
+    monkeypatch.setattr(
+        cli, "identity", lambda _t=10: {"engine": "Gazebo Sim, version 8.0.0"}
+    )
+    base = {
+        "world_sha256": "a" * 64,
+        "steps": 1,
+        "timestep_seconds": 0.001,
+        "simulation_time_seconds": 0.001,
+        "trajectory": [{"step": 1, "z_m": 0.5}],
+    }
+    bad_payloads = [
+        {},
+        {**base, "steps": 2},
+        {**base, "steps": True},
+        {**base, "world_sha256": "A" * 64},
+        {**base, "world_sha256": "0" * 63},
+        {**base, "timestep_seconds": 0},
+        {**base, "timestep_seconds": 10**400},
+        {**base, "simulation_time_seconds": True},
+        {**base, "simulation_time_seconds": 10**400},
+        {**base, "trajectory": []},
+        {**base, "trajectory": [{"step": 0, "z_m": 0.5}]},
+        {**base, "trajectory": [{"step": True, "z_m": 0.5}]},
+        {**base, "trajectory": [{"step": 1, "z_m": False}]},
+        {**base, "trajectory": [{"step": 1, "z_m": 10**400}]},
+        {**base, "trajectory": [{"step": 1, "z_m": 0.5, "extra": 1}]},
+        {**base, "render_sha256": "f" * 64},
+    ]
+    assert (
+        cli._validate_evidence(
+            {
+                **base,
+                "steps": 2,
+                "trajectory": [
+                    {"step": 1, "z_m": 0.5},
+                    {"step": 1, "z_m": 0.4},
+                ],
+            },
+            2,
+        )
+        is False
+    )
+    assert (
+        cli._validate_evidence(
+            {
+                **base,
+                "steps": 2,
+                "trajectory": [
+                    {"step": 2, "z_m": 0.5},
+                    {"step": 1, "z_m": 0.4},
+                ],
+            },
+            2,
+        )
+        is False
+    )
+
+    class _RawProc:
+        args = ("_worker",)
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def __init__(self, out):
+            self._out = out
+
+        def communicate(self, timeout=None):
+            return self._out, ""
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    for payload in bad_payloads:
+        text = json.dumps(payload) + "\n"
+        monkeypatch.setattr(
+            cli.subprocess, "Popen", lambda *a, t=text, **kw: _RawProc(t)
+        )
+        assert cli.main() == 2, f"expected rejection for {payload!r}"
+        assert "invalid evidence" in capsys.readouterr().err
+
+    # Invalid UTF-8 bytes fail closed instead of replacing with U+FFFD.
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _RawProc(b"\xff\xfe"))
+    assert cli.main() == 2
+    assert "invalid evidence" in capsys.readouterr().err
+
+    # read_bounded_worker_stdout raises WorkerStdoutLimitError (subclass of ValueError)
+    # on both non-fd and fd paths, and cli.main() maps it to exit 2 regardless of text.
+    class _StrProc:
+        args = ("w",)
+        stdout = None
+
+        def communicate(self, timeout=None):
+            return "x" * 20, ""
+
+    import pytest
+
+    with pytest.raises(WorkerStdoutLimitError):
+        read_bounded_worker_stdout(_StrProc(), 1.0, 4, label="worker")
+
+    def _custom_limit(*_a, **_kw):
+        raise WorkerStdoutLimitError("custom message without old substring")
+
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", _custom_limit)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _RawProc(""))
+    assert cli.main() == 2
+    assert "invalid evidence" in capsys.readouterr().err
+
+    # Inherited SIG_IGN is preserved across the --output atomic-write block too.
+    monkeypatch.undo()
+    monkeypatch.setattr(
+        cli, "identity", lambda _t=10: {"engine": "Gazebo Sim, version 8.0.0"}
+    )
+    out_file = tmp_path / "sigign.json"
+    installed = []
+    real_signal = signal.signal
+    orig_getsignal = signal.getsignal
+    monkeypatch.setattr(
+        cli.signal,
+        "getsignal",
+        lambda n: (
+            signal.SIG_IGN
+            if n in (signal.SIGINT, signal.SIGTERM)
+            else orig_getsignal(n)
+        ),
+    )
+    monkeypatch.setattr(
+        cli.signal,
+        "signal",
+        lambda n, h: installed.append((n, h)) or real_signal(n, h),
+    )
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda *a, **kw: _RawProc(_valid_evidence_json(1))
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--output", str(out_file)],
+    )
+    assert cli.main() == 0
+    assert installed == []
+    assert json.loads(out_file.read_text(encoding="utf-8"))["steps"] == 1
+
+
+def test_render_size_sig_ign_fallback_kill_and_signal_helpers(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    import pytest
+
+    from livingproof_sim_gazebo import render
+    from livingproof_sim_gazebo._worker_errors import signal_process_group
+
+    # 1. _try_read_complete_frame rejects wrong dimensions (1x1, 321x240) and checks deadline.
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    for dims in ((1, 1), (321, 240)):
+        (frames / "001.png").write_bytes(_make_test_png(*dims))
+        with pytest.raises(RuntimeError, match="camera output was not a PNG"):
+            render._try_read_complete_frame(
+                frames, tmp_path / "out.png", time.monotonic() + 5.0, allow_wait=False
+            )
+    with pytest.raises(TimeoutError, match="deadline"):
+        render._try_read_complete_frame(
+            frames, tmp_path / "out.png", time.monotonic() - 1.0, allow_wait=False
+        )
+
+    # 2. render.capture preserves SIG_IGN and falls back to process.kill() when killpg fails.
+    installed = []
+    kills = []
+    waits = []
+    orig_getsignal = signal.getsignal
+    real_signal = signal.signal
+
+    class _KillableProc:
+        def __init__(self, cmd, **_kw):
+            self.pid = 801 if cmd[cmd.index("gz") + 1] == "sim" else 802
+            self.returncode = None
+
+        def poll(self):
+            return 1 if self.pid == 801 else None
+
+        def kill(self):
+            kills.append(self.pid)
+            self.returncode = -signal.SIGKILL
+
+        def wait(self, timeout=None):
+            waits.append((self.pid, timeout))
+            if timeout == 2:
+                raise subprocess.TimeoutExpired("gz", 2)
+            return 0
+
+    monkeypatch.setattr(
+        render.signal,
+        "getsignal",
+        lambda n: (
+            signal.SIG_IGN
+            if n in (signal.SIGINT, signal.SIGTERM)
+            else orig_getsignal(n)
+        ),
+    )
+    monkeypatch.setattr(
+        render.signal,
+        "signal",
+        lambda n, h: installed.append((n, h)) or real_signal(n, h),
+    )
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: False)
+    monkeypatch.setattr(render.subprocess, "Popen", _KillableProc)
+    with pytest.raises(RuntimeError, match="Gazebo stopped before producing"):
+        render.capture(tmp_path / "out.png", time.monotonic() + 5.0)
+    assert installed == []
+    assert kills == [801, 802]
+    assert waits == [(801, 2), (801, 5), (802, 2), (802, 5)]
+
+    # 3. signal_process_group(..., fallback_kill=True) sends the requested signal.
+    sent = []
+
+    class _NonLeader:
+        pid = 900
+        returncode = None
+
+        def send_signal(self, sig):
+            sent.append(("send_signal", sig))
+
+        def kill(self):
+            sent.append(("kill", signal.SIGKILL))
+
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 1)
+    assert (
+        signal_process_group(_NonLeader(), signal.SIGTERM, fallback_kill=True) is True
+    )
+    assert (
+        signal_process_group(_NonLeader(), signal.SIGKILL, fallback_kill=True) is True
+    )
+    assert sent == [
+        ("send_signal", signal.SIGTERM),
+        ("kill", signal.SIGKILL),
+    ]
