@@ -426,8 +426,6 @@ def _same_unvalidated_value(left, right) -> bool:
                 )
             elif a_type in _EXACT_SCALAR_TYPES:
                 result, result_dep = (a == b), inf_dep
-            elif a is b:
-                result, result_dep = True, inf_dep
             elif a_type in (list, tuple):
                 if len(a) != len(b):
                     result, result_dep = False, inf_dep

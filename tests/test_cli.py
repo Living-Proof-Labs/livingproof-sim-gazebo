@@ -1585,11 +1585,11 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
 
     def _sleep(_secs):
         sleeps["n"] += 1
-        if sleeps["n"] == 1:
+        if sleeps["n"] == 2:
             (frames_ref["dir"] / "002.png").write_bytes(
                 render._PNG_SIGNATURE + b"writing"
             )
-        elif sleeps["n"] == 3:
+        elif sleeps["n"] == 4:
             (frames_ref["dir"] / "002.png").write_bytes(valid_png)
 
     monkeypatch.setattr(render, "write_atomic_bytes", _spy_write)
@@ -1601,7 +1601,7 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
     render.capture(out_png, target_deadline)
     assert out_png.read_bytes() == valid_png
     assert render_deadlines == [target_deadline]
-    assert sleeps["n"] >= 3
+    assert sleeps["n"] >= 4
     if sys.platform == "linux":
         for cmd in seen_cmds:
             assert cmd[0] == sys.executable
