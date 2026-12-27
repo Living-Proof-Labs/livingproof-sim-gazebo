@@ -17,8 +17,8 @@ import tempfile
 import threading
 import time
 import zlib
-from collections.abc import Mapping
-from contextlib import suppress
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -704,3 +704,18 @@ def write_atomic_bytes(
             finally:
                 if prev_mask is not None:
                     signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+
+
+@contextmanager
+def mask_stop_signals() -> Iterator[None]:
+    """Block SIGINT/SIGTERM while killing and reaping a child process."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    sigs = {signal.SIGINT, signal.SIGTERM}
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        yield
+    finally:
+        with suppress(OSError, ValueError):
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)

@@ -4654,14 +4654,14 @@ def step_control_period(
             category="server_run_failed",
         )
     step_updates = int(state.get("step_updates", 0))
-    if step_updates < period_steps:
+    if step_updates != period_steps:
         raise _CategorizedWorkerError(
             f"Gazebo step recorded {step_updates} updates, expected {period_steps}",
             category="step_incomplete",
         )
     end_iterations = int(state.get("iterations", 0))
     advanced_iterations = end_iterations - start_iterations
-    if advanced_iterations < period_steps:
+    if advanced_iterations != period_steps:
         raise RuntimeError(
             f"Gazebo step advanced {advanced_iterations} iterations, "
             f"expected {period_steps}"
@@ -4700,6 +4700,7 @@ class ScreencastRecorder:
             Path(config["media_dir"]), config["file_name"]
         )
         self._feed = None
+        self._mover = None
         self._topic_echo = None
         self._paused_server_started = False
         self._last_time_s = 0.0
@@ -4734,6 +4735,10 @@ class ScreencastRecorder:
             if self._topic_echo is not None:
                 with suppress(BaseException):
                     self._stop_topic_echo()
+            if self._mover is not None and hasattr(self._mover, "close"):
+                with suppress(BaseException):
+                    self._mover.close()
+                self._mover = None
             if self._feed is not None and hasattr(self._feed, "close"):
                 with suppress(BaseException):
                     self._feed.close()
@@ -5032,10 +5037,17 @@ class ScreencastRecorder:
                 try:
                     self._stop_topic_echo()
                 finally:
-                    feed = getattr(self, "_feed", None)
-                    if feed is not None and hasattr(feed, "close"):
-                        with suppress(BaseException):
-                            feed.close()
+                    try:
+                        mover = getattr(self, "_mover", None)
+                        self._mover = None
+                        if mover is not None and hasattr(mover, "close"):
+                            with suppress(BaseException):
+                                mover.close()
+                    finally:
+                        feed = getattr(self, "_feed", None)
+                        if feed is not None and hasattr(feed, "close"):
+                            with suppress(BaseException):
+                                feed.close()
 
     def abort(self) -> None:
         if self._done:
@@ -5045,13 +5057,20 @@ class ScreencastRecorder:
             self._stop_topic_echo()
         finally:
             try:
-                feed = getattr(self, "_feed", None)
-                if feed is not None and hasattr(feed, "close"):
+                mover = getattr(self, "_mover", None)
+                self._mover = None
+                if mover is not None and hasattr(mover, "close"):
                     with suppress(BaseException):
-                        feed.close()
+                        mover.close()
             finally:
-                with suppress(BaseException):
-                    self._encoder.abort()
+                try:
+                    feed = getattr(self, "_feed", None)
+                    if feed is not None and hasattr(feed, "close"):
+                        with suppress(BaseException):
+                            feed.close()
+                finally:
+                    with suppress(BaseException):
+                        self._encoder.abort()
 
 
 def _emit_worker_error(stdout: Any, category: str) -> None:
@@ -5511,13 +5530,7 @@ def main() -> None:
         raise TypeError(
             f"meta.json must contain a JSON object, got {type(meta).__name__}"
         )
-    configure_transport_env()
-    import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
-    from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
-
     if meta.get("screencast"):
-        import os
-
         # Match the headless camera CLI, which renders with gz sim --headless-rendering.
         os.environ["DISPLAY"] = ""
         os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
@@ -5532,6 +5545,10 @@ def main() -> None:
                 not os.path.isdir(cache_home) or not os.access(cache_home, os.W_OK)
             ):
                 os.environ["XDG_CACHE_HOME"] = str(Path(sys.argv[1]).resolve().parent)
+    configure_transport_env()
+    import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
+    from gz.sim8 import Joint, Link, Model, TestFixture, World, world_entity
+
     model_name: str = meta["model_name"]
     base_body: str = meta["base_body"]
     joints_meta: list[dict[str, Any]] = meta["joints"]
@@ -5665,18 +5682,28 @@ def main() -> None:
             raise SystemExit(1) from exc
     prev_sigterm = None
     installed_sigterm = False
+    _ignore_sigterm = lambda: None
     if cast is not None:
-        import threading
+        try:
+            import threading
 
-        if (
-            threading.current_thread() is threading.main_thread()
-            and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
-        ):
-            _terminate, _ignore_sigterm = _make_sigterm_guard()
+            if (
+                threading.current_thread() is threading.main_thread()
+                and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
+            ):
+                _terminate, _ignore_sigterm = _make_sigterm_guard()
 
-            prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
-            installed_sigterm = True
-            cast._on_teardown = _ignore_sigterm
+                prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
+                installed_sigterm = True
+                cast._on_teardown = _ignore_sigterm
+        except BaseException:
+            if installed_sigterm:
+                _ignore_sigterm()
+            with suppress(BaseException):
+                cast.abort()
+            if installed_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            raise
     try:
         try:
             stopped_cleanly = run_command_loop(
@@ -5691,7 +5718,8 @@ def main() -> None:
             if installed_sigterm:
                 _ignore_sigterm()
             if cast is not None:
-                cast.abort()
+                with suppress(BaseException):
+                    cast.abort()
             raise
         if cast is not None:
             if stopped_cleanly:
@@ -5700,6 +5728,8 @@ def main() -> None:
                 except Exception as exc:
                     if installed_sigterm:
                         _ignore_sigterm()
+                    with suppress(BaseException):
+                        cast.abort()
                     _report_local_stderr(
                         f"screencast finish error: {type(exc).__name__}: {exc}"
                     )
@@ -5719,7 +5749,8 @@ def main() -> None:
             else:
                 if installed_sigterm:
                     _ignore_sigterm()
-                cast.abort()
+                with suppress(BaseException):
+                    cast.abort()
     finally:
         if installed_sigterm and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)

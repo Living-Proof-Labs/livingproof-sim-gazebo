@@ -3176,3 +3176,121 @@ def test_read_tail_text_and_read_media_result_reject_symlinks(tmp_path):
     assert sim_mod._read_media_result(link) is None
     assert sim_mod._read_media_result(oversized) is None
     assert sim_mod._read_media_result(secret) == {"path": "out.webm"}
+
+
+def test_ipc_strict_utf8_wait_s_killed_abort_wait_failed_and_bounded_stdout(
+    monkeypatch, tmp_path
+):
+    import io
+    import os
+    import subprocess
+    import sys
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    # 1. Invalid UTF-8 inside an otherwise-JSON line maps to invalid_json.
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b'{"ok": true, "values": {"x": "\xff"}}\n')
+    os.close(w_fd)
+    r_file = os.fdopen(r_fd, "rb", buffering=0)
+    try:
+        proc = type(
+            "_P",
+            (),
+            {
+                "stdout": r_file,
+                "stdin": None,
+                "stderr": None,
+                "returncode": None,
+                "wait": lambda self, timeout=None: 1,
+                "poll": lambda self: 1,
+            },
+        )()
+        sess = sim_mod._RobotWorkerSession(proc, tmp_path / "missing.log")
+        monkeypatch.setattr(sim_mod, "_kill_process_group", lambda *_a, **_kw: False)
+        with pytest.raises(RuntimeError, match="category=invalid_json"):
+            sess.read_observation()
+    finally:
+        r_file.close()
+
+    # 2. Custom timeout_s formats into timeout message.
+    r_fd2, w_fd2 = os.pipe()
+    r_file2 = os.fdopen(r_fd2, "rb", buffering=0)
+    try:
+        proc2 = type(
+            "_P2",
+            (),
+            {
+                "stdout": r_file2,
+                "stdin": None,
+                "stderr": None,
+                "returncode": None,
+                "wait": lambda self, timeout=None: -9,
+                "poll": lambda self: -9,
+            },
+        )()
+        sess2 = sim_mod._RobotWorkerSession(proc2, tmp_path / "missing.log")
+        monkeypatch.setattr(sim_mod, "_kill_process_group", lambda *_a, **_kw: True)
+        with pytest.raises(RuntimeError, match=r"timed out after 0\.05s"):
+            sess2.read_observation(timeout_s=0.05)
+    finally:
+        r_file2.close()
+        os.close(w_fd2)
+
+    # 3. abort() skips stdin write once worker is already force-killed.
+    writes: list[bytes] = []
+
+    class _FakeStdin:
+        closed = False
+
+        def write(self, data):
+            writes.append(data)
+
+        def close(self):
+            self.closed = True
+
+    proc3 = type(
+        "_P3",
+        (),
+        {
+            "stdin": _FakeStdin(),
+            "stdout": None,
+            "stderr": None,
+            "returncode": -9,
+        },
+    )()
+    sess3 = sim_mod._RobotWorkerSession(proc3, tmp_path / "missing.log")
+    sess3._killed = True
+    sess3.abort()
+    assert writes == []
+    assert proc3.stdin.closed is True
+
+    # 4. Open-loop _read_bounded_worker_stdout rejects oversize POSIX stdout.
+    big_proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdout.write('x' * 2048)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="exceeded size limit"):
+            sim_mod._read_bounded_worker_stdout(big_proc, 5.0, 1024)
+    finally:
+        big_proc.kill()
+        big_proc.wait(timeout=5)
+        if big_proc.stdout is not None:
+            big_proc.stdout.close()
+
+    # 5. wait() raising OSError in close() fails closed in _robot_loop.
+    class _WaitErrProc:
+        stdin = io.BytesIO()
+        stdout = None
+        stderr = None
+        returncode = None
+
+        def wait(self, timeout=None):
+            raise OSError("ECHILD")
+
+    sess4 = sim_mod._RobotWorkerSession(_WaitErrProc(), tmp_path / "missing.log")
+    sess4.close()
+    assert sess4._wait_failed is True

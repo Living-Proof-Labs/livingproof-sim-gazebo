@@ -255,9 +255,9 @@ class Encoder:
                 raise ValueError(
                     f"screencast frame time_s must be finite, got {time_s!r}"
                 ) from exc
-            if not math.isfinite(ftime) or not math.isfinite(scaled):
+            if not math.isfinite(ftime) or not math.isfinite(scaled) or ftime < 0.0:
                 raise ValueError(
-                    f"screencast frame time_s must be finite, got {time_s!r}"
+                    f"screencast frame time_s must be finite and non-negative, got {time_s!r}"
                 )
             pts = round(scaled)
             if pts > max_pts:
@@ -512,7 +512,10 @@ class CameraMover:
             req.orientation.z,
         ) = pose[3], pose[4], pose[5], pose[6]
         executed, response = self._node.request(self._service, req, Pose, Boolean, 1000)
-        return bool(executed and response.data)
+        return bool(executed and response is not None and response.data)
+
+    def close(self) -> None:
+        self._node = None
 
 
 def saved_frames(directory: Path) -> list[Path]:
