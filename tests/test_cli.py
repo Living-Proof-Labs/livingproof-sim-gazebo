@@ -830,10 +830,14 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
         assert target.read_bytes() == b"original"
         assert list(tmp_path.glob("*.tmp")) == []
 
-    real_fdopen = os.fdopen
+    import builtins
 
-    def _fail_write_fdopen(fd, mode="r", *args, **kwargs):
-        fh = real_fdopen(fd, mode, *args, **kwargs)
+    real_open = builtins.open
+
+    def _fail_write_open(fd, mode="r", *args, **kwargs):
+        if isinstance(fd, int):
+            assert kwargs.get("closefd") is False
+        fh = real_open(fd, mode, *args, **kwargs)
 
         class _BoomFile:
             def __enter__(self):
@@ -851,10 +855,10 @@ def test_write_atomic_bytes_permissions_and_signal_mask(tmp_path, monkeypatch):
 
         return _BoomFile()
 
-    monkeypatch.setattr(os, "fdopen", _fail_write_fdopen)
+    monkeypatch.setattr(builtins, "open", _fail_write_open)
     with pytest.raises(OSError, match="disk full"):
         _worker_errors.write_atomic_bytes(target, b"updated")
-    monkeypatch.setattr(os, "fdopen", real_fdopen)
+    monkeypatch.setattr(builtins, "open", real_open)
     assert target.read_bytes() == b"original"
     assert list(tmp_path.glob("*.tmp")) == []
 
@@ -1653,26 +1657,33 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
 
     monkeypatch.setattr(we.selectors, "PollSelector", _SpySelector)
     chunks: list[bytes] = []
-    reader_ready = threading.Event()
+    rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
 
     def _reader():
-        reader_ready.set()
-        fd = os.open(fifo, os.O_RDONLY)
+        import select
+
         time.sleep(0.05)
-        try:
-            while True:
-                buf = os.read(fd, 65536)
-                if not buf:
-                    break
-                chunks.append(buf)
-        finally:
-            os.close(fd)
+        while True:
+            ready, _, _ = select.select([rfd], [], [], 2.0)
+            if not ready:
+                break
+            try:
+                buf = os.read(rfd, 65536)
+            except BlockingIOError:
+                continue
+            if not buf:
+                break
+            chunks.append(buf)
 
     t = threading.Thread(target=_reader, daemon=True)
     t.start()
-    reader_ready.wait(timeout=2.0)
-    we.write_atomic_bytes(fifo, payload, deadline=time.monotonic() + 1_000_000_000.0)
-    t.join(timeout=2.0)
+    try:
+        we.write_atomic_bytes(
+            fifo, payload, deadline=time.monotonic() + 1_000_000_000.0
+        )
+    finally:
+        t.join(timeout=2.0)
+        os.close(rfd)
     assert not t.is_alive()
     assert b"".join(chunks) == payload
     assert seen_timeouts and max(seen_timeouts) <= we.MAX_WAIT_SLICE
@@ -1700,14 +1711,14 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
     finally:
         os.close(w_fd)
 
-    # Atomic replace, dir fsync, fdopen handoff, and error cleanup run with signals blocked.
+    # Atomic close, replace, dir fsync, and error cleanup run with signals blocked.
     if hasattr(signal, "pthread_sigmask"):
         blocked_depth = 0
         events: list[tuple[str, bool]] = []
         real_mask = signal.pthread_sigmask
         real_replace = we.os.replace
         real_fsync = we.os.fsync
-        real_fdopen = we.os.fdopen
+        real_close = we.os.close
         real_unlink = we.Path.unlink
 
         def _spy_mask(how, mask):
@@ -1726,9 +1737,9 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
             events.append(("fsync", blocked_depth > 0))
             return real_fsync(fd)
 
-        def _spy_fdopen(fd, *a, **kw):
-            events.append(("fdopen", blocked_depth > 0))
-            return real_fdopen(fd, *a, **kw)
+        def _spy_close(fd):
+            events.append(("close", blocked_depth > 0))
+            return real_close(fd)
 
         def _spy_unlink(self, *a, **kw):
             events.append(("unlink", blocked_depth > 0))
@@ -1737,12 +1748,12 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
         monkeypatch.setattr(we.signal, "pthread_sigmask", _spy_mask)
         monkeypatch.setattr(we.os, "replace", _spy_replace)
         monkeypatch.setattr(we.os, "fsync", _spy_fsync)
-        monkeypatch.setattr(we.os, "fdopen", _spy_fdopen)
+        monkeypatch.setattr(we.os, "close", _spy_close)
         monkeypatch.setattr(we.Path, "unlink", _spy_unlink)
         out = tmp_path / "masked.json"
         we.write_atomic_bytes(out, b"{}")
         assert out.read_bytes() == b"{}"
-        assert ("fdopen", True) in events
+        assert ("close", True) in events
         assert ("replace", True) in events
         replace_idx = events.index(("replace", True))
         assert ("fsync", True) in events[replace_idx + 1 :]
@@ -1755,6 +1766,32 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
         with pytest.raises(OSError, match="replace failed"):
             we.write_atomic_bytes(tmp_path / "cleanup.json", b"{}")
         assert ("unlink", True) in events
+
+        # Ambiguous io.open failure still closes the temp fd exactly once (closefd=False).
+        closed_fds: list[int] = []
+        created_fds: list[int] = []
+        real_mkstemp = we.tempfile.mkstemp
+
+        def _spy_mkstemp(*a, **kw):
+            fd, path = real_mkstemp(*a, **kw)
+            created_fds.append(fd)
+            return fd, path
+
+        def _boom_open(fd, *a, **kw):
+            assert kw.get("closefd") is False
+            raise MemoryError("buffered writer boom")
+
+        def _track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        monkeypatch.setattr(we.tempfile, "mkstemp", _spy_mkstemp)
+        monkeypatch.setattr(we.builtins, "open", _boom_open)
+        monkeypatch.setattr(we.os, "close", _track_close)
+        with pytest.raises(MemoryError, match="buffered writer boom"):
+            we.write_atomic_bytes(tmp_path / "open-boom.json", b"{}")
+        assert len(created_fds) == 1
+        assert closed_fds == created_fds
 
 
 def test_render_capture_short_non_png_fails_fast(tmp_path, monkeypatch):

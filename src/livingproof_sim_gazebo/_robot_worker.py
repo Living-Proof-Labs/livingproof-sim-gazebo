@@ -4644,7 +4644,6 @@ class ScreencastRecorder:
             return None
 
     def _stop_topic_echo(self) -> None:
-        import signal
         import subprocess
 
         proc = getattr(self, "_topic_echo", None)
@@ -4785,7 +4784,7 @@ class ScreencastRecorder:
                 # the server paused renders the start pose without advancing time.
                 try:
                     paused_server_started = bool(server.run(False, 0, True))
-                except SystemExit:
+                except (SystemExit, KeyboardInterrupt):
                     self._paused_server_started = True
                     raise
                 self._paused_server_started = paused_server_started
@@ -4825,10 +4824,10 @@ class ScreencastRecorder:
                 and isinstance(reference.get("path"), str)
                 else None
             )
-            prev_sigterm_mask = None
+            prev_sig_mask = None
             if hasattr(signal, "pthread_sigmask"):
-                prev_sigterm_mask = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGTERM}
+                prev_sig_mask = signal.pthread_sigmask(
+                    signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
                 )
             try:
                 self._result_path.write_text(
@@ -4836,8 +4835,8 @@ class ScreencastRecorder:
                 )
                 result_written = True
             finally:
-                if prev_sigterm_mask is not None:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigterm_mask)
+                if prev_sig_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sig_mask)
             return paused_server_started
         except BaseException:
             on_teardown = getattr(self, "_on_teardown", None)
@@ -5471,7 +5470,6 @@ def main() -> None:
     prev_sigterm = None
     installed_sigterm = False
     if cast is not None:
-        import signal
         import threading
 
         if (

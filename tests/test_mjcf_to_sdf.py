@@ -5303,3 +5303,92 @@ def test_nested_base_body_empty_size_friction_and_near_antiparallel(tmp_path):
     rotated = m2s.quat_rotate(q, (0.0, 0.0, 1.0))
     assert rotated == pytest.approx(unit, abs=1e-12)
     assert m2s._quat_from_z_to((0.0, 0.0, -1.0)) == (0.0, 1.0, 0.0, 0.0)
+
+
+def test_mjcf_nested_frame_default_and_strict_numeric_validation(tmp_path):
+    """Reject unsupported ancestor joints, nested free joints, <frame>, duplicate names, and non-ASCII/underscore numbers."""
+    # 1. Ancestor <freejoint> and <hinge> joints are rejected.
+    for anc_joint in (
+        '<freejoint name="fj"/>',
+        '<joint name="j1" type="hinge" axis="0 0 1"/>',
+    ):
+        xml = (
+            '<mujoco><worldbody><body name="root" pos="0 0 1">'
+            f"{anc_joint}"
+            '<body name="base" pos="0.5 0 0"><geom type="sphere" size="0.1"/></body>'
+            "</body></worldbody></mujoco>"
+        )
+        with pytest.raises(ContractValidationError, match="ancestors of base_body"):
+            _translate_xml(tmp_path, xml)
+
+    # 2. <frame> elements anywhere under <worldbody> are rejected.
+    for xml in (
+        (
+            '<mujoco><worldbody><frame pos="1 0 0">'
+            '<body name="base" pos="0 0 0.5"><geom type="sphere" size="0.1"/></body>'
+            "</frame></worldbody></mujoco>"
+        ),
+        (
+            '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+            '<frame pos="1 0 0"><geom name="g1" type="box" size="0.1 0.1 0.1"/></frame>'
+            "</body></worldbody></mujoco>"
+        ),
+    ):
+        with pytest.raises(ContractValidationError, match="<frame>"):
+            _translate_xml(tmp_path, xml)
+
+    # 3. Geom name inherited from <default> participates in duplicate checks and pair overrides.
+    dup_default_geom = (
+        '<mujoco><default><geom name="shared"/></default>'
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom type="sphere" size="0.1"/><geom type="sphere" size="0.1"/>'
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(
+        ContractValidationError, match="duplicate MJCF geom name 'shared'"
+    ):
+        _translate_xml(tmp_path, dup_default_geom)
+
+    paired_default_geom = (
+        '<mujoco><default><geom name="foot_def" contype="4" conaffinity="0"/></default>'
+        '<worldbody><geom name="floor" type="plane" size="1 1 0.1"/>'
+        '<body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom type="sphere" size="0.1"/></body></worldbody>'
+        '<contact><pair geom1="foot_def" geom2="floor" friction="0.35 0.25"/></contact>'
+        "</mujoco>"
+    )
+    res = _translate_xml(tmp_path, paired_default_geom)
+    assert [c["name"] for c in res.colliders] == ["foot_def"]
+    assert "<mu>0.35</mu>" in res.sdf
+
+    # 4. Duplicate body name outside base_body subtree is rejected.
+    dup_outer_body = (
+        '<mujoco><worldbody><body name="dup" pos="0 0 1">'
+        '<body name="base" pos="0 0 0.5"><body name="dup" pos="0 0 0.2">'
+        '<geom name="g" type="sphere" size="0.1"/></body></body></body>'
+        "</worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF body name 'dup'"):
+        _translate_xml(tmp_path, dup_outer_body)
+
+    # 5. Pair with geom on ancestor/sibling body is treated as robot-robot, not external.
+    anc_pair = (
+        '<mujoco><worldbody><body name="anc" pos="0 0 1">'
+        '<geom name="g_anc" type="sphere" size="0.1"/>'
+        '<body name="base" pos="0 0 0.5">'
+        '<geom name="g_rob" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></body></worldbody>"
+        '<contact><pair geom1="g_rob" geom2="g_anc" friction="0.3"/></contact></mujoco>'
+    )
+    res_anc = _translate_xml(tmp_path, anc_pair)
+    assert res_anc.colliders == ()
+
+    # 6. Strict ASCII numeric syntax rejects underscores and non-ASCII digits.
+    for bad_xml in (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="0.1" contype="1_0"/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="0.1" contype="\u0661"/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="1_0"/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/><inertial mass="1_0"/><geom name="g" type="sphere" size="0.1"/></body></worldbody></mujoco>',
+    ):
+        with pytest.raises(ValueError, match="invalid MJCF (integer|float) literal"):
+            _translate_xml(tmp_path, bad_xml)

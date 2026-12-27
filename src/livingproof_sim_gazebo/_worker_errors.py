@@ -313,15 +313,13 @@ def write_atomic_bytes(
             if fcntl is not None and hasattr(os, "O_NONBLOCK"):
                 cur_flags = fcntl.fcntl(raw_fd, fcntl.F_GETFL)
                 fcntl.fcntl(raw_fd, fcntl.F_SETFL, cur_flags & ~os.O_NONBLOCK)
-            fh = os.fdopen(raw_fd, "wb")
-            raw_fd = None
+            with open(raw_fd, "wb", closefd=False) as fh:
+                fh.write(data)
+            return
         finally:
             if raw_fd is not None:
                 with suppress(OSError):
                     os.close(raw_fd)
-        with fh:
-            fh.write(data)
-        return
     if st is not None and stat.S_ISLNK(st.st_mode):
         try:
             target_st = os.stat(target)
@@ -349,12 +347,20 @@ def write_atomic_bytes(
                 suffix=".tmp",
             )
             tmp_path = Path(raw_path)
-            tmp_file = os.fdopen(fd, "wb")
-            fd = None
+        except BaseException:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+                fd = None
+            if tmp_path is not None:
+                with suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                tmp_path = None
+            raise
         finally:
             if prev_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
-        with tmp_file:
+        with open(fd, "wb", closefd=False) as tmp_file:
             tmp_file.write(data)
             if hasattr(os, "fchmod"):
                 os.fchmod(tmp_file.fileno(), mode)
@@ -367,6 +373,10 @@ def write_atomic_bytes(
         if block_sigs is not None:
             prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
         try:
+            try:
+                os.close(fd)
+            finally:
+                fd = None
             os.replace(tmp_path, target)
             tmp_path = None
             if hasattr(os, "O_DIRECTORY") and hasattr(os, "fsync"):
@@ -380,6 +390,16 @@ def write_atomic_bytes(
                     if dir_fd is not None:
                         with suppress(OSError):
                             os.close(dir_fd)
+        except BaseException:
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+                fd = None
+            if tmp_path is not None:
+                with suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+                tmp_path = None
+            raise
         finally:
             if prev_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
