@@ -18105,8 +18105,13 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
         ("", "0.1.0", "", "0.1.0"),
         ("w", "", "w", ""),
         (None, "0.1.0", None, "0.1.0"),
+        (123, "0.1.0", 123, "0.1.0"),
+        (True, "0.1.0", True, "0.1.0"),
+        ("", "0.1.0", "hallway-open", "0.1.0"),
     ):
-        bad_root = tmp_path / f"bad_id_{type(bad_id).__name__}_{bad_id}_{bad_ver}"
+        bad_root = (
+            tmp_path / f"bad_id_{type(bad_id).__name__}_{bad_id}_{bad_ver}_{req_id}"
+        )
         bad_root.mkdir()
         (bad_root / "bad.gazebo.json").write_text(
             json.dumps(
@@ -18133,6 +18138,30 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
         assert exc_info.value.reason == "invalid_identity_file"
         assert "world_id and world_version to non-empty strings" in str(exc_info.value)
 
+    # Duplicate empty world_id files report duplicate_request rather than invalid_identity_file.
+    dup_empty_root = tmp_path / "dup_empty"
+    dup_empty_root.mkdir()
+    for name in ("a.gazebo.json", "b.gazebo.json"):
+        (dup_empty_root / name).write_text(
+            json.dumps(
+                {
+                    "world_id": "",
+                    "world_version": "0.1.0",
+                    "world_format": "livingproof-world/0.4",
+                }
+            ),
+            encoding="utf-8",
+        )
+    with pytest.raises(realization.SpecMismatch) as dup_exc:
+        realization.accept(
+            {"id": "", "content_version": "0.1.0", "format": "livingproof-world/0.4"},
+            sha256="0" * 64,
+            world_id="",
+            content_version="0.1.0",
+            root=dup_empty_root,
+        )
+    assert dup_exc.value.reason == "duplicate_request"
+
     # 4. _kill_worker_group delegates to signal_process_group(..., SIGKILL, fallback_kill=True).
     seen_calls = []
     fake_proc = object()
@@ -18146,19 +18175,34 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
         realization._kill_worker_group(fake_proc)
     assert seen_calls == [(fake_proc, signal.SIGKILL, True)]
 
-    # 5. _worker() suppresses ValueError and UnicodeError during cleanup communicate().
+    # 5. _worker() suppresses ValueError and UnicodeError during cleanup communicate()
+    #    and still closes stdout/stderr in finally.
     for cleanup_exc in (
         ValueError("closed pipe"),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
     ):
         calls = {"count": 0}
+        closed = []
 
-        def _make_cleanup_popen(counter, exc):
+        class _FakeStream:
+            closed = False
+
+            def __init__(self, stream_name, closed_log):
+                self._name = stream_name
+                self._closed_log = closed_log
+
+            def close(self):
+                self._closed_log.append(self._name)
+                self.closed = True
+
+        def _make_cleanup_popen(counter, exc, closed_log, stream_cls=_FakeStream):
             class _CleanupPopen:
                 returncode = None
                 pid = 12345
-                stdout = None
-                stderr = None
+
+                def __init__(self):
+                    self.stdout = stream_cls("stdout", closed_log)
+                    self.stderr = stream_cls("stderr", closed_log)
 
                 def communicate(self, timeout=None):
                     counter["count"] += 1
@@ -18175,13 +18219,14 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
             mp.setattr(
                 subprocess,
                 "Popen",
-                lambda *_a, _c=calls, _e=cleanup_exc, **_kw: _make_cleanup_popen(
-                    _c, _e
+                lambda *_a, _c=calls, _e=cleanup_exc, _log=closed, **_kw: (
+                    _make_cleanup_popen(_c, _e, _log)
                 ),
             )
             with pytest.raises(subprocess.TimeoutExpired):
                 realization._worker("<sdf/>", {"models": [], "markers": []})
         kill_mock.assert_called_once()
+        assert closed == ["stdout", "stderr"]
 
 
 def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
@@ -18331,21 +18376,27 @@ def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
     try:
         worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
 
-        # 1. @scenario UTF-8 and OSError handling.
+        # 1. @scenario UTF-8 and OSError handling (including filename).
         bad_utf8 = tmp_path / "bad_utf8.json"
         bad_utf8.write_bytes(b"\xff\xfe")
-        with pytest.raises(SystemExit, match="not valid UTF-8"):
+        with pytest.raises(SystemExit, match=r"bad_utf8\.json is not valid UTF-8"):
             worker._load_scenario(f"@{bad_utf8}")
-        with pytest.raises(SystemExit, match="could not read scenario file"):
+        with pytest.raises(
+            SystemExit, match=r"could not read scenario file missing\.json"
+        ):
             worker._load_scenario(f"@{tmp_path / 'missing.json'}")
 
-        # 2. Unknown run/reset keys rejected while run.name remains accepted.
-        with pytest.raises(SystemExit, match="unexpected scenario.run key"):
+        # 2. Unknown run/reset keys rejected with allowed keys while run.name remains accepted.
+        with pytest.raises(
+            SystemExit, match=r"unexpected scenario\.run key.*expected keys from"
+        ):
             worker._load_scenario(
                 '{"models": [], "markers": [], "dt": 0.001, '
                 '"run": {"settle": 0.0, "stride": 2}}'
             )
-        with pytest.raises(SystemExit, match="unexpected scenario.reset key"):
+        with pytest.raises(
+            SystemExit, match=r"unexpected scenario\.reset key.*expected keys from"
+        ):
             worker._load_scenario(
                 '{"models": [], "markers": [], "dt": 0.001, '
                 '"reset": {"seconds": 0.1, "speed": 0.2, "extra": 1}}'
@@ -18356,7 +18407,7 @@ def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
         )
         assert parsed["run"]["name"] == "floor"
 
-        # 3. Non-str subclass key rejected in run/reset.
+        # 3. Non-str subclass key rejected in run and reset.
         class _StrSub(str):
             pass
 
@@ -18372,6 +18423,20 @@ def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
                 },
             ),
             pytest.raises(SystemExit, match="unexpected scenario.run key"),
+        ):
+            worker._load_scenario("{}")
+        with (
+            patch.object(
+                worker,
+                "strict_json_loads",
+                return_value={
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.001,
+                    "reset": {_StrSub("seconds"): 0.1, "speed": 0.2},
+                },
+            ),
+            pytest.raises(SystemExit, match="unexpected scenario.reset key"),
         ):
             worker._load_scenario("{}")
 
@@ -18421,7 +18486,7 @@ def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
                     },
                 )
 
-        # 6. main() in run mode skips enable_bounding_box_checks().
+        # 6. main() skips enable_bounding_box_checks() in run mode and keeps it in readback mode.
         bbox_calls.clear()
         drive_xyz["val"] = (0.0, 0.0, 0.1)
         monkeypatch.setattr(
@@ -18443,6 +18508,19 @@ def test_world_worker_scenario_validation_reset_finiteness_and_run_bbox(
         worker.main()
         _ = capsys.readouterr()
         assert bbox_calls == []
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(tmp_path / "w.sdf"),
+                json.dumps({"models": ["floor"], "markers": []}),
+            ],
+        )
+        worker.main()
+        _ = capsys.readouterr()
+        assert bbox_calls == [("link", True)]
     finally:
         if prev is None:
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)

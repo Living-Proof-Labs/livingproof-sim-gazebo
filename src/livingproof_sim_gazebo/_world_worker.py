@@ -364,13 +364,17 @@ def _load_scenario(raw: str) -> dict:
     if raw.startswith("@"):
         if len(raw) == 1:
             raise SystemExit("expected scenario file path after '@'")
+        scenario_file = Path(raw[1:])
         try:
-            text = Path(raw[1:]).read_text(encoding="utf-8")
+            text = scenario_file.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
-            raise SystemExit(f"scenario file is not valid UTF-8: {exc.reason}") from exc
+            raise SystemExit(
+                f"scenario file {scenario_file.name} is not valid UTF-8: {exc.reason}"
+            ) from exc
         except OSError as exc:
             raise SystemExit(
-                f"could not read scenario file: {exc.strerror or exc}"
+                f"could not read scenario file {scenario_file.name}: "
+                f"{exc.strerror or exc}"
             ) from exc
     else:
         text = raw
@@ -401,7 +405,10 @@ def _load_scenario(raw: str) -> dict:
             raise SystemExit("expected scenario.run to be an object")
         for key in run:
             if type(key) is not str or key not in _RUN_KEYS:
-                raise SystemExit(f"unexpected scenario.run key {_safe_repr(key)}")
+                raise SystemExit(
+                    f"unexpected scenario.run key {_safe_repr(key)}; "
+                    f"expected keys from {sorted(_RUN_KEYS)}"
+                )
         if "dt" not in scenario:
             raise SystemExit("expected scenario.dt when scenario.run is provided")
         if "settle" not in run:
@@ -414,7 +421,10 @@ def _load_scenario(raw: str) -> dict:
             raise SystemExit("expected scenario.reset to be an object")
         for key in reset:
             if type(key) is not str or key not in _RESET_KEYS:
-                raise SystemExit(f"unexpected scenario.reset key {_safe_repr(key)}")
+                raise SystemExit(
+                    f"unexpected scenario.reset key {_safe_repr(key)}; "
+                    f"expected keys from {sorted(_RESET_KEYS)}"
+                )
         if "dt" not in scenario:
             raise SystemExit("expected scenario.dt when scenario.reset is provided")
         for key in ("seconds", "speed"):

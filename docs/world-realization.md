@@ -261,7 +261,9 @@ as `livingproof-world/0.1` has no `pose` place, when
 `start` is omitted), offset by one radius along the
 supporting surface normal (straight up on flat floors, steps, stepped ramps,
 points inside a walkable flat box within the `1e-3` m top band, pitched-ramp
-end-cap overhangs outside `abs(rel.x) <= hx + 1e-6`, and
+overhangs outside `abs(rel[0]) <= hx + 1e-6` and `abs(rel[1]) <= hy + 1e-6`
+(in the ramp's local box frame, where `local_size` swaps `length` and `width`
+for `axis: "y"`), and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops
@@ -271,8 +273,9 @@ height above the ramp midplane, `rel.z > 0`, evaluated with exact rationals
 near `rel.z == 0` so thin-ramp undersides do not match) when the pose is closer
 to a pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m
 of a walkable flat top, placing the probe tangent to that ramp face — note that
-for a single steep/low ramp where `z < radius * (1 - cos(pitch_deg))`, lifting
-along the ramp normal can still penetrate a nearby floor; and at a
+for a single steep/low ramp where height above a floor satisfies
+`dz < radius * (1 - cos(radians(pitch_deg)))`, lifting along the ramp normal
+can still penetrate that floor; and at a
 ramp-to-ramp seam, choosing from `+z` and pitched ramps tying within `1e-6` m
 of the nearest face by greatest minimum signed clearance across all world
 geometry). Joint velocity
