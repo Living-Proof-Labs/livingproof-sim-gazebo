@@ -109,8 +109,21 @@ CLOSE_WAIT_TIMEOUT_S = (
 """Graceful exit timeout on close(), exceeding screencast finish() fallback waits and echo teardown."""
 
 
+def _validate_timeout_s(timeout_s: float) -> float:
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError("timeout_s must be a non-negative finite number")  # noqa: TRY004 -- preserve ValueError contract
+    try:
+        wait_s = float(timeout_s)
+    except OverflowError as exc:
+        raise ValueError("timeout_s must be a non-negative finite number") from exc
+    if not math.isfinite(wait_s) or wait_s < 0.0:
+        raise ValueError("timeout_s must be a non-negative finite number")
+    return wait_s
+
+
 def _write_stdin_line(stdin: Any, data: bytes, timeout_s: float) -> None:
     """Write ``data`` to worker stdin with a deadline when backed by a POSIX pipe."""
+    wait_s = _validate_timeout_s(timeout_s)
     if getattr(stdin, "closed", False):
         raise OSError(errno.EBADF, "worker stdin closed")
     fd: int | None = None
@@ -133,7 +146,7 @@ def _write_stdin_line(stdin: Any, data: bytes, timeout_s: float) -> None:
     fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags | os.O_NONBLOCK)
     try:
         _write_nonblocking_with_deadline(
-            fd, data, Path("worker-stdin"), time.monotonic() + timeout_s
+            fd, data, Path("worker-stdin"), time.monotonic() + wait_s
         )
     finally:
         with suppress(OSError):
@@ -228,6 +241,7 @@ class _RobotWorkerSession:
             raise _InvalidJSON("stdout contains invalid UTF-8") from exc
 
     def _read_stdout_line(self, timeout_s: float | None = None) -> str | None:
+        wait_s = STEP_TIMEOUT_S if timeout_s is None else _validate_timeout_s(timeout_s)
         nl = self._stdout_buf.find(b"\n")
         if nl != -1:
             if nl >= MAX_IPC_LINE_BYTES:
@@ -245,7 +259,6 @@ class _RobotWorkerSession:
         except (AttributeError, OSError, ValueError) as exc:
             raise _ReadIOError("stdout has no valid fd") from exc
 
-        wait_s = STEP_TIMEOUT_S if timeout_s is None else timeout_s
         deadline = time.monotonic() + wait_s
         selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
         try:

@@ -3414,3 +3414,44 @@ def test_read_stdout_line_poll_selector_and_slicing(tmp_path, monkeypatch):
         assert 0 < seen_timeouts[1] <= sim_mod.MAX_WAIT_SLICE
     finally:
         r_file.close()
+
+
+def test_timeout_validation_rejects_invalid_and_huge_ints(tmp_path):
+    import io
+
+    import pytest
+
+    from livingproof_sim_gazebo import _worker_errors as we
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    class _BufProc:
+        stdout = None
+        stdin = None
+        stderr = None
+        returncode = 0
+
+    sess = sim_mod._RobotWorkerSession(_BufProc(), tmp_path / "missing.log")
+    # Even with a buffered newline already present, invalid timeout_s must raise ValueError.
+    sess._stdout_buf.extend(b'{"ok": true}\n')
+    bad_timeouts = (
+        True,
+        False,
+        "1.0",
+        -1.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        10**400,
+        -(10**400),
+    )
+    for bad in bad_timeouts:
+        with pytest.raises(ValueError, match="timeout_s"):
+            sess._read_stdout_line(timeout_s=bad)
+        with pytest.raises(ValueError, match="timeout_s"):
+            sim_mod._write_stdin_line(io.BytesIO(), b"x\n", bad)
+    # Valid call still returns the buffered line.
+    assert sess._read_stdout_line(timeout_s=0.0) == '{"ok": true}\n'
+
+    for huge in (10**400, -(10**400)):
+        with pytest.raises(ValueError, match="timeout_s"):
+            we.read_bounded_worker_stdout(_BufProc(), huge, 16)

@@ -1207,8 +1207,10 @@ def _collect_world_excluded_bodies(root: ET.Element) -> set[str]:
     excluded: set[str] = set()
     for contact_block in root.findall("contact"):
         for exc_el in contact_block.findall("exclude"):
-            body1 = exc_el.get("body1")
-            body2 = exc_el.get("body2")
+            raw1 = exc_el.get("body1")
+            raw2 = exc_el.get("body2")
+            body1 = raw1.strip(_XML_WS) if raw1 is not None else None
+            body2 = raw2.strip(_XML_WS) if raw2 is not None else None
             if body1 == "world" and body2 and body2 != "world":
                 excluded.add(body2)
             elif body2 == "world" and body1 and body1 != "world":
@@ -1353,6 +1355,53 @@ def translate_robot(
         if autolimits_attr is None
         else bool(_parse_bool_attr(autolimits_attr, label="MJCF compiler autolimits"))
     )
+    coord_raw = compiler_attrs.get("coordinate")
+    if coord_raw is not None and coord_raw.strip(_XML_WS).lower() != "local":
+        raise ValueError(
+            f"Unsupported MJCF compiler coordinate {coord_raw!r}; only 'local' is supported."
+        )
+    inertiafromgeom_raw = compiler_attrs.get("inertiafromgeom")
+    if inertiafromgeom_raw is not None and inertiafromgeom_raw.strip(
+        _XML_WS
+    ).lower() not in ("auto", "false"):
+        raise ValueError(
+            f"Unsupported MJCF compiler inertiafromgeom {inertiafromgeom_raw!r}; "
+            "only 'auto' and 'false' are supported."
+        )
+    for bool_comp_attr in ("balanceinertia", "fusestatic", "alignfree"):
+        raw_flag = compiler_attrs.get(bool_comp_attr)
+        if raw_flag is not None and _parse_bool_attr(
+            raw_flag, label=f"MJCF compiler {bool_comp_attr}"
+        ):
+            raise ValueError(
+                f"Unsupported MJCF compiler {bool_comp_attr}={raw_flag!r}; "
+                "only 'false' is supported."
+            )
+    for min_comp_attr in ("boundmass", "boundinertia"):
+        raw_min = compiler_attrs.get(min_comp_attr)
+        if raw_min is not None:
+            (min_val,) = _floats(raw_min, 1)
+            if not math.isfinite(min_val) or min_val < 0.0:
+                raise ValueError(
+                    f"MJCF compiler {min_comp_attr} must be finite and non-negative, got {raw_min!r}."
+                )
+            if min_val > 0.0:
+                raise ValueError(
+                    f"Unsupported MJCF compiler {min_comp_attr}={raw_min!r}; "
+                    "non-zero minimum bounds are not supported."
+                )
+    settotalmass_raw = compiler_attrs.get("settotalmass")
+    if settotalmass_raw is not None:
+        (total_mass_val,) = _floats(settotalmass_raw, 1)
+        if not math.isfinite(total_mass_val):
+            raise ValueError(
+                f"MJCF compiler settotalmass must be finite, got {settotalmass_raw!r}."
+            )
+        if total_mass_val > 0.0:
+            raise ValueError(
+                f"Unsupported MJCF compiler settotalmass={settotalmass_raw!r}; "
+                "rescaling body masses is not supported."
+            )
 
     (
         defaults,
@@ -1572,22 +1621,18 @@ def translate_robot(
         if force_limited and cand_force is not None:
             lo, hi = cand_force
             gear = _parse_gear(attrs, aname)
-            effort = max(abs(lo), abs(hi)) * abs(gear)
             a, b = sorted((gear * lo, gear * hi))
-            if not (math.isfinite(effort) and math.isfinite(a) and math.isfinite(b)):
+            if not (math.isfinite(a) and math.isfinite(b)):
                 raise ValueError(
                     f"MJCF actuator {aname!r} has non-finite effort limit."
                 )
-            total = joint_effort_by_joint.get(jname, 0.0) + effort
             prev_lo, prev_hi = joint_effort_interval_by_joint.get(jname, (0.0, 0.0))
             sum_lo, sum_hi = prev_lo + a, prev_hi + b
-            if not (
-                math.isfinite(total) and math.isfinite(sum_lo) and math.isfinite(sum_hi)
-            ):
+            if not (math.isfinite(sum_lo) and math.isfinite(sum_hi)):
                 raise ValueError(
                     f"MJCF joint {jname!r} has non-finite summed effort limit."
                 )
-            joint_effort_by_joint[jname] = total
+            joint_effort_by_joint[jname] = max(abs(sum_lo), abs(sum_hi))
             joint_effort_interval_by_joint[jname] = (sum_lo, sum_hi)
         else:
             unlimited_effort_joints.add(jname)

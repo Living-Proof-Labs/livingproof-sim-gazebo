@@ -10,6 +10,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import suppress
 from importlib.metadata import PackageNotFoundError, version
@@ -18,12 +19,15 @@ from pathlib import Path
 from livingproof_common.versioning import Consumer, current_version
 
 from livingproof_sim_gazebo._worker_errors import (
-    MAX_WAIT_SLICE,
     linux_pdeathsig_command,
+    read_bounded_worker_stdout,
+    read_tail_text,
     signal_process_group,
     strict_json_loads,
     write_atomic_bytes,
 )
+
+MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
 
 
 def identity(timeout=10):
@@ -245,20 +249,40 @@ def main():
                 continue
 
     process = None
+    stderr_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    stderr_file = None
+    stderr_path: Path | None = None
+    stdout_overflow = False
 
     def _close_streams():
-        if process is None:
-            return
-        for stream_name in ("stdout", "stderr"):
-            stream = getattr(process, stream_name, None)
-            if stream is not None and not getattr(stream, "closed", True):
-                with suppress(OSError):
-                    stream.close()
+        if process is not None:
+            for stream_name in ("stdout", "stderr"):
+                stream = getattr(process, stream_name, None)
+                if stream is not None and not getattr(stream, "closed", True):
+                    with suppress(OSError):
+                        stream.close()
+        if stderr_file is not None and not stderr_file.closed:
+            with suppress(OSError):
+                stderr_file.close()
 
     old = {}
     try:
         for number in (signal.SIGINT, signal.SIGTERM):
+            prev_handler = signal.getsignal(number)
+            if prev_handler is signal.SIG_IGN:
+                continue
             old[number] = signal.signal(number, stop)
+        try:
+            stderr_tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-cli-")
+            stderr_path = Path(stderr_tmp_dir.name) / "stderr.log"
+            stderr_file = stderr_path.open("wb")
+        except OSError as exc:
+            print(
+                f"Gazebo worker could not be started: {exc}. "
+                "Install Gazebo Harmonic and its Python bindings, then retry.",
+                file=sys.stderr,
+            )
+            return 2
         spawning = True
         try:
             process = subprocess.Popen(
@@ -273,10 +297,8 @@ def main():
                 ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                stderr=stderr_file,
+                text=False,
                 env=env,
                 start_new_session=True,
             )
@@ -298,29 +320,34 @@ def main():
         if stopped_signal is not None:
             raise Stopped(stopped_signal)
         deadline = started + args.timeout
-        while True:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise subprocess.TimeoutExpired(process.args, args.timeout)
-            slice_timeout = min(left, MAX_WAIT_SLICE)
-            try:
-                stdout, stderr = process.communicate(timeout=slice_timeout)
-                cleaning_up = True
-                break
-            except subprocess.TimeoutExpired:
-                if slice_timeout == left or time.monotonic() >= deadline:
-                    raise
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(process.args, args.timeout)
+        try:
+            raw_stdout = read_bounded_worker_stdout(
+                process, left, MAX_WORKER_STDOUT_BYTES, label="worker"
+            )
+        except ValueError as exc:
+            if "exceeded size limit" in str(exc):
+                stdout_overflow = True
+            raise
+        cleaning_up = True
+        stdout = (
+            raw_stdout.decode("utf-8", errors="replace")
+            if isinstance(raw_stdout, (bytes, bytearray))
+            else raw_stdout
+        )
     except BaseException as exc:
         cleaning_up = True
         _ignore_signals()
         if process is not None:
             signal_process_group(process, signal.SIGTERM)
             try:
-                process.communicate(timeout=2)
+                process.wait(timeout=2)
             except (subprocess.TimeoutExpired, OSError, ValueError):
                 signal_process_group(process, signal.SIGKILL)
                 with suppress(subprocess.TimeoutExpired, OSError, ValueError):
-                    process.communicate(timeout=5)
+                    process.wait(timeout=5)
         if isinstance(exc, Stopped):
             return 128 + exc.number
         if isinstance(exc, subprocess.TimeoutExpired):
@@ -329,17 +356,30 @@ def main():
                 file=sys.stderr,
             )
             return 124
+        if stdout_overflow:
+            print("Gazebo returned invalid evidence.", file=sys.stderr)
+            return 2
         raise
     finally:
         cleaning_up = True
         try:
             _ignore_signals()
             _close_streams()
+            if process is None or process.returncode:
+                stderr_tail = (
+                    read_tail_text(stderr_path, max_bytes=2000, limit=2000).strip()
+                    if stderr_path is not None
+                    else ""
+                )
+            else:
+                stderr_tail = ""
+            if stderr_tmp_dir is not None:
+                with suppress(OSError):
+                    stderr_tmp_dir.cleanup()
         finally:
             for number, handler in old.items():
                 signal.signal(number, handler)
     if process.returncode:
-        stderr_tail = stderr.strip()[-2000:]
         print(
             f"Gazebo worker failed (exit {process.returncode}): {stderr_tail}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
             file=sys.stderr,
@@ -393,7 +433,7 @@ def main():
             if args.output
             else None
         )
-    except ValueError:
+    except (ValueError, RecursionError):
         print("Gazebo returned invalid evidence.", file=sys.stderr)
         return 2
     if args.output and full_json is not None:

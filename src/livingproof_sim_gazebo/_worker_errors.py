@@ -737,11 +737,13 @@ def read_bounded_worker_stdout(
     """
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
         raise ValueError("max_bytes must be a non-negative integer")
-    if (
-        isinstance(timeout_s, bool)
-        or not isinstance(timeout_s, (int, float))
-        or not math.isfinite(timeout_s)
-    ):
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError("timeout_s must be a finite number")  # noqa: TRY004 -- preserve ValueError contract
+    try:
+        timeout_finite = math.isfinite(timeout_s)
+    except OverflowError as exc:
+        raise ValueError("timeout_s must be a finite number") from exc
+    if not timeout_finite:
         raise ValueError("timeout_s must be a finite number")
     stdout_stream = getattr(proc, "stdout", None)
     fd: int | None = None

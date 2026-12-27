@@ -6975,3 +6975,60 @@ def test_auto_limits_ignore_degenerate_equal_bounds(tmp_path):
     assert acts["m_true"]["ctrlrange"] == [0.0, 0.0]
     assert acts["m_true"]["forcelimited"] is True
     assert acts["m_true"]["forcerange"] == [0.0, 0.0]
+
+
+def test_compiler_rejects_unsupported_physics_attrs_and_fixes_effort_and_exclude(
+    tmp_path,
+):
+    import xml.etree.ElementTree as ET
+
+    bad_compilers = [
+        'coordinate="global"',
+        'inertiafromgeom="true"',
+        'balanceinertia="true"',
+        'fusestatic="true"',
+        'alignfree="true"',
+        'boundmass="0.01"',
+        'boundmass="-1"',
+        'boundinertia="0.01"',
+        'settotalmass="5.0"',
+    ]
+    for attr in bad_compilers:
+        xml = (
+            f"<mujoco><compiler {attr}/>"
+            '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+        )
+        with pytest.raises(ValueError, match="compiler"):
+            _translate_xml(tmp_path, xml)
+
+    # Defaults and harmless asset attributes (including meshdir) stay accepted.
+    ok_xml = (
+        '<mujoco><compiler coordinate="local" inertiafromgeom="auto" '
+        'balanceinertia="false" fusestatic="false" alignfree="false" '
+        'boundmass="0" boundinertia="0" settotalmass="-1" meshdir="assets/"/>'
+        '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+    )
+    _translate_xml(tmp_path, ok_xml)
+
+    # Cancellation interval [-1e308, 0] + [0, 1e308] must not spuriously overflow.
+    cancel_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<body name="w"><joint name="j" type="hinge" axis="0 0 1"/></body>'
+        "</body></worldbody><actuator>"
+        '<motor name="a1" joint="j" forcerange="-1e308 0"/>'
+        '<motor name="a2" joint="j" forcerange="0 1e308"/>'
+        "</actuator></mujoco>"
+    )
+    tr_cancel = _translate_xml(tmp_path, cancel_xml, actuators=["a1", "a2"])
+    j_el = ET.fromstring(tr_cancel.sdf).find(".//joint[@name='j']")
+    assert float(j_el.findtext("./axis/limit/effort")) == pytest.approx(1e308)
+
+    # <contact><exclude> strips XML whitespace around body1/body2.
+    exc_xml = (
+        '<mujoco><worldbody><body name="base"><freejoint/>'
+        '<geom name="g" type="sphere" size="0.1"/>'
+        "</body></worldbody>"
+        '<contact><exclude body1=" world " body2="\tbase\n"/></contact></mujoco>'
+    )
+    tr_exc = _translate_xml(tmp_path, exc_xml)
+    assert tr_exc.colliders == ()

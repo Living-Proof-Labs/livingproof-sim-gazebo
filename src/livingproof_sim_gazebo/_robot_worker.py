@@ -8,6 +8,7 @@ in an isolated server process.
 
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -65,6 +66,13 @@ def _cross(
     )
 
 
+def _float_or_value_error(value: Any, label: str) -> float:
+    try:
+        return float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} must be finite, got {value!r}.") from exc
+
+
 def compute_actuator_force(
     actuator: dict[str, Any], target: float, position: float, velocity: float
 ) -> float:
@@ -74,11 +82,17 @@ def compute_actuator_force(
         raise ValueError(
             f"Unsupported actuator kind {kind!r}; expected 'motor', 'position', or 'velocity'."
         )
-    u = float(target)
-    pos = float(position)
-    vel = float(velocity)
-    gear = float(actuator.get("gear", 1.0))
     aname = actuator.get("name", "<unnamed>")
+    u = _float_or_value_error(target, f"Actuator {aname!r} requires finite target")
+    pos = _float_or_value_error(
+        position, f"Actuator {aname!r} requires finite position"
+    )
+    vel = _float_or_value_error(
+        velocity, f"Actuator {aname!r} requires finite velocity"
+    )
+    gear = _float_or_value_error(
+        actuator.get("gear", 1.0), f"Actuator {aname!r} requires finite gear"
+    )
     if not (
         math.isfinite(u)
         and math.isfinite(pos)
@@ -91,7 +105,12 @@ def compute_actuator_force(
         )
     if actuator.get("ctrllimited", True):
         c_lo_raw, c_hi_raw = actuator["ctrlrange"]
-        c_lo, c_hi = float(c_lo_raw), float(c_hi_raw)
+        c_lo = _float_or_value_error(
+            c_lo_raw, f"Actuator {aname!r} requires finite ordered ctrlrange"
+        )
+        c_hi = _float_or_value_error(
+            c_hi_raw, f"Actuator {aname!r} requires finite ordered ctrlrange"
+        )
         if not (math.isfinite(c_lo) and math.isfinite(c_hi) and c_lo <= c_hi):
             raise ValueError(
                 f"Actuator {aname!r} requires finite ordered ctrlrange, got {(c_lo, c_hi)!r}."
@@ -100,13 +119,19 @@ def compute_actuator_force(
     if kind == "motor":
         raw = u
     elif kind == "velocity":
-        kv = float(actuator["kv"])
+        kv = _float_or_value_error(
+            actuator["kv"], f"Actuator {aname!r} requires finite kv"
+        )
         if not math.isfinite(kv):
             raise ValueError(f"Actuator {aname!r} requires finite kv, got {kv!r}.")
         raw = kv * (u - gear * vel)
     else:
-        kp = float(actuator["kp"])
-        kv = float(actuator["kv"])
+        kp = _float_or_value_error(
+            actuator["kp"], f"Actuator {aname!r} requires finite kp"
+        )
+        kv = _float_or_value_error(
+            actuator["kv"], f"Actuator {aname!r} requires finite kv"
+        )
         if not (math.isfinite(kp) and math.isfinite(kv)):
             raise ValueError(
                 f"Actuator {aname!r} requires finite kp/kv, got kp={kp!r}, kv={kv!r}."
@@ -117,7 +142,12 @@ def compute_actuator_force(
     force = raw
     if actuator.get("forcelimited", True):
         f_lo_raw, f_hi_raw = actuator["forcerange"]
-        f_lo, f_hi = float(f_lo_raw), float(f_hi_raw)
+        f_lo = _float_or_value_error(
+            f_lo_raw, f"Actuator {aname!r} requires finite ordered forcerange"
+        )
+        f_hi = _float_or_value_error(
+            f_hi_raw, f"Actuator {aname!r} requires finite ordered forcerange"
+        )
         if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo <= f_hi):
             raise ValueError(
                 f"Actuator {aname!r} requires finite ordered forcerange, got {(f_lo, f_hi)!r}."
@@ -140,7 +170,10 @@ def compute_joint_torques(
     for act in actuators_meta:
         jname = act["joint"]
         q, qd = joint_states[jname]
-        target = float(targets.get(act["name"], 0.0))
+        target = _float_or_value_error(
+            targets.get(act["name"], 0.0),
+            f"Actuator {act.get('name', '<unnamed>')!r} requires finite target",
+        )
         tau = compute_actuator_force(act, target, q, qd)
         total = tau_by_joint.get(jname, 0.0) + tau
         if not math.isfinite(total):
@@ -176,7 +209,14 @@ def compute_joint_torques(
                     f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
                     f"got {raw_range!r}."
                 )
-            f_lo, f_hi = float(raw_range[0]), float(raw_range[1])
+            f_lo = _float_or_value_error(
+                raw_range[0],
+                f"Joint {jname!r} requires finite ordered actuatorfrcrange",
+            )
+            f_hi = _float_or_value_error(
+                raw_range[1],
+                f"Joint {jname!r} requires finite ordered actuatorfrcrange",
+            )
             if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo <= f_hi):
                 raise ValueError(
                     f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
@@ -4828,8 +4868,12 @@ class ScreencastRecorder:
                 prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
             try:
                 if is_group_leader:
-                    with suppress(OSError):
+                    try:
                         os.killpg(pid, signal.SIGKILL)
+                    except OSError as exc:
+                        if exc.errno != errno.ESRCH:
+                            with suppress(OSError):
+                                proc.kill()
                 else:
                     with suppress(OSError):
                         proc.kill()
@@ -4845,16 +4889,21 @@ class ScreencastRecorder:
                 with suppress(OSError):
                     is_group_leader = os.getpgid(pid) == pid
             if is_group_leader:
-                with suppress(OSError):
+                try:
                     os.killpg(pid, signal.SIGTERM)
+                except OSError as exc:
+                    if exc.errno != errno.ESRCH:
+                        with suppress(OSError):
+                            proc.terminate()
             else:
                 with suppress(OSError):
                     proc.terminate()
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             _kill_and_wait()
-        except OSError:
-            pass
+        except OSError as exc:
+            if exc.errno != errno.ECHILD:
+                _kill_and_wait()
         except BaseException:
             _kill_and_wait()
             raise
@@ -5066,6 +5115,11 @@ class ScreencastRecorder:
                         promoted_path.unlink(missing_ok=True)
             with suppress(BaseException):
                 self._encoder.abort()
+            if not result_written:
+                enc_promoted = getattr(self._encoder, "_promoted_path", None)
+                if isinstance(enc_promoted, Path):
+                    with suppress(OSError):
+                        enc_promoted.unlink(missing_ok=True)
             raise
         finally:
             try:
