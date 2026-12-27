@@ -783,71 +783,81 @@ def _rot_matrix_to_quat(
 def _principal_axes_quat(
     ixx: float, iyy: float, izz: float, ixy: float, ixz: float, iyz: float
 ) -> tuple[float, float, float, float]:
-    """Return right-handed principal-axes quaternion for a symmetric 3x3 inertia tensor."""
+    """Return right-handed principal-axes quaternion for a symmetric 3x3 inertia tensor.
+
+    Eigenvalues are sorted descending (matching MuJoCo's ``mju_eig3`` convention for
+    ``body_iquat`` / ``ximat``).
+    """
     if ixy == 0.0 and ixz == 0.0 and iyz == 0.0:
-        return (1.0, 0.0, 0.0, 0.0)
-    scale = max(abs(ixx), abs(iyy), abs(izz), abs(ixy), abs(ixz), abs(iyz))
-    if not math.isfinite(scale) or scale == 0.0:
-        return (1.0, 0.0, 0.0, 0.0)
-    a = [
-        [ixx / scale, ixy / scale, ixz / scale],
-        [ixy / scale, iyy / scale, iyz / scale],
-        [ixz / scale, iyz / scale, izz / scale],
-    ]
-    v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-    tol = 1e-15
-    for _ in range(50):
-        # Pick largest off-diagonal entry (p, q).
-        p, q = 0, 1
-        max_off = abs(a[0][1])
-        if abs(a[0][2]) > max_off:
-            p, q, max_off = 0, 2, abs(a[0][2])
-        if abs(a[1][2]) > max_off:
-            p, q, max_off = 1, 2, abs(a[1][2])
-        if max_off <= tol:
-            break
-        diff = a[q][q] - a[p][p]
-        if abs(a[p][q]) < abs(diff) * 1e-16:
-            t = a[p][q] / diff
-        else:
-            phi = diff / (2.0 * a[p][q])
-            t = 1.0 / (abs(phi) + math.hypot(1.0, phi))
-            if phi < 0.0:
-                t = -t
-        c = 1.0 / math.hypot(1.0, t)
-        s = t * c
-        app, aqq, apq = a[p][p], a[q][q], a[p][q]
-        a[p][p] = app - t * apq
-        a[q][q] = aqq + t * apq
-        a[p][q] = a[q][p] = 0.0
-        for r in range(3):
-            if r != p and r != q:
-                arp, arq = a[r][p], a[r][q]
-                a[r][p] = a[p][r] = c * arp - s * arq
-                a[r][q] = a[q][r] = s * arp + c * arq
-        for r in range(3):
-            vrp, vrq = v[r][p], v[r][q]
-            v[r][p] = c * vrp - s * vrq
-            v[r][q] = s * vrp + c * vrq
+        if ixx >= iyy >= izz:
+            return (1.0, 0.0, 0.0, 0.0)
+        eigvals = [ixx, iyy, izz]
+        v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    else:
+        scale = max(abs(ixx), abs(iyy), abs(izz), abs(ixy), abs(ixz), abs(iyz))
+        if not math.isfinite(scale) or scale == 0.0:
+            return (1.0, 0.0, 0.0, 0.0)
+        a = [
+            [ixx / scale, ixy / scale, ixz / scale],
+            [ixy / scale, iyy / scale, iyz / scale],
+            [ixz / scale, iyz / scale, izz / scale],
+        ]
+        v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        tol = 1e-15
+        for _ in range(50):
+            # Pick largest off-diagonal entry (p, q).
+            p, q = 0, 1
+            max_off = abs(a[0][1])
+            if abs(a[0][2]) > max_off:
+                p, q, max_off = 0, 2, abs(a[0][2])
+            if abs(a[1][2]) > max_off:
+                p, q, max_off = 1, 2, abs(a[1][2])
+            if max_off <= tol:
+                break
+            diff = a[q][q] - a[p][p]
+            if abs(a[p][q]) < abs(diff) * 1e-16:
+                t = a[p][q] / diff
+            else:
+                phi = diff / (2.0 * a[p][q])
+                t = 1.0 / (abs(phi) + math.hypot(1.0, phi))
+                if phi < 0.0:
+                    t = -t
+            c = 1.0 / math.hypot(1.0, t)
+            s = t * c
+            app, aqq, apq = a[p][p], a[q][q], a[p][q]
+            a[p][p] = app - t * apq
+            a[q][q] = aqq + t * apq
+            a[p][q] = a[q][p] = 0.0
+            for r in range(3):
+                if r != p and r != q:
+                    arp, arq = a[r][p], a[r][q]
+                    a[r][p] = a[p][r] = c * arp - s * arq
+                    a[r][q] = a[q][r] = s * arp + c * arq
+            for r in range(3):
+                vrp, vrq = v[r][p], v[r][q]
+                v[r][p] = c * vrp - s * vrq
+                v[r][q] = s * vrp + c * vrq
+        eigvals = [a[0][0], a[1][1], a[2][2]]
+    order = sorted(range(3), key=lambda k: eigvals[k], reverse=True)
+    cols = [[v[r][k] for r in range(3)] for k in order]
     # Ensure right-handed basis (det = +1).
     det = (
-        v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1])
-        - v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0])
-        + v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0])
+        cols[0][0] * (cols[1][1] * cols[2][2] - cols[1][2] * cols[2][1])
+        - cols[1][0] * (cols[0][1] * cols[2][2] - cols[0][2] * cols[2][1])
+        + cols[2][0] * (cols[0][1] * cols[1][2] - cols[0][2] * cols[1][1])
     )
     if det < 0.0:
-        for r in range(3):
-            v[r][2] = -v[r][2]
+        cols[2] = [-c for c in cols[2]]
     return _rot_matrix_to_quat(
-        v[0][0],
-        v[0][1],
-        v[0][2],
-        v[1][0],
-        v[1][1],
-        v[1][2],
-        v[2][0],
-        v[2][1],
-        v[2][2],
+        cols[0][0],
+        cols[1][0],
+        cols[2][0],
+        cols[0][1],
+        cols[1][1],
+        cols[2][1],
+        cols[0][2],
+        cols[1][2],
+        cols[2][2],
     )
 
 
@@ -1301,11 +1311,18 @@ def translate_robot(
             f"Gazebo supports only 'mjcf' robot models, got {fmt!r}.", key="robot_model"
         )
     model_path = Path(robot_model["path"])
-    if not model_path.is_file():
+    try:
+        raw_model = read_regular_file_bytes(
+            model_path, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=True
+        )
+    except FileNotFoundError:
         raise ContractValidationError(
             f"robot model file not found: {model_path}", key="robot_model"
-        )
-    raw_model = model_path.read_bytes()
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise ContractValidationError(
+            f"cannot read robot model file {model_path}: {exc}", key="robot_model"
+        ) from None
     actual_sha = hashlib.sha256(raw_model).hexdigest()
     if actual_sha != robot_model["sha256"]:
         raise ContractValidationError(

@@ -145,15 +145,19 @@ def capture(output: Path, deadline: float) -> str:
                 env["XDG_CACHE_HOME"] = str(root)
         processes = []
         spawning = False
+        cleaning_up = False
         stopped_signal = None
         max_topic_restarts = 5
 
         def interrupt(number, _frame):
-            nonlocal stopped_signal
+            nonlocal cleaning_up, stopped_signal
             if spawning:
                 if stopped_signal is None:
                     stopped_signal = number
                 return
+            if cleaning_up:
+                return
+            cleaning_up = True
             raise RenderInterrupted(number)
 
         def _spawn_tracked(factory, replace_index=None):
@@ -233,14 +237,17 @@ def capture(output: Path, deadline: float) -> str:
                     while deadline > time.monotonic():
                         digest = _try_read_complete_frame(frames, output, deadline)
                         if digest is not None:
+                            cleaning_up = True
                             return digest
                         if processes[0].poll() is not None:
                             digest = _try_read_complete_frame(
                                 frames, output, deadline, allow_wait=False
                             )
                             if digest is not None:
+                                cleaning_up = True
                                 return digest
                             log.flush()
+                            cleaning_up = True
                             raise RuntimeError(
                                 "Gazebo stopped before producing a camera image: "
                                 + read_tail_text(root / "server.log")
@@ -249,6 +256,7 @@ def capture(output: Path, deadline: float) -> str:
                             topic_restarts += 1
                             if topic_restarts > max_topic_restarts:
                                 log.flush()
+                                cleaning_up = True
                                 raise RuntimeError(
                                     "Gazebo camera topic subscriber stopped repeatedly: "
                                     + read_tail_text(root / "server.log")
@@ -257,10 +265,12 @@ def capture(output: Path, deadline: float) -> str:
                             _sleep_until(min(0.1 * topic_restarts, 0.5), deadline)
                             continue
                         _sleep_until(0.1, deadline)
+                    cleaning_up = True
                     raise TimeoutError(
                         "Gazebo camera did not produce a frame before the deadline"
                     )
                 finally:
+                    cleaning_up = True
                     with mask_stop_signals():
                         while True:
                             try:
@@ -271,13 +281,17 @@ def capture(output: Path, deadline: float) -> str:
                                 continue
                         for process in processes:
                             with suppress(OSError):
-                                signal_process_group(process, signal.SIGTERM)
+                                signal_process_group(
+                                    process, signal.SIGTERM, fallback_kill=True
+                                )
                         for process in processes:
                             try:
                                 process.wait(timeout=2)
                             except (subprocess.TimeoutExpired, OSError, ValueError):
                                 try:
-                                    sent = signal_process_group(process, signal.SIGKILL)
+                                    sent = signal_process_group(
+                                        process, signal.SIGKILL, fallback_kill=True
+                                    )
                                 except OSError:
                                     sent = False
                                 if (

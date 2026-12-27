@@ -6649,14 +6649,12 @@ def test_fullinertia_body_frame_and_unrequested_rangefinder_cutoff(tmp_path):
     assert abs(d[0][1]) < 1e-12
     assert abs(d[0][2]) < 1e-12
     assert abs(d[1][2]) < 1e-12
-    assert sorted([d[0][0], d[1][1], d[2][2]]) == pytest.approx(
-        sorted(
-            [
-                0.15 - math.sqrt(0.05**2 + 0.01**2),
-                0.15 + math.sqrt(0.05**2 + 0.01**2),
-                0.3,
-            ]
-        ),
+    assert [d[0][0], d[1][1], d[2][2]] == pytest.approx(
+        [
+            0.3,
+            0.15 + math.sqrt(0.05**2 + 0.01**2),
+            0.15 - math.sqrt(0.05**2 + 0.01**2),
+        ],
         abs=1e-12,
     )
 
@@ -7061,3 +7059,60 @@ def test_compiler_rejects_unsupported_physics_attrs_and_fixes_effort_and_exclude
     )
     tr_exc = _translate_xml(tmp_path, exc_xml)
     assert tr_exc.colliders == ()
+
+
+def test_principal_axes_descending_and_root_model_file_bounds(tmp_path, monkeypatch):
+    from livingproof_sim_gazebo import mjcf_to_sdf
+    from livingproof_sim_gazebo.mjcf_to_sdf import ContractValidationError
+
+    # 1. Diagonal and off-diagonal inertia tensors yield right-handed eigenvectors
+    # ordered by descending eigenvalue (matching MuJoCo mju_eig3).
+    cases = (
+        (1.0, 2.0, 3.0, 0.0, 0.0, 0.0),
+        (2.0, 3.0, 4.0, 0.5, 0.2, 0.3),
+        (5.0, 3.0, 4.0, 1.0, -0.5, 0.8),
+        (2.0, 2.0, 2.0, 0.3, -0.4, 0.5),
+    )
+    for ixx, iyy, izz, ixy, ixz, iyz in cases:
+        w, x, y, z = mjcf_to_sdf._principal_axes_quat(ixx, iyy, izz, ixy, ixz, iyz)
+        r = [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+        ]
+        det = (
+            r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+        )
+        assert det == pytest.approx(1.0, abs=1e-12)
+        inertia = [[ixx, ixy, ixz], [ixy, iyy, iyz], [ixz, iyz, izz]]
+        ir = [
+            [sum(inertia[i][k] * r[k][j] for k in range(3)) for j in range(3)]
+            for i in range(3)
+        ]
+        d = [
+            [sum(r[k][i] * ir[k][j] for k in range(3)) for j in range(3)]
+            for i in range(3)
+        ]
+        assert abs(d[0][1]) < 1e-11
+        assert abs(d[0][2]) < 1e-11
+        assert abs(d[1][2]) < 1e-11
+        assert d[0][0] >= d[1][1] - 1e-12
+        assert d[1][1] >= d[2][2] - 1e-12
+
+    # 2. Root MJCF path is read via read_regular_file_bytes (bounded, non-blocking).
+    model_path = tmp_path / "oversized.xml"
+    model_path.write_text("<mujoco/>", encoding="utf-8")
+    monkeypatch.setattr(mjcf_to_sdf, "MAX_JSON_FILE_BYTES", 4)
+    with pytest.raises(ContractValidationError, match="cannot read robot model file"):
+        mjcf_to_sdf.translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(model_path),
+                "sha256": "0" * 64,
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )

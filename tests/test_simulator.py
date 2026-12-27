@@ -3489,3 +3489,176 @@ def test_read_observation_records_last_error_category(tmp_path):
     with pytest.raises(RuntimeError, match="category=step_incomplete"):
         sess.read_observation(timeout_s=1.0)
     assert sess.last_error_category == "step_incomplete"
+
+
+def test_open_robot_session_interrupted_abort_and_trial_worker_per_period(
+    tmp_path, monkeypatch
+):
+    import importlib
+    import sys
+    import types
+
+    import livingproof_sim_gazebo as pkg
+    import livingproof_sim_gazebo.simulator as sim_mod
+
+    # 1. If session.abort() raises before setting _aborted, close() still sees
+    # _aborted=True and never sends {"cmd": "stop"}.
+    written = []
+
+    class _FakeStdin:
+        closed = False
+
+        def fileno(self):
+            raise OSError("no fd")
+
+        def write(self, data):
+            written.append(data)
+            return len(data)
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _FakeProc:
+        pid = 902
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def __init__(self):
+            self.stdin = _FakeStdin()
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            return 0
+
+    waits = []
+    proc = _FakeProc()
+    monkeypatch.setattr(sim_mod, "_spawn_robot_worker", None, raising=False)
+    monkeypatch.setattr(
+        sim_mod.subprocess,
+        "Popen",
+        lambda *_a, **_kw: proc,
+    )
+    orig_abort = sim_mod._RobotWorkerSession.abort
+
+    def _boom_abort(self):
+        raise KeyboardInterrupt("second signal on abort entry")
+
+    monkeypatch.setattr(sim_mod._RobotWorkerSession, "abort", _boom_abort)
+    try:
+        with (
+            pytest.raises(KeyboardInterrupt, match="second signal"),
+            sim_mod._open_robot_session("<sdf/>", {"steps": 1}) as sess,
+        ):
+            assert sess._aborted is False
+            raise KeyboardInterrupt("first signal")
+    finally:
+        monkeypatch.setattr(sim_mod._RobotWorkerSession, "abort", orig_abort)
+    assert all(b'"stop"' not in chunk for chunk in written)
+    assert waits == [sim_mod.ABORT_WAIT_TIMEOUT_S]
+
+    # 2. _trial_worker.main() steps one period at a time and stops after error.
+    calls = []
+    callbacks = {}
+
+    class _Pos:
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 1.0
+
+    class _Pose:
+        def pos(self):
+            return _Pos()
+
+    class _Info:
+        def __init__(self, iterations):
+            self.iterations = iterations
+            self.paused = False
+
+    class _Link:
+        def __init__(self, _ent):
+            pass
+
+        def world_pose(self, _ecm):
+            return None if len(calls) == 1 else _Pose()
+
+    class _Model:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, _name):
+            return 1
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return 1
+
+    class _Server:
+        def run(self, _blocking, n_steps, _paused):
+            calls.append(n_steps)
+            callbacks["post"](_Info(len(calls) * n_steps), None)
+            return True
+
+    class _TestFixture:
+        def __init__(self, _path):
+            pass
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Link = _Link
+    gz_sim8.Model = _Model
+    gz_sim8.TestFixture = _TestFixture
+    gz_sim8.World = _World
+    gz_sim8.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+
+    prev = sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+    had_attr = hasattr(pkg, "_trial_worker")
+    prev_attr = getattr(pkg, "_trial_worker", None)
+    try:
+        tw = importlib.import_module("livingproof_sim_gazebo._trial_worker")
+        sdf_path = tmp_path / "world.sdf"
+        sdf_path.write_text("<sdf/>", encoding="utf-8")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["_trial_worker", str(sdf_path), '{"periods": 5, "period_steps": 10}'],
+        )
+        with pytest.raises(RuntimeError, match="probe pose unavailable"):
+            tw.main()
+        assert calls == [10]
+    finally:
+        if prev is None:
+            sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._trial_worker"] = prev
+        if had_attr:
+            pkg._trial_worker = prev_attr
+        elif hasattr(pkg, "_trial_worker"):
+            delattr(pkg, "_trial_worker")

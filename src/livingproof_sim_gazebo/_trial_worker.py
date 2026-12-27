@@ -106,13 +106,14 @@ def main():
     fixture.on_post_update(post)
     fixture.finalize()
     if total_steps:  # run(..., 0, ...) would run forever
-        ran = fixture.server().run(True, total_steps, False)
-        if state["error"] is not None:
-            raise state["error"]
-        if ran is False:
-            raise RuntimeError(
-                "Gazebo server.run() returned False before completing trial steps"
-            )
+        for _ in range(periods):
+            ran = fixture.server().run(True, period_steps, False)
+            if state["error"] is not None:
+                raise state["error"]
+            if ran is False:
+                raise RuntimeError(
+                    "Gazebo server.run() returned False before completing trial steps"
+                )
     if len(samples) != periods:
         raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
     print(json.dumps({"samples": samples}, allow_nan=False))
