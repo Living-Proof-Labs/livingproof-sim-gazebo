@@ -6414,7 +6414,10 @@ def test_encoder_dirfd_name_max_clearing_and_inode_guarded_rollback(
     ref_target.write_bytes(b"keep-ref-target")
     other_dir = tmp_path / "other_media_dir"
     other_dir.mkdir()
-    real_write_atomic = rw.write_atomic_bytes
+    from livingproof_sim_gazebo._worker_errors import (
+        write_atomic_bytes as real_write_atomic,
+    )
+
     monkeypatch.setattr(rw, "write_atomic_bytes", real_write_atomic)
     for case_idx, (ret_ref, enc_name, enc_dir, expected_cat, match_pat) in enumerate(
         (

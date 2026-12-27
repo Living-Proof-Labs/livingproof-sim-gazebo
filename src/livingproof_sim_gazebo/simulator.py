@@ -237,28 +237,16 @@ class _RobotWorkerSession:
     def _wait_for_error_exit(self) -> int | None:
         stdin = getattr(self._proc, "stdin", None)
         if stdin is not None and not getattr(stdin, "closed", True):
-            with suppress(OSError):
+            with suppress(OSError, ValueError):
                 stdin.close()
         rc = self.returncode
-        timed_out = False
         if rc is None and not self._killed:
             try:
                 rc = self._proc.wait(timeout=ABORT_WAIT_TIMEOUT_S)
             except subprocess.TimeoutExpired:
-                timed_out = True
+                return self._abort_and_wait()
             except OSError:
                 rc = self.returncode
-        if timed_out:
-            with _mask_stop_signals():
-                killed = False
-                with suppress(OSError):
-                    killed = _kill_process_group(self._proc, fallback_kill=False)
-                if killed:
-                    self._killed = True
-                try:
-                    rc = self._proc.wait(timeout=5)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
         self.returncode = rc
         self.last_stderr = self._stderr_tail().strip()
         return rc
