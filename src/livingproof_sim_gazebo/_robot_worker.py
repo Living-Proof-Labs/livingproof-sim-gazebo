@@ -4930,11 +4930,20 @@ class ScreencastRecorder:
                     raise
                 self._paused_server_started = paused_server_started
             if not self._encoder.frames:
-                wait_s = (
-                    getattr(self._sc, "FIRST_FRAME_WAIT_S", self._sc.FRAME_WAIT_S)
-                    if self._ticks == 0
-                    else self._sc.FRAME_WAIT_S
-                )
+                if self._ticks == 0:
+                    wait_s = getattr(
+                        self._sc, "FIRST_FRAME_WAIT_S", self._sc.FRAME_WAIT_S
+                    )
+                else:
+                    total_wait_s = getattr(self._sc, "FIRST_FRAME_TOTAL_WAIT_S", None)
+                    if total_wait_s is None:
+                        wait_s = self._sc.FRAME_WAIT_S
+                    else:
+                        wait_s = max(
+                            self._sc.FRAME_WAIT_S,
+                            total_wait_s
+                            - float(getattr(self, "_first_frame_wait_s", 0.0)),
+                        )
                 deadline = time.monotonic() + wait_s
                 latest = None
                 saved = None

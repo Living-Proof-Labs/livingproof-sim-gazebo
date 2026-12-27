@@ -5638,3 +5638,127 @@ def test_mjcf_root_world_cycle_frame_and_world_duplicates(tmp_path):
     ):
         with pytest.raises(ContractValidationError, match=pattern):
             _translate_xml(tmp_path, dup_xml)
+
+
+def test_unnamed_joints_do_not_collide_with_explicit_names(tmp_path):
+    # Unnamed non-free joint on 'arm' deduplicates past explicit 'arm_joint' and 'arm_joint_1',
+    # and keyframe qpos maps to the exact same synthesized name.
+    tr = _translate_xml(
+        tmp_path,
+        "<mujoco><worldbody>"
+        '<body name="base"><freejoint/>'
+        '<body name="arm"><joint type="hinge" axis="0 0 1"/>'
+        '<body name="wrist"><joint name="arm_joint" type="hinge" axis="0 0 1"/>'
+        '<body name="tip"><joint name="arm_joint_1" type="hinge" axis="0 0 1"/></body>'
+        "</body></body></body>"
+        "</worldbody>"
+        '<keyframe><key name="home" qpos="0 0 1 1 0 0 0 0.25 0.5 0.75"/></keyframe>'
+        "</mujoco>",
+        keyframe="home",
+    )
+    assert [j["name"] for j in tr.joints] == ["arm_joint_2", "arm_joint", "arm_joint_1"]
+    assert tr.initial_joint_positions == {
+        "arm_joint_2": pytest.approx(0.25),
+        "arm_joint": pytest.approx(0.5),
+        "arm_joint_1": pytest.approx(0.75),
+    }
+
+    # Unnamed <joint type="free"/> stays unnamed like <freejoint/> and does not reserve 'base_joint'.
+    tr_free = _translate_xml(
+        tmp_path,
+        "<mujoco><worldbody>"
+        '<body name="base"><joint type="free"/>'
+        '<body name="arm"><joint name="base_joint" type="hinge" axis="0 0 1"/></body>'
+        "</body>"
+        "</worldbody>"
+        '<keyframe><key name="home" qpos="1 2 3 1 0 0 0 0.4"/></keyframe>'
+        "</mujoco>",
+        keyframe="home",
+    )
+    assert ET.fromstring(tr_free.sdf).find("./joint[@type='fixed']") is None
+    assert [j["name"] for j in tr_free.joints] == ["base_joint"]
+    assert tr_free.base_pose[:3] == pytest.approx((1.0, 2.0, 3.0))
+    assert tr_free.initial_joint_positions == {"base_joint": pytest.approx(0.4)}
+
+
+def test_multiple_worldbody_elements_are_merged_and_validated(tmp_path):
+    # Direct floor geom in an earlier <worldbody> stays external, and a joint on an
+    # external body in an earlier <worldbody> is skipped during keyframe qpos indexing.
+    inc = tmp_path / "env.xml"
+    inc.write_text(
+        "<mujocoinclude><worldbody>"
+        '<geom name="floor" type="plane" size="5 5 0.1"/>'
+        '<body name="prop"><joint name="prop_j" type="hinge" axis="0 0 1"/></body>'
+        "</worldbody></mujocoinclude>",
+        encoding="utf-8",
+    )
+    tr = _translate_xml(
+        tmp_path,
+        f'<mujoco><include file="{inc.name}"/>'
+        "<worldbody>"
+        '<body name="base"><freejoint/>'
+        '<geom name="foot" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        '<body name="arm"><joint name="j1" type="hinge" axis="0 0 1"/></body>'
+        "</body>"
+        "</worldbody>"
+        '<contact><pair geom1="foot" geom2="floor" friction="0.35 0.45"/></contact>'
+        '<keyframe><key name="home" qpos="9.9 1 2 3 1 0 0 0 0.6"/></keyframe>'
+        "</mujoco>",
+        keyframe="home",
+    )
+    assert tr.base_pose[:3] == pytest.approx((1.0, 2.0, 3.0))
+    assert tr.initial_joint_positions == {"j1": pytest.approx(0.6)}
+    foot_col = ET.fromstring(tr.sdf).find(".//collision[@name='foot']")
+    assert foot_col is not None
+    assert float(foot_col.findtext(".//ode/mu")) == pytest.approx(0.35)
+    assert float(foot_col.findtext(".//ode/mu2")) == pytest.approx(0.45)
+
+    for bad_xml, pattern in (
+        (
+            (
+                "<mujoco>"
+                '<worldbody><body name="dup"/></worldbody>'
+                '<worldbody><body name="dup"/><body name="base"/></worldbody>'
+                "</mujoco>"
+            ),
+            "duplicate MJCF body name 'dup'",
+        ),
+        (
+            (
+                "<mujoco>"
+                '<worldbody><body name="base"><geom name="g1" type="sphere" size="0.1"/></body></worldbody>'
+                '<worldbody><geom name="g1" type="plane" size="1 1 0.1"/></worldbody>'
+                "</mujoco>"
+            ),
+            "duplicate MJCF geom name 'g1'",
+        ),
+        (
+            (
+                "<mujoco>"
+                '<worldbody><site name="s1"/></worldbody>'
+                '<worldbody><body name="base"><site name="s1"/></body></worldbody>'
+                "</mujoco>"
+            ),
+            "duplicate MJCF site name 's1'",
+        ),
+        (
+            (
+                "<mujoco>"
+                '<worldbody><body name="other"><joint name="jdup" type="hinge" axis="0 0 1"/></body></worldbody>'
+                '<worldbody><body name="base"><body name="c"><joint name="jdup" type="hinge" axis="0 0 1"/></body></body></worldbody>'
+                "</mujoco>"
+            ),
+            "duplicate MJCF joint name 'jdup'",
+        ),
+        (
+            (
+                "<mujoco>"
+                '<worldbody><body name="base"/></worldbody>'
+                '<worldbody><frame pos="1 0 0"><geom type="plane" size="1 1 0.1"/></frame></worldbody>'
+                "</mujoco>"
+            ),
+            "<frame> elements are not supported",
+        ),
+    ):
+        with pytest.raises(ContractValidationError, match=pattern):
+            _translate_xml(tmp_path, bad_xml)

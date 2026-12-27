@@ -880,8 +880,8 @@ def _collect_external_pair_overrides(
 def _find_body_with_ancestors(
     root: ET.Element, name: str, model_path: Path | None = None
 ) -> tuple[ET.Element | None, str, tuple[ET.Element, ...]]:
-    worldbody = root.find("worldbody")
-    if worldbody is None:
+    worldbodies = root.findall("worldbody")
+    if not worldbodies:
         return None, "", ()
 
     matches: list[tuple[ET.Element, str, tuple[ET.Element, ...]]] = []
@@ -897,7 +897,8 @@ def _find_body_with_ancestors(
             child_class = body.get("childclass") or inherited_class
             search(body, child_class, (*ancestors, body))
 
-    search(worldbody, "", ())
+    for worldbody in worldbodies:
+        search(worldbody, "", ())
     if len(matches) > 1:
         suffix = f" in {model_path}" if model_path is not None else ""
         raise ContractValidationError(
@@ -1015,28 +1016,29 @@ def translate_robot(
     )
 
     defaults = _collect_defaults(root)
-    worldbody = root.find("worldbody")
-    if worldbody is not None:
-        if worldbody.find(".//frame") is not None:
-            raise ContractValidationError(
-                f"MJCF <frame> elements are not supported in {model_path}.",
-                key="robot_model",
-            )
+    worldbodies = root.findall("worldbody")
+    if worldbodies:
         all_world_body_names: set[str] = set()
-        for body in worldbody.iter("body"):
-            bname = body.get("name")
-            if bname:
-                if bname == "world":
-                    raise ContractValidationError(
-                        f"MJCF body name 'world' is reserved in {model_path}.",
-                        key="robot_model",
-                    )
-                if bname in all_world_body_names:
-                    raise ContractValidationError(
-                        f"duplicate MJCF body name {bname!r} in {model_path}.",
-                        key="robot_model",
-                    )
-                all_world_body_names.add(bname)
+        for worldbody in worldbodies:
+            if worldbody.find(".//frame") is not None:
+                raise ContractValidationError(
+                    f"MJCF <frame> elements are not supported in {model_path}.",
+                    key="robot_model",
+                )
+            for body in worldbody.iter("body"):
+                bname = body.get("name")
+                if bname:
+                    if bname == "world":
+                        raise ContractValidationError(
+                            f"MJCF body name 'world' is reserved in {model_path}.",
+                            key="robot_model",
+                        )
+                    if bname in all_world_body_names:
+                        raise ContractValidationError(
+                            f"duplicate MJCF body name {bname!r} in {model_path}.",
+                            key="robot_model",
+                        )
+                    all_world_body_names.add(bname)
 
     base_name = robot_model["base_body"]
     base_el, base_inherited_class, base_ancestors = _find_body_with_ancestors(
@@ -1073,10 +1075,10 @@ def translate_robot(
     seen_joint_names: set[str] = set()
     seen_geom_names: set[str] = set()
     robot_geom_names: set[str] = set()
-    if worldbody is not None:
+    seen_world_joint_names: set[str] = set()
+    if worldbodies:
         seen_world_geom_names: set[str] = set()
         seen_world_site_names: set[str] = set()
-        seen_world_joint_names: set[str] = set()
 
         def _collect_robot_geom_names(b_el: ET.Element, inherited_cls: str) -> None:
             cur_cls = b_el.get("childclass") or inherited_cls
@@ -1119,26 +1121,29 @@ def translate_robot(
             for child_b in b_el.findall("body"):
                 _collect_robot_geom_names(child_b, cur_cls)
 
-        for g_el in worldbody.findall("geom"):
-            g_name = _merged_attrs(g_el, "geom", defaults, "").get("name")
-            if g_name:
-                if g_name in seen_world_geom_names:
-                    raise ContractValidationError(
-                        f"duplicate MJCF geom name {g_name!r} in {model_path}.",
-                        key="robot_model",
-                    )
-                seen_world_geom_names.add(g_name)
-        for s_el in worldbody.findall("site"):
-            s_name = s_el.get("name")
-            if s_name:
-                if s_name in seen_world_site_names:
-                    raise ContractValidationError(
-                        f"duplicate MJCF site name {s_name!r} in {model_path}.",
-                        key="robot_model",
-                    )
-                seen_world_site_names.add(s_name)
-        for top_body in worldbody.findall("body"):
-            _collect_robot_geom_names(top_body, "")
+        for worldbody in worldbodies:
+            for g_el in worldbody.findall("geom"):
+                g_name = _merged_attrs(g_el, "geom", defaults, "").get("name")
+                if g_name:
+                    if g_name in seen_world_geom_names:
+                        raise ContractValidationError(
+                            f"duplicate MJCF geom name {g_name!r} in {model_path}.",
+                            key="robot_model",
+                        )
+                    seen_world_geom_names.add(g_name)
+            for s_el in worldbody.findall("site"):
+                s_name = s_el.get("name")
+                if s_name:
+                    if s_name in seen_world_site_names:
+                        raise ContractValidationError(
+                            f"duplicate MJCF site name {s_name!r} in {model_path}.",
+                            key="robot_model",
+                        )
+                    seen_world_site_names.add(s_name)
+            for top_body in worldbody.findall("body"):
+                _collect_robot_geom_names(top_body, "")
+    used_joint_names: set[str] = set(seen_world_joint_names)
+    joint_names_by_el: dict[ET.Element, str] = {}
     used_geom_names: set[str] = set(robot_geom_names)
     external_pair_overrides = _collect_external_pair_overrides(
         root, defaults, robot_geom_names
@@ -1426,10 +1431,21 @@ def translate_robot(
                 continue
             j_attrs = _merged_attrs(j_el, "joint", defaults, active_class)
             jtype = j_attrs.get("type", "hinge")
-            jname = j_attrs.get("name") or f"{name}_joint"
+            explicit_name = j_attrs.get("name") or ""
             if jtype == "free":
-                _accept_free_joint(jname)
+                _accept_free_joint(explicit_name)
                 continue
+            if explicit_name:
+                jname = explicit_name
+            else:
+                jname = f"{name}_joint"
+                if jname in used_joint_names:
+                    suffix = 1
+                    while f"{name}_joint_{suffix}" in used_joint_names:
+                        suffix += 1
+                    jname = f"{name}_joint_{suffix}"
+                used_joint_names.add(jname)
+            joint_names_by_el[j_el] = jname
             if jtype not in ("hinge", "slide"):
                 raise ContractValidationError(
                     f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
@@ -1901,7 +1917,6 @@ def translate_robot(
         qpos_vals = _floats(key_el.get("qpos"))
         base_joint_kinds = dict(qpos_joint_order)
         world_qpos_slots: list[tuple[str | None, str, int]] = []
-        worldbody_el = root.find("worldbody")
 
         def _collect_world_qpos(
             body_el: ET.Element, inherited_class: str, in_base: bool
@@ -1916,23 +1931,34 @@ def translate_robot(
                 elif child.tag == "joint":
                     j_attrs = _merged_attrs(child, "joint", defaults, active_class)
                     jtype = j_attrs.get("type", "hinge")
-                    jname = j_attrs.get("name") or f"{body_el.get('name') or ''}_joint"
-                    if jtype not in ("free", "ball", "hinge", "slide"):
+                    explicit_name = j_attrs.get("name") or ""
+                    if jtype == "free":
+                        world_qpos_slots.append(
+                            (explicit_name if inside else None, "free", 7)
+                        )
+                        continue
+                    jname = (
+                        joint_names_by_el.get(child)
+                        or explicit_name
+                        or f"{body_el.get('name') or ''}_joint"
+                    )
+                    if jtype not in ("ball", "hinge", "slide"):
                         raise ContractValidationError(
                             f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
                             key="robot_model",
                         )
-                    width = 7 if jtype == "free" else (4 if jtype == "ball" else 1)
-                    if inside and jtype in ("free", "hinge", "slide"):
+                    width = 4 if jtype == "ball" else 1
+                    if inside and jtype in ("hinge", "slide"):
                         world_qpos_slots.append((jname, jtype, width))
                     else:
                         world_qpos_slots.append((None, jtype, width))
             for child in body_el.findall("body"):
                 _collect_world_qpos(child, active_class, inside)
 
-        if worldbody_el is not None:
-            for top_body in worldbody_el.findall("body"):
-                _collect_world_qpos(top_body, "", False)
+        if worldbodies:
+            for worldbody_el in worldbodies:
+                for top_body in worldbody_el.findall("body"):
+                    _collect_world_qpos(top_body, "", False)
         else:
             for jname, jkind in qpos_joint_order:
                 world_qpos_slots.append((jname, jkind, 7 if jkind == "free" else 1))
