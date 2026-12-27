@@ -6364,3 +6364,269 @@ def test_actuator_rejects_unsupported_dynamics_gain_bias_and_activation_attrs(tm
     )
     tr = _translate_xml(tmp_path, ok_xml, actuators=["a", "m"])
     assert [a["name"] for a in tr.actuators] == ["a", "m"]
+
+
+def test_include_intermediate_symlink_and_non_regular_file_errors(tmp_path):
+    import errno
+    import os
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "part.xml"
+    target.write_text(
+        '<mujocoinclude><worldbody><body name="base"><freejoint/></body>'
+        "</worldbody></mujocoinclude>",
+        encoding="utf-8",
+    )
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "link_dir").symlink_to(outside)
+    rel_xml = model_dir / "rel_dir_symlink.xml"
+    rel_xml.write_text(
+        '<mujoco><include file="link_dir/part.xml"/></mujoco>', encoding="utf-8"
+    )
+    with pytest.raises(OSError) as exc_rel:
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(rel_xml),
+                "sha256": hashlib.sha256(rel_xml.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+    assert exc_rel.value.errno == errno.ELOOP
+
+    abs_xml = model_dir / "abs_dir_symlink.xml"
+    abs_xml.write_text(
+        f'<mujoco><include file="{(model_dir / "link_dir" / "part.xml").as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(OSError) as exc_abs:
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(abs_xml),
+                "sha256": hashlib.sha256(abs_xml.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+    assert exc_abs.value.errno == errno.ELOOP
+
+    sub_dir = model_dir / "sub_dir"
+    sub_dir.mkdir()
+    dir_xml = model_dir / "inc_dir.xml"
+    dir_xml.write_text('<mujoco><include file="sub_dir"/></mujoco>', encoding="utf-8")
+    with pytest.raises(OSError) as exc_dir:
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(dir_xml),
+                "sha256": hashlib.sha256(dir_xml.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+    assert exc_dir.value.errno == errno.EINVAL
+
+    if hasattr(os, "mkfifo"):
+        fifo_path = model_dir / "part.fifo"
+        os.mkfifo(fifo_path)
+        fifo_xml = model_dir / "inc_fifo.xml"
+        fifo_xml.write_text(
+            '<mujoco><include file="part.fifo"/></mujoco>', encoding="utf-8"
+        )
+        with pytest.raises(OSError) as exc_fifo:
+            translate_robot(
+                {
+                    "format": "mjcf",
+                    "path": str(fifo_xml),
+                    "sha256": hashlib.sha256(fifo_xml.read_bytes()).hexdigest(),
+                    "base_body": "base",
+                    "actuators": [],
+                    "sensors": [],
+                }
+            )
+        assert exc_fifo.value.errno == errno.EINVAL
+
+    # Absolute symlink/../part.xml sharing parent dir must still raise ELOOP.
+    local_part = model_dir / "part.xml"
+    local_part.write_text(
+        '<mujocoinclude><worldbody><body name="base"><freejoint/></body>'
+        "</worldbody></mujocoinclude>",
+        encoding="utf-8",
+    )
+    abs_dotdot_xml = model_dir / "abs_sym_dotdot.xml"
+    abs_dotdot_xml.write_text(
+        f'<mujoco><include file="{(model_dir / "link_dir" / ".." / "part.xml").as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(OSError) as exc_dotdot:
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(abs_dotdot_xml),
+                "sha256": hashlib.sha256(abs_dotdot_xml.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+    assert exc_dotdot.value.errno == errno.ELOOP
+
+    # Valid absolute path with double leading slash and zero symlinks succeeds.
+    abs_double_slash_xml = model_dir / "abs_double_slash.xml"
+    abs_double_slash_xml.write_text(
+        f'<mujoco><include file="/{local_part.resolve().as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    tr_double = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(abs_double_slash_xml),
+            "sha256": hashlib.sha256(abs_double_slash_xml.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert tr_double.base_body == "base"
+
+    # Absolute path traversing a regular file as a directory raises NotADirectoryError.
+    abs_file_dir_xml = model_dir / "abs_file_dir.xml"
+    abs_file_dir_xml.write_text(
+        f'<mujoco><include file="{(local_part.resolve() / "child.xml").as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    with pytest.raises(NotADirectoryError):
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(abs_file_dir_xml),
+                "sha256": hashlib.sha256(abs_file_dir_xml.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+
+
+def test_same_block_trailing_defaults_and_geom_fromto_clear(tmp_path):
+    xml = (
+        '<mujoco><compiler angle="radian"/><default>'
+        '<default class="p">'
+        '<position kp="10" forcerange="-5 5" ctrlrange="-2 2"/>'
+        '<geom size="0.1" friction="0.4"/>'
+        '<default class="c"><position kv="0.5"/></default>'
+        '<general kp="99" forcerange="-50 50" inheritrange="1"/>'
+        '<geom friction="0.9"/>'
+        "</default></default>"
+        '<worldbody><body name="base" pos="0 0 0.2"><freejoint/>'
+        '<geom name="g_c" class="c" type="sphere"/>'
+        '<body name="arm"><joint name="j1" type="hinge" axis="0 1 0" range="-1 1"/></body>'
+        "</body></worldbody>"
+        '<actuator><position name="a1" class="c" joint="j1"/></actuator></mujoco>'
+    )
+    tr = _translate_xml(tmp_path, xml, actuators=["a1"])
+    act = tr.actuators[0]
+    assert act["kp"] == pytest.approx(10.0)
+    assert act["kv"] == pytest.approx(0.5)
+    assert act["forcerange"] == pytest.approx([-5.0, 5.0])
+    assert act["ctrlrange"] == pytest.approx([-2.0, 2.0])
+    sdf_root = ET.fromstring(tr.sdf)
+    mu_text = sdf_root.findtext(".//collision[@name='g_c']/surface/friction/ode/mu")
+    assert mu_text is not None
+    assert float(mu_text) == pytest.approx(0.4)
+
+    # Redeclared parent block re-nesting the same child still excludes trailing entries in block 2.
+    redecl_cutoff_xml = (
+        "<mujoco><default>"
+        '<default class="p">'
+        '<geom friction="0.4"/>'
+        '<default class="c"><geom size="0.1"/></default>'
+        '<geom friction="0.9"/>'
+        "</default>"
+        '<default class="p">'
+        '<geom friction="0.2"/>'
+        '<default class="c"><geom size="0.15"/></default>'
+        '<geom friction="0.8"/>'
+        "</default></default>"
+        '<worldbody><body name="base" pos="0 0 0.2"><freejoint/>'
+        '<geom name="g_c" class="c" type="sphere"/>'
+        "</body></worldbody></mujoco>"
+    )
+    tr_redecl = _translate_xml(tmp_path, redecl_cutoff_xml)
+    mu_redecl = ET.fromstring(tr_redecl.sdf).findtext(
+        ".//collision[@name='g_c']/surface/friction/ode/mu"
+    )
+    assert mu_redecl is not None
+    assert float(mu_redecl) == pytest.approx(0.2)
+
+    # Once pos clears an inherited fromto in <default><geom>, sphere and capsule match.
+    ft_xml = (
+        "<mujoco><default>"
+        '<geom quat="0.7071067811865476 0 0.7071067811865476 0" size="0.1"/>'
+        '<geom fromto="0 0 0 0 0 2"/>'
+        '<geom pos="9 9 9"/>'
+        "</default>"
+        '<worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom name="g_sph" type="sphere"/>'
+        '<geom name="g_cap" type="capsule" size="0.05 0.2"/>'
+        "</body></worldbody></mujoco>"
+    )
+    tr_ft = _translate_xml(tmp_path, ft_xml)
+    by_name = {c["name"]: c for c in tr_ft.colliders}
+    assert by_name["g_sph"]["local_quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
+    assert by_name["g_cap"]["local_quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
+
+
+def test_fullinertia_body_frame_and_unrequested_rangefinder_cutoff(tmp_path):
+    xml = (
+        '<mujoco><compiler angle="radian"/><worldbody>'
+        '<body name="base" pos="0 0 0.5"><freejoint/>'
+        '<inertial pos="0 0 0.1" quat="0.7071067811865476 0 0.7071067811865476 0" '
+        'mass="2.0" fullinertia="0.1 0.2 0.3 0.01 0 0"/>'
+        '<site name="rf_site" pos="0 0 0"/>'
+        "</body></worldbody>"
+        '<sensor><framequat name="bq" objtype="body" objname="base"/>'
+        '<rangefinder name="unused_rf" site="rf_site" cutoff="nan"/></sensor></mujoco>'
+    )
+    tr = _translate_xml(tmp_path, xml, sensors=["bq"])
+    root = ET.fromstring(tr.sdf)
+    pose_vals = [
+        float(v) for v in root.find(".//link[@name='base']/inertial/pose").text.split()
+    ]
+    assert pose_vals[3:] == pytest.approx([0.0, 0.0, 0.0], abs=1e-12)
+    q = tr.sensors[0]["local_quat"]
+    # Principal axes of [[0.1, 0.01, 0], [0.01, 0.2, 0], [0, 0, 0.3]] must diagonalize tensor.
+    w, x, y, z = q
+    r = [
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ]
+    inertia = [[0.1, 0.01, 0.0], [0.01, 0.2, 0.0], [0.0, 0.0, 0.3]]
+    ir = [
+        [sum(inertia[i][k] * r[k][j] for k in range(3)) for j in range(3)]
+        for i in range(3)
+    ]
+    d = [
+        [sum(r[k][i] * ir[k][j] for k in range(3)) for j in range(3)] for i in range(3)
+    ]
+    assert abs(d[0][1]) < 1e-12
+    assert abs(d[0][2]) < 1e-12
+    assert abs(d[1][2]) < 1e-12
+    assert sorted([d[0][0], d[1][1], d[2][2]]) == pytest.approx(
+        sorted(
+            [
+                0.15 - math.sqrt(0.05**2 + 0.01**2),
+                0.15 + math.sqrt(0.05**2 + 0.01**2),
+                0.3,
+            ]
+        ),
+        abs=1e-12,
+    )

@@ -58,6 +58,9 @@ from livingproof_sim_gazebo._worker_errors import (
     linux_pdeathsig_command as _linux_pdeathsig_command,
 )
 from livingproof_sim_gazebo._worker_errors import (
+    mask_stop_signals as _mask_stop_signals,
+)
+from livingproof_sim_gazebo._worker_errors import (
     read_regular_file_text as _read_regular_file_text,
 )
 from livingproof_sim_gazebo._worker_errors import (
@@ -100,21 +103,6 @@ CLOSE_WAIT_TIMEOUT_S = (
     + 15.0
 )
 """Graceful exit timeout on close(), exceeding screencast finish() fallback waits and echo teardown."""
-
-
-@contextmanager
-def _mask_stop_signals() -> Iterator[None]:
-    """Block SIGINT/SIGTERM while killing and reaping a child process."""
-    if not hasattr(signal, "pthread_sigmask"):
-        yield
-        return
-    sigs = {signal.SIGINT, signal.SIGTERM}
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
-    try:
-        yield
-    finally:
-        with suppress(OSError, ValueError):
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def _write_stdin_line(stdin: Any, data: bytes, timeout_s: float) -> None:
@@ -191,6 +179,10 @@ class _ReadIOError(Exception):
     pass
 
 
+class _InvalidJSON(Exception):
+    pass
+
+
 class _RobotWorkerSession:
     """Line-delimited JSON session talking to ``_robot_worker``."""
 
@@ -200,6 +192,7 @@ class _RobotWorkerSession:
         self._killed = False
         self._aborted = False
         self._close_timed_out = False
+        self._wait_failed = False
         self._stdout_buf = bytearray()
         self.returncode: int | None = None
         self.last_stderr: str = ""
@@ -224,6 +217,12 @@ class _RobotWorkerSession:
         self.last_stderr = self._stderr_tail().strip()
         return rc
 
+    def _decode_ipc_line(self, raw_line: bytes) -> str:
+        try:
+            return raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _InvalidJSON("stdout contains invalid UTF-8") from exc
+
     def _read_stdout_line(self, timeout_s: float | None = None) -> str | None:
         nl = self._stdout_buf.find(b"\n")
         if nl != -1:
@@ -231,7 +230,7 @@ class _RobotWorkerSession:
                 raise _ReadIOError("line too large")
             raw_line = bytes(self._stdout_buf[: nl + 1])
             del self._stdout_buf[: nl + 1]
-            return raw_line.decode("utf-8", errors="replace")
+            return self._decode_ipc_line(raw_line)
         if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
             raise _ReadIOError("line too large")
 
@@ -263,7 +262,7 @@ class _RobotWorkerSession:
                             return None
                         raw_line = bytes(self._stdout_buf)
                         self._stdout_buf.clear()
-                        return raw_line.decode("utf-8", errors="replace")
+                        return self._decode_ipc_line(raw_line)
                     prev_len = len(self._stdout_buf)
                     self._stdout_buf.extend(chunk)
                     nl = self._stdout_buf.find(b"\n", prev_len)
@@ -272,7 +271,7 @@ class _RobotWorkerSession:
                             raise _ReadIOError("line too large")
                         raw_line = bytes(self._stdout_buf[: nl + 1])
                         del self._stdout_buf[: nl + 1]
-                        return raw_line.decode("utf-8", errors="replace")
+                        return self._decode_ipc_line(raw_line)
                     if len(self._stdout_buf) >= MAX_IPC_LINE_BYTES:
                         raise _ReadIOError("line too large")
         except (OSError, ValueError) as exc:
@@ -280,6 +279,7 @@ class _RobotWorkerSession:
 
     def read_observation(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         assert self._proc.stdout is not None
+        wait_s = STEP_TIMEOUT_S if timeout_s is None else timeout_s
         try:
             line = self._read_stdout_line(timeout_s=timeout_s)
         except _ReadTimeout:
@@ -293,8 +293,13 @@ class _RobotWorkerSession:
                     self.returncode = self._proc.wait(timeout=5)
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
-                f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s "
+                f"Gazebo robot worker timed out after {wait_s:g}s "
                 "(category=worker_timeout)"
+            ) from None
+        except _InvalidJSON:
+            self._abort_and_wait()
+            raise RuntimeError(
+                "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             ) from None
         except _ReadIOError:
             rc = self._abort_and_wait()
@@ -342,7 +347,7 @@ class _RobotWorkerSession:
         stdout = getattr(self._proc, "stdout", None)
         if stdout is None or getattr(stdout, "closed", True):
             return None
-        with suppress(_ReadTimeout, _ReadIOError, OSError, ValueError):
+        with suppress(_ReadTimeout, _ReadIOError, _InvalidJSON, OSError, ValueError):
             line = self._read_stdout_line(timeout_s=timeout_s)
             if line is not None:
                 payload = _strict_json_loads(line)
@@ -398,8 +403,11 @@ class _RobotWorkerSession:
         self._aborted = True
         stdin = getattr(self._proc, "stdin", None)
         if stdin is not None and not getattr(stdin, "closed", True):
-            with suppress(OSError, TimeoutError):
-                _write_stdin_line(stdin, b'{"cmd": "abort"}\n', CONTROL_WRITE_TIMEOUT_S)
+            if not self._killed:
+                with suppress(OSError, TimeoutError):
+                    _write_stdin_line(
+                        stdin, b'{"cmd": "abort"}\n', CONTROL_WRITE_TIMEOUT_S
+                    )
             with suppress(OSError):
                 stdin.close()
 
@@ -408,7 +416,7 @@ class _RobotWorkerSession:
             try:
                 stdin = getattr(self._proc, "stdin", None)
                 if stdin is not None and not getattr(stdin, "closed", True):
-                    if not getattr(self, "_aborted", False):
+                    if not getattr(self, "_aborted", False) and not self._killed:
                         with suppress(OSError, TimeoutError):
                             _write_stdin_line(
                                 stdin, b'{"cmd": "stop"}\n', CONTROL_WRITE_TIMEOUT_S
@@ -417,8 +425,10 @@ class _RobotWorkerSession:
                         stdin.close()
                 if self._killed:
                     if self.returncode is None:
-                        with suppress(subprocess.TimeoutExpired, OSError):
+                        try:
                             self.returncode = self._proc.wait(timeout=1)
+                        except (subprocess.TimeoutExpired, OSError):
+                            self._wait_failed = True
                 else:
                     wait_timeout = (
                         ABORT_WAIT_TIMEOUT_S
@@ -438,7 +448,7 @@ class _RobotWorkerSession:
                             with suppress(subprocess.TimeoutExpired, OSError):
                                 self.returncode = self._proc.wait(timeout=5)
                     except OSError:
-                        pass
+                        self._wait_failed = True
             except BaseException:
                 with _mask_stop_signals():
                     if not self._killed and self.returncode is None:
@@ -841,6 +851,7 @@ class GazeboSimulator:
         rc = getattr(session, "returncode", None)
         killed = bool(getattr(session, "_killed", False))
         close_timed_out = bool(getattr(session, "_close_timed_out", False))
+        wait_failed = bool(getattr(session, "_wait_failed", False))
         context = " while finishing screencast" if meta.get("screencast") else ""
         if killed or close_timed_out:
             detail = f" (rc={rc})" if rc is not None else ""
@@ -852,6 +863,11 @@ class GazeboSimulator:
             raise RuntimeError(
                 f"Gazebo robot worker {reason}{detail}{context} "
                 "(category=worker_timeout)"
+            )
+        if wait_failed and rc is None:
+            raise RuntimeError(
+                f"Gazebo robot worker exit status could not be confirmed{context} "
+                "(category=worker_exit)"
             )
         if rc not in (None, 0):
             category = getattr(session, "last_error_category", None) or "worker_exit"
@@ -1208,6 +1224,54 @@ def _contacts(
     return found
 
 
+def _read_bounded_worker_stdout(
+    proc: subprocess.Popen[str], timeout_s: float, max_bytes: int
+) -> str:
+    """Read worker stdout up to ``max_bytes`` within ``timeout_s`` when backed by a POSIX fd."""
+    stdout_stream = getattr(proc, "stdout", None)
+    fd: int | None = None
+    if stdout_stream is not None:
+        with suppress(
+            AttributeError, OSError, ValueError, TypeError, io.UnsupportedOperation
+        ):
+            raw_fd = stdout_stream.fileno()
+            if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
+                fd = raw_fd
+    if fd is None:
+        stdout, _stderr = proc.communicate(timeout=timeout_s)
+        if len(stdout.encode("utf-8")) > max_bytes:
+            raise ValueError("trial worker stdout exceeded size limit")
+        return stdout
+
+    deadline = time.monotonic() + timeout_s
+    buf = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(
+                    getattr(proc, "args", "trial_worker"), timeout_s
+                )
+            events = selector.select(timeout=remaining)
+            if not events:
+                raise subprocess.TimeoutExpired(
+                    getattr(proc, "args", "trial_worker"), timeout_s
+                )
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError("trial worker stdout exceeded size limit")
+    remaining = max(0.0, deadline - time.monotonic())
+    proc.wait(timeout=remaining)
+    return buf.decode("utf-8")
+
+
 def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
     request = json.dumps(
         {"periods": periods, "period_steps": period_steps}, allow_nan=False
@@ -1249,7 +1313,9 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 "(category=trial_worker_launch_error)"
             ) from None
         try:
-            stdout, _stderr = proc.communicate(timeout=WORKER_TIMEOUT_S)
+            stdout = _read_bounded_worker_stdout(
+                proc, WORKER_TIMEOUT_S, MAX_IPC_LINE_BYTES
+            )
         except subprocess.TimeoutExpired:
             with _mask_stop_signals():
                 with suppress(OSError):

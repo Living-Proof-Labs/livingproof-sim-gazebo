@@ -33,6 +33,7 @@ from xml.sax.saxutils import quoteattr
 from livingproof_sim_gazebo._worker_errors import (
     MAX_WAIT_SLICE,
     linux_pdeathsig_command,
+    mask_stop_signals,
     read_regular_file_text,
     signal_process_group,
     strict_json_loads,
@@ -3258,27 +3259,36 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                         if slice_timeout == left or time.monotonic() >= deadline:
                             raise
         except subprocess.TimeoutExpired:
-            with suppress(OSError):
-                _kill_worker_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
-                proc.communicate(timeout=5)
+            with mask_stop_signals():
+                with suppress(OSError):
+                    _kill_worker_group(proc)
+                with suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                ):
+                    proc.communicate(timeout=5)
             raise RuntimeError(
                 f"Gazebo world worker timed out after {timeout:g}s "
                 "(category=world_worker_timeout)"
             ) from None
         except (OSError, ValueError, UnicodeError):
-            with suppress(OSError):
-                _kill_worker_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
-                proc.communicate(timeout=5)
+            with mask_stop_signals():
+                with suppress(OSError):
+                    _kill_worker_group(proc)
+                with suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                ):
+                    proc.communicate(timeout=5)
             raise RuntimeError(
                 "Gazebo world worker I/O failed (category=world_worker_io_error)"
             ) from None
         except BaseException:
-            with suppress(OSError):
-                _kill_worker_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
-                proc.communicate(timeout=5)
+            with mask_stop_signals():
+                with suppress(OSError):
+                    _kill_worker_group(proc)
+                with suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                ):
+                    proc.communicate(timeout=5)
             raise
         finally:
             for stream_name in ("stdout", "stderr"):

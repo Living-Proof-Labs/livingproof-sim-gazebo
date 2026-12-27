@@ -5315,8 +5315,19 @@ def test_encoder_encode_rejects_overflow_and_int64_pts_sets_close_failed():
     enc_max._stream = None
     enc_max._container = None
     with pytest.raises(ValueError, match="int64 PTS range"):
-        enc_max.encode(rgb, -1.0)
+        enc_max.encode(rgb, 0.0)
     assert enc_max._close_failed is True
+
+    enc_neg = object.__new__(screencast.Encoder)
+    enc_neg.frames = 0
+    enc_neg._last_pts = -1
+    enc_neg._close_failed = False
+    enc_neg._av = None
+    enc_neg._stream = None
+    enc_neg._container = None
+    with pytest.raises(ValueError, match="non-negative"):
+        enc_neg.encode(rgb, -1.0)
+    assert enc_neg._close_failed is True
 
 
 def test_camera_feed_wait_new_returns_none_with_existing_stale_frame(monkeypatch):
@@ -5491,3 +5502,162 @@ def test_screencast_finish_paused_false_fails_without_waiting_and_base_exc_abort
     with pytest.raises(KeyboardInterrupt, match="sigterm gap"):
         rw.main()
     assert aborted == [True]
+
+
+def test_main_aborts_screencast_on_server_exception_and_sigterm_setup_error(
+    monkeypatch, tmp_path
+):
+    import json
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    sdf = tmp_path / "robot.sdf"
+    sdf.write_text("<sdf/>", encoding="utf-8")
+    meta = tmp_path / "meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "model_name": "r",
+                "base_body": "base",
+                "joints": [],
+                "actuators": [],
+                "sensors": [],
+                "colliders": [],
+                "geometry": [],
+                "gravity": [0.0, 0.0, -9.81],
+                "period_steps": 1,
+                "initial_joint_positions": {},
+                "screencast": {
+                    "media_dir": str(tmp_path),
+                    "file_name": "clip.webm",
+                    "period_s": 0.02,
+                    "result_path": str(tmp_path / "media.json"),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Fixture:
+        calls = 0
+
+        def __init__(self, _path):
+            pass
+
+        def on_pre_update(self, _cb):
+            pass
+
+        def on_post_update(self, _cb):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            _Fixture.calls += 1
+            if _Fixture.calls >= 2:
+                raise RuntimeError("boom before finish")
+            return object()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = object
+    gz_sim.Link = object
+    gz_sim.Model = object
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = object
+    gz_sim.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim)
+    monkeypatch.setattr(rw, "configure_transport_env", lambda: None)
+    monkeypatch.setattr(rw, "emit_step0_snapshot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: True)
+    aborted: list[bool] = []
+
+    class _StubCast:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def abort(self):
+            aborted.append(True)
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _StubCast)
+    monkeypatch.setattr(rw.sys, "argv", ["worker", str(sdf), str(meta)])
+    with pytest.raises(SystemExit) as exc:
+        rw.main()
+    assert exc.value.code == 1
+    assert aborted == [True]
+
+    # Failure while installing SIGTERM guard must also abort cast.
+    aborted.clear()
+    _Fixture.calls = 0
+
+    def _bad_signal(*_a, **_kw):
+        raise ValueError("signal only works in main thread")
+
+    monkeypatch.setattr(rw.signal, "signal", _bad_signal)
+    with pytest.raises(ValueError, match="main thread"):
+        rw.main()
+    assert aborted == [True]
+
+
+def test_step_control_period_rejects_excess_steps_and_camera_mover_handles_none(
+    monkeypatch,
+):
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    class _Server:
+        def __init__(self, state):
+            self._state = state
+
+        def run(self, _blocking, _steps, _paused):
+            self._state["step_updates"] += 2
+            self._state["iterations"] += 2
+            self._state["sim_time_s"] = 0.002
+            self._state["snapshot"] = {"base_pose": [0, 0, 0, 1, 0, 0, 0]}
+            return True
+
+    state = {
+        "error": None,
+        "error_category": None,
+        "step_updates": 0,
+        "iterations": 0,
+        "sim_time_s": 0.0,
+        "snapshot": None,
+    }
+    with pytest.raises(rw._CategorizedWorkerError) as exc:
+        rw.step_control_period(_Server(state), state, 1)
+    assert exc.value.category == "step_incomplete"
+
+    mover = object.__new__(screencast.CameraMover)
+    mover._service = "/world/w/set_pose"
+    mover._node = type("_N", (), {"request": lambda *_a: (True, None)})()
+    import sys
+    import types
+
+    gz_mod = types.ModuleType("gz")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    bool_mod = types.ModuleType("gz.msgs10.boolean_pb2")
+    pose_mod = types.ModuleType("gz.msgs10.pose_pb2")
+    bool_mod.Boolean = object
+    pose_mod.Pose = lambda: type(
+        "_Pose",
+        (),
+        {
+            "name": "",
+            "position": type("_V", (), {"x": 0.0, "y": 0.0, "z": 0.0})(),
+            "orientation": type("_Q", (), {"w": 1.0, "x": 0.0, "y": 0.0, "z": 0.0})(),
+        },
+    )()
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.msgs10", gz_msgs)
+    monkeypatch.setitem(sys.modules, "gz.msgs10.boolean_pb2", bool_mod)
+    monkeypatch.setitem(sys.modules, "gz.msgs10.pose_pb2", pose_mod)
+    assert mover.move((0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)) is False
+    mover.close()
+    assert mover._node is None

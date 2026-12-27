@@ -9,9 +9,12 @@ or any robot package.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import math
+import os
 import re
+import stat
 import sys
 import xml.etree.ElementTree as ET
 from collections import UserString
@@ -412,10 +415,27 @@ def _expand_includes(
             rel = child.get("file")
             if not rel:
                 raise ValueError("<include> element missing file attribute.")
-            raw_inc = base_dir / rel
+            rel_path = Path(rel)
+            raw_inc = rel_path if rel_path.is_absolute() else base_dir / rel_path
             is_symlink = raw_inc.is_symlink()
-            inc_path = raw_inc if is_symlink else raw_inc.resolve()
-            if not is_symlink and inc_path in _active:
+            if not is_symlink:
+                if rel_path.is_absolute():
+                    cur, parts = Path(rel_path.anchor), rel_path.parts[1:]
+                else:
+                    cur, parts = base_dir, rel_path.parts
+                for part in parts:
+                    cur = cur / part
+                    try:
+                        st = os.lstat(cur)
+                    except FileNotFoundError:
+                        break
+                    if stat.S_ISLNK(st.st_mode):
+                        is_symlink = True
+                        break
+            if is_symlink:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc))
+            inc_path = raw_inc.resolve()
+            if inc_path in _active:
                 raise ValueError(f"MJCF include cycle detected: {rel!r}")
             if _depth + 1 > _MAX_INCLUDE_DEPTH:
                 raise ValueError(
@@ -426,7 +446,7 @@ def _expand_includes(
                 raise ValueError(
                     f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
                 )
-            if not is_symlink and not inc_path.is_file():
+            if not inc_path.exists():
                 raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
             inc_bytes = read_regular_file_bytes(
                 raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
@@ -499,12 +519,16 @@ def _collect_defaults_with_hierarchy(
     dict[str, dict[str, dict[str, str]]],
     dict[str, str],
     dict[str, list[tuple[str, dict[str, str]]]],
+    dict[str, tuple[list[tuple[str, dict[str, str], int]], dict[int, int] | None]],
 ]:
-    """Build resolved defaults, per-class own attributes, parent links, and ordered actuator entries."""
+    """Build resolved defaults, per-class own attributes, parent links, ordered actuator entries, and block-scoped history."""
     own_by_class: dict[str, dict[str, dict[str, str]]] = {"": {}}
     actuator_entries_by_class: dict[str, list[tuple[str, dict[str, str]]]] = {"": []}
+    tag_history_by_class: dict[str, list[tuple[str, dict[str, str], int]]] = {"": []}
+    parent_block_cutoff: dict[str, dict[int, int]] = {}
     parents: dict[str, str] = {}
     all_parent_edges: dict[str, set[str]] = {}
+    next_block_id = 0
 
     def _can_reach(start: str, target: str) -> bool:
         stack = [start]
@@ -520,6 +544,7 @@ def _collect_defaults_with_hierarchy(
         return False
 
     def walk(node: ET.Element, parent_cls: str | None) -> None:
+        nonlocal next_block_id
         cls = node.get("class", "")
         if parent_cls is not None and not cls:
             raise ValueError(
@@ -531,58 +556,102 @@ def _collect_defaults_with_hierarchy(
             all_parent_edges.setdefault(cls, set()).add(parent_cls)
             if cls not in parents:
                 parents[cls] = parent_cls
+        block_id = next_block_id
+        next_block_id += 1
         own = own_by_class.setdefault(cls, {})
         act_entries = actuator_entries_by_class.setdefault(cls, [])
+        hist = tag_history_by_class.setdefault(cls, [])
         for child in node:
             if child.tag == "default":
+                child_cls = child.get("class", "")
+                if child_cls != "" and (
+                    child_cls not in parents or parents[child_cls] == cls
+                ):
+                    parent_block_cutoff.setdefault(child_cls, {}).setdefault(
+                        block_id, len(hist)
+                    )
+                walk(child, cls)
                 continue
-            _update_attrs(own.setdefault(child.tag, {}), child.attrib)
+            attrib_copy = dict(child.attrib)
+            _update_attrs(own.setdefault(child.tag, {}), attrib_copy)
+            hist.append((child.tag, attrib_copy, block_id))
             if child.tag in _ACTUATOR_DEFAULT_TAGS:
-                act_entries.append((child.tag, dict(child.attrib)))
+                act_entries.append((child.tag, attrib_copy))
             if child.tag == "geom":
-                non_fromto = {k: v for k, v in child.attrib.items() if k != "fromto"}
+                non_fromto = {k: v for k, v in attrib_copy.items() if k != "fromto"}
                 _update_attrs(own.setdefault(_GEOM_NO_FROMTO_TAG, {}), non_fromto)
             elif child.tag == "site":
-                non_fromto = {k: v for k, v in child.attrib.items() if k != "fromto"}
+                non_fromto = {k: v for k, v in attrib_copy.items() if k != "fromto"}
                 _update_attrs(own.setdefault(_SITE_NO_FROMTO_TAG, {}), non_fromto)
-        for child in node:
-            if child.tag == "default":
-                walk(child, cls)
 
     for node in root.findall("default"):
         walk(node, None if node.get("class", "") == "" else "")
 
+    def _class_chain(cls: str) -> list[str]:
+        chain: list[str] = []
+        cur: str | None = cls
+        seen: set[str] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            if cur in parents:
+                parent = parents[cur]
+                if parent == cur:
+                    raise ValueError(f"MJCF default class cycle involving {cur!r}.")
+                cur = parent
+            elif cur != "":
+                cur = ""
+            else:
+                cur = None
+        return chain
+
     resolved: dict[str, dict[str, dict[str, str]]] = {}
-
-    def resolve(cls: str, active: set[str]) -> dict[str, dict[str, str]]:
-        if cls in resolved:
-            return resolved[cls]
-        merged: dict[str, dict[str, str]] = {}
-        parent = parents.get(cls)
-        if parent is not None:
-            if parent in active or parent == cls:
-                raise ValueError(f"MJCF default class cycle involving {cls!r}.")
-            active.add(cls)
-            parent_attrs = resolve(parent, active)
-            active.remove(cls)
-            merged = {tag: dict(attrs) for tag, attrs in parent_attrs.items()}
-        elif cls != "":
-            merged = {tag: dict(attrs) for tag, attrs in resolve("", active).items()}
-        for tag, attrs in own_by_class.get(cls, {}).items():
-            _update_attrs(merged.setdefault(tag, {}), attrs)
-        resolved[cls] = merged
-        return merged
-
     for cls in own_by_class:
-        resolve(cls, set())
-    return resolved, own_by_class, parents, actuator_entries_by_class
+        merged: dict[str, dict[str, str]] = {}
+        chain = _class_chain(cls)
+        # Walk root -> leaf; when supplying a parent to a direct child, skip entries
+        # written later inside that same <default> block after the child was declared,
+        # while still letting separate later top-level/parent-only redeclared blocks propagate.
+        for pos in range(len(chain) - 1, -1, -1):
+            level = chain[pos]
+            child_level = chain[pos - 1] if pos > 0 else None
+            cutoffs = (
+                parent_block_cutoff.get(child_level)
+                if child_level is not None
+                else None
+            )
+            for idx, (tag, entry_attrs, blk) in enumerate(
+                tag_history_by_class.get(level, ())
+            ):
+                if cutoffs is not None and blk in cutoffs and idx >= cutoffs[blk]:
+                    continue
+                _update_attrs(merged.setdefault(tag, {}), entry_attrs)
+                if tag == "geom":
+                    non_fromto = {k: v for k, v in entry_attrs.items() if k != "fromto"}
+                    _update_attrs(
+                        merged.setdefault(_GEOM_NO_FROMTO_TAG, {}), non_fromto
+                    )
+                elif tag == "site":
+                    non_fromto = {k: v for k, v in entry_attrs.items() if k != "fromto"}
+                    _update_attrs(
+                        merged.setdefault(_SITE_NO_FROMTO_TAG, {}), non_fromto
+                    )
+        resolved[cls] = merged
+
+    scoped_history = {
+        cls: (tag_history_by_class.get(cls, []), parent_block_cutoff.get(cls))
+        for cls in own_by_class
+    }
+    return resolved, own_by_class, parents, actuator_entries_by_class, scoped_history
 
 
 def _collect_defaults(
     root: ET.Element,
 ) -> dict[str, dict[str, dict[str, str]]]:
     """Build class_name -> tag -> merged attributes from all <default> trees."""
-    resolved, _own, _parents, _act_entries = _collect_defaults_with_hierarchy(root)
+    resolved, _own, _parents, _act_entries, _hist = _collect_defaults_with_hierarchy(
+        root
+    )
     return resolved
 
 
@@ -607,6 +676,10 @@ def _actuator_attrs(
     parents: dict[str, str] | None = None,
     actuator_entries_by_class: dict[str, list[tuple[str, dict[str, str]]]]
     | None = None,
+    scoped_history: dict[
+        str, tuple[list[tuple[str, dict[str, str], int]], dict[int, int] | None]
+    ]
+    | None = None,
 ) -> dict[str, str]:
     cls = element.get("class") or ""
     if cls and cls not in defaults:
@@ -628,8 +701,22 @@ def _actuator_attrs(
                 cur = ""
             else:
                 cur = None
-        for level in reversed(chain):
-            if actuator_entries_by_class is not None:
+        for pos in range(len(chain) - 1, -1, -1):
+            level = chain[pos]
+            child_level = chain[pos - 1] if pos > 0 else None
+            if scoped_history is not None:
+                level_hist, _unused = scoped_history.get(level, ([], None))
+                cutoffs = (
+                    scoped_history.get(child_level, ([], None))[1]
+                    if child_level is not None
+                    else None
+                )
+                for idx, (tag, entry_attrs, blk) in enumerate(level_hist):
+                    if cutoffs is not None and blk in cutoffs and idx >= cutoffs[blk]:
+                        continue
+                    if tag in ("general", element.tag):
+                        _update_attrs(base, entry_attrs)
+            elif actuator_entries_by_class is not None:
                 # Replay <general> and this shortcut tag in document order within each class.
                 for tag, entry_attrs in actuator_entries_by_class.get(level, ()):
                     if tag in ("general", element.tag):
@@ -663,6 +750,105 @@ def _inertial_pose(
     if not all(math.isfinite(v) for v in quat):
         raise ValueError(f"MJCF inertial requires finite orientation, got {quat!r}.")
     return pos, quat
+
+
+def _rot_matrix_to_quat(
+    m00: float,
+    m01: float,
+    m02: float,
+    m10: float,
+    m11: float,
+    m12: float,
+    m20: float,
+    m21: float,
+    m22: float,
+) -> tuple[float, float, float, float]:
+    """Convert a proper 3x3 rotation matrix to a normalized (w, x, y, z) quaternion."""
+    trace = m00 + m11 + m22
+    if trace > 0.0:
+        sq = math.sqrt(trace + 1.0) * 2.0
+        q = (0.25 * sq, (m21 - m12) / sq, (m02 - m20) / sq, (m10 - m01) / sq)
+    elif m00 > m11 and m00 > m22:
+        sq = math.sqrt(1.0 + m00 - m11 - m22) * 2.0
+        q = ((m21 - m12) / sq, 0.25 * sq, (m01 + m10) / sq, (m02 + m20) / sq)
+    elif m11 > m22:
+        sq = math.sqrt(1.0 + m11 - m00 - m22) * 2.0
+        q = ((m02 - m20) / sq, (m01 + m10) / sq, 0.25 * sq, (m12 + m21) / sq)
+    else:
+        sq = math.sqrt(1.0 + m22 - m00 - m11) * 2.0
+        q = ((m10 - m01) / sq, (m02 + m20) / sq, (m12 + m21) / sq, 0.25 * sq)
+    return quat_normalize(q)
+
+
+def _principal_axes_quat(
+    ixx: float, iyy: float, izz: float, ixy: float, ixz: float, iyz: float
+) -> tuple[float, float, float, float]:
+    """Return right-handed principal-axes quaternion for a symmetric 3x3 inertia tensor."""
+    if ixy == 0.0 and ixz == 0.0 and iyz == 0.0:
+        return (1.0, 0.0, 0.0, 0.0)
+    scale = max(abs(ixx), abs(iyy), abs(izz), abs(ixy), abs(ixz), abs(iyz))
+    if not math.isfinite(scale) or scale == 0.0:
+        return (1.0, 0.0, 0.0, 0.0)
+    a = [
+        [ixx / scale, ixy / scale, ixz / scale],
+        [ixy / scale, iyy / scale, iyz / scale],
+        [ixz / scale, iyz / scale, izz / scale],
+    ]
+    v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    tol = 1e-15
+    for _ in range(50):
+        # Pick largest off-diagonal entry (p, q).
+        p, q = 0, 1
+        max_off = abs(a[0][1])
+        if abs(a[0][2]) > max_off:
+            p, q, max_off = 0, 2, abs(a[0][2])
+        if abs(a[1][2]) > max_off:
+            p, q, max_off = 1, 2, abs(a[1][2])
+        if max_off <= tol:
+            break
+        diff = a[q][q] - a[p][p]
+        if abs(a[p][q]) < abs(diff) * 1e-16:
+            t = a[p][q] / diff
+        else:
+            phi = diff / (2.0 * a[p][q])
+            t = 1.0 / (abs(phi) + math.hypot(1.0, phi))
+            if phi < 0.0:
+                t = -t
+        c = 1.0 / math.hypot(1.0, t)
+        s = t * c
+        app, aqq, apq = a[p][p], a[q][q], a[p][q]
+        a[p][p] = app - t * apq
+        a[q][q] = aqq + t * apq
+        a[p][q] = a[q][p] = 0.0
+        for r in range(3):
+            if r != p and r != q:
+                arp, arq = a[r][p], a[r][q]
+                a[r][p] = a[p][r] = c * arp - s * arq
+                a[r][q] = a[q][r] = s * arp + c * arq
+        for r in range(3):
+            vrp, vrq = v[r][p], v[r][q]
+            v[r][p] = c * vrp - s * vrq
+            v[r][q] = s * vrp + c * vrq
+    # Ensure right-handed basis (det = +1).
+    det = (
+        v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1])
+        - v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0])
+        + v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0])
+    )
+    if det < 0.0:
+        for r in range(3):
+            v[r][2] = -v[r][2]
+    return _rot_matrix_to_quat(
+        v[0][0],
+        v[0][1],
+        v[0][2],
+        v[1][0],
+        v[1][1],
+        v[1][2],
+        v[2][0],
+        v[2][1],
+        v[2][2],
+    )
 
 
 def _inertial_sdf(
@@ -729,6 +915,8 @@ def _inertial_sdf(
                 f"MJCF inertial fullinertia must be positive definite, got "
                 f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
             )
+        # In MuJoCo, fullinertia is expressed in the body frame and ignores inertial orientation attrs.
+        quat = (1.0, 0.0, 0.0, 0.0)
     else:
         ixx = iyy = izz = max(1e-6, mass * 1e-3)
         ixy = ixz = iyz = 0.0
@@ -793,7 +981,12 @@ def _geom_spec(
     gtype = attrs.get("type", "sphere")
     if gtype == "mesh":
         return False, "", None
-    if gtype not in ("capsule", "cylinder") and "fromto" not in geom_el.attrib:
+    geom_cls = geom_el.get("class") or active_class
+    if (
+        "fromto" in defaults.get(geom_cls or "", {}).get("geom", {})
+        and gtype not in ("capsule", "cylinder")
+        and "fromto" not in geom_el.attrib
+    ):
         attrs = _merged_attrs(geom_el, _GEOM_NO_FROMTO_TAG, defaults, active_class)
     contype = _parse_strict_int(attrs.get("contype", "1"))
     conaffinity = _parse_strict_int(attrs.get("conaffinity", "1"))
@@ -1147,6 +1340,7 @@ def translate_robot(
         defaults_own,
         defaults_parents,
         defaults_actuator_entries,
+        defaults_scoped_history,
     ) = _collect_defaults_with_hierarchy(root)
     worldbodies = root.findall("worldbody")
     if worldbodies:
@@ -1311,6 +1505,7 @@ def translate_robot(
             defaults_own,
             defaults_parents,
             defaults_actuator_entries,
+            defaults_scoped_history,
         )
         aname = attrs.get("name")
         if aname:
@@ -1437,10 +1632,36 @@ def translate_robot(
         # "xbody" refers to the body origin frame (xpos/xquat). When <inertial> is
         # absent, we fall back to the origin rather than deriving CoM from geoms.
         inertial_pos, inertial_quat = _inertial_pose(body_el, angle_deg, eulerseq)
+        body_frame_quat = inertial_quat
+        inertial_el = body_el.find("inertial")
+        if (
+            inertial_el is not None
+            and "fullinertia" in inertial_el.attrib
+            and "diaginertia" not in inertial_el.attrib
+        ):
+            try:
+                fi_vals = _floats(inertial_el.attrib["fullinertia"], 6)
+            except (OverflowError, ValueError):
+                fi_vals = []
+            if len(fi_vals) == 6 and all(math.isfinite(v) for v in fi_vals):
+                ixx, iyy, izz, ixy, ixz, iyz = fi_vals
+                if ixx > 0.0 and iyy > 0.0 and izz > 0.0:
+                    a_f, b_f, c_f = Fraction(ixx), Fraction(iyy), Fraction(izz)
+                    d_f, e_f, f_f = Fraction(ixy), Fraction(ixz), Fraction(iyz)
+                    if (
+                        a_f * b_f - d_f * d_f > 0
+                        and a_f * (b_f * c_f - f_f * f_f)
+                        - d_f * (d_f * c_f - f_f * e_f)
+                        + e_f * (d_f * f_f - b_f * e_f)
+                        > 0
+                    ):
+                        body_frame_quat = _principal_axes_quat(
+                            ixx, iyy, izz, ixy, ixz, iyz
+                        )
         bodies_by_name[name] = {
             "link": name,
             "local_pos": list(inertial_pos),
-            "local_quat": list(inertial_quat),
+            "local_quat": list(body_frame_quat),
         }
 
         for site_el in body_el.findall("site"):
@@ -1770,6 +1991,7 @@ def translate_robot(
             defaults_own,
             defaults_parents,
             defaults_actuator_entries,
+            defaults_scoped_history,
         )
         aname = attrs.get("name")
         jname = attrs.get("joint")
@@ -2057,9 +2279,10 @@ def translate_robot(
                         "type": "rangefinder",
                         **_copy_frame_spec(sites_by_name[site_name]),
                     }
-                    cutoff = _parse_sensor_cutoff(s_attrs, "rangefinder", sname)
-                    if cutoff is not None:
-                        rf_entry["cutoff"] = cutoff
+                    if sname in requested_sensor_set:
+                        cutoff = _parse_sensor_cutoff(s_attrs, "rangefinder", sname)
+                        if cutoff is not None:
+                            rf_entry["cutoff"] = cutoff
                     sensors_by_name[sname] = rf_entry
 
     requested_sensors: list[dict[str, Any]] = []
@@ -2288,6 +2511,7 @@ def translate_robot(
                     defaults_own,
                     defaults_parents,
                     defaults_actuator_entries,
+                    defaults_scoped_history,
                 ).get("name")
                 if aname in requested_actuator_names:
                     initial_actuator_targets[aname] = ctrl_vals[idx]
