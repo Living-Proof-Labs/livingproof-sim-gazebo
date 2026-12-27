@@ -25,6 +25,10 @@ from xml.sax.saxutils import quoteattr
 
 from livingproof_sim import ContractValidationError
 
+from livingproof_sim_gazebo._worker_errors import (
+    MAX_JSON_FILE_BYTES,
+    read_regular_file_bytes,
+)
 from livingproof_sim_gazebo.realization import _number, _safe_repr
 
 ROBOT_MODEL_NAME = "robot"
@@ -413,7 +417,15 @@ def _expand_includes(
                 )
             if not inc_path.is_file():
                 raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
-            inc_root = ET.fromstring(inc_path.read_bytes())
+            inc_bytes = read_regular_file_bytes(
+                inc_path, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
+            )
+            inc_root = ET.fromstring(inc_bytes)
+            if inc_root.tag not in ("mujoco", "mujocoinclude"):
+                raise ValueError(
+                    f"MJCF include file {rel!r} must have root tag <mujoco> or "
+                    f"<mujocoinclude>, got <{inc_root.tag}>."
+                )
             _state["elements"] += sum(1 for _ in inc_root.iter()) - 2
             if _state["elements"] > _MAX_EXPANDED_ELEMENTS:
                 raise ValueError(
@@ -560,6 +572,10 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -
     quat = _quat_from_attrs(attrs, angle_deg, eulerseq)
     if not all(math.isfinite(v) for v in quat):
         raise ValueError(f"MJCF inertial requires finite orientation, got {quat!r}.")
+    if "diaginertia" in attrs and "fullinertia" in attrs:
+        raise ValueError(
+            "MJCF inertial cannot specify both 'diaginertia' and 'fullinertia'."
+        )
     if "diaginertia" in attrs:
         ixx, iyy, izz = _floats(attrs["diaginertia"], 3)
         ixy = ixz = iyz = 0.0
@@ -664,6 +680,10 @@ def _geom_spec(
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} has empty size {attrs.get('size')!r}."
             )
+        if len(sizes) > 3:
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
+            )
         radius = sizes[0] if sizes else 0.01
     else:
         pos_l = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
@@ -681,6 +701,10 @@ def _geom_spec(
         if "size" in attrs and not sizes:
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} has empty size {attrs.get('size')!r}."
+            )
+        if len(sizes) > 3:
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
             )
         if gtype in ("cylinder", "capsule") and len(sizes) < 2:
             raise ValueError(
@@ -741,6 +765,10 @@ def _geom_spec(
         params = {"radius": radius, "length": length}
     else:
         return False, "", None
+    if not all(math.isfinite(v) for v in sizes):
+        raise ValueError(
+            f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
+        )
 
     pair_friction = _floats(pair_attrs.get("friction")) if pair_attrs else []
     if pair_attrs and "friction" in pair_attrs and not pair_friction:
@@ -748,10 +776,24 @@ def _geom_spec(
             f"MJCF contact pair for geom {name!r} has empty friction "
             f"{pair_attrs.get('friction')!r}."
         )
+    if len(pair_friction) > 5 or not all(
+        math.isfinite(v) and v >= 0.0 for v in pair_friction
+    ):
+        raise ValueError(
+            f"MJCF contact pair for geom {name!r} requires at most 5 finite non-negative "
+            f"friction values, got {pair_friction!r}."
+        )
     geom_friction = _floats(attrs.get("friction"))
     if "friction" in attrs and not geom_friction:
         raise ValueError(
             f"MJCF {gtype} geom {name!r} has empty friction {attrs.get('friction')!r}."
+        )
+    if len(geom_friction) > 3 or not all(
+        math.isfinite(v) and v >= 0.0 for v in geom_friction
+    ):
+        raise ValueError(
+            f"MJCF {gtype} geom {name!r} requires at most 3 finite non-negative friction "
+            f"values, got {geom_friction!r}."
         )
     if pair_friction:
         mu = pair_friction[0]

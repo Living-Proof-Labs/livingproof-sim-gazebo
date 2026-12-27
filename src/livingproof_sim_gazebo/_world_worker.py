@@ -362,6 +362,7 @@ def reset_main(path, scenario):
     print(json.dumps({"before": state["before"], "moved_x": moved}, allow_nan=False))
 
 
+_SCENARIO_KEYS = frozenset({"models", "markers", "dt", "stride", "run", "reset"})
 _RUN_KEYS = frozenset({"name", "settle", "seconds", "axis", "speed", "target"})
 _RESET_KEYS = frozenset({"seconds", "speed"})
 
@@ -398,6 +399,12 @@ def _load_scenario(raw: str) -> dict:
         raise SystemExit(f"invalid scenario JSON: {exc}") from exc
     if not isinstance(scenario, dict):
         raise SystemExit("expected scenario JSON object")
+    for key in scenario:
+        if type(key) is not str or key not in _SCENARIO_KEYS:
+            raise SystemExit(
+                f"unexpected scenario key {_safe_repr(key)}; "
+                f"expected keys from {sorted(_SCENARIO_KEYS)}"
+            )
     if "models" not in scenario or "markers" not in scenario:
         raise SystemExit(
             "expected scenario.models (geometry names from the world spec) and "
@@ -427,6 +434,8 @@ def _load_scenario(raw: str) -> dict:
             raise SystemExit(
                 "expected scenario.run.settle when scenario.run is provided"
             )
+        if "name" in run and type(run["name"]) is not str:
+            raise SystemExit("expected scenario.run.name to be a string")
     if "reset" in scenario:
         reset = scenario["reset"]
         if not isinstance(reset, dict):
@@ -450,10 +459,15 @@ def _load_scenario(raw: str) -> dict:
 
 
 def main():
-    if len(sys.argv) < 3:
+    if len(sys.argv) != 3:
         raise SystemExit("usage: _world_worker <world.sdf> <scenario-json|@file>")
     path = Path(sys.argv[1])
     scenario = _load_scenario(sys.argv[2])
+    stride = scenario.get("stride", 1)
+    if type(stride) is not int or stride < 1:
+        raise ValueError(
+            f"probe run stride {_safe_repr(stride)} must be a positive integer."
+        )
     if "reset" in scenario:
         return reset_main(path, scenario)
     names = scenario["models"]
@@ -473,11 +487,6 @@ def main():
             extra_seconds=run.get("seconds", 0.0),
         )
     )
-    stride = scenario.get("stride", 1)
-    if type(stride) is not int or stride < 1:
-        raise ValueError(
-            f"probe run stride {_safe_repr(stride)} must be a positive integer."
-        )
     coord = None
     run_speed = 0.0
     run_target = None

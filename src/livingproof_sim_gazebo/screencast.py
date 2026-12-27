@@ -23,6 +23,7 @@ import math
 import os
 import re
 import signal
+import stat
 import threading
 import time
 from contextlib import suppress
@@ -32,11 +33,14 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from livingproof_sim_gazebo._worker_errors import (
-    PNG_IEND,
-    PNG_SIGNATURE,
+    PNG_IEND,  # noqa: F401 -- retained for tests
+    PNG_SIGNATURE,  # noqa: F401 -- retained for tests
+    classify_png,
+    read_regular_file_bytes,
     read_tail_text,
 )
 
+MAX_SAVED_PNG_BYTES = 16 * 1024 * 1024
 FPS = 25
 WIDTH = 640
 HEIGHT = 480
@@ -147,7 +151,27 @@ def add_camera(
         save = '<save enabled="true"><path>' + xml_escape(save_dir) + "</path></save>"
         camera = camera.replace("</clip>", "</clip>" + save, 1)
     if start is not None:
-        pose = tracking_pose(start)
+        coords: list[float] = []
+        valid_start = len(start) == 3
+        if valid_start:
+            for v in start:
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    valid_start = False
+                    break
+                try:
+                    fv = float(v)
+                except OverflowError:
+                    valid_start = False
+                    break
+                if not math.isfinite(fv):
+                    valid_start = False
+                    break
+                coords.append(fv)
+        if not valid_start:
+            raise ValueError(
+                f"screencast camera start must be 3 finite numbers, got {start!r}"
+            )
+        pose = tracking_pose((coords[0], coords[1], coords[2]))
         x, y, z, qw, qx, qy, qz = pose
         roll, pitch, yaw = _rpy(qw, qx, qy, qz)
         camera = camera.replace(
@@ -218,14 +242,26 @@ class Encoder:
         return time_s + 1e-9 >= self.frames / FPS
 
     def encode(self, rgb: bytes, time_s: float) -> None:
-        pts = round(time_s * 1000)
-        if pts <= self._last_pts:
-            pts = self._last_pts + 1
-        frame = self._av.VideoFrame(WIDTH, HEIGHT, "rgb24")
-        frame.planes[0].update(rgb)
-        frame.pts = pts
-        frame.time_base = _TIME_BASE
         try:
+            if (
+                isinstance(time_s, bool)
+                or not isinstance(time_s, (int, float))
+                or not math.isfinite(float(time_s))
+            ):
+                raise ValueError(
+                    f"screencast frame time_s must be finite, got {time_s!r}"
+                )
+            if len(rgb) != WIDTH * HEIGHT * 3:
+                raise ValueError(
+                    f"screencast RGB frame must be {WIDTH * HEIGHT * 3} bytes, got {len(rgb)}"
+                )
+            pts = round(float(time_s) * 1000)
+            if pts <= self._last_pts:
+                pts = self._last_pts + 1
+            frame = self._av.VideoFrame(WIDTH, HEIGHT, "rgb24")
+            frame.planes[0].update(rgb)
+            frame.pts = pts
+            frame.time_base = _TIME_BASE
             for packet in self._stream.encode(frame):
                 self._container.mux(packet)
         except BaseException:
@@ -265,9 +301,13 @@ class Encoder:
                 with suppress(OSError):
                     self._partial.unlink(missing_ok=True)
                 return None
-            content = self._partial.read_bytes()
-            digest = hashlib.sha256(content).hexdigest()
-            size = len(content)
+            hasher = hashlib.sha256()
+            size = 0
+            with self._partial.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    hasher.update(chunk)
+                    size += len(chunk)
+            digest = hasher.hexdigest()
             target = self._directory / self.name
             prev_mask = None
             if hasattr(signal, "pthread_sigmask"):
@@ -309,7 +349,16 @@ class Encoder:
             if closed and self.frames and not getattr(self, "_close_failed", False):
                 with suppress(Exception):
                     if self._partial.exists():
-                        os.replace(self._partial, self._directory / self.name)
+                        prev_mask = None
+                        if hasattr(signal, "pthread_sigmask"):
+                            prev_mask = signal.pthread_sigmask(
+                                signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
+                            )
+                        try:
+                            os.replace(self._partial, self._directory / self.name)
+                        finally:
+                            if prev_mask is not None:
+                                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
         finally:
             with suppress(BaseException):
                 self._partial.unlink(missing_ok=True)
@@ -337,7 +386,21 @@ class CameraFeed:
         expected_bytes = WIDTH * HEIGHT * 3
 
         def cb(msg: Any) -> None:
-            stamp = msg.header.stamp.sec + msg.header.stamp.nsec * 1e-9
+            sec = msg.header.stamp.sec
+            nsec = msg.header.stamp.nsec
+            if (
+                isinstance(sec, bool)
+                or isinstance(nsec, bool)
+                or not isinstance(sec, int)
+                or not isinstance(nsec, int)
+                or nsec < 0
+                or nsec >= 1_000_000_000
+            ):
+                return
+            try:
+                stamp = sec + nsec * 1e-9
+            except OverflowError:
+                return
             if not math.isfinite(stamp) or stamp < 0.0:
                 return
             width = getattr(msg, "width", 0)
@@ -406,7 +469,7 @@ class CameraFeed:
                 return latest
             remaining = deadline - time.monotonic()
             if not (remaining > 0):
-                return latest
+                return None
             time.sleep(min(0.005, remaining))
 
 
@@ -441,10 +504,10 @@ def saved_frames(directory: Path) -> list[Path]:
     frames: list[tuple[int, Path]] = []
     for path in directory.glob("*.png"):
         try:
-            st = path.stat()
+            st = path.stat(follow_symlinks=False)
         except OSError:
             continue
-        if st.st_size > 0:
+        if stat.S_ISREG(st.st_mode) and st.st_size > 0:
             frames.append((st.st_mtime_ns, path))
     frames.sort(key=lambda item: (item[0], item[1].name))
     return [path for _, path in frames]
@@ -455,17 +518,20 @@ def read_saved_frame(path: Path) -> bytes | None:
     import av
 
     try:
-        raw_png = path.read_bytes()
-    except OSError:
+        raw_png = read_regular_file_bytes(
+            path, max_bytes=MAX_SAVED_PNG_BYTES, follow_symlinks=False
+        )
+    except (OSError, ValueError):
         return None
     if (
-        len(raw_png) < len(PNG_SIGNATURE) + len(PNG_IEND)
-        or raw_png[: len(PNG_SIGNATURE)] != PNG_SIGNATURE
-        or not raw_png.endswith(PNG_IEND)
+        classify_png(
+            raw_png, max_bytes=MAX_SAVED_PNG_BYTES, expected_size=(WIDTH, HEIGHT)
+        )
+        != "valid"
     ):
         return None
     try:
-        with av.open(io.BytesIO(raw_png)) as container:
+        with av.open(io.BytesIO(raw_png), format="png_pipe") as container:
             if not container.streams.video:
                 return None
             frame = next(container.decode(video=0))

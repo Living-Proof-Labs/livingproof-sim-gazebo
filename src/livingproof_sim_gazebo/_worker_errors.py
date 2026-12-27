@@ -11,10 +11,12 @@ import os
 import selectors
 import signal
 import stat
+import struct
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
@@ -27,6 +29,26 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 PNG_IEND = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+MAX_JSON_FILE_BYTES = 16 * 1024 * 1024
+MAX_PNG_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+_PNG_VALID_BIT_DEPTHS: dict[int, frozenset[int]] = {
+    0: frozenset({1, 2, 4, 8, 16}),
+    2: frozenset({8, 16}),
+    3: frozenset({1, 2, 4, 8}),
+    4: frozenset({8, 16}),
+    6: frozenset({8, 16}),
+}
+_PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_CRITICAL_PNG_CHUNKS = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND"})
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
 
 
 def linux_pdeathsig_command(argv: list[str]) -> list[str]:
@@ -184,22 +206,239 @@ def strict_json_loads(text: str) -> Any:
         raise ValueError("JSON nesting depth exceeded") from exc
 
 
-def read_regular_file_text(path: Path) -> str:
-    """Read UTF-8 text from a regular file without blocking on FIFOs or reading devices."""
+def _png_passes(
+    width: int, height: int, bpp_bits: int, interlace: int
+) -> tuple[list[tuple[int, int]], int]:
+    if interlace == 0:
+        stride = 1 + (width * bpp_bits + 7) // 8
+        total = height * stride
+        return [(total, stride)], total
+    passes: list[tuple[int, int]] = []
+    total = 0
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        pw = (width - x0 + dx - 1) // dx
+        ph = (height - y0 + dy - 1) // dy
+        if pw > 0 and ph > 0:
+            stride = 1 + (pw * bpp_bits + 7) // 8
+            pass_len = ph * stride
+            passes.append((pass_len, stride))
+            total += pass_len
+    return passes, total
+
+
+def _check_png_filter_bytes(
+    data: bytes,
+    passes: list[tuple[int, int]],
+    pass_idx: int,
+    pass_pos: int,
+) -> tuple[bool, int, int]:
+    offset = 0
+    total = len(data)
+    while offset < total:
+        if pass_idx >= len(passes):
+            return False, pass_idx, pass_pos
+        pass_len, stride = passes[pass_idx]
+        take = min(total - offset, pass_len - pass_pos)
+        idx = (-pass_pos) % stride
+        while idx < take:
+            if data[offset + idx] > 4:
+                return False, pass_idx, pass_pos
+            idx += stride
+        offset += take
+        pass_pos += take
+        if pass_pos == pass_len:
+            pass_idx += 1
+            pass_pos = 0
+    return True, pass_idx, pass_pos
+
+
+def classify_png(
+    frame_bytes: bytes,
+    *,
+    max_bytes: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+) -> str:
+    """Return 'valid', 'incomplete', or 'invalid' for PNG bytes with strict chunk and zlib checks."""
+    if not frame_bytes:
+        return "incomplete"
+    if len(frame_bytes) < len(PNG_SIGNATURE):
+        return "incomplete" if PNG_SIGNATURE.startswith(frame_bytes) else "invalid"
+    if frame_bytes[: len(PNG_SIGNATURE)] != PNG_SIGNATURE:
+        return "invalid"
+    total = len(frame_bytes)
+    if max_bytes is not None and total > max_bytes:
+        return "invalid"
+    offset = len(PNG_SIGNATURE)
+    saw_ihdr = False
+    saw_plte = False
+    saw_idat = False
+    idat_ended = False
+    bit_depth = 0
+    color_type = -1
+    passes: list[tuple[int, int]] = []
+    expected_raw_len = 0
+    raw_len = 0
+    pass_idx = 0
+    pass_pos = 0
+    decomp = zlib.decompressobj()
+    while offset < total:
+        if total - offset < 8:
+            return "incomplete"
+        length = struct.unpack(">I", frame_bytes[offset : offset + 4])[0]
+        chunk_type = frame_bytes[offset + 4 : offset + 8]
+        if length > 0x7FFFFFFF or not all(
+            65 <= b <= 90 or 97 <= b <= 122 for b in chunk_type
+        ):
+            return "invalid"
+        if chunk_type[2] & 0x20:
+            return "invalid"
+        if (chunk_type[0] & 0x20) == 0 and chunk_type not in _CRITICAL_PNG_CHUNKS:
+            return "invalid"
+        if max_bytes is not None and offset + 12 + length > max_bytes:
+            return "invalid"
+        if not saw_ihdr and chunk_type != b"IHDR":
+            return "invalid"
+        if chunk_type == b"IHDR":
+            if saw_ihdr or length != 13:
+                return "invalid"
+        elif chunk_type == b"IEND":
+            if length != 0:
+                return "invalid"
+        elif chunk_type == b"PLTE":
+            if (
+                saw_plte
+                or saw_idat
+                or color_type in (0, 4)
+                or length == 0
+                or length % 3 != 0
+                or length > 3 * 256
+                or (color_type == 3 and length > 3 * (1 << bit_depth))
+            ):
+                return "invalid"
+        elif chunk_type == b"IDAT":
+            if idat_ended or (color_type == 3 and not saw_plte):
+                return "invalid"
+        elif saw_idat:
+            idat_ended = True
+        chunk_end = offset + 12 + length
+        if total < chunk_end:
+            return "incomplete"
+        data_start = offset + 8
+        data_end = data_start + length
+        expected_crc = struct.unpack(">I", frame_bytes[data_end:chunk_end])[0]
+        actual_crc = (
+            zlib.crc32(memoryview(frame_bytes)[offset + 4 : data_end]) & 0xFFFFFFFF
+        )
+        if actual_crc != expected_crc:
+            return "invalid"
+        if chunk_type == b"IHDR":
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(
+                ">IIBBBBB", frame_bytes[data_start:data_end]
+            )
+            if (
+                width == 0
+                or height == 0
+                or width > 0x7FFFFFFF
+                or height > 0x7FFFFFFF
+                or (expected_size is not None and (width, height) != expected_size)
+                or color_type not in _PNG_VALID_BIT_DEPTHS
+                or bit_depth not in _PNG_VALID_BIT_DEPTHS[color_type]
+                or comp != 0
+                or filt != 0
+                or interlace not in (0, 1)
+            ):
+                return "invalid"
+            passes, expected_raw_len = _png_passes(
+                width, height, _PNG_CHANNELS[color_type] * bit_depth, interlace
+            )
+            if expected_raw_len > MAX_PNG_DECOMPRESSED_BYTES:
+                return "invalid"
+            saw_ihdr = True
+        elif chunk_type == b"PLTE":
+            saw_plte = True
+        elif chunk_type == b"IDAT":
+            saw_idat = True
+            pending = frame_bytes[data_start:data_end]
+            try:
+                while pending:
+                    if decomp.eof:
+                        return "invalid"
+                    remaining = expected_raw_len - raw_len
+                    out = decomp.decompress(pending, remaining + 1)
+                    if len(out) > remaining:
+                        return "invalid"
+                    if out:
+                        ok, pass_idx, pass_pos = _check_png_filter_bytes(
+                            out, passes, pass_idx, pass_pos
+                        )
+                        if not ok:
+                            return "invalid"
+                        raw_len += len(out)
+                    pending = decomp.unconsumed_tail
+                    if decomp.eof and (pending or decomp.unused_data):
+                        return "invalid"
+            except zlib.error:
+                return "invalid"
+        elif chunk_type == b"IEND":
+            if (
+                not saw_idat
+                or (color_type == 3 and not saw_plte)
+                or chunk_end != total
+                or frame_bytes[offset:chunk_end] != PNG_IEND
+            ):
+                return "invalid"
+            try:
+                tail = decomp.flush()
+            except zlib.error:
+                return "invalid"
+            if tail:
+                if len(tail) > expected_raw_len - raw_len:
+                    return "invalid"
+                ok, pass_idx, pass_pos = _check_png_filter_bytes(
+                    tail, passes, pass_idx, pass_pos
+                )
+                if not ok:
+                    return "invalid"
+                raw_len += len(tail)
+            if not decomp.eof or decomp.unused_data or raw_len != expected_raw_len:
+                return "invalid"
+            return "valid"
+        offset = chunk_end
+    return "incomplete"
+
+
+def read_regular_file_bytes(
+    path: Path, *, max_bytes: int, follow_symlinks: bool = False
+) -> bytes:
+    """Read bounded bytes from a regular file without blocking on FIFOs or reading devices."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not follow_symlinks:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     owned = True
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "not a regular file")
-        fh = os.fdopen(fd, "r", encoding="utf-8")
+        fh = os.fdopen(fd, "rb")
         owned = False
         with fh:
-            return fh.read()
+            data = fh.read(max_bytes + 1)
     finally:
         if owned:
             with suppress(OSError):
                 os.close(fd)
+    if len(data) > max_bytes:
+        raise ValueError(f"file exceeds maximum size ({max_bytes} bytes)")
+    return data
+
+
+def read_regular_file_text(path: Path, *, max_bytes: int = MAX_JSON_FILE_BYTES) -> str:
+    """Read bounded UTF-8 text from a non-symlink regular file without blocking on FIFOs."""
+    return read_regular_file_bytes(
+        path, max_bytes=max_bytes, follow_symlinks=False
+    ).decode("utf-8")
 
 
 def is_valid_entity(entity: Any) -> bool:
@@ -237,16 +476,32 @@ def signal_process_group(proc: Any, sig: int, *, fallback_kill: bool = False) ->
 
 
 def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> str:
-    """Read at most ``max_bytes`` from the end of ``path`` and return the last ``limit`` chars."""
+    """Read at most ``max_bytes`` from the end of regular file ``path`` and return last ``limit`` chars."""
+    if max_bytes <= 0 or limit <= 0:
+        return ""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        with path.open("rb") as fh:
+        fd = os.open(path, flags)
+    except OSError:
+        return ""
+    owned = True
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        fh = os.fdopen(fd, "rb")
+        owned = False
+        with fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - max_bytes), os.SEEK_SET)
             data = fh.read(max_bytes)
     except OSError:
         return ""
-    return "" if limit <= 0 else data.decode("utf-8", errors="replace")[-limit:]
+    finally:
+        if owned:
+            with suppress(OSError):
+                os.close(fd)
+    return data.decode("utf-8", errors="replace")[-limit:]
 
 
 _UMASK_LOCK = threading.Lock()
@@ -261,8 +516,10 @@ def _current_umask() -> int:
         pass
     with _UMASK_LOCK:
         old = os.umask(0o077)
-        os.umask(old)
-    return old
+        try:
+            return old
+        finally:
+            os.umask(old)
 
 
 def _target_file_mode(target: Path) -> int:

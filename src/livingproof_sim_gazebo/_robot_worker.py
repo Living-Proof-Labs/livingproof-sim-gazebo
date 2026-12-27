@@ -27,6 +27,7 @@ from livingproof_sim_gazebo._worker_errors import (
     normalize_worker_error_category,
     strict_json_loads,
     worker_exception_category,
+    write_atomic_bytes,
 )
 from livingproof_sim_gazebo.mjcf_to_sdf import (
     quat_conj,
@@ -89,23 +90,39 @@ def compute_actuator_force(
             f"got target={u!r}, position={pos!r}, velocity={vel!r}, gear={gear!r}."
         )
     if actuator.get("ctrllimited", True):
-        c_lo, c_hi = actuator["ctrlrange"]
-        u = max(float(c_lo), min(float(c_hi), u))
+        c_lo_raw, c_hi_raw = actuator["ctrlrange"]
+        c_lo, c_hi = float(c_lo_raw), float(c_hi_raw)
+        if not (math.isfinite(c_lo) and math.isfinite(c_hi) and c_lo <= c_hi):
+            raise ValueError(
+                f"Actuator {aname!r} requires finite ordered ctrlrange, got {(c_lo, c_hi)!r}."
+            )
+        u = max(c_lo, min(c_hi, u))
     if kind == "motor":
         raw = u
     elif kind == "velocity":
         kv = float(actuator["kv"])
+        if not math.isfinite(kv):
+            raise ValueError(f"Actuator {aname!r} requires finite kv, got {kv!r}.")
         raw = kv * (u - gear * vel)
     else:
         kp = float(actuator["kp"])
         kv = float(actuator["kv"])
+        if not (math.isfinite(kp) and math.isfinite(kv)):
+            raise ValueError(
+                f"Actuator {aname!r} requires finite kp/kv, got kp={kp!r}, kv={kv!r}."
+            )
         raw = kp * (u - gear * pos) - kv * (gear * vel)
     if math.isnan(raw):
         raise ValueError(f"Actuator {aname!r} produced non-finite force ({raw!r}).")
     force = raw
     if actuator.get("forcelimited", True):
-        f_lo, f_hi = actuator["forcerange"]
-        force = max(float(f_lo), min(float(f_hi), force))
+        f_lo_raw, f_hi_raw = actuator["forcerange"]
+        f_lo, f_hi = float(f_lo_raw), float(f_hi_raw)
+        if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo <= f_hi):
+            raise ValueError(
+                f"Actuator {aname!r} requires finite ordered forcerange, got {(f_lo, f_hi)!r}."
+            )
+        force = max(f_lo, min(f_hi, force))
     force = gear * force
     if not math.isfinite(force):
         raise ValueError(f"Actuator {aname!r} produced non-finite torque ({force!r}).")
@@ -4601,7 +4618,20 @@ class ScreencastRecorder:
             self._mover = screencast.CameraMover(world_name)
             frames_dir = config.get("frames_dir")
             self._frames_dir = Path(frames_dir) if frames_dir else None
-            self._period_s = float(config["period_s"])
+            raw_period = config["period_s"]
+            period_s = None
+            if not isinstance(raw_period, bool) and isinstance(
+                raw_period, (int, float)
+            ):
+                with suppress(OverflowError):
+                    candidate = float(raw_period)
+                    if math.isfinite(candidate) and candidate > 0.0:
+                        period_s = candidate
+            if period_s is None:
+                raise ValueError(
+                    f"screencast period_s must be finite and positive, got {raw_period!r}"
+                )
+            self._period_s = period_s
             self._transport_missed = False
             self._ticks = 0
             self._first_frame_wait_s = 0.0
@@ -4810,7 +4840,12 @@ class ScreencastRecorder:
                     raise
                 self._paused_server_started = paused_server_started
             if not self._encoder.frames:
-                deadline = time.monotonic() + self._sc.FRAME_WAIT_S
+                wait_s = (
+                    getattr(self._sc, "FIRST_FRAME_WAIT_S", self._sc.FRAME_WAIT_S)
+                    if self._ticks == 0
+                    else self._sc.FRAME_WAIT_S
+                )
+                deadline = time.monotonic() + wait_s
                 latest = None
                 saved = None
                 while True:
@@ -4851,8 +4886,9 @@ class ScreencastRecorder:
                     signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
                 )
             try:
-                self._result_path.write_text(
-                    json.dumps(reference, allow_nan=False), encoding="utf-8"
+                write_atomic_bytes(
+                    self._result_path,
+                    json.dumps(reference, allow_nan=False).encode("utf-8"),
                 )
                 result_written = True
             finally:
@@ -4901,7 +4937,8 @@ class ScreencastRecorder:
                     with suppress(BaseException):
                         feed.close()
             finally:
-                self._encoder.abort()
+                with suppress(BaseException):
+                    self._encoder.abort()
 
 
 def _emit_worker_error(stdout: Any, category: str) -> None:
@@ -5361,10 +5398,16 @@ def main() -> None:
         os.environ["DISPLAY"] = ""
         os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
         home = os.environ.get("HOME", "")
-        if not home or not os.access(home, os.W_OK):
+        if not home or not os.path.isdir(home) or not os.access(home, os.W_OK):
             scratch = str(Path(sys.argv[1]).resolve().parent)
             os.environ["HOME"] = scratch
             os.environ["XDG_CACHE_HOME"] = scratch
+        else:
+            cache_home = os.environ.get("XDG_CACHE_HOME", "")
+            if cache_home and (
+                not os.path.isdir(cache_home) or not os.access(cache_home, os.W_OK)
+            ):
+                os.environ["XDG_CACHE_HOME"] = str(Path(sys.argv[1]).resolve().parent)
     model_name: str = meta["model_name"]
     base_body: str = meta["base_body"]
     joints_meta: list[dict[str, Any]] = meta["joints"]

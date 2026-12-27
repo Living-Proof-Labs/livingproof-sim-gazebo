@@ -2053,3 +2053,203 @@ def test_write_atomic_bytes_cleans_temp_file_when_path_wrapper_fails(
     assert len(created) == 1
     assert closed_fds == [created[0][0]]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_strict_png_validation_render_guards_and_cli_nul_pdeathsig(
+    tmp_path, monkeypatch, capsys
+):
+    import struct
+    import sys
+    import zlib
+
+    import pytest
+
+    from livingproof_sim_gazebo import _worker_errors as we
+    from livingproof_sim_gazebo import cli, render
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    def _png(ihdr: bytes, chunks: list[tuple[bytes, bytes]]) -> bytes:
+        out = bytearray(we.PNG_SIGNATURE)
+        out += _chunk(b"IHDR", ihdr)
+        for ctype, data in chunks:
+            out += _chunk(ctype, data)
+        out += _chunk(b"IEND", b"")
+        return bytes(out)
+
+    # Valid multi-IDAT RGB PNG, indexed PLTE PNG, and Adam7 interlaced PNG pass.
+    raw_1x1 = b"\x00\x01\x02\x03"
+    z_full = zlib.compress(raw_1x1)
+    ihdr_1x1_rgb = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    assert (
+        render._classify_png(
+            _png(ihdr_1x1_rgb, [(b"IDAT", z_full[:-3]), (b"IDAT", z_full[-3:])])
+        )
+        == "valid"
+    )
+    ihdr_1x1_idx = struct.pack(">IIBBBBB", 1, 1, 8, 3, 0, 0, 0)
+    assert (
+        render._classify_png(
+            _png(
+                ihdr_1x1_idx,
+                [(b"PLTE", b"\x01\x02\x03"), (b"IDAT", zlib.compress(b"\x00\x00"))],
+            )
+        )
+        == "valid"
+    )
+    ihdr_adam7 = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 1)
+    # 2x2 Adam7 passes: (0,0,8,8)->1x1 (4B), (1,0,2,2)->1x1 (4B), (0,1,1,2)->2x1 (7B)
+    adam7_raw = (
+        (b"\x00\x01\x02\x03")
+        + (b"\x00\x04\x05\x06")
+        + (b"\x00\x07\x08\x09\x0a\x0b\x0c")
+    )
+    assert (
+        render._classify_png(_png(ihdr_adam7, [(b"IDAT", zlib.compress(adam7_raw))]))
+        == "valid"
+    )
+
+    # Expected size check rejects wrong dimensions.
+    assert (
+        render._classify_png(
+            _png(ihdr_1x1_rgb, [(b"IDAT", z_full)]), expected_size=(2, 2)
+        )
+        == "invalid"
+    )
+
+    # All malformed/corrupt/oversized PNG cases return "invalid".
+    bad_cases = [
+        _png(struct.pack(">IIBBBBB", 1, 1, 3, 99, 1, 1, 2), [(b"IDAT", z_full)]),
+        _png(
+            struct.pack(">IIBBBBB", 0xFFFFFFFF, 0xFFFFFFFF, 8, 2, 0, 0, 0),
+            [(b"IDAT", z_full)],
+        ),
+        _png(ihdr_1x1_rgb, [(b"IDAT", b"not zlib at all")]),
+        _png(
+            ihdr_1x1_rgb,
+            [(b"IDAT", z_full[:-2]), (b"tEXt", b"k\x00v"), (b"IDAT", z_full[-2:])],
+        ),
+        _png(ihdr_1x1_rgb, [(b"XYZW", b""), (b"IDAT", z_full)]),
+        _png(ihdr_1x1_rgb, [(b"tExT", b"k\x00v"), (b"IDAT", z_full)]),
+        _png(ihdr_1x1_idx, [(b"IDAT", zlib.compress(b"\x00\x00"))]),
+        _png(
+            struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0),
+            [(b"PLTE", b"\x00\x00\x00"), (b"IDAT", zlib.compress(b"\x00\x00"))],
+        ),
+        _png(
+            ihdr_1x1_idx,
+            [
+                (b"PLTE", b"\x00\x00\x00"),
+                (b"PLTE", b"\x00\x00\x00"),
+                (b"IDAT", zlib.compress(b"\x00\x00")),
+            ],
+        ),
+        _png(ihdr_1x1_rgb, [(b"IDAT", z_full), (b"PLTE", b"\x00\x00\x00")]),
+        _png(ihdr_1x1_rgb, [(b"IDAT", zlib.compress(b"\x00"))]),
+        _png(ihdr_1x1_rgb, [(b"IDAT", zlib.compress(b"\x63\x01\x02\x03"))]),
+        _png(ihdr_1x1_rgb, [(b"IDAT", z_full + b"GARB")]),
+        _png(ihdr_1x1_rgb, [(b"IDAT", b"")]),
+        _png(
+            struct.pack(">IIBBBBB", 1, 1, 8, 4, 0, 0, 0),
+            [(b"PLTE", b"\x00\x00\x00"), (b"IDAT", zlib.compress(b"\x00\x00\x00"))],
+        ),
+        _png(
+            struct.pack(">IIBBBBB", 1, 1, 1, 3, 0, 0, 0),
+            [(b"PLTE", b"\x00\x00\x00" * 3), (b"IDAT", zlib.compress(b"\x00\x00"))],
+        ),
+    ]
+    for payload in bad_cases:
+        assert render._classify_png(payload) == "invalid"
+
+    # Empty IDAT alongside real IDAT and split inside Adler-32 trailer are valid.
+    assert (
+        render._classify_png(
+            _png(
+                ihdr_1x1_rgb,
+                [(b"IDAT", b""), (b"IDAT", z_full[:-2]), (b"IDAT", z_full[-2:])],
+            )
+        )
+        == "valid"
+    )
+
+    # Oversized chunk header under max_bytes classifies as "invalid" instead of "incomplete".
+    huge_header = we.PNG_SIGNATURE + struct.pack(">I", 0x7FFFFFFF) + b"IDAT"
+    assert (
+        render._classify_png(huge_header, max_bytes=render.MAX_RENDER_PNG_BYTES)
+        == "invalid"
+    )
+
+    # _try_read_complete_frame skips symlinks and rejects files above MAX_RENDER_PNG_BYTES.
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    real_png = tmp_path / "real.png"
+    real_png.write_bytes(_png(ihdr_1x1_rgb, [(b"IDAT", z_full)]))
+    (frames / "001.png").symlink_to(real_png)
+    assert (
+        render._try_read_complete_frame(
+            frames, tmp_path / "out.png", 1e12, allow_wait=False
+        )
+        is None
+    )
+    (frames / "001.png").unlink()
+    monkeypatch.setattr(render, "MAX_RENDER_PNG_BYTES", 8)
+    (frames / "002.png").write_bytes(_png(ihdr_1x1_rgb, [(b"IDAT", z_full)]))
+    with pytest.raises(RuntimeError, match="not a PNG"):
+        render._try_read_complete_frame(
+            frames, tmp_path / "out.png", 1e12, allow_wait=False
+        )
+
+    # Embedded NUL byte in --render-output returns exit code 2 (both paired and solo).
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--output",
+            str(tmp_path / "ok.json"),
+            "--render-output",
+            "bad\x00.png",
+        ],
+    )
+    assert cli.main() == 2
+    assert "Cannot resolve output paths" in capsys.readouterr().err
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--render-output", "bad\x00dir/out.png"],
+    )
+    assert cli.main() == 2
+    assert "embedded null" in capsys.readouterr().err
+
+    # cli.main() wraps _worker with linux_pdeathsig_command on Linux.
+    seen_cmds = []
+    monkeypatch.setattr(
+        cli, "identity", lambda _t=10: {"engine": "Gazebo Sim, version 8.0.0"}
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--output", str(tmp_path / "res.json")],
+    )
+
+    class _OkProc:
+        args = ()
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return '{"trajectory": []}\n', ""
+
+    def _capture_popen(cmd, **_kw):
+        seen_cmds.append(cmd)
+        return _OkProc()
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _capture_popen)
+    assert cli.main() == 0
+    assert seen_cmds and "livingproof_sim_gazebo._worker" in seen_cmds[0]
+    if sys.platform == "linux":
+        assert seen_cmds[0][:3] == [sys.executable, "-I", "-c"]
+        assert "prctl" in seen_cmds[0][3]

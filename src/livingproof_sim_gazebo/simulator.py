@@ -243,7 +243,8 @@ class _RobotWorkerSession:
             )
         if payload.get("ok") is not True:
             tail = self._stderr_tail().strip()
-            raw_error = str(payload.get("error") or "").strip()[-1000:]
+            err_val = payload.get("error")
+            raw_error = err_val.strip()[-1000:] if isinstance(err_val, str) else ""
             if tail and raw_error:
                 self.last_stderr = f"{tail}\n{raw_error}"
             else:
@@ -271,9 +272,15 @@ class _RobotWorkerSession:
 
     def step(self, targets: dict[str, float]) -> dict[str, Any]:
         assert self._proc.stdin is not None
-        encoded = json.dumps({"cmd": "step", "targets": targets}, allow_nan=False)
+        encoded = (
+            json.dumps({"cmd": "step", "targets": targets}, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        if len(encoded) > MAX_IPC_LINE_BYTES:
+            raise ValueError(
+                f"step command exceeds maximum IPC line size ({MAX_IPC_LINE_BYTES} bytes)"
+            )
         try:
-            self._proc.stdin.write((encoded + "\n").encode("utf-8"))
+            self._proc.stdin.write(encoded)
             self._proc.stdin.flush()
         except OSError:
             rc = self._abort_and_wait()
@@ -302,41 +309,44 @@ class _RobotWorkerSession:
 
     def close(self) -> None:
         try:
-            stdin = getattr(self._proc, "stdin", None)
-            if stdin is not None and not getattr(stdin, "closed", True):
-                if not getattr(self, "_aborted", False):
+            try:
+                stdin = getattr(self._proc, "stdin", None)
+                if stdin is not None and not getattr(stdin, "closed", True):
+                    if not getattr(self, "_aborted", False):
+                        with suppress(OSError):
+                            stdin.write(b'{"cmd": "stop"}\n')
+                            stdin.flush()
                     with suppress(OSError):
-                        stdin.write(b'{"cmd": "stop"}\n')
-                        stdin.flush()
-                with suppress(OSError):
-                    stdin.close()
-            if self._killed:
+                        stdin.close()
+                if self._killed:
+                    if self.returncode is None:
+                        with suppress(subprocess.TimeoutExpired, OSError):
+                            self.returncode = self._proc.wait(timeout=1)
+                else:
+                    try:
+                        self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
+                    except subprocess.TimeoutExpired:
+                        self._close_timed_out = True
+                        killed = False
+                        with suppress(OSError):
+                            killed = _kill_process_group(self._proc)
+                        if killed:
+                            self._killed = True
+                        with suppress(subprocess.TimeoutExpired, OSError):
+                            self.returncode = self._proc.wait(timeout=5)
+                    except OSError:
+                        pass
+            except BaseException:
+                if not self._killed and self.returncode is None:
+                    killed = False
+                    with suppress(OSError):
+                        killed = _kill_process_group(self._proc)
+                    if killed:
+                        self._killed = True
                 if self.returncode is None:
                     with suppress(subprocess.TimeoutExpired, OSError):
-                        self.returncode = self._proc.wait(timeout=1)
-            else:
-                try:
-                    self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
-                except subprocess.TimeoutExpired:
-                    self._close_timed_out = True
-                    killed = False
-                    with suppress(OSError):
-                        killed = _kill_process_group(self._proc)
-                    if killed:
-                        self._killed = True
-                    with suppress(subprocess.TimeoutExpired, OSError):
                         self.returncode = self._proc.wait(timeout=5)
-                except OSError:
-                    pass
-                except BaseException:
-                    killed = False
-                    with suppress(OSError):
-                        killed = _kill_process_group(self._proc)
-                    if killed:
-                        self._killed = True
-                    with suppress(subprocess.TimeoutExpired, OSError):
-                        self.returncode = self._proc.wait(timeout=5)
-                    raise
+                raise
             if self.returncode != 0:
                 if (
                     not getattr(self, "_aborted", False)

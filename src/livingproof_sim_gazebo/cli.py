@@ -19,6 +19,7 @@ from livingproof_common.versioning import Consumer, current_version
 
 from livingproof_sim_gazebo._worker_errors import (
     MAX_WAIT_SLICE,
+    linux_pdeathsig_command,
     signal_process_group,
     strict_json_loads,
     write_atomic_bytes,
@@ -126,7 +127,7 @@ def main():
                     collision = os.path.samefile(args.output, args.render_output)
                 except FileNotFoundError:
                     pass
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"Cannot resolve output paths: {exc}", file=sys.stderr)
             return 2
         if collision:
@@ -138,9 +139,11 @@ def main():
             return 2
 
     def _check_output_target(path: Path, prefix: str, dir_message: str) -> str | None:
+        if "\x00" in os.fspath(path):
+            return f"{prefix}: embedded null character in path."
         try:
             is_dir = path.is_dir()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return f"{prefix}: {exc}"
         if is_dir:
             return f"{prefix}: {dir_message}"
@@ -150,12 +153,12 @@ def main():
             except FileNotFoundError:
                 try:
                     lst = os.lstat(parent)
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 if stat.S_ISLNK(lst.st_mode):
                     return f"{prefix}: parent path {parent} is a broken symlink."
                 continue
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return f"{prefix}: {exc}"
             if not stat.S_ISDIR(pst.st_mode):
                 return f"{prefix}: parent path {parent} is not a directory."
@@ -259,13 +262,15 @@ def main():
         spawning = True
         try:
             process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "livingproof_sim_gazebo._worker",
-                    str(world),
-                    str(args.steps),
-                ],
+                linux_pdeathsig_command(
+                    [
+                        sys.executable,
+                        "-m",
+                        "livingproof_sim_gazebo._worker",
+                        str(world),
+                        str(args.steps),
+                    ]
+                ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
