@@ -182,8 +182,9 @@ def capture(output: Path, deadline: float) -> str:
                     prev_handler = signal.getsignal(number)
                     if prev_handler is signal.SIG_IGN:
                         continue
-                    previous[number] = prev_handler
+                    previous_handler = prev_handler
                     signal.signal(number, interrupt)
+                    previous[number] = previous_handler
             with (
                 (root / "server.log").open(
                     "w+", encoding="utf-8", errors="replace"

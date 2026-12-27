@@ -531,7 +531,6 @@ def _open_robot_session(
                 "Gazebo robot worker setup failed (category=worker_setup_error)"
             ) from None
         proc = None
-        session: _RobotWorkerSession | None = None
         try:
             with _mask_stop_signals() as newly_blocked:
                 try:

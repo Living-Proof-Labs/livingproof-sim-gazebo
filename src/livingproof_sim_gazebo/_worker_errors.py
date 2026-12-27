@@ -757,12 +757,17 @@ def mask_stop_signals() -> Iterator[frozenset[int]]:
         return
     sigs = {signal.SIGINT, signal.SIGTERM}
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
-    newly_blocked = frozenset(int(sig) for sig in sigs if sig not in old_mask)
     try:
+        newly_blocked = (
+            frozenset()
+            if old_mask is None
+            else frozenset(int(sig) for sig in sigs if sig not in old_mask)
+        )
         yield newly_blocked
     finally:
-        with suppress(OSError, ValueError):
-            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        if old_mask is not None:
+            with suppress(OSError, ValueError):
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def read_bounded_worker_stdout(

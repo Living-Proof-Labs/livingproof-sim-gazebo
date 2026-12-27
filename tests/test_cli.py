@@ -976,11 +976,10 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch, capsys
     assert signal.SIGINT in sig_events_before
     assert signal.SIGTERM in sig_events_before
     if hasattr(signal, "pthread_sigmask"):
-        assert observed_blocked == [
-            set(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
-            | {signal.SIGINT, signal.SIGTERM}
-        ]
-        assert observed_cmds and "SIG_UNBLOCK" in observed_cmds[0][3]
+        initial_blocked = set(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+        assert observed_blocked == [initial_blocked | {signal.SIGINT, signal.SIGTERM}]
+        if not {signal.SIGINT, signal.SIGTERM}.issubset(initial_blocked):
+            assert observed_cmds and "SIG_UNBLOCK" in observed_cmds[0][3]
     assert signal.getsignal(signal.SIGINT) is prior_sigint
     assert signal.getsignal(signal.SIGTERM) is prior_sigterm
 
@@ -2414,11 +2413,11 @@ def test_cli_closes_stdout_before_sigterm_wait_on_overflow(monkeypatch, capsys):
     real_popen = subprocess.Popen
 
     def _spawn_flooder(cmd, **kwargs):
-        wrapped = (
-            [*cmd[:5], sys.executable, "-c", child_code]
-            if cmd[:3] == [sys.executable, "-I", "-c"]
-            else [sys.executable, "-c", child_code]
-        )
+        if cmd[:3] == [sys.executable, "-I", "-c"]:
+            prefix_len = 5 if "parent_pid = int(sys.argv[1])" in cmd[3] else 4
+            wrapped = [*cmd[:prefix_len], sys.executable, "-c", child_code]
+        else:
+            wrapped = [sys.executable, "-c", child_code]
         return real_popen(
             wrapped,
             stdin=kwargs["stdin"],
@@ -2558,14 +2557,45 @@ def test_cli_evidence_validation_strict_utf8_limit_error_and_write_sig_ign(
         {**base, "world_sha256": "A" * 64},
         {**base, "world_sha256": "0" * 63},
         {**base, "timestep_seconds": 0},
+        {**base, "timestep_seconds": 10**400},
         {**base, "simulation_time_seconds": True},
+        {**base, "simulation_time_seconds": 10**400},
         {**base, "trajectory": []},
         {**base, "trajectory": [{"step": 0, "z_m": 0.5}]},
         {**base, "trajectory": [{"step": True, "z_m": 0.5}]},
         {**base, "trajectory": [{"step": 1, "z_m": False}]},
+        {**base, "trajectory": [{"step": 1, "z_m": 10**400}]},
         {**base, "trajectory": [{"step": 1, "z_m": 0.5, "extra": 1}]},
         {**base, "render_sha256": "f" * 64},
     ]
+    assert (
+        cli._validate_evidence(
+            {
+                **base,
+                "steps": 2,
+                "trajectory": [
+                    {"step": 1, "z_m": 0.5},
+                    {"step": 1, "z_m": 0.4},
+                ],
+            },
+            2,
+        )
+        is False
+    )
+    assert (
+        cli._validate_evidence(
+            {
+                **base,
+                "steps": 2,
+                "trajectory": [
+                    {"step": 2, "z_m": 0.5},
+                    {"step": 1, "z_m": 0.4},
+                ],
+            },
+            2,
+        )
+        is False
+    )
 
     class _RawProc:
         args = ("_worker",)

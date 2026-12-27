@@ -43,11 +43,12 @@ _HEX_LOWER = frozenset("0123456789abcdef")
 
 
 def _is_real_number(value: object) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _validate_evidence(evidence: object, expected_steps: int) -> bool:
@@ -69,12 +70,14 @@ def _validate_evidence(evidence: object, expected_steps: int) -> bool:
     trajectory = evidence["trajectory"]
     if not isinstance(trajectory, list) or len(trajectory) != expected_steps:
         return False
+    prev_step = 0
     for sample in trajectory:
         if not isinstance(sample, dict) or set(sample.keys()) != {"step", "z_m"}:
             return False
         step = sample["step"]
-        if isinstance(step, bool) or not isinstance(step, int) or step < 1:
+        if isinstance(step, bool) or not isinstance(step, int) or step <= prev_step:
             return False
+        prev_step = step
         if not _is_real_number(sample["z_m"]):
             return False
     return True
@@ -321,8 +324,8 @@ def main():
                 prev_handler = signal.getsignal(number)
                 if prev_handler is signal.SIG_IGN:
                     continue
-                old[number] = prev_handler
                 signal.signal(number, stop)
+                old[number] = prev_handler
         try:
             stderr_tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-cli-")
             stderr_path = Path(stderr_tmp_dir.name) / "stderr.log"
@@ -519,8 +522,8 @@ def main():
                     prev_handler = signal.getsignal(number)
                     if prev_handler is signal.SIG_IGN:
                         continue
-                    old_write_handlers[number] = prev_handler
                     signal.signal(number, _stop_write)
+                    old_write_handlers[number] = prev_handler
             write_atomic_bytes(
                 args.output,
                 full_json.encode("utf-8"),
