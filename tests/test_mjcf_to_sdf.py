@@ -7116,3 +7116,258 @@ def test_principal_axes_descending_and_root_model_file_bounds(tmp_path, monkeypa
                 "sensors": [],
             }
         )
+
+
+def test_mjcf_fromto_pairs_keyframe_include_defaults_and_actuator_tags(
+    tmp_path, monkeypatch
+):
+    import errno
+    import hashlib
+    import os
+    import xml.etree.ElementTree as ET
+
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    def _model(path):
+        return {
+            "format": "mjcf",
+            "path": str(path),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+
+    # 1. Omitted <geom type> with fromto defaults to capsule (direct and via <default>).
+    fromto_xml = """<mujoco>
+      <default>
+        <default class="ft">
+          <geom fromto="0 0 0 0 0 1" size="0.05"/>
+        </default>
+        <default class="sph">
+          <geom type="sphere"/>
+        </default>
+      </default>
+      <worldbody>
+        <body name="base" pos="0 0 1.0">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+          <geom name="direct_ft" fromto="0 0 0 0 0 0.4" size="0.03"/>
+          <geom name="default_ft" class="ft"/>
+          <geom name="box_override" class="ft" type="box" size="0.1 0.2 0.3"/>
+          <geom name="pos_override" class="ft" pos="0 0 0.2" size="0.04"/>
+          <geom name="sph_skipped" class="sph" fromto="0 0 0 0 0 0.5" size="0.02"/>
+        </body>
+      </worldbody>
+    </mujoco>"""
+    tr_ft = _translate_xml(tmp_path, fromto_xml)
+    by_name = {c["name"]: c for c in tr_ft.colliders}
+    assert set(by_name) == {"direct_ft", "default_ft", "box_override", "pos_override"}
+    assert by_name["direct_ft"]["shape"] == "capsule"
+    assert by_name["direct_ft"]["params"] == {"radius": 0.03, "length": 0.4}
+    assert by_name["default_ft"]["shape"] == "capsule"
+    assert by_name["default_ft"]["params"] == {"radius": 0.05, "length": 1.0}
+    assert by_name["box_override"]["shape"] == "box"
+    assert by_name["box_override"]["params"] == {"size": [0.2, 0.4, 0.6]}
+    assert by_name["pos_override"]["shape"] == "sphere"
+    assert by_name["pos_override"]["local_pos"] == pytest.approx([0.0, 0.0, 0.2])
+
+    # 2. External <contact><pair> ignores dynamic non-robot <body> partners, keeps static ones, and rejects conflicting friction.
+    non_robot_pair_xml = """<mujoco>
+      <worldbody>
+        <geom name="floor" type="plane" size="0 0 0.01"/>
+        <body name="other_bot">
+          <freejoint/>
+          <geom name="other_g" type="box" size="1 1 1"/>
+        </body>
+        <body name="static_env">
+          <geom name="env_g" type="box" size="1 1 1"/>
+        </body>
+        <body name="base" pos="0 0 0.5">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+          <geom name="foot_dyn" type="sphere" size="0.05" contype="4" conaffinity="0"/>
+          <geom name="foot_env" type="sphere" size="0.05" contype="4" conaffinity="0"/>
+          <geom name="foot_floor" type="sphere" size="0.05" contype="4" conaffinity="0"/>
+          <geom name="foot_ext" type="sphere" size="0.05" contype="4" conaffinity="0"/>
+        </body>
+      </worldbody>
+      <contact>
+        <pair geom1="foot_dyn" geom2="other_g" friction="0.3 0.4"/>
+        <pair geom1="foot_env" geom2="env_g" friction="0.4 0.45"/>
+        <pair geom1="foot_floor" geom2="floor" friction="0.6"/>
+        <pair geom1="foot_floor" geom2="scene_ramp" friction="0.6 0.6"/>
+        <pair geom1="foot_ext" geom2="scene_floor" friction="0.7 0.5"/>
+      </contact>
+    </mujoco>"""
+    tr_pair = _translate_xml(tmp_path, non_robot_pair_xml)
+    cols = {c["name"] for c in tr_pair.colliders}
+    assert cols == {"foot_env", "foot_floor", "foot_ext"}
+    sdf_root = ET.fromstring(tr_pair.sdf)
+    assert float(
+        sdf_root.findtext(".//collision[@name='foot_env']/surface/friction/ode/mu2")
+    ) == pytest.approx(0.45)
+    assert float(
+        sdf_root.findtext(".//collision[@name='foot_floor']/surface/friction/ode/mu")
+    ) == pytest.approx(0.6)
+    assert float(
+        sdf_root.findtext(".//collision[@name='foot_ext']/surface/friction/ode/mu2")
+    ) == pytest.approx(0.5)
+
+    conflict_pair_xml = """<mujoco>
+      <worldbody>
+        <geom name="floor" type="plane" size="0 0 0.01"/>
+        <body name="base" pos="0 0 0.5">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+          <geom name="foot" type="sphere" size="0.05" contype="4" conaffinity="0"/>
+        </body>
+      </worldbody>
+      <contact>
+        <pair geom1="foot" geom2="floor" friction="0.3 0.4"/>
+        <pair geom1="foot" geom2="other_world_geom" friction="0.8 0.8"/>
+      </contact>
+    </mujoco>"""
+    with pytest.raises(ValueError, match="conflicting friction values"):
+        _translate_xml(tmp_path, conflict_pair_xml)
+
+    # 3. Keyframe omitting qpos defaults to model qpos0 while applying ctrl; explicit empty qpos fails.
+    kf_xml = """<mujoco>
+      <worldbody>
+        <body name="base" pos="0.2 -0.3 0.8">
+          <freejoint/>
+          <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
+          <body name="arm">
+            <joint name="j1" type="hinge" axis="0 1 0" range="-1 1"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="m1" joint="j1"/>
+      </actuator>
+      <keyframe>
+        <key name="home" ctrl="1.25"/>
+        <key name="empty_qpos" qpos="" ctrl="0.5"/>
+      </keyframe>
+    </mujoco>"""
+    tr_kf = _translate_xml(tmp_path, kf_xml, keyframe="home", actuators=["m1"])
+    assert tr_kf.base_pose == pytest.approx((0.2, -0.3, 0.8, 1.0, 0.0, 0.0, 0.0))
+    assert tr_kf.initial_joint_positions == pytest.approx({"j1": 0.0})
+    assert tr_kf.initial_actuator_targets == pytest.approx({"m1": 1.25})
+    with pytest.raises(ContractValidationError, match="qpos too short"):
+        _translate_xml(tmp_path, kf_xml, keyframe="empty_qpos", actuators=["m1"])
+
+    # 4. Unknown <actuator> child tags fail; valid unrequested tags preserve ctrl indices.
+    bogus_act_xml = """<mujoco>
+      <worldbody>
+        <body name="base"><freejoint/>
+          <body name="arm"><joint name="j1" type="hinge" axis="0 1 0"/></body>
+        </body>
+      </worldbody>
+      <actuator>
+        <bogus/>
+        <motor name="m1" joint="j1"/>
+      </actuator>
+      <keyframe><key name="k" ctrl="0 1.5"/></keyframe>
+    </mujoco>"""
+    with pytest.raises(ContractValidationError, match="Unknown MJCF <actuator>"):
+        _translate_xml(tmp_path, bogus_act_xml, keyframe="k", actuators=["m1"])
+
+    valid_unreq_act_xml = """<mujoco>
+      <worldbody>
+        <body name="base"><freejoint/>
+          <body name="arm"><joint name="j1" type="hinge" axis="0 1 0"/></body>
+        </body>
+      </worldbody>
+      <actuator>
+        <damper name="d1" joint="j1"/>
+        <motor name="m1" joint="j1"/>
+      </actuator>
+      <keyframe><key name="k" ctrl="0.25 1.5"/></keyframe>
+    </mujoco>"""
+    tr_act = _translate_xml(
+        tmp_path, valid_unreq_act_xml, keyframe="k", actuators=["m1"]
+    )
+    assert tr_act.initial_actuator_targets == pytest.approx({"m1": 1.5})
+
+    # 5. <include> dir_fd walk rejects intermediate symlink dirs, trailing slashes, and identity swaps.
+    inc_dir = tmp_path / "inc_model"
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir()
+    inc_dir.mkdir()
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    part_xml = (
+        '<mujocoinclude><worldbody><body name="base"><freejoint/>'
+        "</body></worldbody></mujocoinclude>"
+    )
+    (real_sub / "part.xml").write_text(part_xml, encoding="utf-8")
+    (shared_dir / "part.xml").write_text(part_xml, encoding="utf-8")
+    (inc_dir / "sub_link").symlink_to(real_sub)
+
+    wrapper_sub_sym = inc_dir / "wrapper_sub_sym.xml"
+    wrapper_sub_sym.write_text(
+        '<mujoco><include file="sub_link/part.xml"/></mujoco>', encoding="utf-8"
+    )
+    with pytest.raises(OSError) as exc_sub:
+        mjcf_to_sdf.translate_robot(_model(wrapper_sub_sym))
+    assert exc_sub.value.errno == errno.ELOOP
+
+    wrapper_slash = inc_dir / "wrapper_slash.xml"
+    wrapper_slash.write_text(
+        '<mujoco><include file="shared/"/></mujoco>', encoding="utf-8"
+    )
+    with pytest.raises(OSError) as exc_slash:
+        mjcf_to_sdf.translate_robot(_model(wrapper_slash))
+    assert exc_slash.value.errno == errno.EISDIR
+
+    wrapper_rel_parent = inc_dir / "wrapper_rel_parent.xml"
+    wrapper_rel_parent.write_text(
+        '<mujoco><include file="../shared/part.xml"/></mujoco>', encoding="utf-8"
+    )
+    tr_rel = mjcf_to_sdf.translate_robot(_model(wrapper_rel_parent))
+    assert tr_rel.base_body == "base"
+
+    # Non-dir_fd fallback still rejects symlinked intermediate directories.
+    monkeypatch.setattr(mjcf_to_sdf, "_SUPPORTS_INCLUDE_DIR_FD", False)
+    with pytest.raises(OSError) as exc_fb:
+        mjcf_to_sdf.translate_robot(_model(wrapper_sub_sym))
+    assert exc_fb.value.errno == errno.ELOOP
+    monkeypatch.setattr(
+        mjcf_to_sdf,
+        "_SUPPORTS_INCLUDE_DIR_FD",
+        os.open in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY"),
+    )
+
+    # Resolved identity mismatch during open raises ELOOP (simulated concurrent directory swap).
+    real_stat = os.stat
+    swapped_path = (shared_dir / "part.xml").resolve()
+
+    def _fake_stat(p, *args, **kwargs):
+        st = real_stat(p, *args, **kwargs)
+        if os.fspath(p) == os.fspath(swapped_path):
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino + 1,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+        return st
+
+    monkeypatch.setattr(mjcf_to_sdf.os, "stat", _fake_stat)
+    if mjcf_to_sdf._SUPPORTS_INCLUDE_DIR_FD:
+        with pytest.raises(OSError) as exc_swap:
+            mjcf_to_sdf.translate_robot(_model(wrapper_rel_parent))
+        assert exc_swap.value.errno == errno.ELOOP
