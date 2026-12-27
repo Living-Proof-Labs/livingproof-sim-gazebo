@@ -3225,18 +3225,24 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 "(category=world_worker_launch_error)"
             ) from None
         try:
-            deadline = time.monotonic() + float(timeout)
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise subprocess.TimeoutExpired(proc.args, timeout)
-                slice_timeout = min(left, MAX_WAIT_SLICE)
-                try:
-                    stdout, _stderr = proc.communicate(timeout=slice_timeout)
-                    break
-                except subprocess.TimeoutExpired:
-                    if slice_timeout == left or time.monotonic() >= deadline:
-                        raise
+            remaining = float(timeout)
+            if remaining <= MAX_WAIT_SLICE:
+                stdout, _stderr = proc.communicate(timeout=remaining)
+            else:
+                deadline = time.monotonic() + remaining
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(
+                            getattr(proc, "args", "world_worker"), timeout
+                        )
+                    slice_timeout = min(left, MAX_WAIT_SLICE)
+                    try:
+                        stdout, _stderr = proc.communicate(timeout=slice_timeout)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if slice_timeout == left or time.monotonic() >= deadline:
+                            raise
         except subprocess.TimeoutExpired:
             with suppress(OSError):
                 _kill_worker_group(proc)

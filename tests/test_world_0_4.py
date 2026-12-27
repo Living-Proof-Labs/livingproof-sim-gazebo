@@ -19534,21 +19534,22 @@ def test_accelerometer_lever_arm_and_exact_fallback():
     expected_x = float(Fraction(1e16) - wz * wz * Fraction(0.5))
     assert out[0] == expected_x
 
-    # Exact Fraction fallback when huge linacc cancels tangential acceleration.
+    # Exact Fraction fallback when huge linacc cancels tangential acceleration
+    # (float64 gives 0.0 whereas exact Fraction gives -0.11102230246251565).
+    sensors_tang = [{**sensors[0], "local_pos": [0.3, 0.0, 0.0]}]
     st_tang_cancel = {
         "b": {
             **st_id["b"],
             "quat": [1.0, 0.0, 0.0, 0.0],
-            "linacc": [0.0, -1e16, -9.81],
+            "linacc": [0.0, -3e15, -9.81],
             "angvel": [0.0, 0.0, 0.0],
-            "angacc": [0.0, 0.0, 2e16 + 0.5],
+            "angacc": [0.0, 0.0, 1e16],
         }
     }
-    out_tang = rw.compute_sensor_values(sensors, st_tang_cancel, gravity)["acc"]
-    expected_y = float(
-        Fraction(-1e16) + Fraction(st_tang_cancel["b"]["angacc"][2]) * Fraction(0.5)
-    )
+    out_tang = rw.compute_sensor_values(sensors_tang, st_tang_cancel, gravity)["acc"]
+    expected_y = float(Fraction(-3e15) + Fraction(1e16) * Fraction(0.3))
     assert out_tang[1] == expected_y
+    assert out_tang[1] != 0.0
 
     # Exact Fraction fallback when centripetal term overflows float64 while linacc cancels it.
     st_overflow = {
