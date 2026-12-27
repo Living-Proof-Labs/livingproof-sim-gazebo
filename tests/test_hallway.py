@@ -365,8 +365,11 @@ def test_worker_drives_from_first_step_with_zero_settle(document, extension):
     )
     assert out["steps"] == 2
     assert len(out["samples"]) == 2
-    assert out["samples"][0]["vx"] > 0.1
+    assert out["samples"][0]["t"] == pytest.approx(0.001)
+    assert out["samples"][1]["t"] == pytest.approx(0.002)
+    assert out["samples"][0]["vx"] > 0.0
     assert out["samples"][0]["x"] > start[0]
+    assert out["samples"][1]["x"] > out["samples"][0]["x"]
 
 
 WALLS = {

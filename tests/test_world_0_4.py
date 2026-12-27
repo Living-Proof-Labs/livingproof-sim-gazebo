@@ -19777,7 +19777,7 @@ def test_read_bounded_worker_stdout_edge_cases():
 
 
 def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, capsys
 ):
     import importlib
     import sys
@@ -19852,10 +19852,45 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
         "places": [{"name": "on-ramp", "type": "pose", "position": below_ramp}],
     }
     start_ramp = realization.probe_start(world_ramp, ext, start="on-ramp")
-    ramp_prim = realization.geometry_primitives([ramp])[0]
-    assert realization.point_box_signed_distance(
-        start_ramp, ramp_prim
-    ) == pytest.approx(radius, abs=1e-12)
+    expected_ramp = [ramp["centre"][i] + (hz + radius) * normal[i] for i in range(3)]
+    assert start_ramp == pytest.approx(expected_ramp, abs=1e-12)
+
+    # Pose strictly above a pitched ramp is not snapped downward.
+    above_ramp = [ramp["centre"][i] + (hz + 0.0005) * normal[i] for i in range(3)]
+    world_ramp_above = {
+        "geometry": [ramp],
+        "places": [{"name": "above", "type": "pose", "position": above_ramp}],
+    }
+    expected_above = [above_ramp[i] + radius * normal[i] for i in range(3)]
+    assert realization.probe_start(
+        world_ramp_above, ext, start="above"
+    ) == pytest.approx(expected_above, abs=1e-12)
+
+    # flat_inside within 1 mm below a flat top still snaps vertically when a pitched ramp overlaps.
+    world_flat_and_ramp = {
+        "geometry": [ramp, step],
+        "places": [{"name": "p", "type": "pose", "position": [0.0, 0.0, 0.2991]}],
+    }
+    assert realization.probe_start(
+        world_flat_and_ramp, ext, start="p"
+    ) == pytest.approx([0.0, 0.0, 0.30 + radius], abs=1e-12)
+
+    # Tied pitched-ramp seam authored below both faces stays unprojected.
+    ramp_neg = {**ramp, "name": "ramp-neg", "pitch_deg": -20.0}
+    seam_pt = [0.0, 0.0, 0.5 + (hz - 0.0009) / normal[2]]
+    snapped_seam, _ = realization._surface_pose_and_normal_at(
+        seam_pt, [ramp, ramp_neg], radius
+    )
+    assert snapped_seam == pytest.approx(seam_pt, abs=1e-12)
+
+    # Unvalidated direct call with |pitch_deg| > 90 flips normal[2] < 0 and leaves lift = 0.0.
+    ramp_inv = {**ramp, "name": "ramp-inv", "pitch_deg": 180.0}
+    inv_pt = [0.0, 0.0, 0.5 - (hz - 0.0005)]
+    snapped_inv, inv_normal = realization._surface_pose_and_normal_at(
+        inv_pt, [ramp_inv], radius
+    )
+    assert inv_normal == pytest.approx((0.0, 0.0, 1.0), abs=1e-12)
+    assert snapped_inv == pytest.approx(inv_pt, abs=1e-12)
 
     # 2. _world_worker.main() checks pose/vel independently, rejects None/short runs,
     #    and drives from iteration 0 when settle=0.0.
@@ -20003,23 +20038,58 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
             sys, "argv", ["_world_worker", str(sdf_path), one_step_scenario]
         )
         ww.main()
+        out_one = json.loads(capsys.readouterr().out)
+        assert out_one["steps"] == 1
+        assert len(out_one["samples"]) == 1
         assert velocities["x"] == [0.25]
+        assert velocities["y"] == [0.0]
 
         for pose, vel, match in (
             (None, (0.0, 0.0, 0.0), "probe state unavailable at iteration 1"),
             ((0.0, 0.0, 0.1), None, "probe state unavailable at iteration 1"),
-            ((math.nan, 0.0, 0.1), None, "non-finite probe state"),
-            (None, (0.0, math.inf, 0.0), "non-finite probe state"),
+            ((math.nan, 0.0, 0.1), None, "non-finite probe state at iteration 1"),
+            (None, (0.0, math.inf, 0.0), "non-finite probe state at iteration 1"),
         ):
             callbacks.clear()
             worker_cfg.update({"pose": pose, "vel": vel, "emit_steps": None})
             with pytest.raises(RuntimeError, match=match):
                 ww.main()
 
+        # stride=2 catches missing/non-finite probe state on unsampled iteration 1
+        # and accepts non-divisible steps=3 (expecting 3 // 2 == 1 sample).
+        stride2_scenario = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "stride": 2,
+                "run": {"settle": 0.0, "seconds": 0.003, "axis": "x", "speed": 0.25},
+            }
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(sdf_path), stride2_scenario]
+        )
         callbacks.clear()
         worker_cfg.update(
-            {"pose": (0.0, 0.0, 0.1), "vel": (0.0, 0.0, 0.0), "emit_steps": 1}
+            {"pose": (0.0, 0.0, 0.1), "vel": (0.0, 0.0, 0.0), "emit_steps": None}
         )
+        ww.main()
+        out_s2 = json.loads(capsys.readouterr().out)
+        assert out_s2["steps"] == 3
+        assert len(out_s2["samples"]) == 1
+        for pose, vel, match in (
+            (None, (0.0, 0.0, 0.0), "probe state unavailable at iteration 1"),
+            (
+                (math.nan, 0.0, 0.1),
+                (0.0, 0.0, 0.0),
+                "non-finite probe state at iteration 1",
+            ),
+        ):
+            callbacks.clear()
+            worker_cfg.update({"pose": pose, "vel": vel, "emit_steps": None})
+            with pytest.raises(RuntimeError, match=match):
+                ww.main()
+
         two_step_scenario = json.dumps(
             {
                 "models": [],
@@ -20031,8 +20101,20 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
         monkeypatch.setattr(
             sys, "argv", ["_world_worker", str(sdf_path), two_step_scenario]
         )
-        with pytest.raises(RuntimeError, match="expected 2 samples, got 1"):
-            ww.main()
+        for bad_emit, match in (
+            (1, "expected 2 samples, got 1"),
+            (3, "expected 2 samples, got 3"),
+        ):
+            callbacks.clear()
+            worker_cfg.update(
+                {
+                    "pose": (0.0, 0.0, 0.1),
+                    "vel": (0.0, 0.0, 0.0),
+                    "emit_steps": bad_emit,
+                }
+            )
+            with pytest.raises(RuntimeError, match=match):
+                ww.main()
 
         # 3. _trial_worker.main() checks pose availability and finiteness on intermediate substeps.
         tw = importlib.import_module("livingproof_sim_gazebo._trial_worker")

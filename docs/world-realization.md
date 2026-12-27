@@ -279,7 +279,12 @@ for a single steep/low ramp where height above a floor satisfies
 can still penetrate that floor; and at a
 ramp-to-ramp seam, choosing from `+z` and pitched ramps tying within `1e-6` m
 of the nearest face by greatest minimum signed clearance across all world
-geometry). Joint velocity
+geometry; poses authored strictly below a supporting walkable flat top (using
+the highest overlapping flat top in the `1e-3` m band) or a single winning
+pitched-ramp top face within `1e-3` m are projected onto that plane before
+adding the radius offset so the probe starts tangent rather than penetrating,
+while tied pitched-ramp seams — including identical coplanar pitched ramps —
+are left unprojected to avoid pushing into an opposing slope). Joint velocity
 commands drive it. It is not teleported.
 
 Gazebo Sim 8 with dartsim cannot reset in-process. The reset check is a reload:

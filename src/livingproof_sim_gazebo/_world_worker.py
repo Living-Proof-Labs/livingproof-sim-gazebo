@@ -625,9 +625,13 @@ def main():
             p = None if pose is None else vec(pose.pos())
             v = None if vel is None else vec(vel)
             if p is not None and not all(math.isfinite(a) for a in p):
-                raise RuntimeError("non-finite probe state")
+                raise RuntimeError(
+                    f"non-finite probe state at iteration {info.iterations}"
+                )
             if v is not None and not all(math.isfinite(a) for a in v):
-                raise RuntimeError("non-finite probe state")
+                raise RuntimeError(
+                    f"non-finite probe state at iteration {info.iterations}"
+                )
             if p is None or v is None:
                 raise RuntimeError(
                     f"probe state unavailable at iteration {info.iterations}"
