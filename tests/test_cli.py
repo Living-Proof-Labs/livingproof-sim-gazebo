@@ -2952,3 +2952,123 @@ def test_evidence_semantics_and_cleanup_signal_guards(tmp_path, monkeypatch, cap
         (961, signal.SIGKILL, True),
         (962, signal.SIGKILL, True),
     ]
+
+
+def test_cli_strict_utf8_and_ascii_line_splitting(monkeypatch):
+    import types
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli
+
+    # 1. identity() decodes strictly and splits strictly on LF/CRLF.
+    seen_run_kwargs = []
+    monkeypatch.setattr(cli, "current_version", lambda _c: ("0.0.0", "0.0.0", "dev"))
+
+    def _fake_run(cmd, **kw):
+        seen_run_kwargs.append((cmd, kw))
+        return types.SimpleNamespace(stdout=b"Gazebo Sim, version 8.9.0\rextra\n")
+
+    monkeypatch.setattr(cli.subprocess, "run", _fake_run)
+    meta = cli.identity(timeout=5)
+    assert meta["engine"] == "Gazebo Sim, version 8.9.0\rextra"
+    assert seen_run_kwargs[0][1]["text"] is False
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(stdout=b""),
+    )
+    with pytest.raises(IndexError):
+        cli.identity(timeout=5)
+
+    # Invalid UTF-8 bytes from `gz sim --version` surface as UnicodeDecodeError -> exit 2.
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(stdout=b"\xff"),
+    )
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--version"])
+    assert cli.main() == 2
+
+    # 2. _split_ascii_lines keeps Unicode separators intact instead of splitting mid-line.
+    valid = _valid_evidence_json(1).strip()
+    assert cli._split_ascii_lines("") == []
+    assert cli._split_ascii_lines("a\r\nb\r\n") == ["a", "b"]
+    assert cli._split_ascii_lines("a\nb") == ["a", "b"]
+    assert cli._split_ascii_lines("a\r\r\n") == ["a\r"]
+    assert cli._split_ascii_lines("foo\r") == ["foo"]
+    assert cli._split_ascii_lines(f"junk\u2028{valid}\n") == [f"junk\u2028{valid}"]
+    assert cli._split_ascii_lines(f"junk\x0c{valid}\n") == [f"junk\x0c{valid}"]
+    assert cli._split_ascii_lines(f"junk\x0b{valid}\n") == [f"junk\x0b{valid}"]
+    assert cli._split_ascii_lines(f"junk\x85{valid}\n") == [f"junk\x85{valid}"]
+    assert cli._split_ascii_lines(f"junk\r{valid}\n") == [f"junk\r{valid}"]
+
+    # 3. cli.main() rejects non-LF separators, invalid UTF-8 bytes, and lone surrogates,
+    #    tears down the worker on UnicodeError, and accepts CRLF bytes/str logs.
+    teardown_events = []
+
+    class _TrackedStream:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+            teardown_events.append("close")
+
+    class _StaticProc:
+        pid = 970
+        returncode = 0
+
+        def __init__(self, out):
+            self._out = out
+            self.stdout = _TrackedStream()
+
+        def communicate(self, timeout=None):
+            return self._out, ""
+
+        def wait(self, timeout=None):
+            teardown_events.append("wait")
+            return self.returncode
+
+    monkeypatch.setattr(
+        cli, "identity", lambda _t: {"engine": "Gazebo Sim, version 8."}
+    )
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+
+    for bad_out in (
+        f"junk\u2028{valid}\n".encode(),
+        f"junk\x0c{valid}\n".encode(),
+        f"junk\x0b{valid}\n".encode(),
+        f"junk\x85{valid}\n".encode(),
+        f"junk\r{valid}\n".encode(),
+        f"junk\u2029{valid}\n".encode(),
+        f"{valid}\n\x0c\n".encode(),
+        f"{valid}\n\u2028\n".encode(),
+        b"\xff\n",
+        f"bad\ud800{valid}\n",
+        b"   \t  \r\n",
+    ):
+        teardown_events.clear()
+        monkeypatch.setattr(
+            cli.subprocess,
+            "Popen",
+            lambda *a, o=bad_out, **kw: _StaticProc(o),
+        )
+        assert cli.main() == 2, f"expected exit 2 for {bad_out!r}"
+        assert "close" in teardown_events
+        if bad_out in (b"\xff\n", f"bad\ud800{valid}\n"):
+            assert "wait" in teardown_events
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "Popen",
+        lambda *a, **kw: _StaticProc(f"gazebo log line\r\n{valid}\r\n".encode()),
+    )
+    assert cli.main() == 0
+    monkeypatch.setattr(
+        cli.subprocess,
+        "Popen",
+        lambda *a, **kw: _StaticProc(f"gazebo log line\r\n{valid}\r\n"),
+    )
+    assert cli.main() == 0

@@ -17,11 +17,13 @@ only when media is requested.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import math
 import os
 import re
+import secrets
 import signal
 import stat
 import tempfile
@@ -37,6 +39,7 @@ from livingproof_sim_gazebo._worker_errors import (
     PNG_IEND,  # noqa: F401 -- retained for tests
     PNG_SIGNATURE,  # noqa: F401 -- retained for tests
     classify_png,
+    mask_stop_signals,
     read_regular_file_bytes,
     read_tail_text,
 )
@@ -209,7 +212,34 @@ def tracking_pose(
     return (cx, cy, cz, cy_ * cp, -sy_ * sp, cy_ * sp, sy_ * cp)
 
 
-def _validate_output_name(name: str) -> str:
+_PARTIAL_PREFIX = ".lp-sc-"
+_PARTIAL_SUFFIX = ".partial"
+_PARTIAL_RANDOM_BYTES = 6
+_PARTIAL_NAME_BYTES = len(
+    f"{_PARTIAL_PREFIX}{'0' * (_PARTIAL_RANDOM_BYTES * 2)}{_PARTIAL_SUFFIX}".encode()
+)
+_DEFAULT_NAME_MAX = 255
+_SUPPORTS_DIR_FD = (
+    hasattr(os, "O_DIRECTORY")
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
+    and os.unlink in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+)
+
+
+def _dir_name_max(dir_fd: int | None) -> int | None:
+    if dir_fd is None or not hasattr(os, "fpathconf"):
+        return _DEFAULT_NAME_MAX
+    try:
+        value = os.fpathconf(dir_fd, "PC_NAME_MAX")
+    except (OSError, ValueError):
+        return _DEFAULT_NAME_MAX
+    return value if value > 0 else None
+
+
+def _validate_output_name(name: str, *, max_bytes: int | None = None) -> str:
     if (
         not isinstance(name, str)
         or not name
@@ -223,12 +253,62 @@ def _validate_output_name(name: str) -> str:
             f"screencast output name must be a plain filename, got {name!r}"
         )
     try:
-        name.encode("utf-8")
+        encoded = name.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError(
             f"screencast output name must be valid UTF-8, got {name!r}"
         ) from exc
+    if max_bytes is not None and len(encoded) > max_bytes:
+        raise ValueError(
+            f"screencast output name exceeds filesystem NAME_MAX ({max_bytes} bytes): "
+            f"{len(encoded)} bytes"
+        )
     return name
+
+
+def unlink_regular_if_matches(
+    path: Path, expected_stat: tuple[int, int] | None = None
+) -> bool:
+    """Unlink a regular file only if it is not a symlink and matches ``expected_stat``."""
+    name = path.name
+    if not name or name in (".", ".."):
+        return False
+    if _SUPPORTS_DIR_FD:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parent_fd = os.open(path.parent, dir_flags)
+        except OSError:
+            return False
+        try:
+            try:
+                st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                return False
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if expected_stat is not None and (st.st_dev, st.st_ino) != expected_stat:
+                return False
+            try:
+                os.unlink(name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return False
+            return True
+        finally:
+            with suppress(OSError):
+                os.close(parent_fd)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if expected_stat is not None and (st.st_dev, st.st_ino) != expected_stat:
+        return False
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -252,33 +332,92 @@ class Encoder:
         self.name = name
         self.frames = 0
         self._last_pts = -1
+        self._dir_fd: int | None = None
+        self._partial_name: str | None = None
+        self._partial_fh: Any = None
         self._partial: Path | None = None
         self._owns_partial = False
         self._partial_stat: tuple[int, int] | None = None
         self._promoted_path: Path | None = None
+        self._promoted_stat: tuple[int, int] | None = None
         self._container = None
         self._stream = None
         self._close_failed = False
-        fd, raw_partial = tempfile.mkstemp(
-            dir=directory, prefix=f".{name}.", suffix=".partial"
-        )
+
+        fd: int | None = None
+        partial_name: str | None = None
+        raw_partial: str | None = None
         try:
-            try:
-                st = os.fstat(fd)
-                self._partial = Path(raw_partial)
-                self._partial_stat = (st.st_dev, st.st_ino)
-                self._owns_partial = True
-            finally:
-                os.close(fd)
+            if _SUPPORTS_DIR_FD:
+                dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+                self._dir_fd = os.open(directory, dir_flags)
+                name_max = _dir_name_max(self._dir_fd)
+                _validate_output_name(name, max_bytes=name_max)
+                if name_max is not None and name_max < _PARTIAL_NAME_BYTES:
+                    raise ValueError(
+                        f"screencast directory NAME_MAX ({name_max} bytes) is too small "
+                        f"for partial files ({_PARTIAL_NAME_BYTES} bytes)"
+                    )
+                create_flags = (
+                    os.O_RDWR
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                for _ in range(64):
+                    candidate = (
+                        f"{_PARTIAL_PREFIX}"
+                        f"{secrets.token_hex(_PARTIAL_RANDOM_BYTES)}"
+                        f"{_PARTIAL_SUFFIX}"
+                    )
+                    try:
+                        with mask_stop_signals():
+                            fd = os.open(
+                                candidate, create_flags, 0o600, dir_fd=self._dir_fd
+                            )
+                            partial_name = candidate
+                            raw_partial = str(directory / candidate)
+                        break
+                    except FileExistsError:
+                        continue
+                else:
+                    raise FileExistsError(
+                        errno.EEXIST,
+                        "could not create a unique screencast partial file",
+                    )
+            else:
+                _validate_output_name(name, max_bytes=_DEFAULT_NAME_MAX)
+                fd, raw_partial = tempfile.mkstemp(
+                    dir=directory, prefix=_PARTIAL_PREFIX, suffix=_PARTIAL_SUFFIX
+                )
+                partial_name = Path(raw_partial).name
+            st = os.fstat(fd)
+            self._partial_name = partial_name
+            self._partial = Path(raw_partial)
+            self._partial_stat = (st.st_dev, st.st_ino)
+            self._owns_partial = True
+            self._partial_fh = os.fdopen(fd, "w+b")
+            fd = None
         except BaseException:
-            with suppress(OSError):
-                os.unlink(raw_partial)
-            self._partial = None
-            self._owns_partial = False
-            self._partial_stat = None
+            if fd is not None:
+                with suppress(OSError):
+                    os.close(fd)
+            self._close_partial_fh()
+            if self._owns_partial:
+                with suppress(OSError):
+                    self._unlink_owned_partial()
+            elif partial_name is not None and self._dir_fd is not None:
+                with suppress(OSError):
+                    os.unlink(partial_name, dir_fd=self._dir_fd)
+            elif raw_partial is not None:
+                with suppress(OSError):
+                    os.unlink(raw_partial)
+            self._clear_partial()
+            self._close_dir_fd()
             raise
         try:
-            self._container = av.open(str(self._partial), mode="w", format="webm")
+            self._container = av.open(self._partial_fh, mode="w", format="webm")
             stream = self._container.add_stream(_ENCODER, rate=FPS)
             stream.width = WIDTH
             stream.height = HEIGHT
@@ -293,12 +432,37 @@ class Encoder:
             self.abort()
             raise
 
+    def _clear_partial(self) -> None:
+        self._partial = None
+        self._partial_name = None
+        self._owns_partial = False
+        self._partial_stat = None
+
+    def _close_partial_fh(self) -> None:
+        fh = getattr(self, "_partial_fh", None)
+        self._partial_fh = None
+        if fh is not None and not getattr(fh, "closed", True):
+            with suppress(OSError, ValueError):
+                fh.close()
+
+    def _close_dir_fd(self) -> None:
+        dir_fd = getattr(self, "_dir_fd", None)
+        self._dir_fd = None
+        if dir_fd is not None:
+            with suppress(OSError):
+                os.close(dir_fd)
+
     def _owned_partial_matches(self) -> bool:
         partial = self._partial
         if partial is None or not getattr(self, "_owns_partial", True):
             return False
+        dir_fd = getattr(self, "_dir_fd", None)
+        partial_name = getattr(self, "_partial_name", None)
         try:
-            st = os.lstat(partial)
+            if dir_fd is not None and partial_name is not None and _SUPPORTS_DIR_FD:
+                st = os.stat(partial_name, dir_fd=dir_fd, follow_symlinks=False)
+            else:
+                st = os.lstat(partial)
         except OSError:
             return False
         if not stat.S_ISREG(st.st_mode):
@@ -310,10 +474,21 @@ class Encoder:
         partial = self._partial
         if partial is None or not getattr(self, "_owns_partial", True):
             return
+        dir_fd = getattr(self, "_dir_fd", None)
+        partial_name = getattr(self, "_partial_name", None)
+        if dir_fd is not None and partial_name is not None and _SUPPORTS_DIR_FD:
+            if not self._owned_partial_matches():
+                return
+            with suppress(FileNotFoundError):
+                os.unlink(partial_name, dir_fd=dir_fd)
+            return
         if (
             isinstance(partial, (str, os.PathLike))
             and not self._owned_partial_matches()
         ):
+            return
+        if isinstance(partial, str):
+            Path(partial).unlink(missing_ok=True)
             return
         partial.unlink(missing_ok=True)
 
@@ -322,9 +497,17 @@ class Encoder:
         if partial is None:
             raise OSError("screencast partial file is missing")
         flags = (
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
         )
-        fd = os.open(partial, flags)
+        dir_fd = getattr(self, "_dir_fd", None)
+        partial_name = getattr(self, "_partial_name", None)
+        if dir_fd is not None and partial_name is not None and _SUPPORTS_DIR_FD:
+            fd = os.open(partial_name, flags, dir_fd=dir_fd)
+        else:
+            fd = os.open(partial, flags)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -404,46 +587,93 @@ class Encoder:
                 self._close_failed = True
                 raise
 
+    def _promote_partial(self) -> None:
+        target = self._directory / self.name
+        dir_fd = getattr(self, "_dir_fd", None)
+        partial_name = getattr(self, "_partial_name", None)
+        promoted_stat = getattr(self, "_partial_stat", None)
+        prev_mask = None
+        if hasattr(signal, "pthread_sigmask"):
+            prev_mask = signal.pthread_sigmask(
+                signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
+            )
+        try:
+            if not self._owned_partial_matches():
+                raise OSError("screencast partial file was replaced")
+            if dir_fd is not None and partial_name is not None and _SUPPORTS_DIR_FD:
+                os.replace(
+                    partial_name, self.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                )
+            else:
+                os.replace(self._partial, target)
+            self._promoted_path = target
+            self._promoted_stat = promoted_stat
+            self._clear_partial()
+            if dir_fd is not None:
+                with suppress(OSError):
+                    os.fsync(dir_fd)
+            else:
+                _fsync_dir(self._directory)
+        finally:
+            if prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+
     def finish(self) -> dict[str, Any] | None:
         """Close the file; return its media reference, or None when no frame was encoded."""
         self._promoted_path: Path | None = None
+        self._promoted_stat: tuple[int, int] | None = None
         try:
-            self._close()
-            if getattr(self, "_close_failed", False):
-                with suppress(OSError):
-                    self._unlink_owned_partial()
-                raise RuntimeError("screencast encoder failed to close")
-            if not self.frames:
-                with suppress(OSError):
-                    self._unlink_owned_partial()
-                return None
-            hasher = hashlib.sha256()
-            size = 0
-            with self._open_partial_for_read() as fh:
-                while chunk := fh.read(65536):
-                    hasher.update(chunk)
-                    size += len(chunk)
-                with suppress(OSError):
-                    os.fsync(fh.fileno())
-            digest = hasher.hexdigest()
-            target = self._directory / self.name
-            prev_mask = None
-            if hasattr(signal, "pthread_sigmask"):
-                prev_mask = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
-                )
             try:
-                os.replace(self._partial, target)
-                self._promoted_path = target
-                _fsync_dir(self._directory)
-            finally:
-                if prev_mask is not None:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
-        except BaseException:
-            self._close_failed = True
-            with suppress(OSError):
-                self._unlink_owned_partial()
-            raise
+                self._close()
+                if getattr(self, "_close_failed", False):
+                    self._close_partial_fh()
+                    with suppress(OSError):
+                        self._unlink_owned_partial()
+                    raise RuntimeError("screencast encoder failed to close")
+                if not self.frames:
+                    self._close_partial_fh()
+                    with suppress(OSError):
+                        self._unlink_owned_partial()
+                    return None
+                hasher = hashlib.sha256()
+                size = 0
+                fh = getattr(self, "_partial_fh", None)
+                if fh is not None and not getattr(fh, "closed", True):
+                    with fh:
+                        self._partial_fh = None
+                        fh.flush()
+                        with suppress(OSError):
+                            os.fsync(fh.fileno())
+                        st = os.fstat(fh.fileno())
+                        if not stat.S_ISREG(st.st_mode):
+                            raise OSError(
+                                "screencast partial file is not a regular file"
+                            )
+                        expected = getattr(self, "_partial_stat", None)
+                        if expected is not None and (st.st_dev, st.st_ino) != expected:
+                            raise OSError("screencast partial file was replaced")
+                        fh.seek(0)
+                        while chunk := fh.read(65536):
+                            hasher.update(chunk)
+                            size += len(chunk)
+                else:
+                    with self._open_partial_for_read() as rf:
+                        while chunk := rf.read(65536):
+                            hasher.update(chunk)
+                            size += len(chunk)
+                        with suppress(OSError):
+                            os.fsync(rf.fileno())
+                digest = hasher.hexdigest()
+                self._promote_partial()
+            except BaseException:
+                self._close_failed = True
+                self._close_partial_fh()
+                with suppress(OSError):
+                    self._unlink_owned_partial()
+                raise
+        finally:
+            self._close_partial_fh()
+            self._close_dir_fd()
         return {
             "role": "video",
             "path": self.name,
@@ -461,29 +691,39 @@ class Encoder:
         """Close after a failure, keeping any frames already recorded."""
         # Best effort: the trial's own error is the one to report.
         closed = False
+        flushed = True
         try:
-            with suppress(Exception):
-                self._close()
-                closed = True
-            if closed and self.frames and not getattr(self, "_close_failed", False):
+            try:
                 with suppress(Exception):
-                    if self._owned_partial_matches():
-                        target = self._directory / self.name
-                        prev_mask = None
-                        if hasattr(signal, "pthread_sigmask"):
-                            prev_mask = signal.pthread_sigmask(
-                                signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
-                            )
-                        try:
-                            os.replace(self._partial, target)
-                            self._promoted_path = target
-                            _fsync_dir(self._directory)
-                        finally:
-                            if prev_mask is not None:
-                                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+                    self._close()
+                    closed = True
+                should_promote = (
+                    closed and self.frames and not getattr(self, "_close_failed", False)
+                )
+                fh = getattr(self, "_partial_fh", None)
+                if (
+                    should_promote
+                    and fh is not None
+                    and not getattr(fh, "closed", True)
+                ):
+                    try:
+                        fh.flush()
+                    except Exception:  # noqa: BLE001 -- best-effort abort; skip promotion if flush fails
+                        flushed = False
+                    else:
+                        with suppress(OSError):
+                            os.fsync(fh.fileno())
+                self._close_partial_fh()
+                if should_promote and flushed:
+                    with suppress(Exception):
+                        if self._owned_partial_matches():
+                            self._promote_partial()
+            finally:
+                self._close_partial_fh()
+                with suppress(OSError):
+                    self._unlink_owned_partial()
         finally:
-            with suppress(OSError):
-                self._unlink_owned_partial()
+            self._close_dir_fd()
 
 
 class CameraFeed:
