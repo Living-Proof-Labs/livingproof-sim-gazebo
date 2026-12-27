@@ -19,6 +19,7 @@ from livingproof_common.versioning import Consumer, current_version
 
 from livingproof_sim_gazebo._worker_errors import (
     MAX_WAIT_SLICE,
+    linux_pdeathsig_command,
     signal_process_group,
     strict_json_loads,
     write_atomic_bytes,
@@ -126,7 +127,7 @@ def main():
                     collision = os.path.samefile(args.output, args.render_output)
                 except FileNotFoundError:
                     pass
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"Cannot resolve output paths: {exc}", file=sys.stderr)
             return 2
         if collision:
@@ -259,13 +260,15 @@ def main():
         spawning = True
         try:
             process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "livingproof_sim_gazebo._worker",
-                    str(world),
-                    str(args.steps),
-                ],
+                linux_pdeathsig_command(
+                    [
+                        sys.executable,
+                        "-m",
+                        "livingproof_sim_gazebo._worker",
+                        str(world),
+                        str(args.steps),
+                    ]
+                ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

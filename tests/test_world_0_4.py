@@ -18943,3 +18943,142 @@ def test_realization_worker_typeerror_devnull_and_load_realizations_errors(
     monkeypatch.setattr(realization.os, "stat", _deny_stat)
     with pytest.raises(realization.SpecError, match="could not be accessed"):
         realization.load_realizations(link)
+
+
+def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
+    tmp_path, monkeypatch
+):
+    import json
+    import os
+    import subprocess
+    import sys
+
+    from livingproof_sim_gazebo import _worker_errors as we
+    from livingproof_sim_gazebo import _world_worker as ww
+    from livingproof_sim_gazebo import realization
+
+    # 1. read_regular_file_text rejects symlinks and files exceeding max_bytes.
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"ok": true}', encoding="utf-8")
+    sym = tmp_path / "sym.json"
+    sym.symlink_to(outside)
+    with pytest.raises(OSError):
+        we.read_regular_file_text(sym)
+    big = tmp_path / "big.json"
+    big.write_text("x" * 64, encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        we.read_regular_file_text(big, max_bytes=32)
+
+    # 2. read_tail_text returns "" on FIFOs without blocking and on max_bytes <= 0.
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "log.fifo"
+        os.mkfifo(fifo)
+        assert we.read_tail_text(fifo) == ""
+    assert we.read_tail_text(outside, max_bytes=0) == ""
+
+    # 3. _current_umask restores umask even on BaseException.
+    orig_read_text = we.Path.read_text
+
+    def _no_proc(self, *a, **kw):
+        if str(self) == "/proc/self/status":
+            raise OSError("unavailable")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(we.Path, "read_text", _no_proc)
+    expected_umask = we._current_umask()
+    calls = []
+    real_umask = we.os.umask
+
+    def _spy_umask(val):
+        calls.append(val)
+        return real_umask(val)
+
+    monkeypatch.setattr(we.os, "umask", _spy_umask)
+    assert we._current_umask() == expected_umask
+    assert calls == [0o077, expected_umask]
+
+    # 4. load_realizations does not leak raw ValueError text behind path.name.
+    rdir = tmp_path / "rdir"
+    rdir.mkdir()
+    bad_file = rdir / "world-0.1.0.gazebo.json"
+    bad_file.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        realization,
+        "read_regular_file_text",
+        lambda _p: (_ for _ in ()).throw(ValueError("/private/secret/path")),
+    )
+    with pytest.raises(realization.SpecError) as exc_info:
+        realization.load_realizations(rdir)
+    assert "/private/secret/path" not in str(exc_info.value)
+    assert "ValueError" in str(exc_info.value)
+
+    # 5. sdf_check anchors "Valid" to line start (rejects "Not Valid" even on rc=0).
+    monkeypatch.setattr(
+        realization.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            [], 0, stdout="Not Valid\n", stderr=""
+        ),
+    )
+    assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "FAIL"
+
+    # 6. realization._worker wraps _world_worker with linux_pdeathsig_command on Linux.
+    seen_cmds = []
+
+    class _FakeWorldProc:
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return json.dumps({"models": {}}), ""
+
+    def _capture_popen(cmd, **_kw):
+        seen_cmds.append(cmd)
+        return _FakeWorldProc()
+
+    monkeypatch.setattr(realization.subprocess, "Popen", _capture_popen)
+    realization._worker("<sdf/>", {"models": [], "markers": []})
+    assert seen_cmds and "livingproof_sim_gazebo._world_worker" in seen_cmds[0]
+    if sys.platform == "linux":
+        assert seen_cmds[0][:3] == [sys.executable, "-I", "-c"]
+        assert "prctl" in seen_cmds[0][3]
+
+    # 7. _world_worker rejects unknown top-level keys, run:null, bad run.name, extra argv, and bad stride on reset.
+    for bad_scenario in (
+        {"models": [], "markers": [], "rnu": {}},
+        {"models": [], "markers": [], "run": None},
+        {"models": [], "markers": [], "dt": 0.001, "run": {"settle": 0.1, "name": 123}},
+        {
+            "models": [],
+            "markers": [],
+            "dt": 0.001,
+            "run": None,
+            "reset": {"seconds": 0.1, "speed": 0.2},
+        },
+    ):
+        with pytest.raises(SystemExit):
+            ww._load_scenario(json.dumps(bad_scenario))
+
+    monkeypatch.setattr(sys, "argv", ["_world_worker", "w.sdf", "{}", "extra"])
+    with pytest.raises(SystemExit, match="usage:"):
+        ww.main()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "_world_worker",
+            "w.sdf",
+            json.dumps(
+                {
+                    "models": [],
+                    "markers": [],
+                    "dt": 0.001,
+                    "stride": -1,
+                    "reset": {"seconds": 0.1, "speed": 0.2},
+                }
+            ),
+        ],
+    )
+    with pytest.raises(ValueError, match="stride"):
+        ww.main()

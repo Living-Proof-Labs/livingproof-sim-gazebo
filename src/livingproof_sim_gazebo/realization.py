@@ -30,6 +30,7 @@ from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 from livingproof_sim_gazebo._worker_errors import (
+    linux_pdeathsig_command,
     read_regular_file_text,
     signal_process_group,
     strict_json_loads,
@@ -340,7 +341,11 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as exc:
-        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        detail = (
+            exc.strerror
+            if isinstance(exc, OSError) and exc.strerror
+            else type(exc).__name__
+        )
         raise SpecError(f"{root_path} could not be accessed: {detail}.") from exc
     if stat.S_ISLNK(lst.st_mode):
         try:
@@ -350,7 +355,7 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
                 exc.errno == errno.ELOOP
             ):
                 raise SpecError(f"{root_path} is not a directory.") from exc
-            detail = exc.strerror or exc
+            detail = exc.strerror or type(exc).__name__
             raise SpecError(f"{root_path} could not be accessed: {detail}.") from exc
     else:
         st = lst
@@ -368,7 +373,11 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
                 key=str,
             )
     except (OSError, ValueError) as exc:
-        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        detail = (
+            exc.strerror
+            if isinstance(exc, OSError) and exc.strerror
+            else type(exc).__name__
+        )
         raise SpecError(f"{root_path} could not be listed: {detail}.") from exc
     for path in paths:
         try:
@@ -376,7 +385,11 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
         except UnicodeDecodeError as exc:
             raise SpecError(f"{path.name} is not valid UTF-8: {exc.reason}.") from exc
         except (OSError, ValueError) as exc:
-            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+            detail = (
+                exc.strerror
+                if isinstance(exc, OSError) and exc.strerror
+                else type(exc).__name__
+            )
             raise SpecError(f"{path.name} could not be read: {detail}.") from exc
         try:
             data = strict_json_loads(text)
@@ -3143,7 +3156,12 @@ def sdf_check(path: Path) -> dict:
     )
     text = (done.stdout + done.stderr).strip()
     return {
-        "status": "PASS" if done.returncode == 0 and "Valid" in text else "FAIL",
+        "status": (
+            "PASS"
+            if done.returncode == 0
+            and any(line.strip().startswith("Valid") for line in text.splitlines())
+            else "FAIL"
+        ),
         "method": "gz sdf -k",
         "output": text[-500:],
     }
@@ -3177,13 +3195,15 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             ) from None
         try:
             proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "livingproof_sim_gazebo._world_worker",
-                    str(path),
-                    f"@{scenario_path}",
-                ],
+                linux_pdeathsig_command(
+                    [
+                        sys.executable,
+                        "-m",
+                        "livingproof_sim_gazebo._world_worker",
+                        str(path),
+                        f"@{scenario_path}",
+                    ]
+                ),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

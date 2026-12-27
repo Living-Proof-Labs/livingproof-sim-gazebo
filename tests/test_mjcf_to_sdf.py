@@ -5409,3 +5409,72 @@ def test_mjcf_nested_frame_default_and_strict_numeric_validation(tmp_path):
     assert mjcf_to_sdf._parse_strict_int("0" * 4301) == 0
     with pytest.raises(ValueError, match="invalid MJCF integer literal"):
         mjcf_to_sdf._parse_strict_int("9" * 4301)
+
+
+def test_mjcf_include_root_tag_inertia_conflict_and_trailing_tokens(
+    tmp_path, monkeypatch
+):
+    from livingproof_sim_gazebo import mjcf_to_sdf as m2s
+
+    # 1. Include with non-<mujoco>/<mujocoinclude> root tag fails instead of unwrapping.
+    frag = tmp_path / "frag.xml"
+    frag.write_text(
+        '<body name="included_body"><geom name="ig" type="sphere" size="0.1"/></body>',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="root tag"):
+        _translate_xml(
+            tmp_path,
+            '<mujoco><worldbody><body name="base"><include file="frag.xml"/></body></worldbody></mujoco>',
+        )
+
+    # Valid <mujocoinclude> root tag succeeds.
+    inc_ok = tmp_path / "inc_ok.xml"
+    inc_ok.write_text(
+        '<mujocoinclude><geom name="okg" type="sphere" size="0.1"/></mujocoinclude>',
+        encoding="utf-8",
+    )
+    tr_ok = _translate_xml(
+        tmp_path,
+        '<mujoco><worldbody><body name="base"><include file="inc_ok.xml"/></body></worldbody></mujoco>',
+    )
+    assert [c["name"] for c in tr_ok.colliders] == ["okg"]
+
+    # Oversized include file fails cleanly via bounded regular-file reader.
+    monkeypatch.setattr(m2s, "MAX_JSON_FILE_BYTES", 16)
+    with pytest.raises(ValueError, match="exceeds maximum size"):
+        _translate_xml(
+            tmp_path,
+            '<mujoco><worldbody><body name="base"><include file="inc_ok.xml"/></body></worldbody></mujoco>',
+        )
+    monkeypatch.undo()
+
+    # 2. Conflicting diaginertia and fullinertia on the same <inertial> fails.
+    with pytest.raises(ValueError, match="both 'diaginertia' and 'fullinertia'"):
+        _translate_xml(
+            tmp_path,
+            '<mujoco><worldbody><body name="base">'
+            '<inertial mass="1.0" diaginertia="1 1 1" fullinertia="nan -5 1 0 0 0"/>'
+            '<geom name="g" type="sphere" size="0.1"/></body></worldbody></mujoco>',
+        )
+
+    # 3. Trailing invalid/negative/excess tokens in size, geom friction, and pair friction fail.
+    for bad_xml, pattern in (
+        (
+            '<mujoco><worldbody><body name="base"><geom name="g" type="box" size="0.1 0.1 0.1 nan"/></body></worldbody></mujoco>',
+            "at most 3 finite size",
+        ),
+        (
+            '<mujoco><worldbody><body name="base"><geom name="g" type="sphere" size="0.1" friction="0.5 nan -1"/></body></worldbody></mujoco>',
+            "at most 3 finite non-negative friction",
+        ),
+        (
+            (
+                '<mujoco><worldbody><body name="base"><geom name="g" type="sphere" size="0.1"/></body></worldbody>'
+                '<contact><pair geom1="g" geom2="floor" friction="0.5 0.6 nan"/></contact></mujoco>'
+            ),
+            "at most 5 finite non-negative friction",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            _translate_xml(tmp_path, bad_xml)

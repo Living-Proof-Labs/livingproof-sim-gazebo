@@ -2800,3 +2800,176 @@ def test_execute_robot_screencast_setup_sanitizes_value_and_type_errors(
         sim._execute_robot(1, {}, None, {"id": "t1"})
     assert "category=screencast_setup_error" in str(exc_type.value)
     assert "/secret/path" not in str(exc_type.value)
+
+
+def test_simulator_ipc_close_interrupt_actuators_and_contact_guards():
+    import io
+    import json
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    # 1. _read_stdout_line rejects invalid UTF-8 bytes with _ReadIOError.
+    sess_utf8 = object.__new__(sim_mod._RobotWorkerSession)
+    sess_utf8._stdout_buf = bytearray(b"\xff\xfe\n")
+    sess_utf8._proc = SimpleNamespace(stdout=None)
+    with pytest.raises(sim_mod._ReadIOError, match="UTF-8"):
+        sess_utf8._read_stdout_line()
+
+    # 2. read_observation ignores non-string payload['error'].
+    sess_err = object.__new__(sim_mod._RobotWorkerSession)
+    sess_err._proc = SimpleNamespace(stdout=object())
+    sess_err._read_stdout_line = lambda: json.dumps(
+        {"ok": False, "category": "worker_error", "error": ["huge", 123]}
+    )
+    sess_err._stderr_tail = lambda: ""
+    with pytest.raises(RuntimeError, match="category=worker_error"):
+        sess_err.read_observation()
+    assert sess_err.last_stderr == ""
+
+    # 3. step() rejects commands larger than MAX_IPC_LINE_BYTES before writing.
+    sess_big = object.__new__(sim_mod._RobotWorkerSession)
+    sess_big._proc = SimpleNamespace(stdin=io.BytesIO())
+    with pytest.raises(ValueError, match="MAX_IPC_LINE_BYTES|maximum IPC line size"):
+        sess_big.step({"j": "x" * sim_mod.MAX_IPC_LINE_BYTES})
+
+    # 4. close() kills and waits when KeyboardInterrupt hits stdin.write().
+    killed_pids = []
+    waited = []
+
+    class _InterruptStdin:
+        closed = False
+
+        def write(self, _data):
+            raise KeyboardInterrupt("stop interrupted")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self):
+            self.pid = 777
+            self.returncode = None
+            self.stdin = _InterruptStdin()
+            self.stdout = io.BytesIO()
+            self.stderr = io.BytesIO()
+
+        def wait(self, timeout=None):
+            waited.append(timeout)
+            self.returncode = -9
+            return -9
+
+    orig_kill = sim_mod._kill_process_group
+    sim_mod._kill_process_group = lambda p: killed_pids.append(p.pid) or True
+    try:
+        sess_close = object.__new__(sim_mod._RobotWorkerSession)
+        sess_close._proc = _FakeProc()
+        sess_close._killed = False
+        sess_close._aborted = False
+        sess_close._close_timed_out = False
+        sess_close.returncode = None
+        with pytest.raises(KeyboardInterrupt, match="stop interrupted"):
+            sess_close.close()
+        assert killed_pids == [777]
+        assert waited == [5]
+        assert sess_close._proc.stdin.closed is True
+    finally:
+        sim_mod._kill_process_group = orig_kill
+
+    # 5. compute_actuator_force rejects non-finite/unordered bounds and gains.
+    for bad_act in (
+        {
+            "name": "a",
+            "kind": "motor",
+            "ctrllimited": True,
+            "ctrlrange": [-1.0, float("nan")],
+            "forcelimited": False,
+        },
+        {
+            "name": "a",
+            "kind": "motor",
+            "ctrllimited": True,
+            "ctrlrange": [1.0, -1.0],
+            "forcelimited": False,
+        },
+        {
+            "name": "a",
+            "kind": "motor",
+            "ctrllimited": False,
+            "forcelimited": True,
+            "forcerange": [-1.0, float("inf")],
+        },
+        {
+            "name": "a",
+            "kind": "velocity",
+            "ctrllimited": False,
+            "forcelimited": False,
+            "kv": float("nan"),
+        },
+        {
+            "name": "a",
+            "kind": "position",
+            "ctrllimited": False,
+            "forcelimited": False,
+            "kp": float("inf"),
+            "kv": 1.0,
+        },
+    ):
+        with pytest.raises(ValueError):
+            rw.compute_actuator_force(bad_act, 0.5, 0.0, 0.0)
+
+    # 6. compute_collider_contacts skips self-named collider/world pairs and rejects non-finite depth.
+    world_geom = [
+        {
+            "name": "floor",
+            "role": "floor",
+            "size": [4.0, 4.0, 0.1],
+            "centre": [0.0, 0.0, -0.05],
+        }
+    ]
+    same_name_col = [
+        {
+            "name": "floor",
+            "link": "base",
+            "shape": "sphere",
+            "params": {"radius": 0.1},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    assert (
+        rw.compute_collider_contacts(
+            same_name_col,
+            {"base": {"pos": [0.0, 0.0, 0.05], "quat": [1.0, 0.0, 0.0, 0.0]}},
+            world_geom,
+        )
+        == []
+    )
+    huge_col = [
+        {
+            "name": "big",
+            "link": "base",
+            "shape": "sphere",
+            "params": {"radius": 1.5e308},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    ]
+    huge_geom = [
+        {
+            "name": "box",
+            "role": "obstacle",
+            "size": [1.5e308, 1.5e308, 1.5e308],
+            "centre": [0.0, 0.0, 0.0],
+        }
+    ]
+    with pytest.raises(ValueError, match="non-finite contact depth"):
+        rw.compute_collider_contacts(
+            huge_col,
+            {"base": {"pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}},
+            huge_geom,
+        )

@@ -4,28 +4,30 @@
 import hashlib
 import os
 import signal
-import struct
 import subprocess
 import tempfile
 import time
 import uuid
-import zlib
 from contextlib import suppress
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 from livingproof_sim_gazebo._worker_errors import (
-    PNG_IEND as _PNG_IEND,
+    PNG_IEND as _PNG_IEND,  # noqa: F401 -- retained for tests
 )
 from livingproof_sim_gazebo._worker_errors import (
-    PNG_SIGNATURE as _PNG_SIGNATURE,
+    PNG_SIGNATURE as _PNG_SIGNATURE,  # noqa: F401 -- retained for tests
 )
 from livingproof_sim_gazebo._worker_errors import (
+    classify_png,
     linux_pdeathsig_command,
+    read_regular_file_bytes,
     read_tail_text,
     signal_process_group,
     write_atomic_bytes,
 )
+
+MAX_RENDER_PNG_BYTES = 16 * 1024 * 1024
 
 
 class RenderInterrupted(Exception):
@@ -40,64 +42,14 @@ def _sleep_until(duration: float, deadline: float) -> None:
     time.sleep(min(duration, remaining))
 
 
-def _classify_png(frame_bytes: bytes) -> str:
-    """Return 'valid', 'incomplete', or 'invalid' by validating PNG chunk structure and CRCs."""
-    if not frame_bytes:
-        return "incomplete"
-    if len(frame_bytes) < len(_PNG_SIGNATURE):
-        return "incomplete" if _PNG_SIGNATURE.startswith(frame_bytes) else "invalid"
-    if frame_bytes[: len(_PNG_SIGNATURE)] != _PNG_SIGNATURE:
-        return "invalid"
-    offset = len(_PNG_SIGNATURE)
-    total = len(frame_bytes)
-    saw_ihdr = False
-    saw_idat = False
-    while offset < total:
-        if total - offset < 8:
-            return "incomplete"
-        length = struct.unpack(">I", frame_bytes[offset : offset + 4])[0]
-        chunk_type = frame_bytes[offset + 4 : offset + 8]
-        if length > 0x7FFFFFFF or not all(
-            65 <= b <= 90 or 97 <= b <= 122 for b in chunk_type
-        ):
-            return "invalid"
-        if not saw_ihdr and chunk_type != b"IHDR":
-            return "invalid"
-        if chunk_type == b"IHDR":
-            if saw_ihdr or length != 13:
-                return "invalid"
-        elif chunk_type == b"IEND" and length != 0:
-            return "invalid"
-        chunk_end = offset + 12 + length
-        if total < chunk_end:
-            return "incomplete"
-        data_start = offset + 8
-        data_end = data_start + length
-        expected_crc = struct.unpack(">I", frame_bytes[data_end:chunk_end])[0]
-        actual_crc = (
-            zlib.crc32(memoryview(frame_bytes)[offset + 4 : data_end]) & 0xFFFFFFFF
-        )
-        if actual_crc != expected_crc:
-            return "invalid"
-        if chunk_type == b"IHDR":
-            width, height = struct.unpack(
-                ">II", frame_bytes[data_start : data_start + 8]
-            )
-            if width == 0 or height == 0:
-                return "invalid"
-            saw_ihdr = True
-        elif chunk_type == b"IDAT":
-            saw_idat = True
-        elif chunk_type == b"IEND":
-            if (
-                saw_idat
-                and chunk_end == total
-                and frame_bytes[offset:chunk_end] == _PNG_IEND
-            ):
-                return "valid"
-            return "invalid"
-        offset = chunk_end
-    return "incomplete"
+def _classify_png(
+    frame_bytes: bytes,
+    *,
+    max_bytes: int | None = None,
+    expected_size: tuple[int, int] | None = None,
+) -> str:
+    """Return 'valid', 'incomplete', or 'invalid' with strict PNG chunk and zlib checks."""
+    return classify_png(frame_bytes, max_bytes=max_bytes, expected_size=expected_size)
 
 
 def _try_read_complete_frame(
@@ -112,13 +64,19 @@ def _try_read_complete_frame(
         saw_non_empty = False
         for image in images:
             try:
-                frame_bytes = image.read_bytes()
+                frame_bytes = read_regular_file_bytes(
+                    image, max_bytes=MAX_RENDER_PNG_BYTES, follow_symlinks=False
+                )
+            except ValueError:
+                saw_non_empty = True
+                saw_invalid_png = True
+                continue
             except OSError:
                 continue
             if not frame_bytes:
                 continue
             saw_non_empty = True
-            state = _classify_png(frame_bytes)
+            state = _classify_png(frame_bytes, max_bytes=MAX_RENDER_PNG_BYTES)
             if state == "valid":
                 if not (deadline > time.monotonic()):
                     raise TimeoutError(
