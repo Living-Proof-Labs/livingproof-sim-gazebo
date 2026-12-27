@@ -4963,7 +4963,8 @@ def test_screencast_validation_encoding_and_frame_guards(tmp_path, monkeypatch):
     enc2.abort()
     assert not (tmp_path / "short_rgb.webm").exists()
 
-    # 3. Encoder.abort() suppresses BaseException from _close() and masks signals around os.replace.
+    # 3. Encoder.abort() propagates BaseException from _close() while unlinking .partial,
+    #    and masks signals around os.replace.
     enc3 = object.__new__(screencast.Encoder)
     enc3._directory = tmp_path
     enc3.name = "abort_sig.webm"
@@ -4972,7 +4973,8 @@ def test_screencast_validation_encoding_and_frame_guards(tmp_path, monkeypatch):
     enc3._close_failed = False
     enc3.frames = 1
     enc3._close = lambda: (_ for _ in ()).throw(KeyboardInterrupt("boom"))
-    enc3.abort()
+    with pytest.raises(KeyboardInterrupt, match="boom"):
+        enc3.abort()
     assert not enc3._partial.exists()
     assert not (tmp_path / "abort_sig.webm").exists()
 

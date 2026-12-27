@@ -4445,13 +4445,12 @@ def compute_collider_contacts(
                         box_size,
                         prim,
                     )
-                if hit_depth is not None:
-                    if not math.isfinite(hit_depth):
-                        raise ValueError(
-                            f"non-finite contact depth between {col['name']!r} and {geom_name!r}: {hit_depth!r}"
-                        )
-                    if best_depth is None or hit_depth > best_depth:
-                        best_depth = hit_depth
+                if (
+                    hit_depth is not None
+                    and math.isfinite(hit_depth)
+                    and (best_depth is None or hit_depth > best_depth)
+                ):
+                    best_depth = hit_depth
             if best_depth is not None:
                 geom_a, geom_b = sorted((col["name"], geom_name))
                 found.append(

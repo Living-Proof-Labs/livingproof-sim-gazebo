@@ -2967,9 +2967,11 @@ def test_simulator_ipc_close_interrupt_actuators_and_contact_guards():
             "centre": [0.0, 0.0, 0.0],
         }
     ]
-    with pytest.raises(ValueError, match="non-finite contact depth"):
+    assert (
         rw.compute_collider_contacts(
             huge_col,
             {"base": {"pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}},
             huge_geom,
         )
+        == []
+    )

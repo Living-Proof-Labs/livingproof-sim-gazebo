@@ -343,7 +343,7 @@ class Encoder:
         # Best effort: the trial's own error is the one to report.
         closed = False
         try:
-            with suppress(BaseException):
+            with suppress(Exception):
                 self._close()
                 closed = True
             if closed and self.frames and not getattr(self, "_close_failed", False):

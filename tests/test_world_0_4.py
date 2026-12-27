@@ -2007,7 +2007,6 @@ def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path:
             velocities.clear()
             callbacks.clear()
             scenario = {
-                "world": "test",
                 "models": [],
                 "markers": [],
                 "dt": 0.01,
@@ -10412,7 +10411,6 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
             probe_pose[0] = pose
             run_post_first[0] = post_first
             scenario = {
-                "world": "test",
                 "models": [],
                 "markers": [],
                 "dt": 0.001,
