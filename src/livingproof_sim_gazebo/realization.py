@@ -11,11 +11,13 @@ Gazebo starts.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -332,12 +334,42 @@ def _require_document(document) -> dict:
 def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
     """Return the Gazebo realization files shipped with this package."""
     root_path = Path(root)
-    if not root_path.is_dir():
-        if root_path.exists() or root_path.is_symlink():
-            raise SpecError(f"{root_path} is not a directory.")
+    try:
+        lst = os.lstat(root_path)
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        raise SpecError(f"{root_path} could not be accessed: {detail}.") from exc
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            st = os.stat(root_path)
+        except OSError as exc:
+            if isinstance(exc, (FileNotFoundError, NotADirectoryError)) or (
+                exc.errno == errno.ELOOP
+            ):
+                raise SpecError(f"{root_path} is not a directory.") from exc
+            detail = exc.strerror or exc
+            raise SpecError(f"{root_path} could not be accessed: {detail}.") from exc
+    else:
+        st = lst
+    if not stat.S_ISDIR(st.st_mode):
+        raise SpecError(f"{root_path} is not a directory.")
     loaded = []
-    for path in sorted(root_path.glob("*.gazebo.json")):
+    try:
+        with os.scandir(root_path) as it:
+            paths = sorted(
+                (
+                    Path(entry.path)
+                    for entry in it
+                    if entry.name.endswith(".gazebo.json")
+                ),
+                key=str,
+            )
+    except (OSError, ValueError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        raise SpecError(f"{root_path} could not be listed: {detail}.") from exc
+    for path in paths:
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError as exc:
@@ -3139,7 +3171,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             scenario_path.write_text(
                 json.dumps(scenario, allow_nan=False), encoding="utf-8"
             )
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError):
             raise RuntimeError(
                 "Gazebo world worker setup failed (category=world_worker_setup_error)"
             ) from None
@@ -3152,6 +3184,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                     str(path),
                     f"@{scenario_path}",
                 ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

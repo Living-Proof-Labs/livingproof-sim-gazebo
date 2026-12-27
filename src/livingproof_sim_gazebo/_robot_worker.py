@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import sys
 import time
 import uuid
@@ -4776,11 +4777,17 @@ class ScreencastRecorder:
         self._done = True
         self._paused_server_started = False
         paused_server_started = False
+        promoted_path: Path | None = None
+        result_written = False
         try:
             if not self._encoder.frames and self._ticks == 0 and server is not None:
                 # No control period ran, so the camera has not rendered yet. Running
                 # the server paused renders the start pose without advancing time.
-                paused_server_started = bool(server.run(False, 0, True))
+                try:
+                    paused_server_started = bool(server.run(False, 0, True))
+                except SystemExit:
+                    self._paused_server_started = True
+                    raise
                 self._paused_server_started = paused_server_started
             if not self._encoder.frames:
                 deadline = time.monotonic() + self._sc.FRAME_WAIT_S
@@ -4818,23 +4825,32 @@ class ScreencastRecorder:
                 and isinstance(reference.get("path"), str)
                 else None
             )
+            prev_sigterm_mask = None
+            if hasattr(signal, "pthread_sigmask"):
+                prev_sigterm_mask = signal.pthread_sigmask(
+                    signal.SIG_BLOCK, {signal.SIGTERM}
+                )
             try:
                 self._result_path.write_text(
                     json.dumps(reference, allow_nan=False), encoding="utf-8"
                 )
-            except BaseException:
-                on_teardown = getattr(self, "_on_teardown", None)
-                if on_teardown is not None:
-                    on_teardown()
-                if promoted_path is not None:
-                    with suppress(OSError):
-                        promoted_path.unlink(missing_ok=True)
-                raise
+                result_written = True
+            finally:
+                if prev_sigterm_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigterm_mask)
             return paused_server_started
         except BaseException:
             on_teardown = getattr(self, "_on_teardown", None)
             if on_teardown is not None:
                 on_teardown()
+            if not result_written:
+                if promoted_path is None:
+                    enc_promoted = getattr(self._encoder, "_promoted_path", None)
+                    if isinstance(enc_promoted, Path):
+                        promoted_path = enc_promoted
+                if promoted_path is not None:
+                    with suppress(OSError):
+                        promoted_path.unlink(missing_ok=True)
             with suppress(BaseException):
                 self._encoder.abort()
             raise
@@ -5277,6 +5293,28 @@ def _parse_finite_mapping(
     return parsed
 
 
+def _make_sigterm_guard() -> tuple[Any, Any]:
+    """Return ``(terminate_handler, ignore_sigterm)`` for screencast worker teardown."""
+    tearing_down = False
+
+    def _terminate(number: int, _frame: Any) -> None:
+        if tearing_down:
+            return
+        raise SystemExit(128 + number)
+
+    def _ignore_sigterm() -> None:
+        nonlocal tearing_down
+        tearing_down = True
+        while True:
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                break
+            except SystemExit:
+                continue
+
+    return _terminate, _ignore_sigterm
+
+
 def main() -> None:
     sdf_path = Path(sys.argv[1])
     meta = strict_json_loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
@@ -5440,13 +5478,11 @@ def main() -> None:
             threading.current_thread() is threading.main_thread()
             and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
         ):
-
-            def _terminate(number: int, _frame: Any) -> None:
-                raise SystemExit(128 + number)
+            _terminate, _ignore_sigterm = _make_sigterm_guard()
 
             prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
             installed_sigterm = True
-            cast._on_teardown = lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            cast._on_teardown = _ignore_sigterm
     try:
         try:
             stopped_cleanly = run_command_loop(
@@ -5459,7 +5495,7 @@ def main() -> None:
             )
         except BaseException:
             if installed_sigterm:
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                _ignore_sigterm()
             if cast is not None:
                 cast.abort()
             raise
@@ -5469,7 +5505,7 @@ def main() -> None:
                     _finish_with_screencast(cast, fixture.server())
                 except Exception as exc:
                     if installed_sigterm:
-                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                        _ignore_sigterm()
                     _report_local_stderr(
                         f"screencast finish error: {type(exc).__name__}: {exc}"
                     )
@@ -5482,11 +5518,11 @@ def main() -> None:
                     raise SystemExit(1) from exc
                 except BaseException:
                     if installed_sigterm:
-                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                        _ignore_sigterm()
                     raise
             else:
                 if installed_sigterm:
-                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    _ignore_sigterm()
                 cast.abort()
     finally:
         if installed_sigterm and prev_sigterm is not None:

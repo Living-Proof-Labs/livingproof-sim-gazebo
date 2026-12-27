@@ -247,6 +247,9 @@ def _target_file_mode(target: Path) -> int:
     return 0o666 & ~_current_umask()
 
 
+MAX_WAIT_SLICE = 2_000_000.0
+
+
 def _write_nonblocking_with_deadline(
     raw_fd: int, data: bytes, target: Path, deadline: float
 ) -> None:
@@ -254,7 +257,7 @@ def _write_nonblocking_with_deadline(
     selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
     while view:
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        if not (remaining > 0):
             raise TimeoutError(f"timed out writing to {target}")
         try:
             written = os.write(raw_fd, view)
@@ -264,7 +267,12 @@ def _write_nonblocking_with_deadline(
             with selector_cls() as sel:
                 sel.register(raw_fd, selectors.EVENT_WRITE)
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not sel.select(remaining):
+                if not (remaining > 0):
+                    raise TimeoutError(f"timed out writing to {target}") from None
+                wait_s = min(remaining, MAX_WAIT_SLICE)
+                if not sel.select(wait_s) and (
+                    wait_s == remaining or not (deadline > time.monotonic())
+                ):
                     raise TimeoutError(f"timed out writing to {target}") from None
             continue
         if written == 0:
@@ -284,7 +292,7 @@ def write_atomic_bytes(
     special-file writes keep ``O_NONBLOCK`` set and fail with ``TimeoutError``
     if a connected reader stalls past ``deadline``.
     """
-    if deadline is not None and time.monotonic() >= deadline:
+    if deadline is not None and not (deadline > time.monotonic()):
         raise TimeoutError(f"timed out writing to {target}")
     try:
         st = os.lstat(target)
@@ -341,11 +349,11 @@ def write_atomic_bytes(
                 suffix=".tmp",
             )
             tmp_path = Path(raw_path)
+            tmp_file = os.fdopen(fd, "wb")
+            fd = None
         finally:
             if prev_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
-        tmp_file = os.fdopen(fd, "wb")
-        fd = None
         with tmp_file:
             tmp_file.write(data)
             if hasattr(os, "fchmod"):
@@ -376,9 +384,17 @@ def write_atomic_bytes(
             if prev_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
     finally:
-        if fd is not None:
-            with suppress(OSError):
-                os.close(fd)
-        if tmp_path is not None:
-            with suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+        if fd is not None or tmp_path is not None:
+            prev_mask = None
+            if block_sigs is not None:
+                prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
+            try:
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
+                if tmp_path is not None:
+                    with suppress(OSError):
+                        tmp_path.unlink(missing_ok=True)
+            finally:
+                if prev_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)

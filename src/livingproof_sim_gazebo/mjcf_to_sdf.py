@@ -179,8 +179,11 @@ def _quat_from_z_to(
     dx, dy, dz = unit
     if dx == 0.0 and dy == 0.0 and dz >= 0.0:
         return (1.0, 0.0, 0.0, 0.0)
-    if dz < -1.0 + 1e-9:
-        return (0.0, 1.0, 0.0, 0.0)
+    if dz < 0.0:
+        if dx == 0.0 and dy == 0.0:
+            return (0.0, 1.0, 0.0, 0.0)
+        h = math.hypot(dx, dy)
+        return quat_normalize((h / (1.0 - dz), -dy / h, dx / h, 0.0))
     return quat_normalize((1.0 + dz, -dy, dx, 0.0))
 
 
@@ -621,6 +624,10 @@ def _geom_spec(
         length = math.hypot(dx, dy, dz)
         quat = _quat_from_z_to((dx, dy, dz))
         sizes = _floats(attrs.get("size"))
+        if "size" in attrs and not sizes:
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} has empty size {attrs.get('size')!r}."
+            )
         radius = sizes[0] if sizes else 0.01
     else:
         pos_l = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
@@ -635,6 +642,10 @@ def _geom_spec(
                 f"MJCF {gtype} geom {name!r} requires finite orientation, got {quat!r}."
             )
         sizes = _floats(attrs.get("size"))
+        if "size" in attrs and not sizes:
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} has empty size {attrs.get('size')!r}."
+            )
         if gtype in ("cylinder", "capsule") and len(sizes) < 2:
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} requires 2 size values (radius, half-length) "
@@ -696,7 +707,16 @@ def _geom_spec(
         return False, "", None
 
     pair_friction = _floats(pair_attrs.get("friction")) if pair_attrs else []
+    if pair_attrs and "friction" in pair_attrs and not pair_friction:
+        raise ValueError(
+            f"MJCF contact pair for geom {name!r} has empty friction "
+            f"{pair_attrs.get('friction')!r}."
+        )
     geom_friction = _floats(attrs.get("friction"))
+    if "friction" in attrs and not geom_friction:
+        raise ValueError(
+            f"MJCF {gtype} geom {name!r} has empty friction {attrs.get('friction')!r}."
+        )
     if pair_friction:
         mu = pair_friction[0]
         mu2 = pair_friction[1] if len(pair_friction) >= 2 else pair_friction[0]
@@ -761,30 +781,41 @@ def _collect_external_pair_overrides(
     return overrides
 
 
-def _find_body_with_class(
+def _find_body_with_ancestors(
     root: ET.Element, name: str, model_path: Path | None = None
-) -> tuple[ET.Element | None, str]:
+) -> tuple[ET.Element | None, str, tuple[ET.Element, ...]]:
     worldbody = root.find("worldbody")
     if worldbody is None:
-        return None, ""
+        return None, "", ()
 
-    matches: list[tuple[ET.Element, str]] = []
+    matches: list[tuple[ET.Element, str, tuple[ET.Element, ...]]] = []
 
-    def search(parent: ET.Element, inherited_class: str) -> None:
+    def search(
+        parent: ET.Element,
+        inherited_class: str,
+        ancestors: tuple[ET.Element, ...],
+    ) -> None:
         for body in parent.findall("body"):
             if body.get("name") == name:
-                matches.append((body, inherited_class))
+                matches.append((body, inherited_class, ancestors))
             child_class = body.get("childclass") or inherited_class
-            search(body, child_class)
+            search(body, child_class, (*ancestors, body))
 
-    search(worldbody, "")
+    search(worldbody, "", ())
     if len(matches) > 1:
         suffix = f" in {model_path}" if model_path is not None else ""
         raise ContractValidationError(
             f"duplicate MJCF body name {name!r}{suffix}.",
             key="robot_model",
         )
-    return matches[0] if matches else (None, "")
+    return matches[0] if matches else (None, "", ())
+
+
+def _find_body_with_class(
+    root: ET.Element, name: str, model_path: Path | None = None
+) -> tuple[ET.Element | None, str]:
+    body, inherited_class, _ = _find_body_with_ancestors(root, name, model_path)
+    return body, inherited_class
 
 
 def _find_body(root: ET.Element, name: str) -> ET.Element | None:
@@ -887,7 +918,9 @@ def translate_robot(
 
     defaults = _collect_defaults(root)
     base_name = robot_model["base_body"]
-    base_el, base_inherited_class = _find_body_with_class(root, base_name, model_path)
+    base_el, base_inherited_class, base_ancestors = _find_body_with_ancestors(
+        root, base_name, model_path
+    )
     if base_el is None:
         raise ContractValidationError(
             f"base_body {base_name!r} not found in MJCF {model_path}.",
@@ -1571,20 +1604,66 @@ def translate_robot(
             )
         requested_sensors.append(sensors_by_name[sname])
 
+    acc_pos = (0.0, 0.0, 0.0)
+    acc_quat = (1.0, 0.0, 0.0, 0.0)
+    for anc_el in base_ancestors:
+        anc_name = anc_el.get("name") or "<unnamed>"
+        anc_pos_l = (
+            _floats(anc_el.get("pos"), 3) if "pos" in anc_el.attrib else [0.0, 0.0, 0.0]
+        )
+        anc_pos = (anc_pos_l[0], anc_pos_l[1], anc_pos_l[2])
+        if not all(math.isfinite(v) for v in anc_pos):
+            raise ValueError(
+                f"MJCF ancestor body {anc_name!r} of base body {base_name!r} "
+                f"requires finite pos, got {anc_pos!r}."
+            )
+        anc_quat = _quat_from_attrs(anc_el.attrib, angle_deg, eulerseq)
+        if not all(math.isfinite(v) for v in anc_quat):
+            raise ValueError(
+                f"MJCF ancestor body {anc_name!r} of base body {base_name!r} "
+                f"has non-finite pose orientation {anc_quat!r}."
+            )
+        rot_anc_pos = quat_rotate(acc_quat, anc_pos)
+        acc_pos = (
+            acc_pos[0] + rot_anc_pos[0],
+            acc_pos[1] + rot_anc_pos[1],
+            acc_pos[2] + rot_anc_pos[2],
+        )
+        if not all(math.isfinite(v) for v in acc_pos):
+            raise ValueError(
+                f"MJCF ancestor body {anc_name!r} of base body {base_name!r} "
+                f"overflows composed base pose {acc_pos!r}."
+            )
+        acc_quat = quat_normalize(quat_mul(acc_quat, anc_quat))
     base_pos_l = (
         _floats(base_el.get("pos"), 3) if "pos" in base_el.attrib else [0.0, 0.0, 0.0]
     )
-    base_pos = (base_pos_l[0], base_pos_l[1], base_pos_l[2])
-    if not all(math.isfinite(v) for v in base_pos):
+    local_base_pos = (base_pos_l[0], base_pos_l[1], base_pos_l[2])
+    if not all(math.isfinite(v) for v in local_base_pos):
         raise ValueError(
-            f"MJCF base body {base_name!r} requires finite pos, got {base_pos!r}."
+            f"MJCF base body {base_name!r} requires finite pos, got {local_base_pos!r}."
         )
-    base_quat = _quat_from_attrs(base_el.attrib, angle_deg, eulerseq)
-    if not all(math.isfinite(v) for v in base_quat):
+    local_base_quat = _quat_from_attrs(base_el.attrib, angle_deg, eulerseq)
+    if not all(math.isfinite(v) for v in local_base_quat):
         raise ValueError(
             f"MJCF base body {base_name!r} has non-finite base pose orientation "
-            f"{base_quat!r}."
+            f"{local_base_quat!r}."
         )
+    if base_ancestors:
+        rot_base_pos = quat_rotate(acc_quat, local_base_pos)
+        base_pos = (
+            acc_pos[0] + rot_base_pos[0],
+            acc_pos[1] + rot_base_pos[1],
+            acc_pos[2] + rot_base_pos[2],
+        )
+        if not all(math.isfinite(v) for v in base_pos):
+            raise ValueError(
+                f"MJCF base body {base_name!r} overflows composed base pose {base_pos!r}."
+            )
+        base_quat = quat_normalize(quat_mul(acc_quat, local_base_quat))
+    else:
+        base_pos = local_base_pos
+        base_quat = local_base_quat
     initial_joint_positions: dict[str, float] = {j["name"]: 0.0 for j in joints_meta}
     requested_actuator_names = {act["name"] for act in requested_actuators}
     initial_actuator_targets: dict[str, float] = {

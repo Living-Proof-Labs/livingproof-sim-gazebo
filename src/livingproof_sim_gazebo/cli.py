@@ -18,6 +18,7 @@ from pathlib import Path
 from livingproof_common.versioning import Consumer, current_version
 
 from livingproof_sim_gazebo._worker_errors import (
+    MAX_WAIT_SLICE,
     signal_process_group,
     strict_json_loads,
     write_atomic_bytes,
@@ -218,6 +219,7 @@ def main():
             self.number = number
 
     spawning = False
+    cleaning_up = False
     stopped_signal = None
 
     def stop(number, _frame):
@@ -225,6 +227,8 @@ def main():
         if spawning:
             if stopped_signal is None:
                 stopped_signal = number
+            return
+        if cleaning_up:
             return
         raise Stopped(number)
 
@@ -289,12 +293,11 @@ def main():
         if stopped_signal is not None:
             raise Stopped(stopped_signal)
         deadline = started + args.timeout
-        max_wait_slice = 2_000_000.0
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise subprocess.TimeoutExpired(process.args, args.timeout)
-            slice_timeout = min(left, max_wait_slice)
+            slice_timeout = min(left, MAX_WAIT_SLICE)
             try:
                 stdout, stderr = process.communicate(timeout=slice_timeout)
                 break
@@ -302,6 +305,7 @@ def main():
                 if slice_timeout == left or time.monotonic() >= deadline:
                     raise
     except BaseException as exc:
+        cleaning_up = True
         _ignore_signals()
         if process is not None:
             signal_process_group(process, signal.SIGTERM)
@@ -321,6 +325,7 @@ def main():
             return 124
         raise
     finally:
+        cleaning_up = True
         try:
             _ignore_signals()
             _close_streams()
@@ -391,7 +396,11 @@ def main():
             def __init__(self, number: int):
                 self.number = number
 
+        cleaning_up_write = False
+
         def _stop_write(number: int, _frame: object) -> None:
+            if cleaning_up_write:
+                return
             raise _WriteStopped(number)
 
         old_write_handlers = {}
@@ -414,9 +423,11 @@ def main():
                 deadline=started + args.timeout,
             )
         except _WriteStopped as exc:
+            cleaning_up_write = True
             _ignore_write_signals()
             return 128 + exc.number
         except TimeoutError:
+            cleaning_up_write = True
             _ignore_write_signals()
             print(
                 f"Gazebo exceeded {args.timeout:g}s while writing evidence to {args.output}. "
@@ -425,10 +436,12 @@ def main():
             )
             return 124
         except OSError as exc:
+            cleaning_up_write = True
             _ignore_write_signals()
             print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
             return 2
         finally:
+            cleaning_up_write = True
             _ignore_write_signals()
             for number, handler in old_write_handlers.items():
                 signal.signal(number, handler)

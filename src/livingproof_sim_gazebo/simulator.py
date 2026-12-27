@@ -1100,6 +1100,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                     str(path),
                     request,
                 ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
