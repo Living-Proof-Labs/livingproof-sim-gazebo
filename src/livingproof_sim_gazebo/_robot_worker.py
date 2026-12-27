@@ -4939,10 +4939,14 @@ class ScreencastRecorder:
                     if total_wait_s is None:
                         wait_s = self._sc.FRAME_WAIT_S
                     else:
-                        wait_s = max(
-                            self._sc.FRAME_WAIT_S,
-                            total_wait_s
-                            - float(getattr(self, "_first_frame_wait_s", 0.0)),
+                        raw_waited = float(getattr(self, "_first_frame_wait_s", 0.0))
+                        wait_s = (
+                            max(
+                                self._sc.FRAME_WAIT_S,
+                                total_wait_s - max(0.0, raw_waited),
+                            )
+                            if math.isfinite(raw_waited)
+                            else self._sc.FRAME_WAIT_S
                         )
                 deadline = time.monotonic() + wait_s
                 latest = None

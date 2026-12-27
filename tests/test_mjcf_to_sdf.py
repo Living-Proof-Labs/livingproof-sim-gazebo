@@ -5680,6 +5680,34 @@ def test_unnamed_joints_do_not_collide_with_explicit_names(tmp_path):
     assert tr_free.base_pose[:3] == pytest.approx((1.0, 2.0, 3.0))
     assert tr_free.initial_joint_positions == {"base_joint": pytest.approx(0.4)}
 
+    # Unnamed non-free joint avoids colliding with an external body's joint name and a named <freejoint>.
+    tr_ext_j = _translate_xml(
+        tmp_path,
+        "<mujoco><worldbody>"
+        '<body name="other"><joint name="arm_joint" type="hinge" axis="0 0 1"/></body>'
+        '<body name="base"><freejoint name="arm_joint_1"/>'
+        '<body name="arm"><joint type="hinge" axis="0 0 1"/></body>'
+        "</body>"
+        "</worldbody>"
+        '<keyframe><key name="home" qpos="0 0 0 1 1 0 0 0 0.2"/></keyframe>'
+        "</mujoco>",
+        keyframe="home",
+    )
+    assert [j["name"] for j in tr_ext_j.joints] == ["arm_joint_2"]
+    assert tr_ext_j.initial_joint_positions == {"arm_joint_2": pytest.approx(0.2)}
+
+    # Unnamed <joint type="free"/> works with start_pose.
+    tr_free_start = _translate_xml(
+        tmp_path,
+        "<mujoco><worldbody>"
+        '<body name="base"><joint type="free"/>'
+        '<geom name="g" type="sphere" size="0.1"/>'
+        "</body>"
+        "</worldbody></mujoco>",
+        start_pose=(2.0, 3.0, 0.5, 0.0),
+    )
+    assert tr_free_start.base_pose[:3] == pytest.approx((2.0, 3.0, 0.5))
+
 
 def test_multiple_worldbody_elements_are_merged_and_validated(tmp_path):
     # Direct floor geom in an earlier <worldbody> stays external, and a joint on an
@@ -5712,6 +5740,21 @@ def test_multiple_worldbody_elements_are_merged_and_validated(tmp_path):
     assert foot_col is not None
     assert float(foot_col.findtext(".//ode/mu")) == pytest.approx(0.35)
     assert float(foot_col.findtext(".//ode/mu2")) == pytest.approx(0.45)
+
+    # base_body in an earlier <worldbody> followed by an external body in a later <worldbody>.
+    tr_first = _translate_xml(
+        tmp_path,
+        "<mujoco>"
+        '<worldbody><body name="base"><freejoint/>'
+        '<body name="arm"><joint name="j1" type="hinge" axis="0 0 1"/></body>'
+        "</body></worldbody>"
+        '<worldbody><body name="after"><joint name="after_j" type="hinge" axis="0 0 1"/></body></worldbody>'
+        '<keyframe><key name="home" qpos="1 2 3 1 0 0 0 0.7 8.8"/></keyframe>'
+        "</mujoco>",
+        keyframe="home",
+    )
+    assert tr_first.base_pose[:3] == pytest.approx((1.0, 2.0, 3.0))
+    assert tr_first.initial_joint_positions == {"j1": pytest.approx(0.7)}
 
     for bad_xml, pattern in (
         (

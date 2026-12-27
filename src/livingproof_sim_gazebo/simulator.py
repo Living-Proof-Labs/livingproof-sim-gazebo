@@ -72,7 +72,12 @@ STEP_TIMEOUT_S = 120.0
 """Wall-clock limit for one robot control step response from the worker."""
 
 CLOSE_WAIT_TIMEOUT_S = (
-    max(screencast.FIRST_FRAME_WAIT_S, screencast.FIRST_FRAME_TOTAL_WAIT_S) + 15.0
+    max(
+        screencast.FRAME_WAIT_S,
+        screencast.FIRST_FRAME_WAIT_S,
+        screencast.FIRST_FRAME_TOTAL_WAIT_S,
+    )
+    + 15.0
 )
 """Graceful exit timeout on close(), exceeding screencast finish() fallback waits and echo teardown."""
 

@@ -1083,7 +1083,12 @@ def test_robot_worker_session_pipe_cleanup_and_broken_pipe(tmp_path):
 
     assert (
         CLOSE_WAIT_TIMEOUT_S
-        >= max(sc_mod.FIRST_FRAME_WAIT_S, sc_mod.FIRST_FRAME_TOTAL_WAIT_S) + 15.0
+        >= max(
+            sc_mod.FRAME_WAIT_S,
+            sc_mod.FIRST_FRAME_WAIT_S,
+            sc_mod.FIRST_FRAME_TOTAL_WAIT_S,
+        )
+        + 15.0
     )
     stderr_path = tmp_path / "worker.log"
     stderr_path.write_text("worker crashed\n", encoding="utf-8")
@@ -5208,8 +5213,50 @@ def test_screencast_finish_preserves_first_frame_total_wait_budget(
     assert _run_finish(sc_full, ticks=15, waited_so_far=30.0) == pytest.approx(
         5.0, abs=0.05
     )
+    # Negative waited_so_far clamps to 0.0 (does not inflate wait past 30 s).
+    assert _run_finish(sc_full, ticks=1, waited_so_far=-1.0) == pytest.approx(
+        30.0, abs=0.05
+    )
+    # NaN waited_so_far safely floors at FRAME_WAIT_S (5 s).
+    assert _run_finish(sc_full, ticks=1, waited_so_far=float("nan")) == pytest.approx(
+        5.0, abs=0.05
+    )
     # Stub without FIRST_FRAME_TOTAL_WAIT_S: falls back to FRAME_WAIT_S.
     sc_min = SimpleNamespace(FRAME_WAIT_S=0.2, FIRST_FRAME_WAIT_S=1.0)
     assert _run_finish(sc_min, ticks=1, waited_so_far=0.0) == pytest.approx(
         0.2, abs=0.05
     )
+
+    # Late frame arriving at 10 s (past FRAME_WAIT_S=5 s, inside remaining 28 s) succeeds.
+    clock = [100.0]
+    monkeypatch.setattr(rw.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        rw.time, "sleep", lambda dt: clock.__setitem__(0, clock[0] + dt)
+    )
+    encoded: list[float] = []
+    rec = rw.ScreencastRecorder.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._ticks = 1
+    rec._last_time_s = 0.02
+    rec._first_frame_wait_s = 2.0
+    rec._frames_dir = None
+    rec._result_path = tmp_path / "media_late.json"
+    rec._sc = sc_full
+    rec._mover_ok = 0
+    rec._mover_failed = 0
+    rec._feed = SimpleNamespace(
+        latest=lambda: (0.02, b"rgb") if clock[0] >= 110.0 else None,
+        count=lambda: 1 if clock[0] >= 110.0 else 0,
+        close=lambda: None,
+    )
+    rec._encoder = SimpleNamespace(
+        frames=0,
+        _directory=tmp_path,
+        encode=lambda _b, t: (encoded.append(t), setattr(rec._encoder, "frames", 1)),
+        finish=lambda: {"path": "out.webm"},
+        abort=lambda: None,
+    )
+    rec._stop_topic_echo = lambda: None
+    rec.finish(server=None)
+    assert encoded == [0.02]
+    assert clock[0] - 100.0 == pytest.approx(10.0, abs=0.05)
