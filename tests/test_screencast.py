@@ -4527,10 +4527,9 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     assert "stop_echo" in events
     assert "feed_close" in events
 
-    # 9. paused_server_started is set before server.run(False, 0, True) and reset on False.
+    # 9. paused_server_started is set if SystemExit interrupts server.run(False, 0, True) and stays False on False.
     class _RaisingServer:
         def run(self, *_a):
-            assert rec_pause._paused_server_started is True
             raise SystemExit(143)
 
     rec_pause = object.__new__(rw.ScreencastRecorder)
@@ -4547,7 +4546,6 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
 
     class _FalseServer:
         def run(self, *_a):
-            assert rec_false._paused_server_started is True
             return False
 
     rec_false = object.__new__(rw.ScreencastRecorder)

@@ -4783,8 +4783,11 @@ class ScreencastRecorder:
             if not self._encoder.frames and self._ticks == 0 and server is not None:
                 # No control period ran, so the camera has not rendered yet. Running
                 # the server paused renders the start pose without advancing time.
-                self._paused_server_started = True
-                paused_server_started = bool(server.run(False, 0, True))
+                try:
+                    paused_server_started = bool(server.run(False, 0, True))
+                except SystemExit:
+                    self._paused_server_started = True
+                    raise
                 self._paused_server_started = paused_server_started
             if not self._encoder.frames:
                 deadline = time.monotonic() + self._sc.FRAME_WAIT_S

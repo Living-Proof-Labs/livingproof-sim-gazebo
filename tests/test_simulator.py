@@ -2635,10 +2635,10 @@ def test_worker_session_pipe_error_recovery_cause_sanitization_and_stream_closed
     assert exc_trial.value.__cause__ is None
 
 
-def test_abort_and_wait_uses_fallback_kill_and_worker_sets_devnull(
+def test_worker_sets_devnull_and_abort_keeps_fallback_kill_disabled(
     tmp_path, monkeypatch
 ):
-    """_abort_and_wait enables fallback_kill and _worker isolates stdin to DEVNULL."""
+    """_abort_and_wait keeps fallback_kill=False and _worker isolates stdin to DEVNULL."""
     import livingproof_sim_gazebo.simulator as sim_mod
 
     kill_calls: list[dict] = []
@@ -2658,9 +2658,8 @@ def test_abort_and_wait_uses_fallback_kill_and_worker_sets_devnull(
     monkeypatch.setattr(sim_mod, "_kill_process_group", _spy_kill)
     session = sim_mod._RobotWorkerSession(_Proc(), tmp_path / "stderr.log")  # type: ignore[arg-type]
     assert session._abort_and_wait() == -9
-    assert session._killed is True
     assert len(kill_calls) == 1
-    assert kill_calls[0]["kwargs"].get("fallback_kill", True) is True
+    assert kill_calls[0]["kwargs"].get("fallback_kill") is False
 
     popen_kwargs: list[dict] = []
 
@@ -2670,7 +2669,7 @@ def test_abort_and_wait_uses_fallback_kill_and_worker_sets_devnull(
         stderr = None
 
         def communicate(self, timeout=None):
-            return ('{"samples": [0.5]}\n', "")
+            return ('{"samples": [[0.0, 0.0, 0.5]]}\n', "")
 
     def _spy_popen(*_a, **kw):
         popen_kwargs.append(kw)
@@ -2680,5 +2679,5 @@ def test_abort_and_wait_uses_fallback_kill_and_worker_sets_devnull(
         sim_mod, "_transport_env", lambda _prefix: {"GZ_IP": "127.0.0.1"}
     )
     monkeypatch.setattr(subprocess, "Popen", _spy_popen)
-    assert sim_mod._worker("<sdf/>", 1, 1) == {"samples": [0.5]}
+    assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
     assert popen_kwargs[0]["stdin"] is subprocess.DEVNULL

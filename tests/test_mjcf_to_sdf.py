@@ -5241,7 +5241,7 @@ def test_nested_base_body_empty_size_friction_and_near_antiparallel(tmp_path):
     assert tr.initial_link_states["base"]["quat"] == pytest.approx(
         [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)], abs=1e-9
     )
-    model_el = ET.fromstring(tr.model_sdf)
+    model_el = ET.fromstring(tr.sdf)
     pose_vals = [float(v) for v in (model_el.findtext("pose") or "").split()]
     assert pose_vals[:3] == pytest.approx([1.0, 3.0, 0.5])
     assert pose_vals[5] == pytest.approx(math.pi / 2.0, abs=1e-9)
