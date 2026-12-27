@@ -300,6 +300,7 @@ def main():
             slice_timeout = min(left, MAX_WAIT_SLICE)
             try:
                 stdout, stderr = process.communicate(timeout=slice_timeout)
+                cleaning_up = True
                 break
             except subprocess.TimeoutExpired:
                 if slice_timeout == left or time.monotonic() >= deadline:
@@ -422,6 +423,7 @@ def main():
                 full_json.encode("utf-8"),
                 deadline=started + args.timeout,
             )
+            cleaning_up_write = True
         except _WriteStopped as exc:
             cleaning_up_write = True
             _ignore_write_signals()

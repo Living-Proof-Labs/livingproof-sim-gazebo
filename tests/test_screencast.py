@@ -4745,3 +4745,105 @@ def test_screencast_recorder_keyboard_interrupt_and_sigint_mask(tmp_path, monkey
         rec2.finish(server=None)
         assert any(_signal.SIGINT in m and _signal.SIGTERM in m for m in seen_masks)
         assert result_path.exists()
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), 0.0, -1.0])
+def test_screencast_wait_helpers_exit_immediately_on_nan_or_nonpositive_timeout(
+    tmp_path, monkeypatch, timeout
+):
+    from livingproof_sim_gazebo import screencast
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(screencast.time, "sleep", sleeps.append)
+
+    feed = object.__new__(screencast.CameraFeed)
+    feed._lock = __import__("threading").Lock()
+    feed._latest = None
+    feed._count = 0
+    assert feed.wait_new(0, timeout=timeout) is None
+    assert feed.wait_after(1.0, timeout=timeout) is None
+    assert screencast.wait_saved_frame(tmp_path, set(), timeout=timeout) is None
+    assert sleeps == []
+
+
+def test_screencast_recorder_keyboard_interrupt_completes_teardown(
+    tmp_path, monkeypatch
+):
+    import signal as _signal
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    killed: list[int] = []
+
+    class _EchoProc:
+        pid = 424242
+
+        def __init__(self):
+            self.wait_calls = 0
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            killed.append(_signal.SIGTERM)
+
+        def kill(self):
+            killed.append(_signal.SIGKILL)
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise KeyboardInterrupt("interrupt wait")
+            return -9
+
+    monkeypatch.setattr(rw.os, "getpgid", lambda _pid: 1)
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._topic_echo = _EchoProc()
+    with pytest.raises(KeyboardInterrupt, match="interrupt wait"):
+        rec._stop_topic_echo()
+    assert _signal.SIGTERM in killed
+    assert _signal.SIGKILL in killed
+
+    events: list[str] = []
+
+    class _Feed:
+        def close(self):
+            events.append("feed.close")
+
+    class _Encoder:
+        frames = 1
+
+        def finish(self):
+            return {"file": "cast.mp4", "path": str(tmp_path / "cast.mp4")}
+
+        def abort(self):
+            events.append("encoder.abort")
+
+    rec_abort = object.__new__(rw.ScreencastRecorder)
+    rec_abort._done = False
+    rec_abort._feed = _Feed()
+    rec_abort._encoder = _Encoder()
+
+    def _boom_stop():
+        events.append("stop_topic_echo")
+        raise KeyboardInterrupt("interrupt stop")
+
+    rec_abort._stop_topic_echo = _boom_stop
+    with pytest.raises(KeyboardInterrupt, match="interrupt stop"):
+        rec_abort.abort()
+    assert events == ["stop_topic_echo", "feed.close", "encoder.abort"]
+
+    events.clear()
+    rec_fin = object.__new__(rw.ScreencastRecorder)
+    rec_fin._done = False
+    rec_fin._ticks = 1
+    rec_fin._feed = _Feed()
+    rec_fin._encoder = _Encoder()
+    rec_fin._frames_dir = None
+    rec_fin._result_path = tmp_path / "media.json"
+    rec_fin._paused_server_started = False
+    rec_fin._stop_topic_echo = _boom_stop
+    rec_fin._on_teardown = lambda: events.append("on_teardown")
+    with pytest.raises(KeyboardInterrupt, match="interrupt stop"):
+        rec_fin.finish(server=None)
+    assert events == ["on_teardown", "stop_topic_echo", "feed.close"]

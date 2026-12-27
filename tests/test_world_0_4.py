@@ -18810,20 +18810,38 @@ def test_nan_key_multiset_worker_value_error_and_load_scenario_oserror(
         secret_dir = tmp_path / "private_dir_marker"
         secret_dir.mkdir()
         scenario_file = secret_dir / "scenario.json"
-        real_read_text = Path.read_text
+        real_open = worker.os.open
 
-        def _boom_read_text(self, *args, **kwargs):
-            if self == scenario_file:
+        def _boom_open(path, *args, **kwargs):
+            if Path(path) == scenario_file:
                 raise OSError(None, "")
-            return real_read_text(self, *args, **kwargs)
+            return real_open(path, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_text", _boom_read_text)
+        monkeypatch.setattr(worker.os, "open", _boom_open)
         with pytest.raises(SystemExit) as exc_load:
             worker._load_scenario(f"@{scenario_file}")
         msg = str(exc_load.value)
         assert "scenario.json" in msg
         assert "OSError" in msg
         assert "private_dir_marker" not in msg
+
+        with pytest.raises(SystemExit) as exc_nul:
+            worker._load_scenario("@/private_dir_marker/bad\x00scenario.json")
+        nul_msg = str(exc_nul.value)
+        assert "ValueError" in nul_msg
+        assert "private_dir_marker" not in nul_msg
+
+        dup_inline = (
+            '{"models": ["wall"], "models": [], "markers": [], "dt": 0.001, '
+            '"run": {"settle": 5.0, "settle": 0.0}}'
+        )
+        with pytest.raises(SystemExit, match="duplicate JSON key"):
+            worker._load_scenario(dup_inline)
+
+        dup_file = tmp_path / "dup_scenario.json"
+        dup_file.write_text(dup_inline, encoding="utf-8")
+        with pytest.raises(SystemExit, match="duplicate JSON key"):
+            worker._load_scenario(f"@{dup_file}")
     finally:
         if prev is not None:
             sys.modules["livingproof_sim_gazebo._world_worker"] = prev
@@ -18838,7 +18856,8 @@ def test_nan_key_multiset_worker_value_error_and_load_scenario_oserror(
 def test_realization_worker_typeerror_devnull_and_load_realizations_errors(
     tmp_path, monkeypatch
 ):
-    """Sanitize TypeError in _worker setup, pass stdin=DEVNULL, and wrap path errors."""
+    """Sanitize TypeError in _worker setup, pass stdin/stderr=DEVNULL, and wrap path errors."""
+    import os
     import subprocess
 
     with pytest.raises(RuntimeError, match="category=world_worker_setup_error"):
@@ -18863,6 +18882,7 @@ def test_realization_worker_typeerror_devnull_and_load_realizations_errors(
     monkeypatch.setattr(realization.subprocess, "Popen", _spy_popen)
     assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {"ok": True}
     assert popen_kwargs[0]["stdin"] is subprocess.DEVNULL
+    assert popen_kwargs[0]["stderr"] is subprocess.DEVNULL
 
     marker_file = tmp_path / "regular.txt"
     marker_file.write_text("x", encoding="utf-8")
@@ -18873,6 +18893,30 @@ def test_realization_worker_typeerror_devnull_and_load_realizations_errors(
     ):
         with pytest.raises(realization.SpecError, match="could not be accessed"):
             realization.load_realizations(bad_root)
+
+    # Duplicate JSON keys (top-level and nested) are rejected by strict_json_loads.
+    dup_dir = tmp_path / "dup_real"
+    dup_dir.mkdir()
+    (dup_dir / "dup.gazebo.json").write_text(
+        '{"world_format": "livingproof-world/0.3", "world_format": "livingproof-world/0.1"}',
+        encoding="utf-8",
+    )
+    with pytest.raises(realization.SpecError, match="duplicate JSON key"):
+        realization.load_realizations(dup_dir)
+    (dup_dir / "dup.gazebo.json").write_text(
+        '{"surface": {"min_depth": 0.05, "min_depth": 0.0}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(realization.SpecError, match="duplicate JSON key"):
+        realization.load_realizations(dup_dir)
+
+    # Non-regular *.gazebo.json (FIFO) fails fast without blocking.
+    if hasattr(os, "mkfifo"):
+        fifo_dir = tmp_path / "fifo_real"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / "pipe.gazebo.json")
+        with pytest.raises(realization.SpecError, match="not a regular file"):
+            realization.load_realizations(fifo_dir)
 
     # PermissionError from os.scandir must raise SpecError rather than returning [].
     real_scandir = realization.os.scandir

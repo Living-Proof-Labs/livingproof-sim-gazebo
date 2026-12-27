@@ -38,7 +38,11 @@ from gz.sim8 import (
 )
 from gz.transport13 import Node
 
-from livingproof_sim_gazebo._worker_errors import is_valid_entity, strict_json_loads
+from livingproof_sim_gazebo._worker_errors import (
+    is_valid_entity,
+    read_regular_file_text,
+    strict_json_loads,
+)
 from livingproof_sim_gazebo.realization import (
     MAX_UINT64,
     _finite_number,
@@ -368,15 +372,21 @@ def _load_scenario(raw: str) -> dict:
             raise SystemExit("expected scenario file path after '@'")
         scenario_file = Path(raw[1:])
         try:
-            text = scenario_file.read_text(encoding="utf-8")
+            text = read_regular_file_text(scenario_file)
         except UnicodeDecodeError as exc:
             raise SystemExit(
                 f"scenario file {scenario_file.name} is not valid UTF-8: {exc.reason}"
             ) from exc
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            detail = (
+                exc.strerror
+                if isinstance(exc, OSError) and exc.strerror
+                else type(exc).__name__
+            )
             raise SystemExit(
-                f"could not read scenario file {scenario_file.name}: "
-                f"{exc.strerror or type(exc).__name__}"
+                f"could not read scenario file: {detail}"
+                if isinstance(exc, ValueError)
+                else f"could not read scenario file {scenario_file.name}: {detail}"
             ) from exc
     else:
         text = raw

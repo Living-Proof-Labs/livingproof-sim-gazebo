@@ -4,10 +4,12 @@
 import hashlib
 import os
 import signal
+import struct
 import subprocess
 import tempfile
 import time
 import uuid
+import zlib
 from contextlib import suppress
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -33,15 +35,111 @@ class RenderInterrupted(Exception):
 
 def _sleep_until(duration: float, deadline: float) -> None:
     remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    if not (remaining > 0):
         return
     time.sleep(min(duration, remaining))
+
+
+def _classify_png(frame_bytes: bytes) -> str:
+    """Return 'valid', 'incomplete', or 'invalid' by validating PNG chunk structure and CRCs."""
+    if not frame_bytes:
+        return "incomplete"
+    if len(frame_bytes) < len(_PNG_SIGNATURE):
+        return "incomplete" if _PNG_SIGNATURE.startswith(frame_bytes) else "invalid"
+    if frame_bytes[: len(_PNG_SIGNATURE)] != _PNG_SIGNATURE:
+        return "invalid"
+    offset = len(_PNG_SIGNATURE)
+    total = len(frame_bytes)
+    saw_ihdr = False
+    saw_idat = False
+    while offset < total:
+        if total - offset < 8:
+            return "incomplete"
+        length = struct.unpack(">I", frame_bytes[offset : offset + 4])[0]
+        chunk_type = frame_bytes[offset + 4 : offset + 8]
+        if not saw_ihdr and chunk_type != b"IHDR":
+            return "invalid"
+        if chunk_type == b"IHDR":
+            if saw_ihdr or length != 13:
+                return "invalid"
+        elif chunk_type == b"IEND" and length != 0:
+            return "invalid"
+        chunk_end = offset + 12 + length
+        if total < chunk_end:
+            return "incomplete"
+        data_start = offset + 8
+        data_end = data_start + length
+        expected_crc = struct.unpack(">I", frame_bytes[data_end:chunk_end])[0]
+        actual_crc = zlib.crc32(frame_bytes[offset + 4 : data_end]) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            return "invalid"
+        if chunk_type == b"IHDR":
+            width, height = struct.unpack(
+                ">II", frame_bytes[data_start : data_start + 8]
+            )
+            if width == 0 or height == 0:
+                return "invalid"
+            saw_ihdr = True
+        elif chunk_type == b"IDAT":
+            saw_idat = True
+        elif chunk_type == b"IEND":
+            if (
+                saw_idat
+                and chunk_end == total
+                and frame_bytes[offset:chunk_end] == _PNG_IEND
+            ):
+                return "valid"
+            return "invalid"
+        offset = chunk_end
+    return "incomplete"
+
+
+def _try_read_complete_frame(
+    frames: Path, output: Path, deadline: float, *, allow_wait: bool = True
+) -> str | None:
+    """Scan rendered PNGs, returning the digest when valid or None while incomplete."""
+    waited = False
+    while True:
+        images = sorted(frames.glob("*.png"))
+        saw_invalid_png = False
+        saw_incomplete_png = False
+        saw_non_empty = False
+        for image in images:
+            try:
+                frame_bytes = image.read_bytes()
+            except OSError:
+                continue
+            if not frame_bytes:
+                continue
+            saw_non_empty = True
+            state = _classify_png(frame_bytes)
+            if state == "valid":
+                if not (deadline > time.monotonic()):
+                    raise TimeoutError(
+                        "Gazebo camera did not produce a frame before the deadline"
+                    )
+                write_atomic_bytes(output, frame_bytes, deadline=deadline)
+                return hashlib.sha256(frame_bytes).hexdigest()
+            if state == "incomplete":
+                saw_incomplete_png = True
+            else:
+                saw_invalid_png = True
+        if not saw_non_empty:
+            return None
+        if allow_wait and not waited:
+            # ImageSaver writes synchronously; wait briefly for the write to finish.
+            waited = True
+            _sleep_until(0.2, deadline)
+            continue
+        if saw_invalid_png and not saw_incomplete_png:
+            raise RuntimeError("camera output was not a PNG")
+        return None
 
 
 def capture(output: Path, deadline: float) -> str:
     template = (Path(__file__).parent / "models/render.sdf").read_text(encoding="utf-8")
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"
-    if time.monotonic() >= deadline:
+    if not (deadline > time.monotonic()):
         raise TimeoutError("Gazebo camera did not produce a frame before the deadline")
     with tempfile.TemporaryDirectory(prefix="gazebo-render-") as temporary:
         root = Path(temporary)
@@ -60,6 +158,10 @@ def capture(output: Path, deadline: float) -> str:
         }
         if not env.get("GZ_IP"):
             env["GZ_IP"] = "127.0.0.1"
+        home = env.get("HOME", "")
+        if not home or not os.access(home, os.W_OK):
+            env["HOME"] = str(root)
+            env["XDG_CACHE_HOME"] = str(root)
         processes = []
         spawning = False
         stopped_signal = None
@@ -101,120 +203,90 @@ def capture(output: Path, deadline: float) -> str:
                 ) as log,
                 open(os.devnull, "w", encoding="utf-8") as null,
             ):
-                _spawn_tracked(
-                    lambda: subprocess.Popen(
-                        linux_pdeathsig_command(
-                            [
-                                "gz",
-                                "sim",
-                                "-s",
-                                "-r",
-                                "--headless-rendering",
-                                "--iterations",
-                                "1000",
-                                str(world),
-                            ]
-                        ),
-                        stdin=subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=log,
-                        env=env,
-                        start_new_session=True,
-                    )
-                )
-
-                def subscribe():
-                    return subprocess.Popen(
-                        linux_pdeathsig_command(["gz", "topic", "-e", "-t", topic]),
-                        stdin=subprocess.DEVNULL,
-                        stdout=null,
-                        stderr=log,
-                        env=env,
-                        start_new_session=True,
-                    )
-
-                _spawn_tracked(subscribe)
-                topic_restarts = 0
-                while time.monotonic() < deadline:
-                    images = sorted(frames.glob("*.png"))
-                    has_non_empty = False
-                    for image in images:
-                        with suppress(OSError):
-                            if image.stat().st_size > 0:
-                                has_non_empty = True
-                                break
-                    if has_non_empty:
-                        # ImageSaver writes synchronously; wait briefly for the write to finish.
-                        _sleep_until(0.2, deadline)
-                        images = sorted(frames.glob("*.png"))
-                        saw_invalid_png = False
-                        saw_incomplete_png = False
-                        for image in images:
-                            try:
-                                frame_bytes = image.read_bytes()
-                            except OSError:
-                                continue
-                            if len(frame_bytes) >= 8:
-                                if frame_bytes[:8] != _PNG_SIGNATURE:
-                                    saw_invalid_png = True
-                                    continue
-                                if frame_bytes.endswith(_PNG_IEND):
-                                    if time.monotonic() >= deadline:
-                                        raise TimeoutError(
-                                            "Gazebo camera did not produce a frame before the deadline"
-                                        )
-                                    write_atomic_bytes(
-                                        output, frame_bytes, deadline=deadline
-                                    )
-                                    return hashlib.sha256(frame_bytes).hexdigest()
-                                saw_incomplete_png = True
-                            elif frame_bytes and _PNG_SIGNATURE.startswith(frame_bytes):
-                                saw_incomplete_png = True
-                            elif frame_bytes:
-                                saw_invalid_png = True
-                        if saw_invalid_png and not saw_incomplete_png:
-                            raise RuntimeError("camera output was not a PNG")
-                    if processes[0].poll() is not None:
-                        log.flush()
-                        raise RuntimeError(
-                            "Gazebo stopped before producing a camera image: "
-                            + read_tail_text(root / "server.log")
+                try:
+                    _spawn_tracked(
+                        lambda: subprocess.Popen(
+                            linux_pdeathsig_command(
+                                [
+                                    "gz",
+                                    "sim",
+                                    "-s",
+                                    "-r",
+                                    "--headless-rendering",
+                                    "--iterations",
+                                    "1000",
+                                    str(world),
+                                ]
+                            ),
+                            stdin=subprocess.DEVNULL,
+                            stdout=log,
+                            stderr=log,
+                            env=env,
+                            start_new_session=True,
                         )
-                    if processes[1].poll() is not None:
-                        topic_restarts += 1
-                        if topic_restarts > max_topic_restarts:
+                    )
+
+                    def subscribe():
+                        return subprocess.Popen(
+                            linux_pdeathsig_command(["gz", "topic", "-e", "-t", topic]),
+                            stdin=subprocess.DEVNULL,
+                            stdout=null,
+                            stderr=log,
+                            env=env,
+                            start_new_session=True,
+                        )
+
+                    _spawn_tracked(subscribe)
+                    topic_restarts = 0
+                    while deadline > time.monotonic():
+                        digest = _try_read_complete_frame(frames, output, deadline)
+                        if digest is not None:
+                            return digest
+                        if processes[0].poll() is not None:
+                            digest = _try_read_complete_frame(
+                                frames, output, deadline, allow_wait=False
+                            )
+                            if digest is not None:
+                                return digest
                             log.flush()
                             raise RuntimeError(
-                                "Gazebo camera topic subscriber stopped repeatedly: "
+                                "Gazebo stopped before producing a camera image: "
                                 + read_tail_text(root / "server.log")
                             )
-                        _spawn_tracked(subscribe, replace_index=1)
-                        _sleep_until(min(0.1 * topic_restarts, 0.5), deadline)
-                        continue
-                    _sleep_until(0.1, deadline)
-                raise TimeoutError(
-                    "Gazebo camera did not produce a frame before the deadline"
-                )
+                        if processes[1].poll() is not None:
+                            topic_restarts += 1
+                            if topic_restarts > max_topic_restarts:
+                                log.flush()
+                                raise RuntimeError(
+                                    "Gazebo camera topic subscriber stopped repeatedly: "
+                                    + read_tail_text(root / "server.log")
+                                )
+                            _spawn_tracked(subscribe, replace_index=1)
+                            _sleep_until(min(0.1 * topic_restarts, 0.5), deadline)
+                            continue
+                        _sleep_until(0.1, deadline)
+                    raise TimeoutError(
+                        "Gazebo camera did not produce a frame before the deadline"
+                    )
+                finally:
+                    while True:
+                        try:
+                            for number in previous:
+                                signal.signal(number, signal.SIG_IGN)
+                            break
+                        except RenderInterrupted:
+                            continue
+                    for process in processes:
+                        signal_process_group(process, signal.SIGTERM)
+                    for process in processes:
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            signal_process_group(process, signal.SIGKILL)
+                            with suppress(subprocess.TimeoutExpired, OSError):
+                                process.wait(timeout=5)
+                        except OSError:
+                            pass
         finally:
-            try:
-                while True:
-                    try:
-                        for number in previous:
-                            signal.signal(number, signal.SIG_IGN)
-                        break
-                    except RenderInterrupted:
-                        continue
-                for process in processes:
-                    signal_process_group(process, signal.SIGTERM)
-                for process in processes:
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        signal_process_group(process, signal.SIGKILL)
-                        with suppress(subprocess.TimeoutExpired, OSError):
-                            process.wait(timeout=5)
-                    except OSError:
-                        pass
-            finally:
-                for number, handler in previous.items():
-                    signal.signal(number, handler)
+            for number, handler in previous.items():
+                signal.signal(number, handler)

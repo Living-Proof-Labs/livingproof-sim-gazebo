@@ -2700,3 +2700,103 @@ def test_worker_setup_sanitizes_encoding_and_type_errors():
         sim_mod._open_robot_session("<sdf/>", {"x": float("inf")}),
     ):
         pass
+
+
+def test_open_robot_session_cleans_up_if_session_init_interrupted(monkeypatch):
+    """If _RobotWorkerSession() raises after Popen, kill the process group and close pipes."""
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    closed: list[str] = []
+    killed: list[object] = []
+
+    class _Stream:
+        def __init__(self, name: str):
+            self._name = name
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+            closed.append(self._name)
+
+    class _Proc:
+        def __init__(self):
+            self.pid = 777
+            self.returncode = None
+            self.stdin = _Stream("stdin")
+            self.stdout = _Stream("stdout")
+            self.stderr = _Stream("stderr")
+
+        def wait(self, timeout=None):
+            self.returncode = -9
+            return -9
+
+    monkeypatch.setattr(
+        sim_mod, "_transport_env", lambda _prefix: {"GZ_IP": "127.0.0.1"}
+    )
+    monkeypatch.setattr(sim_mod.subprocess, "Popen", lambda *_a, **_kw: _Proc())
+    monkeypatch.setattr(
+        sim_mod, "_kill_process_group", lambda proc, **_kw: killed.append(proc)
+    )
+
+    def _boom_session(*_a, **_kw):
+        raise KeyboardInterrupt("init interrupted")
+
+    monkeypatch.setattr(sim_mod, "_RobotWorkerSession", _boom_session)
+    with (
+        pytest.raises(KeyboardInterrupt, match="init interrupted"),
+        sim_mod._open_robot_session("<sdf/>", {"ok": True}),
+    ):
+        pass
+    assert len(killed) == 1
+    assert closed == ["stdin", "stdout", "stderr"]
+
+
+def test_execute_robot_screencast_setup_sanitizes_value_and_type_errors(
+    tmp_path, monkeypatch
+):
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    sim = sim_mod.GazeboSimulator()
+    sim._sdf = "<sdf><world name='w'></world></sdf>"
+    sim._period_steps = 1
+    sim._timestep = 0.01
+    sim._geometry = []
+    sim._gravity = (0.0, 0.0, -9.81)
+    sim._media_dir = tmp_path / "media"
+    sim._translated = type(
+        "_T",
+        (),
+        {
+            "sdf": "<sdf><world name='w'></world></sdf>",
+            "base_body": "base",
+            "initial_link_states": {"base": {"pos": [0.0, 0.0, 0.5]}},
+            "joints": (),
+            "actuators": (),
+            "sensors": (),
+            "colliders": (),
+            "initial_joint_positions": {},
+            "initial_actuator_targets": {},
+            "model_name": "robot",
+        },
+    )()
+    monkeypatch.setattr(sim_mod.screencast, "file_name", lambda _trial: "cast.mp4")
+
+    monkeypatch.setattr(
+        sim_mod.tempfile,
+        "TemporaryDirectory",
+        lambda **_kw: (_ for _ in ()).throw(ValueError("/secret/path")),
+    )
+    with pytest.raises(RuntimeError) as exc_val:
+        sim._execute_robot(1, {}, None, {"id": "t1"})
+    assert "category=screencast_setup_error" in str(exc_val.value)
+    assert "/secret/path" not in str(exc_val.value)
+
+    monkeypatch.setattr(
+        sim_mod.tempfile,
+        "TemporaryDirectory",
+        lambda **_kw: (_ for _ in ()).throw(TypeError("/secret/path")),
+    )
+    with pytest.raises(RuntimeError) as exc_type:
+        sim._execute_robot(1, {}, None, {"id": "t1"})
+    assert "category=screencast_setup_error" in str(exc_type.value)
+    assert "/secret/path" not in str(exc_type.value)

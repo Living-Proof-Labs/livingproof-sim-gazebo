@@ -29,23 +29,34 @@ from livingproof_sim_gazebo.realization import _number, _safe_repr
 
 ROBOT_MODEL_NAME = "robot"
 _EPS = 1e-12
-_STRICT_INT_RE = re.compile(r"^[+-]?[0-9]+$", re.ASCII)
+_XML_WS = " \t\r\n"
+_XML_WS_SPLIT_RE = re.compile(r"[ \t\r\n]+")
+_STRICT_INT_RE = re.compile(r"^[+-]?[0-9]+\Z", re.ASCII)
 _STRICT_FLOAT_RE = re.compile(
-    r"^(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?(?:inf(?:inity)?|nan))$",
+    r"^(?:[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?(?:inf(?:inity)?|nan))\Z",
     re.ASCII | re.IGNORECASE,
 )
 
 
 def _parse_strict_int(text: str) -> int:
-    stripped = text.strip()
-    if not _STRICT_INT_RE.match(stripped):
+    stripped = text.strip(_XML_WS)
+    if not _STRICT_INT_RE.fullmatch(stripped):
         raise ValueError(f"invalid MJCF integer literal: {text!r}")
-    return int(stripped)
+    sign = ""
+    digits = stripped
+    if digits[0] in "+-":
+        sign = digits[0]
+        digits = digits[1:]
+    digits = digits.lstrip("0") or "0"
+    try:
+        return int(sign + digits)
+    except ValueError as exc:
+        raise ValueError(f"invalid MJCF integer literal: {text[:40]!r}") from exc
 
 
 def _parse_strict_float(text: str) -> float:
-    stripped = text.strip()
-    if not _STRICT_FLOAT_RE.match(stripped):
+    stripped = text.strip(_XML_WS)
+    if not _STRICT_FLOAT_RE.fullmatch(stripped):
         raise ValueError(f"invalid MJCF float literal: {text!r}")
     return float(stripped)
 
@@ -72,7 +83,12 @@ def _floats(text: str | None, expected: int | None = None) -> list[float]:
         if expected is not None:
             raise ValueError(f"expected {expected} numbers, got 0: {text!r}")
         return []
-    values = [_parse_strict_float(tok) for tok in text.split()]
+    stripped = text.strip(_XML_WS)
+    values = (
+        [_parse_strict_float(tok) for tok in _XML_WS_SPLIT_RE.split(stripped)]
+        if stripped
+        else []
+    )
     if expected is not None and len(values) != expected:
         raise ValueError(f"expected {expected} numbers, got {len(values)}: {text!r}")
     return values
@@ -877,7 +893,7 @@ def translate_robot(
     for comp_el in root.findall("compiler"):
         compiler_attrs.update(comp_el.attrib)
     angle_raw = compiler_attrs.get("angle", "degree")
-    angle_norm = angle_raw.strip().lower()
+    angle_norm = angle_raw.strip(_XML_WS).lower()
     if angle_norm == "degree":
         angle_deg = True
     elif angle_norm == "radian":
@@ -893,7 +909,7 @@ def translate_robot(
     ) -> bool | None:
         if raw is None:
             return None
-        val = raw.strip().lower()
+        val = raw.strip(_XML_WS).lower()
         if allow_auto and val == "auto":
             return None
         if val == "true":

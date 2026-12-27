@@ -4660,19 +4660,38 @@ class ScreencastRecorder:
         else:
             with suppress(OSError):
                 proc.terminate()
+
+        def _kill_and_wait() -> None:
+            block_sigs = (
+                {signal.SIGINT, signal.SIGTERM}
+                if hasattr(signal, "pthread_sigmask")
+                else None
+            )
+            prev_mask = None
+            if block_sigs is not None:
+                prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, block_sigs)
+            try:
+                if is_group_leader:
+                    with suppress(OSError):
+                        os.killpg(pid, signal.SIGKILL)
+                else:
+                    with suppress(OSError):
+                        proc.kill()
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=2)
+            finally:
+                if prev_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
-            if is_group_leader:
-                with suppress(OSError):
-                    os.killpg(pid, signal.SIGKILL)
-            else:
-                with suppress(OSError):
-                    proc.kill()
-            with suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2)
+            _kill_and_wait()
         except OSError:
             pass
+        except BaseException:
+            _kill_and_wait()
+            raise
 
     def _capture(self, snapshot: dict[str, Any], time_s: float) -> None:
         if not self._encoder.due(time_s):
@@ -4854,25 +4873,33 @@ class ScreencastRecorder:
                 self._encoder.abort()
             raise
         finally:
-            on_teardown = getattr(self, "_on_teardown", None)
-            if on_teardown is not None:
-                on_teardown()
-            self._stop_topic_echo()
-            feed = getattr(self, "_feed", None)
-            if feed is not None and hasattr(feed, "close"):
-                with suppress(BaseException):
-                    feed.close()
+            try:
+                on_teardown = getattr(self, "_on_teardown", None)
+                if on_teardown is not None:
+                    on_teardown()
+            finally:
+                try:
+                    self._stop_topic_echo()
+                finally:
+                    feed = getattr(self, "_feed", None)
+                    if feed is not None and hasattr(feed, "close"):
+                        with suppress(BaseException):
+                            feed.close()
 
     def abort(self) -> None:
         if self._done:
             return
         self._done = True
-        self._stop_topic_echo()
-        feed = getattr(self, "_feed", None)
-        if feed is not None and hasattr(feed, "close"):
-            with suppress(BaseException):
-                feed.close()
-        self._encoder.abort()
+        try:
+            self._stop_topic_echo()
+        finally:
+            try:
+                feed = getattr(self, "_feed", None)
+                if feed is not None and hasattr(feed, "close"):
+                    with suppress(BaseException):
+                        feed.close()
+            finally:
+                self._encoder.abort()
 
 
 def _emit_worker_error(stdout: Any, category: str) -> None:

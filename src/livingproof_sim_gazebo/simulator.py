@@ -405,14 +405,27 @@ def _open_robot_session(
                 "Gazebo robot worker could not be started "
                 "(category=worker_launch_error)"
             ) from None
-        session = _RobotWorkerSession(proc, stderr_path)
+        session: _RobotWorkerSession | None = None
         try:
+            session = _RobotWorkerSession(proc, stderr_path)
             yield session
         except BaseException:
-            session.abort()
+            if session is not None:
+                session.abort()
+            else:
+                with suppress(OSError):
+                    _kill_process_group(proc)
+                with suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                    proc.wait(timeout=5)
+                for stream_name in ("stdin", "stdout", "stderr"):
+                    stream = getattr(proc, stream_name, None)
+                    if stream is not None and not getattr(stream, "closed", True):
+                        with suppress(OSError):
+                            stream.close()
             raise
         finally:
-            session.close()
+            if session is not None:
+                session.close()
     finally:
         if stderr_file is not None:
             with suppress(OSError):
@@ -630,7 +643,7 @@ class GazeboSimulator:
                     ]["pos"]
                     frames_dir = Path(session_tmp.name) / "frames"
                     frames_dir.mkdir()
-                except OSError:
+                except (OSError, ValueError, TypeError):
                     raise RuntimeError(
                         "Gazebo screencast setup failed "
                         "(category=screencast_setup_error)"
