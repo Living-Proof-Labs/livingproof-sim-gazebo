@@ -2883,7 +2883,9 @@ def test_control_dt_s_and_period_steps_bounds_and_relative_tolerance(
     monkeypatch.setattr(
         mjcf_to_sdf,
         "translate_robot",
-        lambda *_args, **_kwargs: type("_T", (), {"sdf": "<model name='bot'/>"})(),
+        lambda *_args, **_kwargs: type(
+            "_T", (), {"sdf": "<model name='bot'/>", "colliders": ()}
+        )(),
     )
     sim = GazeboSimulator()
     for bad_dt in (10**400, 10**5000, 0.0, -0.01, float("inf"), True):
@@ -19639,3 +19641,93 @@ def test_world_worker_bounded_stdout_and_strict_utf8(monkeypatch):
     monkeypatch.setattr(realization.subprocess, "Popen", _utf8_popen(7))
     with pytest.raises(RuntimeError, match="category=world_worker_exit, rc=7"):
         realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=5.0)
+
+
+def test_read_bounded_worker_stdout_edge_cases():
+    import subprocess
+    import tempfile
+
+    from livingproof_sim_gazebo import _worker_errors as we
+
+    class _DummyProc:
+        stdout = None
+
+        def __init__(self, result=(b"ok", b""), exc=None, wait_exc=None):
+            self.args = ["dummy"]
+            self._result = result
+            self._exc = exc
+            self._wait_exc = wait_exc
+
+        def communicate(self, timeout=None):
+            if self._exc is not None:
+                raise self._exc(self.args, timeout)
+            return self._result
+
+        def wait(self, timeout=None):
+            if self._wait_exc is not None:
+                raise self._wait_exc(self.args, timeout)
+            return 0
+
+    for bad_max in (True, False, 1.5, -1, "10"):
+        with pytest.raises(
+            ValueError, match="max_bytes must be a non-negative integer"
+        ):
+            we.read_bounded_worker_stdout(_DummyProc(), 1.0, bad_max)
+
+    for bad_timeout in (True, False, float("nan"), float("inf"), "1"):
+        with pytest.raises(ValueError, match="timeout_s must be a finite number"):
+            we.read_bounded_worker_stdout(_DummyProc(), bad_timeout, 16)
+
+    # timeout_s <= 0 raises TimeoutExpired uniformly on both fd is None and fd is not None paths.
+    for zero_t in (0.0, -1.0):
+        with pytest.raises(subprocess.TimeoutExpired) as exc_none:
+            we.read_bounded_worker_stdout(_DummyProc(), zero_t, 16)
+        assert exc_none.value.timeout == zero_t
+
+    with tempfile.TemporaryFile() as tmp_file:
+        tmp_file.write(b"hello\n")
+        tmp_file.seek(0)
+
+        class _FileProc:
+            def __init__(self):
+                self.args = ["file"]
+                self.stdout = tmp_file
+
+            def wait(self, timeout=None):
+                return 0
+
+        # Regular file fds work on Linux via PollSelector (EpollSelector raises EPERM).
+        assert we.read_bounded_worker_stdout(_FileProc(), 5.0, 32) == b"hello\n"
+        tmp_file.seek(0)
+        with pytest.raises(subprocess.TimeoutExpired) as exc_fd:
+            we.read_bounded_worker_stdout(_FileProc(), 0.0, 32)
+        assert exc_fd.value.timeout == 0.0
+
+    # fd is None guards stdout=None instead of raising AttributeError.
+    with pytest.raises(ValueError, match="stdout was unavailable"):
+        we.read_bounded_worker_stdout(_DummyProc(result=(None, b"")), 1.0, 16)
+
+    # Full timeout_s is preserved on TimeoutExpired (not sliced remainder).
+    with pytest.raises(subprocess.TimeoutExpired) as exc_short:
+        we.read_bounded_worker_stdout(
+            _DummyProc(exc=lambda args, t: subprocess.TimeoutExpired(args, t - 0.5)),
+            2.0,
+            16,
+        )
+    assert exc_short.value.timeout == 2.0
+
+    with tempfile.TemporaryFile() as tmp_file:
+        tmp_file.write(b"ok")
+        tmp_file.seek(0)
+
+        class _WaitTimeoutProc:
+            def __init__(self):
+                self.args = ["wait-to"]
+                self.stdout = tmp_file
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired(self.args, 0.001)
+
+        with pytest.raises(subprocess.TimeoutExpired) as exc_wait:
+            we.read_bounded_worker_stdout(_WaitTimeoutProc(), 3.0, 16)
+        assert exc_wait.value.timeout == 3.0

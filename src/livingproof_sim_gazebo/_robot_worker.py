@@ -149,19 +149,41 @@ def compute_joint_torques(
             )
         tau_by_joint[jname] = total
     if joints_meta:
+        seen_joints: set[str] = set()
         for joint in joints_meta:
-            if not joint.get("actuatorfrclimited"):
-                continue
             jname = joint["name"]
-            if jname not in tau_by_joint:
+            if jname in seen_joints:
+                raise ValueError(f"Duplicate joint entry {jname!r} in joints_meta.")
+            seen_joints.add(jname)
+            flag = joint.get("actuatorfrclimited", False)
+            if not isinstance(flag, bool):
+                raise TypeError(
+                    f"Joint {jname!r} actuatorfrclimited must be a bool, got {flag!r}."
+                )
+            if not flag:
                 continue
-            f_lo_raw, f_hi_raw = joint["actuatorfrcrange"]
-            f_lo, f_hi = float(f_lo_raw), float(f_hi_raw)
+            raw_range = joint.get("actuatorfrcrange")
+            if (
+                isinstance(raw_range, (str, bytes, bytearray))
+                or not isinstance(raw_range, Sequence)
+                or len(raw_range) != 2
+                or any(
+                    isinstance(v, bool) or not isinstance(v, (int, float))
+                    for v in raw_range
+                )
+            ):
+                raise ValueError(
+                    f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
+                    f"got {raw_range!r}."
+                )
+            f_lo, f_hi = float(raw_range[0]), float(raw_range[1])
             if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo <= f_hi):
                 raise ValueError(
                     f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
                     f"got {(f_lo, f_hi)!r}."
                 )
+            if jname not in tau_by_joint:
+                continue
             tau_by_joint[jname] = max(f_lo, min(f_hi, tau_by_joint[jname]))
     return tau_by_joint
 

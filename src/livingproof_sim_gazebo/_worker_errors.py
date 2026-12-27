@@ -735,8 +735,14 @@ def read_bounded_worker_stdout(
     Returns raw ``bytes`` when ``proc.stdout`` exposes a POSIX file descriptor;
     falls back to sliced ``proc.communicate()`` for non-fd test doubles.
     """
-    if max_bytes < 0:
-        raise ValueError("max_bytes must be non-negative")
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+    ):
+        raise ValueError("timeout_s must be a finite number")
     stdout_stream = getattr(proc, "stdout", None)
     fd: int | None = None
     if stdout_stream is not None:
@@ -747,9 +753,14 @@ def read_bounded_worker_stdout(
             if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
                 fd = raw_fd
     proc_args = getattr(proc, "args", label)
+    if timeout_s <= 0:
+        raise subprocess.TimeoutExpired(proc_args, timeout_s)
     if fd is None:
         if timeout_s <= MAX_WAIT_SLICE:
-            stdout, _stderr = proc.communicate(timeout=timeout_s)
+            try:
+                stdout, _stderr = proc.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                raise subprocess.TimeoutExpired(proc_args, timeout_s) from None
         else:
             deadline = time.monotonic() + timeout_s
             while True:
@@ -762,7 +773,9 @@ def read_bounded_worker_stdout(
                     break
                 except subprocess.TimeoutExpired:
                     if slice_timeout == left or time.monotonic() >= deadline:
-                        raise
+                        raise subprocess.TimeoutExpired(proc_args, timeout_s) from None
+        if stdout is None:
+            raise ValueError(f"{label} stdout was unavailable")
         size = (
             len(stdout)
             if isinstance(stdout, (bytes, bytearray))
@@ -774,7 +787,8 @@ def read_bounded_worker_stdout(
 
     deadline = time.monotonic() + timeout_s
     buf = bytearray()
-    with selectors.DefaultSelector() as selector:
+    selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
+    with selector_cls() as selector:
         selector.register(fd, selectors.EVENT_READ)
         while True:
             remaining = deadline - time.monotonic()
@@ -803,5 +817,5 @@ def read_bounded_worker_stdout(
             break
         except subprocess.TimeoutExpired:
             if slice_timeout == remaining or time.monotonic() >= deadline:
-                raise
+                raise subprocess.TimeoutExpired(proc_args, timeout_s) from None
     return bytes(buf)

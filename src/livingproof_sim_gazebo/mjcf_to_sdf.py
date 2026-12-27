@@ -975,6 +975,7 @@ def _geom_spec(
     fallback_name: str,
     pair_attrs: dict[str, str] | None = None,
     eulerseq: str = "xyz",
+    world_excluded: bool = False,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Return (is_collidable, sdf_collision_xml, collider_metadata) for one MJCF geom."""
     attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
@@ -994,13 +995,14 @@ def _geom_spec(
     # (contype=3, conaffinity=3) and robot geoms with contype="0" conaffinity="0"
     # are given conaffinity=2, so supported primitives collide with the world iff
     # 0/0, sharing bit 0 or bit 1, or referenced by an external <contact><pair>
-    # (which overrides bitmask filtering in MuJoCo), while
+    # (which overrides bitmask filtering and <contact><exclude> in MuJoCo), while
     # <self_collide>false</self_collide> prevents robot self-collision.
-    # Disjoint non-zero masks without an external <pair> stay non-collidable.
-    collidable = (
-        (pair_attrs is not None)
-        or (contype == 0 and conaffinity == 0)
-        or bool((contype | conaffinity) & 3)
+    # Disjoint non-zero masks without an external <pair> stay non-collidable, and
+    # bodies named in <contact><exclude body1="world" .../> stay non-collidable
+    # unless overridden by an external <contact><pair>.
+    collidable = (pair_attrs is not None) or (
+        not world_excluded
+        and ((contype == 0 and conaffinity == 0) or bool((contype | conaffinity) & 3))
     )
     if not collidable:
         return False, "", None
@@ -1136,6 +1138,9 @@ def _geom_spec(
     if pair_friction:
         mu = pair_friction[0]
         mu2 = pair_friction[1] if len(pair_friction) >= 2 else pair_friction[0]
+    elif pair_attrs is not None:
+        mu = 1.0
+        mu2 = 1.0
     elif geom_friction:
         mu = geom_friction[0]
         mu2 = geom_friction[0]
@@ -1195,6 +1200,20 @@ def _collect_external_pair_overrides(
             if existing is None or ("friction" not in existing and "friction" in attrs):
                 overrides[robot_geom] = attrs
     return overrides
+
+
+def _collect_world_excluded_bodies(root: ET.Element) -> set[str]:
+    """Return robot body names excluded from contacts with 'world' via <contact><exclude>."""
+    excluded: set[str] = set()
+    for contact_block in root.findall("contact"):
+        for exc_el in contact_block.findall("exclude"):
+            body1 = exc_el.get("body1")
+            body2 = exc_el.get("body2")
+            if body1 == "world" and body2 and body2 != "world":
+                excluded.add(body2)
+            elif body2 == "world" and body1 and body1 != "world":
+                excluded.add(body1)
+    return excluded
 
 
 def _find_body_with_ancestors(
@@ -1481,6 +1500,7 @@ def translate_robot(
     external_pair_overrides = _collect_external_pair_overrides(
         root, defaults, robot_geom_names
     )
+    world_excluded_bodies = _collect_world_excluded_bodies(root)
 
     actuator_elements: list[ET.Element] = []
     for act_block in root.findall("actuator"):
@@ -1497,6 +1517,7 @@ def translate_robot(
     supported_actuator_kinds = ("motor", "position", "velocity")
     seen_mjcf_actuator_names: set[str] = set()
     joint_effort_by_joint: dict[str, float] = {}
+    joint_effort_interval_by_joint: dict[str, tuple[float, float]] = {}
     unlimited_effort_joints: set[str] = set()
     for act_el in actuator_elements:
         attrs = _actuator_attrs(
@@ -1544,22 +1565,30 @@ def translate_robot(
                 f"MJCF actuator {aname!r} sets forcelimited='true' without forcerange."
             )
         force_limited = (
-            force_limited_attr if force_limited_attr is not None else autolimits
-        ) and cand_force is not None
+            (force_limited_attr if force_limited_attr is not None else autolimits)
+            and cand_force is not None
+            and (force_limited_attr is True or cand_force[0] < cand_force[1])
+        )
         if force_limited and cand_force is not None:
             lo, hi = cand_force
-            effort = max(abs(lo), abs(hi))
-            effort *= abs(_parse_gear(attrs, aname))
-            if not math.isfinite(effort):
+            gear = _parse_gear(attrs, aname)
+            effort = max(abs(lo), abs(hi)) * abs(gear)
+            a, b = sorted((gear * lo, gear * hi))
+            if not (math.isfinite(effort) and math.isfinite(a) and math.isfinite(b)):
                 raise ValueError(
                     f"MJCF actuator {aname!r} has non-finite effort limit."
                 )
             total = joint_effort_by_joint.get(jname, 0.0) + effort
-            if not math.isfinite(total):
+            prev_lo, prev_hi = joint_effort_interval_by_joint.get(jname, (0.0, 0.0))
+            sum_lo, sum_hi = prev_lo + a, prev_hi + b
+            if not (
+                math.isfinite(total) and math.isfinite(sum_lo) and math.isfinite(sum_hi)
+            ):
                 raise ValueError(
                     f"MJCF joint {jname!r} has non-finite summed effort limit."
                 )
             joint_effort_by_joint[jname] = total
+            joint_effort_interval_by_joint[jname] = (sum_lo, sum_hi)
         else:
             unlimited_effort_joints.add(jname)
 
@@ -1752,6 +1781,7 @@ def translate_robot(
                 fallback,
                 pair_attrs=pair_attrs,
                 eulerseq=eulerseq,
+                world_excluded=name in world_excluded_bodies,
             )
             if collidable and col_xml and meta is not None:
                 used_geom_names.add(meta["name"])
@@ -1933,8 +1963,10 @@ def translate_robot(
                     f"MJCF joint {jname!r} sets limited='true' without range."
                 )
             limited = (
-                limited_attr if limited_attr is not None else autolimits
-            ) and has_range
+                (limited_attr if limited_attr is not None else autolimits)
+                and has_range
+                and (limited_attr is True or range_lo < range_hi)
+            )
             lo, hi = (range_lo, range_hi) if limited else (-1e6, 1e6)
             actfrc_limited_attr = _parse_bool_attr(
                 j_attrs.get("actuatorfrclimited"),
@@ -1971,11 +2003,13 @@ def translate_robot(
                 else:
                     effort = max(1e6, joint_effort_by_joint.get(jname, 0.0))
             elif jname in joint_effort_by_joint:
-                effort = (
-                    min(joint_effort_by_joint[jname], actfrc_effort)
-                    if actfrc_effort is not None
-                    else joint_effort_by_joint[jname]
-                )
+                if actfrc_limited:
+                    sum_lo, sum_hi = joint_effort_interval_by_joint[jname]
+                    eff_lo = max(actfrc_lo, min(actfrc_hi, sum_lo))
+                    eff_hi = max(actfrc_lo, min(actfrc_hi, sum_hi))
+                    effort = max(abs(eff_lo), abs(eff_hi))
+                else:
+                    effort = joint_effort_by_joint[jname]
             else:
                 effort = actfrc_effort if actfrc_effort is not None else 1e6
             sdf_jtype = "revolute" if jtype == "hinge" else "prismatic"
@@ -2138,8 +2172,10 @@ def translate_robot(
                 "ctrlrange or inheritrange."
             )
         ctrl_limited = (
-            ctrl_limited_attr if ctrl_limited_attr is not None else autolimits
-        ) and cand_ctrl is not None
+            (ctrl_limited_attr if ctrl_limited_attr is not None else autolimits)
+            and cand_ctrl is not None
+            and (ctrl_limited_attr is True or cand_ctrl[0] < cand_ctrl[1])
+        )
         if ctrl_limited and cand_ctrl is not None:
             c_lo, c_hi = cand_ctrl
         else:
@@ -2163,8 +2199,10 @@ def translate_robot(
                 f"MJCF actuator {aname!r} sets forcelimited='true' without forcerange."
             )
         force_limited = (
-            force_limited_attr if force_limited_attr is not None else autolimits
-        ) and cand_force is not None
+            (force_limited_attr if force_limited_attr is not None else autolimits)
+            and cand_force is not None
+            and (force_limited_attr is True or cand_force[0] < cand_force[1])
+        )
         if force_limited and cand_force is not None:
             f_lo, f_hi = cand_force
         else:

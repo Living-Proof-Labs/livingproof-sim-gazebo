@@ -6793,3 +6793,185 @@ def test_joint_actuatorfrcrange(tmp_path):
         </body></worldbody></mujoco>"""
         with pytest.raises(ValueError, match=pattern):
             _translate_xml(tmp_path, bad_xml)
+
+
+def test_actuatorfrcrange_disjoint_from_zero_and_compute_validation(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    from livingproof_sim_gazebo._robot_worker import compute_joint_torques
+
+    # Non-zero actuatorfrcrange excluding 0 paired with narrower symmetric forcerange
+    # must emit SDF <effort> matching the runtime clamped torque (not the narrower actuator range).
+    xml = """<mujoco>
+      <worldbody><body name="base"><freejoint/>
+        <body name="b_pos"><joint name="j_pos" type="hinge" actuatorfrcrange="10 20"/></body>
+        <body name="b_neg"><joint name="j_neg" type="hinge" actuatorfrcrange="-20 -10"/></body>
+        <body name="b_gear"><joint name="j_gear" type="hinge" actuatorfrcrange="10 20"/></body>
+        <body name="b_part"><joint name="j_part" type="hinge" actuatorfrcrange="10 20"/></body>
+      </body></worldbody>
+      <actuator>
+        <motor name="m_pos" joint="j_pos" forcerange="-5 5"/>
+        <motor name="m_neg" joint="j_neg" forcerange="-5 5"/>
+        <motor name="m_gear" joint="j_gear" forcerange="-2 2" gear="2"/>
+        <motor name="m_part" joint="j_part" forcerange="-5 15"/>
+      </actuator>
+    </mujoco>"""
+    tr = _translate_xml(tmp_path, xml, actuators=["m_pos", "m_neg", "m_gear", "m_part"])
+    efforts = {
+        j.attrib["name"]: float(j.find("./axis/limit/effort").text)
+        for j in ET.fromstring(tr.sdf).findall(".//joint")
+    }
+    assert efforts["j_pos"] == pytest.approx(10.0)
+    assert efforts["j_neg"] == pytest.approx(10.0)
+    assert efforts["j_gear"] == pytest.approx(10.0)
+    assert efforts["j_part"] == pytest.approx(15.0)
+
+    states = {j["name"]: (0.0, 0.0) for j in tr.joints}
+    torques = compute_joint_torques(
+        tr.actuators,
+        {"m_pos": 0.0, "m_neg": 0.0, "m_gear": 0.0, "m_part": 15.0},
+        states,
+        joints_meta=tr.joints,
+    )
+    assert torques["j_pos"] == pytest.approx(10.0)
+    assert torques["j_neg"] == pytest.approx(-10.0)
+    assert torques["j_gear"] == pytest.approx(10.0)
+    assert torques["j_part"] == pytest.approx(15.0)
+
+    # Direct compute_joint_torques() validates joints_meta strictly even for unactuated joints.
+    for bad_meta, exc_type, pattern in (
+        (
+            [
+                {"name": "j", "actuatorfrclimited": False, "actuatorfrcrange": [-1, 1]},
+                {"name": "j", "actuatorfrclimited": False, "actuatorfrcrange": [-1, 1]},
+            ],
+            ValueError,
+            "Duplicate joint entry",
+        ),
+        ([{"name": "j", "actuatorfrclimited": "false"}], TypeError, "must be a bool"),
+        (
+            [{"name": "unact", "actuatorfrclimited": True}],
+            ValueError,
+            "finite ordered",
+        ),
+        (
+            [
+                {
+                    "name": "unact",
+                    "actuatorfrclimited": True,
+                    "actuatorfrcrange": [False, 1],
+                }
+            ],
+            ValueError,
+            "finite ordered",
+        ),
+        (
+            [
+                {
+                    "name": "unact",
+                    "actuatorfrclimited": True,
+                    "actuatorfrcrange": [2, 1],
+                }
+            ],
+            ValueError,
+            "finite ordered",
+        ),
+        (
+            [
+                {
+                    "name": "unact",
+                    "actuatorfrclimited": True,
+                    "actuatorfrcrange": [1.0, float("nan")],
+                }
+            ],
+            ValueError,
+            "finite ordered",
+        ),
+    ):
+        with pytest.raises(exc_type, match=pattern):
+            compute_joint_torques([], {}, {}, joints_meta=bad_meta)
+
+
+def test_external_pair_default_friction_and_world_exclude(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    # External <contact><pair> without friction defaults to mu=1.0, mu2=1.0 (not geom friction).
+    # <contact><exclude> with "world" disables world collision on that body only, and
+    # an external <contact><pair> overrides <exclude> matching MuJoCo.
+    xml = """<mujoco>
+      <worldbody>
+        <geom name="w_floor" type="plane" size="1 1 0.1"/>
+        <body name="base" pos="0 0 0.5">
+          <freejoint/>
+          <geom name="g_base" type="sphere" size="0.1" friction="0.2"/>
+          <geom name="g_paired_default" type="sphere" size="0.1" friction="0.2"/>
+          <geom name="g_paired_exc" type="sphere" size="0.1" contype="4" conaffinity="0"/>
+          <body name="child" pos="0 0 0.2">
+            <geom name="g_child" type="sphere" size="0.1"/>
+          </body>
+          <body name="rev_exc" pos="0 0 0.4">
+            <geom name="g_rev" type="sphere" size="0.1"/>
+          </body>
+        </body>
+      </worldbody>
+      <contact>
+        <exclude body1="world" body2="base"/>
+        <exclude body1="rev_exc" body2="world"/>
+        <pair geom1="g_paired_default" geom2="w_floor"/>
+        <pair geom1="g_paired_exc" geom2="w_floor" friction="0.4 0.5"/>
+      </contact>
+    </mujoco>"""
+    tr = _translate_xml(tmp_path, xml)
+    assert [c["name"] for c in tr.colliders] == [
+        "g_paired_default",
+        "g_paired_exc",
+        "g_child",
+    ]
+    cols = {el.get("name"): el for el in ET.fromstring(tr.sdf).findall(".//collision")}
+    assert float(cols["g_paired_default"].findtext(".//ode/mu")) == pytest.approx(1.0)
+    assert float(cols["g_paired_default"].findtext(".//ode/mu2")) == pytest.approx(1.0)
+    assert float(cols["g_paired_exc"].findtext(".//ode/mu")) == pytest.approx(0.4)
+    assert float(cols["g_paired_exc"].findtext(".//ode/mu2")) == pytest.approx(0.5)
+
+
+def test_auto_limits_ignore_degenerate_equal_bounds(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    # Under implicit or explicit "auto" with autolimits="true", lo == hi stays unlimited
+    # for joint range, actuator ctrlrange, and actuator forcerange; explicit "true" still clamps.
+    xml = """<mujoco>
+      <compiler angle="radian" autolimits="true"/>
+      <worldbody><body name="base"><freejoint/>
+        <body name="b_j0"><joint name="j_zero_auto" type="hinge" range="0 0"/></body>
+        <body name="b_j5"><joint name="j_eq_auto" type="hinge" limited="auto" range="5 5"/></body>
+        <body name="b_jt"><joint name="j_eq_true" type="hinge" limited="true" range="5 5"/></body>
+      </body></worldbody>
+      <actuator>
+        <motor name="m_auto" joint="j_zero_auto" ctrlrange="0 0" forcerange="0 0"/>
+        <motor name="m_eq" joint="j_eq_auto" ctrllimited="auto" ctrlrange="5 5" forcelimited="auto" forcerange="5 5"/>
+        <motor name="m_true" joint="j_eq_true" ctrllimited="true" ctrlrange="0 0" forcelimited="true" forcerange="0 0"/>
+      </actuator>
+    </mujoco>"""
+    tr = _translate_xml(tmp_path, xml, actuators=["m_auto", "m_eq", "m_true"])
+    joints_xml = {
+        j.attrib["name"]: j for j in ET.fromstring(tr.sdf).findall(".//joint")
+    }
+    assert float(joints_xml["j_zero_auto"].findtext("./axis/limit/lower")) == -1e6
+    assert float(joints_xml["j_zero_auto"].findtext("./axis/limit/upper")) == 1e6
+    assert float(joints_xml["j_zero_auto"].findtext("./axis/limit/effort")) == 1e6
+    assert float(joints_xml["j_eq_auto"].findtext("./axis/limit/lower")) == -1e6
+    assert float(joints_xml["j_eq_auto"].findtext("./axis/limit/upper")) == 1e6
+    assert float(joints_xml["j_eq_auto"].findtext("./axis/limit/effort")) == 1e6
+    assert float(joints_xml["j_eq_true"].findtext("./axis/limit/lower")) == 5.0
+    assert float(joints_xml["j_eq_true"].findtext("./axis/limit/upper")) == 5.0
+    assert float(joints_xml["j_eq_true"].findtext("./axis/limit/effort")) == 0.0
+
+    acts = {a["name"]: a for a in tr.actuators}
+    assert acts["m_auto"]["ctrllimited"] is False
+    assert acts["m_auto"]["forcelimited"] is False
+    assert acts["m_eq"]["ctrllimited"] is False
+    assert acts["m_eq"]["forcelimited"] is False
+    assert acts["m_true"]["ctrllimited"] is True
+    assert acts["m_true"]["ctrlrange"] == [0.0, 0.0]
+    assert acts["m_true"]["forcelimited"] is True
+    assert acts["m_true"]["forcerange"] == [0.0, 0.0]
