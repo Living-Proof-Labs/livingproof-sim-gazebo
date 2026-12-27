@@ -133,8 +133,9 @@ def compute_joint_torques(
     actuators_meta: Sequence[dict[str, Any]],
     targets: dict[str, float],
     joint_states: dict[str, tuple[float, float]],
+    joints_meta: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, float]:
-    """Compute and sum finite per-joint actuator torques."""
+    """Compute and sum finite per-joint actuator torques, clamping to joint actuatorfrcrange."""
     tau_by_joint: dict[str, float] = {}
     for act in actuators_meta:
         jname = act["joint"]
@@ -147,6 +148,21 @@ def compute_joint_torques(
                 f"Summed actuator torque for joint {jname!r} is non-finite ({total!r})."
             )
         tau_by_joint[jname] = total
+    if joints_meta:
+        for joint in joints_meta:
+            if not joint.get("actuatorfrclimited"):
+                continue
+            jname = joint["name"]
+            if jname not in tau_by_joint:
+                continue
+            f_lo_raw, f_hi_raw = joint["actuatorfrcrange"]
+            f_lo, f_hi = float(f_lo_raw), float(f_hi_raw)
+            if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo <= f_hi):
+                raise ValueError(
+                    f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
+                    f"got {(f_lo, f_hi)!r}."
+                )
+            tau_by_joint[jname] = max(f_lo, min(f_hi, tau_by_joint[jname]))
     return tau_by_joint
 
 
@@ -4774,17 +4790,8 @@ class ScreencastRecorder:
         proc = getattr(self, "_topic_echo", None)
         if proc is None or proc.poll() is not None:
             return
-        pid = getattr(proc, "pid", None)
+        pid: Any = None
         is_group_leader = False
-        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-            with suppress(OSError):
-                is_group_leader = os.getpgid(pid) == pid
-        if is_group_leader:
-            with suppress(OSError):
-                os.killpg(pid, signal.SIGTERM)
-        else:
-            with suppress(OSError):
-                proc.terminate()
 
         def _kill_and_wait() -> None:
             if getattr(proc, "returncode", None) is not None:
@@ -4811,6 +4818,16 @@ class ScreencastRecorder:
                     signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
 
         try:
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                with suppress(OSError):
+                    is_group_leader = os.getpgid(pid) == pid
+            if is_group_leader:
+                with suppress(OSError):
+                    os.killpg(pid, signal.SIGTERM)
+            else:
+                with suppress(OSError):
+                    proc.terminate()
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             _kill_and_wait()
@@ -5352,6 +5369,7 @@ def make_pre_update(
     state: dict[str, Any],
     actuators_meta: list[dict[str, Any]],
     initial_joint_positions: dict[str, float],
+    joints_meta: Sequence[dict[str, Any]] | None = None,
 ) -> Any:
     """Build the Gazebo pre-update callback for initial joint resets and torque application."""
 
@@ -5387,7 +5405,7 @@ def make_pre_update(
                     qd = float(vel_list[0]) if vel_list else 0.0
                     joint_states_cache[jname] = (q, qd)
             tau_by_joint = compute_joint_torques(
-                actuators_meta, targets, joint_states_cache
+                actuators_meta, targets, joint_states_cache, joints_meta=joints_meta
             )
             for jname, total_tau in tau_by_joint.items():
                 state["joints"][jname].set_force(ecm, [total_tau])
@@ -5634,6 +5652,7 @@ def main() -> None:
         state=state,
         actuators_meta=actuators_meta,
         initial_joint_positions=initial_joint_positions,
+        joints_meta=joints_meta,
     )
     post = make_post_update(
         resolve_entities=_resolve_entities,
@@ -5749,7 +5768,7 @@ def main() -> None:
             else:
                 if installed_sigterm:
                     _ignore_sigterm()
-                with suppress(BaseException):
+                with suppress(Exception):
                     cast.abort()
     finally:
         if installed_sigterm and prev_sigterm is not None:

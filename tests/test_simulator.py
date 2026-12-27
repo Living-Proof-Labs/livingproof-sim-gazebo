@@ -1517,6 +1517,10 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
                 self.timeouts.append(timeout)
                 return stdout, stderr
 
+            def wait(self, timeout=None):
+                self.timeouts.append(timeout)
+                return self.returncode
+
         return _FakeProc
 
     secret = "SYNTHETIC_TRIAL_SECRET_77c1"
@@ -1564,22 +1568,21 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
     def _fake_timeout_popen_factory(seen, events=None, *, drain_exc=None):
         def _popen(cmd, **kwargs):
             proc = _fake_popen_factory(None, "", "", seen=seen)(cmd, **kwargs)
-            orig_communicate = proc.communicate
 
             def _communicate(timeout=None):
-                if len(proc.timeouts) == 0:
-                    proc.timeouts.append(timeout)
-                    raise subprocess.TimeoutExpired(
-                        cmd=timeout_cmd, timeout=timeout or 1
-                    )
+                proc.timeouts.append(timeout)
+                raise subprocess.TimeoutExpired(cmd=timeout_cmd, timeout=timeout or 1)
+
+            def _wait(timeout=None):
                 if events is not None:
-                    events.append(("drain", timeout))
+                    events.append(("wait", timeout))
+                proc.timeouts.append(timeout)
                 if drain_exc is not None:
-                    proc.timeouts.append(timeout)
                     raise drain_exc
-                return orig_communicate(timeout=timeout)
+                return proc.returncode
 
             proc.communicate = _communicate
+            proc.wait = _wait
             return proc
 
         return _popen
@@ -1604,14 +1607,14 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
     assert timeout_exc.value.__cause__ is None
     assert timeout_exc.value.__suppress_context__ is True
     assert timeout_seen[0][1]["start_new_session"] is True
-    assert timeout_events == [("kill", 777), ("drain", 5)]
+    assert timeout_events == [("kill", 777), ("wait", 5)]
     assert timeout_seen[0][2].timeouts == [sim_mod.WORKER_TIMEOUT_S, 5]
     assert timeout_seen[0][2].stdout.closed and timeout_seen[0][2].stderr.closed
 
-    # Second communicate(timeout=5) failure must still map cleanly to trial_worker_timeout.
+    # Post-kill wait(timeout=5) failure must still map cleanly to trial_worker_timeout.
     for drain_exc in (
         subprocess.TimeoutExpired(cmd=timeout_cmd, timeout=5),
-        OSError(f"drain failed {secret}"),
+        OSError(f"wait failed {secret}"),
     ):
         drain_seen = []
         monkeypatch.setattr(
@@ -1628,7 +1631,7 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         assert drain_err.value.__suppress_context__ is True
         assert drain_seen[0][2].stdout.closed and drain_seen[0][2].stderr.closed
 
-    # OSError from process-group kill during timeout cleanup must still drain and map cleanly.
+    # OSError from process-group kill during timeout cleanup must still reap and map cleanly.
     kill_err_seen = []
 
     def _raising_kill(_proc):
@@ -1681,13 +1684,10 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
 
     def _kb_popen(cmd, **kwargs):
         proc = _fake_popen_factory(None, "", "", seen=base_seen)(cmd, **kwargs)
-        orig = proc.communicate
 
         def _communicate(timeout=None):
-            if len(proc.timeouts) == 0:
-                proc.timeouts.append(timeout)
-                raise KeyboardInterrupt()
-            return orig(timeout=timeout)
+            proc.timeouts.append(timeout)
+            raise KeyboardInterrupt()
 
         proc.communicate = _communicate
         return proc
@@ -1697,6 +1697,14 @@ def test_trial_worker_callback_guards_and_strict_json(tmp_path, monkeypatch):
         sim_mod._worker("<sdf/>", 1, 1)
     assert base_seen[0][2].timeouts == [sim_mod.WORKER_TIMEOUT_S, 5]
     assert base_seen[0][2].stdout.closed and base_seen[0][2].stderr.closed
+
+    # Invalid UTF-8 bytes preserve non-zero exit code instead of masking it as io_error.
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen_factory(7, b"\xffbad", b""))
+    with pytest.raises(RuntimeError, match=r"category=trial_worker_exit, rc=7"):
+        sim_mod._worker("<sdf/>", 1, 1)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen_factory(0, b"\xffbad", b""))
+    with pytest.raises(RuntimeError, match=r"category=trial_worker_io_error"):
+        sim_mod._worker("<sdf/>", 1, 1)
 
     # Process-launch OSError and ValueError must not expose local executable or path markers.
     for launch_exc in (

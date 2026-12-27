@@ -61,6 +61,9 @@ from livingproof_sim_gazebo._worker_errors import (
     mask_stop_signals as _mask_stop_signals,
 )
 from livingproof_sim_gazebo._worker_errors import (
+    read_bounded_worker_stdout as _shared_read_bounded_worker_stdout,
+)
+from livingproof_sim_gazebo._worker_errors import (
     read_regular_file_text as _read_regular_file_text,
 )
 from livingproof_sim_gazebo._worker_errors import (
@@ -1225,51 +1228,13 @@ def _contacts(
 
 
 def _read_bounded_worker_stdout(
-    proc: subprocess.Popen[str], timeout_s: float, max_bytes: int
+    proc: subprocess.Popen[Any], timeout_s: float, max_bytes: int
 ) -> str:
-    """Read worker stdout up to ``max_bytes`` within ``timeout_s`` when backed by a POSIX fd."""
-    stdout_stream = getattr(proc, "stdout", None)
-    fd: int | None = None
-    if stdout_stream is not None:
-        with suppress(
-            AttributeError, OSError, ValueError, TypeError, io.UnsupportedOperation
-        ):
-            raw_fd = stdout_stream.fileno()
-            if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
-                fd = raw_fd
-    if fd is None:
-        stdout, _stderr = proc.communicate(timeout=timeout_s)
-        if len(stdout.encode("utf-8")) > max_bytes:
-            raise ValueError("trial worker stdout exceeded size limit")
-        return stdout
-
-    deadline = time.monotonic() + timeout_s
-    buf = bytearray()
-    with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(
-                    getattr(proc, "args", "trial_worker"), timeout_s
-                )
-            events = selector.select(timeout=remaining)
-            if not events:
-                raise subprocess.TimeoutExpired(
-                    getattr(proc, "args", "trial_worker"), timeout_s
-                )
-            try:
-                chunk = os.read(fd, 65536)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                break
-            buf.extend(chunk)
-            if len(buf) > max_bytes:
-                raise ValueError("trial worker stdout exceeded size limit")
-    remaining = max(0.0, deadline - time.monotonic())
-    proc.wait(timeout=remaining)
-    return buf.decode("utf-8")
+    """Read trial worker stdout up to ``max_bytes`` within ``timeout_s``."""
+    raw = _shared_read_bounded_worker_stdout(
+        proc, timeout_s, max_bytes, label="trial worker"
+    )
+    return raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
 
 
 def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
@@ -1301,9 +1266,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                text=False,
                 env=env,
                 start_new_session=True,
             )
@@ -1313,8 +1276,8 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 "(category=trial_worker_launch_error)"
             ) from None
         try:
-            stdout = _read_bounded_worker_stdout(
-                proc, WORKER_TIMEOUT_S, MAX_IPC_LINE_BYTES
+            raw_stdout = _shared_read_bounded_worker_stdout(
+                proc, WORKER_TIMEOUT_S, MAX_IPC_LINE_BYTES, label="trial worker"
             )
         except subprocess.TimeoutExpired:
             with _mask_stop_signals():
@@ -1323,7 +1286,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 with suppress(
                     subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
                 ):
-                    proc.communicate(timeout=5)
+                    proc.wait(timeout=5)
             raise RuntimeError(
                 f"Gazebo trial worker timed out after {WORKER_TIMEOUT_S:.0f}s "
                 "(category=trial_worker_timeout)"
@@ -1335,7 +1298,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 with suppress(
                     subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
                 ):
-                    proc.communicate(timeout=5)
+                    proc.wait(timeout=5)
             raise RuntimeError(
                 "Gazebo trial worker I/O failed (category=trial_worker_io_error)"
             ) from None
@@ -1346,7 +1309,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                 with suppress(
                     subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
                 ):
-                    proc.communicate(timeout=5)
+                    proc.wait(timeout=5)
             raise
         finally:
             for stream_name in ("stdout", "stderr"):
@@ -1363,6 +1326,15 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             f"Gazebo trial worker failed "
             f"(category=trial_worker_exit, rc={proc.returncode})"
         )
+    if isinstance(raw_stdout, (bytes, bytearray)):
+        try:
+            stdout = raw_stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise RuntimeError(
+                "Gazebo trial worker I/O failed (category=trial_worker_io_error)"
+            ) from None
+    else:
+        stdout = raw_stdout
     lines = stdout.strip().splitlines()
     if not lines:
         raise RuntimeError(

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import builtins
 import errno
+import io
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import selectors
 import signal
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -719,3 +721,87 @@ def mask_stop_signals() -> Iterator[None]:
     finally:
         with suppress(OSError, ValueError):
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def read_bounded_worker_stdout(
+    proc: subprocess.Popen[Any],
+    timeout_s: float,
+    max_bytes: int,
+    *,
+    label: str = "worker",
+) -> bytes | str:
+    """Read worker stdout up to ``max_bytes`` within ``timeout_s`` using ``MAX_WAIT_SLICE`` slices.
+
+    Returns raw ``bytes`` when ``proc.stdout`` exposes a POSIX file descriptor;
+    falls back to sliced ``proc.communicate()`` for non-fd test doubles.
+    """
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    stdout_stream = getattr(proc, "stdout", None)
+    fd: int | None = None
+    if stdout_stream is not None:
+        with suppress(
+            AttributeError, OSError, ValueError, TypeError, io.UnsupportedOperation
+        ):
+            raw_fd = stdout_stream.fileno()
+            if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
+                fd = raw_fd
+    proc_args = getattr(proc, "args", label)
+    if fd is None:
+        if timeout_s <= MAX_WAIT_SLICE:
+            stdout, _stderr = proc.communicate(timeout=timeout_s)
+        else:
+            deadline = time.monotonic() + timeout_s
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(proc_args, timeout_s)
+                slice_timeout = min(left, MAX_WAIT_SLICE)
+                try:
+                    stdout, _stderr = proc.communicate(timeout=slice_timeout)
+                    break
+                except subprocess.TimeoutExpired:
+                    if slice_timeout == left or time.monotonic() >= deadline:
+                        raise
+        size = (
+            len(stdout)
+            if isinstance(stdout, (bytes, bytearray))
+            else len(stdout.encode("utf-8"))
+        )
+        if size > max_bytes:
+            raise ValueError(f"{label} stdout exceeded size limit")
+        return stdout
+
+    deadline = time.monotonic() + timeout_s
+    buf = bytearray()
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc_args, timeout_s)
+            slice_timeout = min(remaining, MAX_WAIT_SLICE)
+            events = selector.select(timeout=slice_timeout)
+            if not events:
+                if slice_timeout == remaining or time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(proc_args, timeout_s)
+                continue
+            try:
+                chunk = os.read(fd, min(65536, max_bytes + 1 - len(buf)))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise ValueError(f"{label} stdout exceeded size limit")
+    while True:
+        remaining = max(0.0, deadline - time.monotonic())
+        slice_timeout = min(remaining, MAX_WAIT_SLICE)
+        try:
+            proc.wait(timeout=slice_timeout)
+            break
+        except subprocess.TimeoutExpired:
+            if slice_timeout == remaining or time.monotonic() >= deadline:
+                raise
+    return bytes(buf)
