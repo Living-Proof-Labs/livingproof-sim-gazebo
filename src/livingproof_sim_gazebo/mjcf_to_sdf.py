@@ -394,6 +394,75 @@ _MAX_INCLUDE_FILES = 128
 _MAX_EXPANDED_ELEMENTS = 100_000
 
 
+_SUPPORTS_INCLUDE_DIR_FD = (
+    os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+
+
+def _split_include_path(
+    base_dir: Path, rel: str, rel_path: Path
+) -> tuple[Path, list[str], str | None]:
+    """Split an MJCF <include> path without collapsing trailing '/' or '/.'."""
+    sep_pat = r"[/\\]+" if os.sep == "\\" else r"/+"
+    if rel_path.is_absolute():
+        anchor = Path(rel_path.anchor)
+        tail = rel[len(rel_path.anchor) :]
+    else:
+        anchor = base_dir
+        tail = rel
+    has_trailing_sep = tail.endswith("/") or (os.sep != "/" and tail.endswith(os.sep))
+    raw_parts = [p for p in re.split(sep_pat, tail) if p]
+    if has_trailing_sep or not raw_parts:
+        return anchor, raw_parts, None
+    return anchor, raw_parts[:-1], raw_parts[-1]
+
+
+def _open_include_no_symlink(
+    base_dir: Path, rel: str, rel_path: Path, raw_inc: Path
+) -> int:
+    """Open an MJCF <include> file without following symlinks in any component of rel."""
+    anchor, dir_parts, final_part = _split_include_path(base_dir, rel, rel_path)
+    if not dir_parts and final_part is None:
+        raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | cloexec
+    step_flags = dir_flags | os.O_NOFOLLOW
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | nonblock | cloexec
+    cur_fd: int | None = os.open(anchor, dir_flags)
+    try:
+        for part in dir_parts:
+            try:
+                next_fd = os.open(part, step_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOTDIR:
+                    try:
+                        part_st = os.stat(part, dir_fd=cur_fd, follow_symlinks=False)
+                    except OSError:
+                        raise exc from None
+                    if stat.S_ISLNK(part_st.st_mode):
+                        raise OSError(
+                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                        ) from exc
+                raise
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+        if final_part is None or final_part in (".", ".."):
+            raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
+        return os.open(final_part, file_flags, dir_fd=cur_fd)
+    finally:
+        if cur_fd is not None:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
 def _expand_includes(
     element: ET.Element,
     base_dir: Path,
@@ -417,40 +486,102 @@ def _expand_includes(
                 raise ValueError("<include> element missing file attribute.")
             rel_path = Path(rel)
             raw_inc = rel_path if rel_path.is_absolute() else base_dir / rel_path
-            is_symlink = raw_inc.is_symlink()
-            if not is_symlink:
-                if rel_path.is_absolute():
-                    cur, parts = Path(rel_path.anchor), rel_path.parts[1:]
-                else:
-                    cur, parts = base_dir, rel_path.parts
-                for part in parts:
+            if _SUPPORTS_INCLUDE_DIR_FD:
+                inc_fd = _open_include_no_symlink(base_dir, rel, rel_path, raw_inc)
+                owned = True
+                try:
+                    st = os.fstat(inc_fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise OSError(errno.EINVAL, "not a regular file", str(raw_inc))
+                    inc_path = raw_inc.resolve()
+                    try:
+                        resolved_st = os.stat(inc_path)
+                    except FileNotFoundError as exc:
+                        raise OSError(
+                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                        ) from exc
+                    if (resolved_st.st_dev, resolved_st.st_ino) != (
+                        st.st_dev,
+                        st.st_ino,
+                    ):
+                        raise OSError(
+                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                        )
+                    if inc_path in _active:
+                        raise ValueError(f"MJCF include cycle detected: {rel!r}")
+                    if _depth + 1 > _MAX_INCLUDE_DEPTH:
+                        raise ValueError(
+                            f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
+                        )
+                    _state["files"] += 1
+                    if _state["files"] > _MAX_INCLUDE_FILES:
+                        raise ValueError(
+                            f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
+                        )
+                    fh = os.fdopen(inc_fd, "rb")
+                    owned = False
+                    with fh:
+                        inc_bytes = fh.read(MAX_JSON_FILE_BYTES + 1)
+                finally:
+                    if owned:
+                        try:
+                            os.close(inc_fd)
+                        except OSError:
+                            pass
+                if len(inc_bytes) > MAX_JSON_FILE_BYTES:
+                    raise ValueError(
+                        f"file exceeds maximum size ({MAX_JSON_FILE_BYTES} bytes)"
+                    )
+            else:
+                cur, dir_parts, final_part = _split_include_path(
+                    base_dir, rel, rel_path
+                )
+                for part in dir_parts:
                     cur = cur / part
                     try:
                         st = os.lstat(cur)
                     except FileNotFoundError:
-                        break
+                        raise FileNotFoundError(
+                            errno.ENOENT,
+                            f"MJCF include file not found: {rel!r}",
+                            str(raw_inc),
+                        ) from None
                     if stat.S_ISLNK(st.st_mode):
-                        is_symlink = True
-                        break
-            if is_symlink:
-                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc))
-            inc_path = raw_inc.resolve()
-            if inc_path in _active:
-                raise ValueError(f"MJCF include cycle detected: {rel!r}")
-            if _depth + 1 > _MAX_INCLUDE_DEPTH:
-                raise ValueError(
-                    f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
+                        raise OSError(
+                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                        )
+                    if not stat.S_ISDIR(st.st_mode):
+                        raise NotADirectoryError(
+                            errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(raw_inc)
+                        )
+                if final_part is None or final_part in (".", ".."):
+                    raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
+                cur = cur / final_part
+                try:
+                    final_st = os.lstat(cur)
+                except FileNotFoundError:
+                    raise FileNotFoundError(
+                        errno.ENOENT,
+                        f"MJCF include file not found: {rel!r}",
+                        str(raw_inc),
+                    ) from None
+                if stat.S_ISLNK(final_st.st_mode):
+                    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc))
+                inc_path = raw_inc.resolve()
+                if inc_path in _active:
+                    raise ValueError(f"MJCF include cycle detected: {rel!r}")
+                if _depth + 1 > _MAX_INCLUDE_DEPTH:
+                    raise ValueError(
+                        f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
+                    )
+                _state["files"] += 1
+                if _state["files"] > _MAX_INCLUDE_FILES:
+                    raise ValueError(
+                        f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
+                    )
+                inc_bytes = read_regular_file_bytes(
+                    raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
                 )
-            _state["files"] += 1
-            if _state["files"] > _MAX_INCLUDE_FILES:
-                raise ValueError(
-                    f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
-                )
-            if not inc_path.exists():
-                raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
-            inc_bytes = read_regular_file_bytes(
-                raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
-            )
             inc_root = ET.fromstring(inc_bytes)
             if inc_root.tag not in ("mujoco", "mujocoinclude"):
                 raise ValueError(
@@ -478,6 +609,23 @@ def _expand_includes(
 _GEOM_NO_FROMTO_TAG = "#geom_no_fromto"
 _SITE_NO_FROMTO_TAG = "#site_no_fromto"
 _ACTUATOR_DEFAULT_TAGS = ("general", "motor", "position", "velocity")
+_KNOWN_ACTUATOR_TAGS = frozenset(
+    {
+        "general",
+        "motor",
+        "position",
+        "velocity",
+        "intvelocity",
+        "orientation",
+        "pid",
+        "damper",
+        "cylinder",
+        "muscle",
+        "adhesion",
+        "dcmotor",
+        "plugin",
+    }
+)
 
 
 def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
@@ -1146,19 +1294,7 @@ def _geom_spec(
             f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
         )
 
-    pair_friction = _floats(pair_attrs.get("friction")) if pair_attrs else []
-    if pair_attrs and "friction" in pair_attrs and not pair_friction:
-        raise ValueError(
-            f"MJCF contact pair for geom {name!r} has empty friction "
-            f"{pair_attrs.get('friction')!r}."
-        )
-    if len(pair_friction) > 5 or not all(
-        math.isfinite(v) and v >= 0.0 for v in pair_friction
-    ):
-        raise ValueError(
-            f"MJCF contact pair for geom {name!r} requires at most 5 finite non-negative "
-            f"friction values, got {pair_friction!r}."
-        )
+    pair_mu = _pair_friction_mu(pair_attrs, name) if pair_attrs else None
     geom_friction = _floats(attrs.get("friction"))
     if "friction" in attrs and not geom_friction:
         raise ValueError(
@@ -1171,9 +1307,8 @@ def _geom_spec(
             f"MJCF {gtype} geom {name!r} requires at most 3 finite non-negative friction "
             f"values, got {geom_friction!r}."
         )
-    if pair_friction:
-        mu = pair_friction[0]
-        mu2 = pair_friction[1] if len(pair_friction) >= 2 else pair_friction[0]
+    if pair_mu is not None:
+        mu, mu2 = pair_mu
     elif pair_attrs is not None:
         mu = 1.0
         mu2 = 1.0
@@ -1205,21 +1340,50 @@ def _geom_spec(
     return collidable, collision_xml, meta
 
 
+def _pair_friction_mu(
+    attrs: dict[str, str], geom_name: str
+) -> tuple[float, float] | None:
+    if "friction" not in attrs:
+        return None
+    pair_friction = _floats(attrs.get("friction"))
+    if not pair_friction:
+        raise ValueError(
+            f"MJCF contact pair for geom {geom_name!r} has empty friction "
+            f"{attrs.get('friction')!r}."
+        )
+    if len(pair_friction) > 5 or not all(
+        math.isfinite(v) and v >= 0.0 for v in pair_friction
+    ):
+        raise ValueError(
+            f"MJCF contact pair for geom {geom_name!r} requires at most 5 finite "
+            f"non-negative friction values, got {pair_friction!r}."
+        )
+    mu = pair_friction[0]
+    mu2 = pair_friction[1] if len(pair_friction) >= 2 else pair_friction[0]
+    return (mu, mu2)
+
+
 def _collect_external_pair_overrides(
     root: ET.Element,
     defaults: dict[str, dict[str, dict[str, str]]],
     robot_geom_names: set[str],
+    non_robot_dynamic_geom_names: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, str]]:
-    """Return robot geom name -> merged <pair> attributes for pairs with non-robot geoms.
+    """Return robot geom name -> merged <pair> attributes for pairs with world geoms.
 
     Supported primitive robot geoms (including contype="0" conaffinity="0") are
     opted into world collisions with <self_collide>false</self_collide> to match
     livingproof-sim-mujoco. External <contact><pair geom1="..." geom2="..."/>
-    entries (for example G1 feet against a worldbody "floor" plane) still supply
+    entries against worldbody geoms, static non-robot body geoms, or undeclared
+    scene geoms (for example G1 feet against a "floor" plane) still supply
     contact overrides such as friction. Pairs between two robot geoms are
-    self-collision pairs and must not override world-contact attributes.
+    self-collision pairs, and pairs against geoms inside non-robot dynamic
+    (jointed) <body> subtrees are not world pairs; neither promotes a robot
+    geom into world collisions or overrides world friction. Conflicting
+    explicit friction overrides for the same robot geom fail loudly.
     """
     overrides: dict[str, dict[str, str]] = {}
+    friction_by_geom: dict[str, tuple[float, float]] = {}
     for contact_block in root.findall("contact"):
         for pair_el in contact_block.findall("pair"):
             attrs = _merged_attrs(pair_el, "pair", defaults, "")
@@ -1232,6 +1396,18 @@ def _collect_external_pair_overrides(
             if g1_robot == g2_robot:
                 continue
             robot_geom = geom1 if g1_robot else geom2
+            partner_geom = geom2 if g1_robot else geom1
+            if partner_geom in non_robot_dynamic_geom_names:
+                continue
+            pair_mu = _pair_friction_mu(attrs, robot_geom)
+            if pair_mu is not None:
+                prev_mu = friction_by_geom.get(robot_geom)
+                if prev_mu is not None and prev_mu != pair_mu:
+                    raise ValueError(
+                        f"MJCF contact pairs for robot geom {robot_geom!r} specify "
+                        f"conflicting friction values: {prev_mu!r} vs {pair_mu!r}."
+                    )
+                friction_by_geom[robot_geom] = pair_mu
             existing = overrides.get(robot_geom)
             if existing is None or ("friction" not in existing and "friction" in attrs):
                 overrides[robot_geom] = attrs
@@ -1513,15 +1689,21 @@ def translate_robot(
     seen_joint_names: set[str] = set()
     seen_geom_names: set[str] = set()
     robot_geom_names: set[str] = set()
+    non_robot_dynamic_geom_names: set[str] = set()
     seen_world_geom_names: set[str] = set()
     seen_world_joint_names: set[str] = set()
     if worldbodies:
         seen_world_site_names: set[str] = set()
 
         def _collect_robot_geom_names(
-            b_el: ET.Element, inherited_cls: str, in_robot: bool
+            b_el: ET.Element, inherited_cls: str, in_robot: bool, in_dynamic: bool
         ) -> None:
             cur_in_robot = in_robot or (b_el is base_el)
+            cur_in_dynamic = (
+                False
+                if cur_in_robot
+                else (in_dynamic or any(c.tag in ("joint", "freejoint") for c in b_el))
+            )
             cur_cls = b_el.get("childclass") or inherited_cls
             for g_el in b_el.findall("geom"):
                 g_name = _merged_attrs(g_el, "geom", defaults, cur_cls).get("name")
@@ -1534,6 +1716,8 @@ def translate_robot(
                     seen_world_geom_names.add(g_name)
                     if cur_in_robot:
                         robot_geom_names.add(g_name)
+                    elif cur_in_dynamic:
+                        non_robot_dynamic_geom_names.add(g_name)
             for s_el in b_el.findall("site"):
                 s_name = s_el.get("name")
                 if s_name:
@@ -1561,7 +1745,9 @@ def translate_robot(
                         )
                     seen_world_joint_names.add(j_name)
             for child_b in b_el.findall("body"):
-                _collect_robot_geom_names(child_b, cur_cls, cur_in_robot)
+                _collect_robot_geom_names(
+                    child_b, cur_cls, cur_in_robot, cur_in_dynamic
+                )
 
         for worldbody in worldbodies:
             for g_el in worldbody.findall("geom"):
@@ -1583,20 +1769,26 @@ def translate_robot(
                         )
                     seen_world_site_names.add(s_name)
             for top_body in worldbody.findall("body"):
-                _collect_robot_geom_names(top_body, "", False)
+                _collect_robot_geom_names(top_body, "", False, False)
     used_joint_names: set[str] = set(seen_world_joint_names)
     joint_names_by_el: dict[ET.Element, str] = {}
     used_geom_names: set[str] = (
         set(seen_world_geom_names) if worldbodies else set(robot_geom_names)
     )
     external_pair_overrides = _collect_external_pair_overrides(
-        root, defaults, robot_geom_names
+        root, defaults, robot_geom_names, non_robot_dynamic_geom_names
     )
     world_excluded_bodies = _collect_world_excluded_bodies(root)
 
     actuator_elements: list[ET.Element] = []
     for act_block in root.findall("actuator"):
-        actuator_elements.extend(list(act_block))
+        for act_el in act_block:
+            if act_el.tag not in _KNOWN_ACTUATOR_TAGS:
+                raise ContractValidationError(
+                    f"Unknown MJCF <actuator> child tag {act_el.tag!r} in {model_path}.",
+                    key="robot_model",
+                )
+            actuator_elements.append(act_el)
 
     requested_act_set: set[str] = set()
     for aname in robot_model["actuators"]:
@@ -2547,115 +2739,116 @@ def translate_robot(
                 f"keyframe {keyframe_name!r} not found in MJCF {model_path}.",
                 key="robot_model",
             )
-        qpos_vals = _floats(key_el.get("qpos"))
-        base_joint_kinds = dict(qpos_joint_order)
-        world_qpos_slots: list[tuple[str | None, str, int]] = []
+        if key_el.get("qpos") is not None:
+            qpos_vals = _floats(key_el.get("qpos"))
+            base_joint_kinds = dict(qpos_joint_order)
+            world_qpos_slots: list[tuple[str | None, str, int]] = []
 
-        def _collect_world_qpos(
-            body_el: ET.Element, inherited_class: str, in_base: bool
-        ) -> None:
-            active_class = body_el.get("childclass") or inherited_class
-            inside = in_base or (body_el is base_el)
-            # MuJoCo orders all joints of a body before any joints of its child bodies.
-            for child in body_el:
-                if child.tag == "freejoint":
-                    jname = child.get("name") or ""
-                    world_qpos_slots.append((jname if inside else None, "free", 7))
-                elif child.tag == "joint":
-                    j_attrs = _merged_attrs(child, "joint", defaults, active_class)
-                    jtype = j_attrs.get("type", "hinge")
-                    explicit_name = j_attrs.get("name") or ""
-                    if jtype == "free":
-                        world_qpos_slots.append(
-                            (explicit_name if inside else None, "free", 7)
+            def _collect_world_qpos(
+                body_el: ET.Element, inherited_class: str, in_base: bool
+            ) -> None:
+                active_class = body_el.get("childclass") or inherited_class
+                inside = in_base or (body_el is base_el)
+                # MuJoCo orders all joints of a body before any joints of its child bodies.
+                for child in body_el:
+                    if child.tag == "freejoint":
+                        jname = child.get("name") or ""
+                        world_qpos_slots.append((jname if inside else None, "free", 7))
+                    elif child.tag == "joint":
+                        j_attrs = _merged_attrs(child, "joint", defaults, active_class)
+                        jtype = j_attrs.get("type", "hinge")
+                        explicit_name = j_attrs.get("name") or ""
+                        if jtype == "free":
+                            world_qpos_slots.append(
+                                (explicit_name if inside else None, "free", 7)
+                            )
+                            continue
+                        jname = (
+                            joint_names_by_el.get(child)
+                            or explicit_name
+                            or f"{body_el.get('name') or ''}_joint"
                         )
-                        continue
-                    jname = (
-                        joint_names_by_el.get(child)
-                        or explicit_name
-                        or f"{body_el.get('name') or ''}_joint"
-                    )
-                    if jtype not in ("ball", "hinge", "slide"):
+                        if jtype not in ("ball", "hinge", "slide"):
+                            raise ContractValidationError(
+                                f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
+                                key="robot_model",
+                            )
+                        width = 4 if jtype == "ball" else 1
+                        if inside and jtype in ("hinge", "slide"):
+                            world_qpos_slots.append((jname, jtype, width))
+                        else:
+                            world_qpos_slots.append((None, jtype, width))
+                for child in body_el.findall("body"):
+                    _collect_world_qpos(child, active_class, inside)
+
+            if worldbodies:
+                for worldbody_el in worldbodies:
+                    for top_body in worldbody_el.findall("body"):
+                        _collect_world_qpos(top_body, "", False)
+            else:
+                for jname, jkind in qpos_joint_order:
+                    world_qpos_slots.append((jname, jkind, 7 if jkind == "free" else 1))
+
+            cursor = 0
+            for jname, jkind, width in world_qpos_slots:
+                if jname is None:
+                    if cursor + width > len(qpos_vals):
                         raise ContractValidationError(
-                            f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
+                            f"keyframe {keyframe_name!r} qpos too short for worldbody "
+                            f"{jkind} joint.",
                             key="robot_model",
                         )
-                    width = 4 if jtype == "ball" else 1
-                    if inside and jtype in ("hinge", "slide"):
-                        world_qpos_slots.append((jname, jtype, width))
-                    else:
-                        world_qpos_slots.append((None, jtype, width))
-            for child in body_el.findall("body"):
-                _collect_world_qpos(child, active_class, inside)
-
-        if worldbodies:
-            for worldbody_el in worldbodies:
-                for top_body in worldbody_el.findall("body"):
-                    _collect_world_qpos(top_body, "", False)
-        else:
-            for jname, jkind in qpos_joint_order:
-                world_qpos_slots.append((jname, jkind, 7 if jkind == "free" else 1))
-
-        cursor = 0
-        for jname, jkind, width in world_qpos_slots:
-            if jname is None:
-                if cursor + width > len(qpos_vals):
-                    raise ContractValidationError(
-                        f"keyframe {keyframe_name!r} qpos too short for worldbody "
-                        f"{jkind} joint.",
-                        key="robot_model",
+                    cursor += width
+                    continue
+                if jkind == "free":
+                    if cursor + 7 > len(qpos_vals):
+                        raise ContractValidationError(
+                            f"keyframe {keyframe_name!r} qpos too short for free joint.",
+                            key="robot_model",
+                        )
+                    base_pos = (
+                        qpos_vals[cursor],
+                        qpos_vals[cursor + 1],
+                        qpos_vals[cursor + 2],
                     )
-                cursor += width
-                continue
-            if jkind == "free":
-                if cursor + 7 > len(qpos_vals):
-                    raise ContractValidationError(
-                        f"keyframe {keyframe_name!r} qpos too short for free joint.",
-                        key="robot_model",
+                    free_qpos = qpos_vals[cursor : cursor + 7]
+                    if not all(math.isfinite(v) for v in free_qpos):
+                        raise ValueError(
+                            f"MJCF keyframe {keyframe_name!r} has non-finite base pose from free joint "
+                            f"qpos: {tuple(free_qpos)!r}."
+                        )
+                    raw_quat = (
+                        qpos_vals[cursor + 3],
+                        qpos_vals[cursor + 4],
+                        qpos_vals[cursor + 5],
+                        qpos_vals[cursor + 6],
                     )
-                base_pos = (
-                    qpos_vals[cursor],
-                    qpos_vals[cursor + 1],
-                    qpos_vals[cursor + 2],
-                )
-                free_qpos = qpos_vals[cursor : cursor + 7]
-                if not all(math.isfinite(v) for v in free_qpos):
+                    if max(abs(v) for v in raw_quat) == 0.0:
+                        raise ValueError(
+                            f"MJCF keyframe {keyframe_name!r} has zero quaternion in free joint qpos."
+                        )
+                    base_quat = quat_normalize(raw_quat)
+                    cursor += 7
+                else:
+                    if cursor >= len(qpos_vals):
+                        raise ContractValidationError(
+                            f"keyframe {keyframe_name!r} qpos too short for joint {jname!r}.",
+                            key="robot_model",
+                        )
+                    if not math.isfinite(qpos_vals[cursor]):
+                        raise ValueError(
+                            f"MJCF keyframe {keyframe_name!r} has non-finite qpos for joint "
+                            f"{jname!r}: {qpos_vals[cursor]!r}."
+                        )
+                    if jname in base_joint_kinds:
+                        initial_joint_positions[jname] = qpos_vals[cursor]
+                    cursor += 1
+            for idx, val in enumerate(qpos_vals):
+                if not math.isfinite(val):
                     raise ValueError(
-                        f"MJCF keyframe {keyframe_name!r} has non-finite base pose from free joint "
-                        f"qpos: {tuple(free_qpos)!r}."
+                        f"MJCF keyframe {keyframe_name!r} has non-finite qpos at "
+                        f"index {idx}: {val!r}."
                     )
-                raw_quat = (
-                    qpos_vals[cursor + 3],
-                    qpos_vals[cursor + 4],
-                    qpos_vals[cursor + 5],
-                    qpos_vals[cursor + 6],
-                )
-                if max(abs(v) for v in raw_quat) == 0.0:
-                    raise ValueError(
-                        f"MJCF keyframe {keyframe_name!r} has zero quaternion in free joint qpos."
-                    )
-                base_quat = quat_normalize(raw_quat)
-                cursor += 7
-            else:
-                if cursor >= len(qpos_vals):
-                    raise ContractValidationError(
-                        f"keyframe {keyframe_name!r} qpos too short for joint {jname!r}.",
-                        key="robot_model",
-                    )
-                if not math.isfinite(qpos_vals[cursor]):
-                    raise ValueError(
-                        f"MJCF keyframe {keyframe_name!r} has non-finite qpos for joint "
-                        f"{jname!r}: {qpos_vals[cursor]!r}."
-                    )
-                if jname in base_joint_kinds:
-                    initial_joint_positions[jname] = qpos_vals[cursor]
-                cursor += 1
-        for idx, val in enumerate(qpos_vals):
-            if not math.isfinite(val):
-                raise ValueError(
-                    f"MJCF keyframe {keyframe_name!r} has non-finite qpos at "
-                    f"index {idx}: {val!r}."
-                )
         if key_el.get("ctrl") is not None:
             ctrl_vals = _floats(key_el.get("ctrl"))
             if len(ctrl_vals) < len(actuator_elements):
