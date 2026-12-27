@@ -19866,9 +19866,14 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
         world_ramp_above, ext, start="above"
     ) == pytest.approx(expected_above, abs=1e-12)
 
-    # flat_inside within 1 mm below a flat top still snaps vertically when a pitched ramp overlaps.
+    # flat_inside within 1 mm below a flat top still snaps vertically when a pitched ramp competes.
+    ramp_at_flat = {
+        **ramp,
+        "name": "ramp-at-flat",
+        "centre": [0.0, 0.0, 0.2991 - hz / normal[2]],
+    }
     world_flat_and_ramp = {
-        "geometry": [ramp, step],
+        "geometry": [ramp_at_flat, step],
         "places": [{"name": "p", "type": "pose", "position": [0.0, 0.0, 0.2991]}],
     }
     assert realization.probe_start(
