@@ -4917,12 +4917,14 @@ class ScreencastRecorder:
         self._done = True
         self._paused_server_started = False
         paused_server_started = False
+        attempted_paused_run = False
         promoted_path: Path | None = None
         result_written = False
         try:
             if not self._encoder.frames and self._ticks == 0 and server is not None:
                 # No control period ran, so the camera has not rendered yet. Running
                 # the server paused renders the start pose without advancing time.
+                attempted_paused_run = True
                 try:
                     paused_server_started = bool(server.run(False, 0, True))
                 except (SystemExit, KeyboardInterrupt):
@@ -4930,7 +4932,9 @@ class ScreencastRecorder:
                     raise
                 self._paused_server_started = paused_server_started
             if not self._encoder.frames:
-                if self._ticks == 0:
+                if attempted_paused_run and not paused_server_started:
+                    wait_s = 0.0
+                elif self._ticks == 0:
                     wait_s = getattr(
                         self._sc, "FIRST_FRAME_WAIT_S", self._sc.FRAME_WAIT_S
                     )
@@ -4971,6 +4975,12 @@ class ScreencastRecorder:
                 elif saved is not None:
                     self._encoder.encode(saved, late_time_s)
             if not self._encoder.frames:
+                if attempted_paused_run and not paused_server_started:
+                    raise _CategorizedWorkerError(
+                        "Gazebo server.run() returned False before rendering "
+                        "start-pose frame",
+                        category="server_run_failed",
+                    )
                 raise _CategorizedWorkerError(
                     self._missing_image_error(), category="screencast_no_image"
                 )
@@ -5703,6 +5713,8 @@ def main() -> None:
                 except BaseException:
                     if installed_sigterm:
                         _ignore_sigterm()
+                    with suppress(BaseException):
+                        cast.abort()
                     raise
             else:
                 if installed_sigterm:

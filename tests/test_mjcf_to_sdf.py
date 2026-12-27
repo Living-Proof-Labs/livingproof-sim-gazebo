@@ -6110,3 +6110,257 @@ def test_make_post_update_populates_angacc_when_available():
 
     s_err = _run(_RaisingAngAccLink())
     assert "angacc boom" in str(s_err["error"])
+
+
+def test_expand_includes_rejects_symlink_and_allows_resolved_absolute(tmp_path):
+    import errno
+    import hashlib
+
+    from livingproof_sim_gazebo.mjcf_to_sdf import translate_robot
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside = outside_dir / "part.xml"
+    outside.write_text(
+        '<mujocoinclude><worldbody><body name="base"><freejoint/></body></worldbody></mujocoinclude>',
+        encoding="utf-8",
+    )
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+
+    # Symlink to a regular file is rejected via O_NOFOLLOW.
+    sym = model_dir / "sym.xml"
+    sym.symlink_to(outside)
+    wrapper_sym = model_dir / "wrapper_sym.xml"
+    wrapper_sym.write_text(
+        '<mujoco><include file="sym.xml"/></mujoco>', encoding="utf-8"
+    )
+    with pytest.raises(OSError) as exc_sym:
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(wrapper_sym),
+                "sha256": hashlib.sha256(wrapper_sym.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+    assert exc_sym.value.errno == errno.ELOOP
+
+    # Dangling symlink is also rejected via O_NOFOLLOW rather than FileNotFoundError.
+    dangling = model_dir / "dangling.xml"
+    dangling.symlink_to(outside_dir / "missing.xml")
+    wrapper_dangling = model_dir / "wrapper_dangling.xml"
+    wrapper_dangling.write_text(
+        '<mujoco><include file="dangling.xml"/></mujoco>', encoding="utf-8"
+    )
+    with pytest.raises(OSError) as exc_dangling:
+        translate_robot(
+            {
+                "format": "mjcf",
+                "path": str(wrapper_dangling),
+                "sha256": hashlib.sha256(wrapper_dangling.read_bytes()).hexdigest(),
+                "base_body": "base",
+                "actuators": [],
+                "sensors": [],
+            }
+        )
+    assert exc_dangling.value.errno == errno.ELOOP
+
+    # Resolved absolute include path (used by G1/Go1/T1 wrappers) remains allowed.
+    wrapper_abs = model_dir / "wrapper_abs.xml"
+    wrapper_abs.write_text(
+        f'<mujoco><include file="{outside.resolve().as_posix()}"/></mujoco>',
+        encoding="utf-8",
+    )
+    tr = translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(wrapper_abs),
+            "sha256": hashlib.sha256(wrapper_abs.read_bytes()).hexdigest(),
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert tr.base_body == "base"
+
+
+def test_actuator_default_preserves_document_order_between_general_and_shortcut(
+    tmp_path,
+):
+    xml = """<mujoco model="act_order">
+  <default>
+    <default class="a">
+      <position kp="50" forcerange="-10 10" inheritrange="1"/>
+      <motor forcerange="-99 99"/>
+      <general forcerange="-20 20" ctrlrange="-2 2"/>
+    </default>
+    <default class="b">
+      <general kp="10" forcerange="-5 5"/>
+      <position kp="40" forcerange="-15 15"/>
+    </default>
+    <default class="c">
+      <position kp="25" forcerange="-30 30"/>
+      <default class="c_child">
+        <general kp="60"/>
+      </default>
+    </default>
+  </default>
+  <worldbody>
+    <body name="base">
+      <freejoint/>
+      <body name="l1"><joint name="j1" type="hinge" axis="0 1 0" range="-1 1"/></body>
+      <body name="l2"><joint name="j2" type="hinge" axis="0 1 0" range="-1 1"/></body>
+      <body name="l3"><joint name="j3" type="hinge" axis="0 1 0"/></body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="pa" class="a" joint="j1"/>
+    <position name="pb" class="b" joint="j2"/>
+    <position name="pc" class="c_child" joint="j3"/>
+  </actuator>
+</mujoco>
+"""
+    tr = _translate_xml(tmp_path, xml, actuators=["pa", "pb", "pc"])
+    by_name = {a["name"]: a for a in tr.actuators}
+    assert by_name["pa"]["kp"] == pytest.approx(50.0)
+    assert by_name["pa"]["forcerange"] == pytest.approx([-20.0, 20.0])
+    assert by_name["pa"]["ctrlrange"] == pytest.approx([-2.0, 2.0])
+    assert by_name["pb"]["kp"] == pytest.approx(40.0)
+    assert by_name["pb"]["forcerange"] == pytest.approx([-15.0, 15.0])
+    assert by_name["pc"]["kp"] == pytest.approx(60.0)
+    assert by_name["pc"]["forcerange"] == pytest.approx([-30.0, 30.0])
+
+
+def test_site_fromto_resolution_and_validation(tmp_path):
+    xml = """<mujoco model="site_fromto">
+  <default>
+    <site pos="1 2 3"/>
+    <default class="ft">
+      <site fromto="0 0 0 0 0 2"/>
+    </default>
+  </default>
+  <worldbody>
+    <body name="base">
+      <freejoint/>
+      <site name="cap" type="capsule" size="0.01" fromto="1 0 0 3 0 0"/>
+      <site name="omitted" size="0.01" fromto="0 2 0 0 6 0"/>
+      <site name="sph_inherited" class="ft" type="sphere"/>
+    </body>
+  </worldbody>
+  <sensor>
+    <rangefinder name="rf_cap" site="cap"/>
+    <rangefinder name="rf_omitted" site="omitted"/>
+    <rangefinder name="rf_sph" site="sph_inherited"/>
+  </sensor>
+</mujoco>
+"""
+    tr = _translate_xml(tmp_path, xml, sensors=["rf_cap", "rf_omitted", "rf_sph"])
+    by_name = {s["name"]: s for s in tr.sensors}
+    assert by_name["rf_cap"]["local_pos"] == pytest.approx([2.0, 0.0, 0.0])
+    assert by_name["rf_cap"]["local_quat"] == pytest.approx(
+        [0.7071067811865476, 0.0, 0.7071067811865476, 0.0]
+    )
+    assert by_name["rf_omitted"]["local_pos"] == pytest.approx([0.0, 4.0, 0.0])
+    assert by_name["rf_sph"]["local_pos"] == pytest.approx([1.0, 2.0, 3.0])
+
+    bad_sphere = """<mujoco><worldbody><body name="base"><freejoint/>
+      <site name="bad" type="sphere" fromto="1 0 0 3 0 0"/>
+    </body></worldbody></mujoco>"""
+    with pytest.raises(ValueError, match="type 'sphere' cannot use fromto"):
+        _translate_xml(tmp_path, bad_sphere)
+
+    bad_zero = """<mujoco><worldbody><body name="base"><freejoint/>
+      <site name="z" type="capsule" fromto="1 0 0 1 0 0"/>
+    </body></worldbody></mujoco>"""
+    with pytest.raises(ValueError, match="finite positive fromto length"):
+        _translate_xml(tmp_path, bad_zero)
+
+
+def test_non_rangefinder_sensor_cutoff_validation(tmp_path):
+    def _xml(sensor_tag: str, extra: str = "") -> str:
+        return (
+            '<mujoco><worldbody><body name="base"><freejoint/>'
+            '<site name="imu"/></body></worldbody>'
+            f"<sensor>{sensor_tag}{extra}</sensor></mujoco>"
+        )
+
+    for tag, sname in (
+        ('<accelerometer name="s" site="imu" cutoff="{c}"/>', "s"),
+        ('<gyro name="s" site="imu" cutoff="{c}"/>', "s"),
+        ('<velocimeter name="s" site="imu" cutoff="{c}"/>', "s"),
+        ('<framepos name="s" objtype="site" objname="imu" cutoff="{c}"/>', "s"),
+        (
+            (
+                '<framepos name="s" objtype="site" objname="imu" reftype="body" '
+                'refname="world" cutoff="{c}"/>'
+            ),
+            "s",
+        ),
+    ):
+        for bad in ("nan", "inf", "abc"):
+            with pytest.raises(ValueError, match="finite cutoff"):
+                _translate_xml(tmp_path, _xml(tag.format(c=bad)), sensors=[sname])
+        with pytest.raises(ValueError, match="does not support positive cutoff"):
+            _translate_xml(tmp_path, _xml(tag.format(c="1.5")), sensors=[sname])
+        for ok in ("0", "-1.0"):
+            tr = _translate_xml(tmp_path, _xml(tag.format(c=ok)), sensors=[sname])
+            assert "cutoff" not in tr.sensors[0]
+
+    # Unrequested sensor with positive cutoff does not break translation.
+    tr = _translate_xml(
+        tmp_path,
+        _xml(
+            '<accelerometer name="req" site="imu"/>',
+            '<gyro name="unused" site="imu" cutoff="2.0"/>',
+        ),
+        sensors=["req"],
+    )
+    assert [s["name"] for s in tr.sensors] == ["req"]
+
+
+def test_actuator_rejects_unsupported_dynamics_gain_bias_and_activation_attrs(tmp_path):
+    base = (
+        '<mujoco><worldbody><body name="base"><freejoint/>'
+        '<body name="c"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        "</body></worldbody><actuator>{act}</actuator></mujoco>"
+    )
+    for act_xml, match in (
+        ('<position name="a" joint="j" dyntype="filterexact"/>', "dyntype"),
+        ('<position name="a" joint="j" timeconst="0.2"/>', "timeconst"),
+        ('<position name="a" joint="j" timeconst="nan"/>', "timeconst"),
+        ('<position name="a" joint="j" gaintype="user"/>', "gaintype"),
+        ('<position name="a" joint="j" biastype="muscle"/>', "biastype"),
+        ('<motor name="a" joint="j" biastype="affine"/>', "biastype"),
+        ('<position name="a" joint="j" dynprm="0.2"/>', "dynprm"),
+        ('<position name="a" joint="j" gainprm="1 0 0"/>', "gainprm"),
+        ('<position name="a" joint="j" biasprm="0 -10 0"/>', "biasprm"),
+        ('<position name="a" joint="j" actrange="0 1"/>', "actrange"),
+        ('<position name="a" joint="j" actlimited="true"/>', "actlimited"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _translate_xml(tmp_path, base.format(act=act_xml), actuators=["a"])
+
+    # Inherited unsupported attribute from <default><general .../></default> fails too.
+    inherited = (
+        '<mujoco><default><general dyntype="integrator"/></default>'
+        '<worldbody><body name="base"><freejoint/>'
+        '<body name="c"><joint name="j" type="hinge" axis="0 1 0"/></body>'
+        '</body></worldbody><actuator><position name="a" joint="j"/></actuator></mujoco>'
+    )
+    with pytest.raises(ValueError, match="dyntype"):
+        _translate_xml(tmp_path, inherited, actuators=["a"])
+
+    # Default/no-op values remain accepted.
+    ok_xml = base.format(
+        act=(
+            '<position name="a" joint="j" dyntype="none" timeconst="0" '
+            'gaintype="fixed" biastype="affine" actlimited="false"/>'
+            '<motor name="m" joint="j" dyntype="none" gaintype="fixed" '
+            'biastype="none" actlimited="auto"/>'
+        )
+    )
+    tr = _translate_xml(tmp_path, ok_xml, actuators=["a", "m"])
+    assert [a["name"] for a in tr.actuators] == ["a", "m"]
