@@ -38,16 +38,17 @@ be the document's `id` and `content_version`.
 
 hallway-open 0.2.0 adds `boundaries`, the region a runner ends a trial at. The
 simulator never ends a trial, so `boundaries` is checked for shape (at least 3
-floor-plane vertices, one edge per vertex, each with a non-empty `name` and a
-`kind` of `wall` or `floor-edge`) and builds nothing. A malformed `boundaries` is
-`UNSUPPORTED`. Geometry and places are unchanged, so both versions build the
-same SDF.
+floor-plane vertices, one edge per vertex, each with a unique non-empty `name`
+and a `kind` of `wall` or `floor-edge`) and builds nothing. A malformed
+`boundaries` is `UNSUPPORTED`. Geometry and places are unchanged, so both
+versions build the same SDF.
 
 hallway-corner 0.3.0 uses `livingproof-world/0.3`, which adds `traversals`
-naming existing places (`from`, `start`, `route`, `finish`). `traversals` is
-checked for shape and place references and builds nothing extra. Missing or
-malformed `traversals`, or `traversals` declared on a `livingproof-world/0.1`
-spec, raise `UNSUPPORTED`.
+naming existing places (`from` and `finish`: `segment`, `start`: `pose`,
+`route`: `polyline`), with non-empty unique traversal names and
+`from != finish`. `traversals` is checked for shape and place references and
+builds nothing extra. Missing or malformed `traversals`, or `traversals`
+declared on a `livingproof-world/0.1` spec, raise `UNSUPPORTED`.
 
 ### `livingproof-world/0.4` geometry roles and elevated places
 
@@ -110,7 +111,7 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   contacts with signed `-contact.dist`). In probe mode, Gazebo places the
   probe tangent to the supporting surface at `start` (offset by `+radius`
   along the surface normal, falling back to `spawn-centre`, the first `pose`
-  place, or `[0, 0, 0]`), whereas `livingproof-sim-mujoco` drops the probe from
+  place, or `[0, 0, 0]` for a spec without `traversals`), whereas `livingproof-sim-mujoco` drops the probe from
   `0.75` m above the `start` pose (or from `[0, 0, 0.75]` when `start` is
   omitted, without a `spawn-centre` fallback). When the probe or a
   robot collider touches multiple steps of the same stepped ramp
@@ -148,6 +149,9 @@ when no single valid realization matches:
   (naming the custom directory when one was passed).
 - When multiple `*.gazebo.json` files match the same world id and version, it
   reports `(duplicate realization files)` and instructs keeping only one.
+- When the selected (matched or sole) `*.gazebo.json` file has a missing,
+  empty, or non-string `world_id` or `world_version`, it reports the invalid
+  identity and instructs setting both to non-empty strings.
 - When the selected (matched or sole) `*.gazebo.json` file has a missing,
   empty, or non-string `world_format`, it reports the invalid `world_format`
   and instructs setting it to a non-empty string.
@@ -215,8 +219,9 @@ Each `realizations/*.gazebo.json` file allows only these keys:
 | `probe` | `radius`, `density`, `mu`, `drive`, `effort_limit`, `max_speed` |
 
 Any other key, including `geometry`, `places`, a contact margin, a surface
-layer, or an offset, is unsupported (internally, `load_realizations()` sets a
-string `_path` field that `supported()` accepts). `note` (when present) must be a string and
+layer, or an offset, is unsupported (`load_realizations()` rejects files that
+define `_path` directly and attaches a string `_path` internally that
+`supported()` accepts). `note` (when present) must be a string and
 `probe.drive` must be a non-empty string. `physics.max_step_size` must be finite
 and strictly positive, `physics.gravity` must be a JSON array (`list`) of 3 finite numbers, `surface.mu`,
 `mu2`, `kp`, `kd`, and `max_vel` must be finite and non-negative, `probe.radius`
@@ -251,10 +256,12 @@ not import those fixtures.
 The probe is a sliding sphere: three prismatic joints and no rotation. Its
 radius, density, friction, and speed limit come from the realization. It starts
 at the requested `start` pose place (or `spawn-centre`, falling back to the
-first `pose` place, or `[0.0, 0.0, 0.0]` when the spec has no `pose` place, when
+first `pose` place, or `[0.0, 0.0, 0.0]` when a spec without `traversals` such
+as `livingproof-world/0.1` has no `pose` place, when
 `start` is omitted), offset by one radius along the
 supporting surface normal (straight up on flat floors, steps, stepped ramps,
-points inside a walkable flat box within the `1e-3` m top band, and
+points inside a walkable flat box within the `1e-3` m top band, pitched-ramp
+end-cap overhangs outside `abs(rel.x) <= hx + 1e-6`, and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops
@@ -263,7 +270,9 @@ perpendicular to the nearest pitched ramp top face (requiring positive local
 height above the ramp midplane, `rel.z > 0`, evaluated with exact rationals
 near `rel.z == 0` so thin-ramp undersides do not match) when the pose is closer
 to a pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m
-of a walkable flat top, placing the probe tangent to that ramp face; and at a
+of a walkable flat top, placing the probe tangent to that ramp face — note that
+for a single steep/low ramp where `z < radius * (1 - cos(pitch_deg))`, lifting
+along the ramp normal can still penetrate a nearby floor; and at a
 ramp-to-ramp seam, choosing from `+z` and pitched ramps tying within `1e-6` m
 of the nearest face by greatest minimum signed clearance across all world
 geometry). Joint velocity
