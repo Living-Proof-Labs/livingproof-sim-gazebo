@@ -477,39 +477,119 @@ def _expand_includes(
             raise ValueError(
                 f"MJCF expanded XML element count exceeds limit ({_MAX_EXPANDED_ELEMENTS})."
             )
-    i = 0
-    while i < len(element):
-        child = element[i]
-        if child.tag == "include":
-            rel = child.get("file")
-            if not rel:
-                raise ValueError("<include> element missing file attribute.")
-            rel_path = Path(rel)
-            raw_inc = rel_path if rel_path.is_absolute() else base_dir / rel_path
-            if _SUPPORTS_INCLUDE_DIR_FD:
-                inc_fd = _open_include_no_symlink(base_dir, rel, rel_path, raw_inc)
-                owned = True
-                try:
-                    st = os.fstat(inc_fd)
-                    if not stat.S_ISREG(st.st_mode):
-                        raise OSError(errno.EINVAL, "not a regular file", str(raw_inc))
-                    inc_path = raw_inc.resolve()
+    stack: list[tuple[Any, ...]] = [("visit", element, 0, base_dir, _active, _depth)]
+    while stack:
+        frame = stack.pop()
+        if frame[0] == "splice":
+            _, parent, idx, inc_child, inc_root, p_base, p_active, p_depth = frame
+            parent.remove(inc_child)
+            inc_children = list(inc_root)
+            for offset, inc_child_el in enumerate(inc_children):
+                parent.insert(idx + offset, inc_child_el)
+            stack.append(
+                ("visit", parent, idx + len(inc_children), p_base, p_active, p_depth)
+            )
+            continue
+        _, cur_el, i, cur_base, cur_active, cur_depth = frame
+        while i < len(cur_el):
+            child = cur_el[i]
+            if child.tag == "include":
+                rel = child.get("file")
+                if not rel:
+                    raise ValueError("<include> element missing file attribute.")
+                rel_path = Path(rel)
+                raw_inc = rel_path if rel_path.is_absolute() else cur_base / rel_path
+                if _SUPPORTS_INCLUDE_DIR_FD:
+                    inc_fd = _open_include_no_symlink(cur_base, rel, rel_path, raw_inc)
+                    owned = True
                     try:
-                        resolved_st = os.stat(inc_path)
-                    except FileNotFoundError as exc:
+                        st = os.fstat(inc_fd)
+                        if not stat.S_ISREG(st.st_mode):
+                            raise OSError(
+                                errno.EINVAL, "not a regular file", str(raw_inc)
+                            )
+                        inc_path = raw_inc.resolve()
+                        try:
+                            resolved_st = os.stat(inc_path)
+                        except FileNotFoundError as exc:
+                            raise OSError(
+                                errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                            ) from exc
+                        if (resolved_st.st_dev, resolved_st.st_ino) != (
+                            st.st_dev,
+                            st.st_ino,
+                        ):
+                            raise OSError(
+                                errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                            )
+                        if inc_path in cur_active:
+                            raise ValueError(f"MJCF include cycle detected: {rel!r}")
+                        if cur_depth + 1 > _MAX_INCLUDE_DEPTH:
+                            raise ValueError(
+                                f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
+                            )
+                        _state["files"] += 1
+                        if _state["files"] > _MAX_INCLUDE_FILES:
+                            raise ValueError(
+                                f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
+                            )
+                        fh = os.fdopen(inc_fd, "rb")
+                        owned = False
+                        with fh:
+                            inc_bytes = fh.read(MAX_JSON_FILE_BYTES + 1)
+                    finally:
+                        if owned:
+                            try:
+                                os.close(inc_fd)
+                            except OSError:
+                                pass
+                    if len(inc_bytes) > MAX_JSON_FILE_BYTES:
+                        raise ValueError(
+                            f"file exceeds maximum size ({MAX_JSON_FILE_BYTES} bytes)"
+                        )
+                else:
+                    cur, dir_parts, final_part = _split_include_path(
+                        cur_base, rel, rel_path
+                    )
+                    for part in dir_parts:
+                        cur = cur / part
+                        try:
+                            st = os.lstat(cur)
+                        except FileNotFoundError:
+                            raise FileNotFoundError(
+                                errno.ENOENT,
+                                f"MJCF include file not found: {rel!r}",
+                                str(raw_inc),
+                            ) from None
+                        if stat.S_ISLNK(st.st_mode):
+                            raise OSError(
+                                errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
+                            )
+                        if not stat.S_ISDIR(st.st_mode):
+                            raise NotADirectoryError(
+                                errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(raw_inc)
+                            )
+                    if final_part is None or final_part in (".", ".."):
                         raise OSError(
-                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
-                        ) from exc
-                    if (resolved_st.st_dev, resolved_st.st_ino) != (
-                        st.st_dev,
-                        st.st_ino,
-                    ):
+                            errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc)
+                        )
+                    cur = cur / final_part
+                    try:
+                        final_st = os.lstat(cur)
+                    except FileNotFoundError:
+                        raise FileNotFoundError(
+                            errno.ENOENT,
+                            f"MJCF include file not found: {rel!r}",
+                            str(raw_inc),
+                        ) from None
+                    if stat.S_ISLNK(final_st.st_mode):
                         raise OSError(
                             errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
                         )
-                    if inc_path in _active:
+                    inc_path = raw_inc.resolve()
+                    if inc_path in cur_active:
                         raise ValueError(f"MJCF include cycle detected: {rel!r}")
-                    if _depth + 1 > _MAX_INCLUDE_DEPTH:
+                    if cur_depth + 1 > _MAX_INCLUDE_DEPTH:
                         raise ValueError(
                             f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
                         )
@@ -518,97 +598,63 @@ def _expand_includes(
                         raise ValueError(
                             f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
                         )
-                    fh = os.fdopen(inc_fd, "rb")
-                    owned = False
-                    with fh:
-                        inc_bytes = fh.read(MAX_JSON_FILE_BYTES + 1)
-                finally:
-                    if owned:
-                        try:
-                            os.close(inc_fd)
-                        except OSError:
-                            pass
-                if len(inc_bytes) > MAX_JSON_FILE_BYTES:
-                    raise ValueError(
-                        f"file exceeds maximum size ({MAX_JSON_FILE_BYTES} bytes)"
+                    inc_bytes = read_regular_file_bytes(
+                        raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
                     )
-            else:
-                cur, dir_parts, final_part = _split_include_path(
-                    base_dir, rel, rel_path
-                )
-                for part in dir_parts:
-                    cur = cur / part
-                    try:
-                        st = os.lstat(cur)
-                    except FileNotFoundError:
-                        raise FileNotFoundError(
-                            errno.ENOENT,
-                            f"MJCF include file not found: {rel!r}",
-                            str(raw_inc),
-                        ) from None
-                    if stat.S_ISLNK(st.st_mode):
-                        raise OSError(
-                            errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc)
-                        )
-                    if not stat.S_ISDIR(st.st_mode):
-                        raise NotADirectoryError(
-                            errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(raw_inc)
-                        )
-                if final_part is None or final_part in (".", ".."):
-                    raise OSError(errno.EISDIR, os.strerror(errno.EISDIR), str(raw_inc))
-                cur = cur / final_part
-                try:
-                    final_st = os.lstat(cur)
-                except FileNotFoundError:
-                    raise FileNotFoundError(
-                        errno.ENOENT,
-                        f"MJCF include file not found: {rel!r}",
-                        str(raw_inc),
-                    ) from None
-                if stat.S_ISLNK(final_st.st_mode):
-                    raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(raw_inc))
-                inc_path = raw_inc.resolve()
-                if inc_path in _active:
-                    raise ValueError(f"MJCF include cycle detected: {rel!r}")
-                if _depth + 1 > _MAX_INCLUDE_DEPTH:
+                inc_root = ET.fromstring(inc_bytes)
+                if inc_root.tag not in ("mujoco", "mujocoinclude"):
                     raise ValueError(
-                        f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
+                        f"MJCF include file {rel!r} must have root tag <mujoco> or "
+                        f"<mujocoinclude>, got <{inc_root.tag}>."
                     )
-                _state["files"] += 1
-                if _state["files"] > _MAX_INCLUDE_FILES:
+                _state["elements"] += sum(1 for _ in inc_root.iter()) - 2
+                if _state["elements"] > _MAX_EXPANDED_ELEMENTS:
                     raise ValueError(
-                        f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
+                        "MJCF expanded XML element count exceeds limit "
+                        f"({_MAX_EXPANDED_ELEMENTS})."
                     )
-                inc_bytes = read_regular_file_bytes(
-                    raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
+                stack.append(
+                    (
+                        "splice",
+                        cur_el,
+                        i,
+                        child,
+                        inc_root,
+                        cur_base,
+                        cur_active,
+                        cur_depth,
+                    )
                 )
-            inc_root = ET.fromstring(inc_bytes)
-            if inc_root.tag not in ("mujoco", "mujocoinclude"):
-                raise ValueError(
-                    f"MJCF include file {rel!r} must have root tag <mujoco> or "
-                    f"<mujocoinclude>, got <{inc_root.tag}>."
+                stack.append(
+                    (
+                        "visit",
+                        inc_root,
+                        0,
+                        inc_path.parent,
+                        cur_active | {inc_path},
+                        cur_depth + 1,
+                    )
                 )
-            _state["elements"] += sum(1 for _ in inc_root.iter()) - 2
-            if _state["elements"] > _MAX_EXPANDED_ELEMENTS:
-                raise ValueError(
-                    "MJCF expanded XML element count exceeds limit "
-                    f"({_MAX_EXPANDED_ELEMENTS})."
-                )
-            _expand_includes(
-                inc_root, inc_path.parent, _active | {inc_path}, _depth + 1, _state
-            )
-            element.remove(child)
-            for offset, inc_child in enumerate(list(inc_root)):
-                element.insert(i + offset, inc_child)
-            i += len(inc_root)
-        else:
-            _expand_includes(child, base_dir, _active, _depth, _state)
+                break
+            if len(child) > 0:
+                stack.append(("visit", cur_el, i + 1, cur_base, cur_active, cur_depth))
+                stack.append(("visit", child, 0, cur_base, cur_active, cur_depth))
+                break
             i += 1
 
 
 _GEOM_NO_FROMTO_TAG = "#geom_no_fromto"
 _SITE_NO_FROMTO_TAG = "#site_no_fromto"
 _ACTUATOR_DEFAULT_TAGS = ("general", "motor", "position", "velocity")
+_NON_JOINT_ACTUATOR_TRANSMISSION_ATTRS = (
+    "tendon",
+    "site",
+    "refsite",
+    "slidersite",
+    "cranklength",
+    "body",
+    "jointinparent",
+)
 _KNOWN_ACTUATOR_TAGS = frozenset(
     {
         "general",
@@ -691,7 +737,9 @@ def _collect_defaults_with_hierarchy(
             stack.extend(all_parent_edges.get(cur, ()))
         return False
 
-    def walk(node: ET.Element, parent_cls: str | None) -> None:
+    def _enter_default(
+        node: ET.Element, parent_cls: str | None
+    ) -> tuple[ET.Element, str | None, int, int, str]:
         nonlocal next_block_id
         cls = node.get("class", "")
         if parent_cls is not None and not cls:
@@ -706,34 +754,40 @@ def _collect_defaults_with_hierarchy(
                 parents[cls] = parent_cls
         block_id = next_block_id
         next_block_id += 1
-        own = own_by_class.setdefault(cls, {})
-        act_entries = actuator_entries_by_class.setdefault(cls, [])
-        hist = tag_history_by_class.setdefault(cls, [])
-        for child in node:
-            if child.tag == "default":
-                child_cls = child.get("class", "")
-                if child_cls != "" and (
-                    child_cls not in parents or parents[child_cls] == cls
-                ):
-                    parent_block_cutoff.setdefault(child_cls, {}).setdefault(
-                        block_id, len(hist)
-                    )
-                walk(child, cls)
-                continue
-            attrib_copy = dict(child.attrib)
-            _update_attrs(own.setdefault(child.tag, {}), attrib_copy)
-            hist.append((child.tag, attrib_copy, block_id))
-            if child.tag in _ACTUATOR_DEFAULT_TAGS:
-                act_entries.append((child.tag, attrib_copy))
-            if child.tag == "geom":
-                non_fromto = {k: v for k, v in attrib_copy.items() if k != "fromto"}
-                _update_attrs(own.setdefault(_GEOM_NO_FROMTO_TAG, {}), non_fromto)
-            elif child.tag == "site":
-                non_fromto = {k: v for k, v in attrib_copy.items() if k != "fromto"}
-                _update_attrs(own.setdefault(_SITE_NO_FROMTO_TAG, {}), non_fromto)
+        own_by_class.setdefault(cls, {})
+        actuator_entries_by_class.setdefault(cls, [])
+        tag_history_by_class.setdefault(cls, [])
+        return (node, parent_cls, 0, block_id, cls)
 
-    for node in root.findall("default"):
-        walk(node, None if node.get("class", "") == "" else "")
+    for top_node in root.findall("default"):
+        top_parent = None if top_node.get("class", "") == "" else ""
+        default_stack: list[tuple[ET.Element, str | None, int, int, str]] = [
+            _enter_default(top_node, top_parent)
+        ]
+        while default_stack:
+            node, parent_cls, idx, block_id, cls = default_stack.pop()
+            own = own_by_class[cls]
+            act_entries = actuator_entries_by_class[cls]
+            hist = tag_history_by_class[cls]
+            while idx < len(node):
+                child = node[idx]
+                if child.tag == "default":
+                    child_cls = child.get("class", "")
+                    if child_cls != "" and (
+                        child_cls not in parents or parents[child_cls] == cls
+                    ):
+                        parent_block_cutoff.setdefault(child_cls, {}).setdefault(
+                            block_id, len(hist)
+                        )
+                    default_stack.append((node, parent_cls, idx + 1, block_id, cls))
+                    default_stack.append(_enter_default(child, cls))
+                    break
+                attrib_copy = dict(child.attrib)
+                _update_attrs(own.setdefault(child.tag, {}), attrib_copy)
+                hist.append((child.tag, attrib_copy, block_id))
+                if child.tag in _ACTUATOR_DEFAULT_TAGS:
+                    act_entries.append((child.tag, attrib_copy))
+                idx += 1
 
     def _class_chain(cls: str) -> list[str]:
         chain: list[str] = []
@@ -1208,7 +1262,11 @@ def _geom_spec(
             raise ValueError(
                 f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."
             )
-        radius = sizes[0] if sizes else 0.01
+        if not sizes:
+            raise ValueError(
+                f"MJCF {gtype} geom {name!r} requires a radius size value."
+            )
+        radius = sizes[0]
     else:
         pos_l = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
         pos = (pos_l[0], pos_l[1], pos_l[2])
@@ -1235,8 +1293,10 @@ def _geom_spec(
                 f"MJCF {gtype} geom {name!r} requires 2 size values (radius, half-length) "
                 "when fromto is omitted."
             )
-        radius = sizes[0] if sizes else 0.01
-        length = (2.0 * sizes[1]) if len(sizes) >= 2 else 0.02
+        if gtype == "sphere" and not sizes:
+            raise ValueError(f"MJCF sphere geom {name!r} requires a radius size value.")
+        radius = sizes[0] if sizes else 0.0
+        length = (2.0 * sizes[1]) if len(sizes) >= 2 else 0.0
 
     if gtype == "sphere":
         if not math.isfinite(radius) or radius <= 0.0:
@@ -1387,8 +1447,10 @@ def _collect_external_pair_overrides(
     for contact_block in root.findall("contact"):
         for pair_el in contact_block.findall("pair"):
             attrs = _merged_attrs(pair_el, "pair", defaults, "")
-            geom1 = attrs.get("geom1")
-            geom2 = attrs.get("geom2")
+            raw1 = attrs.get("geom1")
+            raw2 = attrs.get("geom2")
+            geom1 = raw1.strip(_XML_WS) if raw1 is not None else None
+            geom2 = raw2.strip(_XML_WS) if raw2 is not None else None
             if not geom1 or not geom2:
                 continue
             g1_robot = geom1 in robot_geom_names
@@ -1439,19 +1501,26 @@ def _find_body_with_ancestors(
 
     matches: list[tuple[ET.Element, str, tuple[ET.Element, ...]]] = []
 
-    def search(
-        parent: ET.Element,
-        inherited_class: str,
-        ancestors: tuple[ET.Element, ...],
-    ) -> None:
-        for body in parent.findall("body"):
-            if body.get("name") == name:
-                matches.append((body, inherited_class, ancestors))
-            child_class = body.get("childclass") or inherited_class
-            search(body, child_class, (*ancestors, body))
-
     for worldbody in worldbodies:
-        search(worldbody, "", ())
+        ancestor_stack: list[ET.Element] = []
+        body_stack: list[tuple[Any, ...]] = [
+            ("enter", body, "") for body in reversed(worldbody.findall("body"))
+        ]
+        while body_stack:
+            item = body_stack.pop()
+            if item[0] == "exit":
+                ancestor_stack.pop()
+                continue
+            _, body, inherited_class = item
+            if body.get("name") == name:
+                matches.append((body, inherited_class, tuple(ancestor_stack)))
+            child_class = body.get("childclass") or inherited_class
+            children = body.findall("body")
+            if children:
+                body_stack.append(("exit",))
+                ancestor_stack.append(body)
+                for child_b in reversed(children):
+                    body_stack.append(("enter", child_b, child_class))
     if len(matches) > 1:
         suffix = f" in {model_path}" if model_path is not None else ""
         raise ContractValidationError(
@@ -1510,22 +1579,16 @@ def translate_robot(
     root = ET.fromstring(raw_model)
     if root.tag != "mujoco":
         raise ValueError(f"MJCF root element must be 'mujoco', got {root.tag!r}.")
-    _expand_includes(root, model_path.parent, frozenset({model_path.resolve()}))
+    resolved_model_path = model_path.resolve()
+    _expand_includes(root, resolved_model_path.parent, frozenset({resolved_model_path}))
 
-    compiler_attrs: dict[str, str] = {}
-    for comp_el in root.findall("compiler"):
-        compiler_attrs.update(comp_el.attrib)
-    angle_raw = compiler_attrs.get("angle", "degree")
-    angle_norm = angle_raw.strip(_XML_WS).lower()
-    if angle_norm == "degree":
-        angle_deg = True
-    elif angle_norm == "radian":
-        angle_deg = False
-    else:
-        raise ValueError(
-            f"MJCF compiler angle must be 'degree' or 'radian', got {angle_raw!r}."
-        )
-    eulerseq = _parse_eulerseq(compiler_attrs.get("eulerseq"))
+    direct_compilers = root.findall("compiler")
+    direct_compiler_ids = {id(comp_el) for comp_el in direct_compilers}
+    for comp_el in root.iter("compiler"):
+        if id(comp_el) not in direct_compiler_ids:
+            raise ValueError(
+                f"MJCF <compiler> element must be a direct child of <mujoco> in {model_path}."
+            )
 
     def _parse_bool_attr(
         raw: str | None, *, label: str, allow_auto: bool = False
@@ -1568,6 +1631,59 @@ def translate_robot(
             )
         return gear_vals[0]
 
+    compiler_attrs: dict[str, str] = {}
+    for comp_el in direct_compilers:
+        el_attrs = comp_el.attrib
+        if "angle" in el_attrs:
+            el_angle_norm = el_attrs["angle"].strip(_XML_WS).lower()
+            if el_angle_norm not in ("degree", "radian"):
+                raise ValueError(
+                    f"MJCF compiler angle must be 'degree' or 'radian', got {el_attrs['angle']!r}."
+                )
+        if "eulerseq" in el_attrs:
+            _parse_eulerseq(el_attrs["eulerseq"])
+        if "autolimits" in el_attrs:
+            _parse_bool_attr(el_attrs["autolimits"], label="MJCF compiler autolimits")
+        if "coordinate" in el_attrs:
+            el_coord_norm = el_attrs["coordinate"].strip(_XML_WS).lower()
+            if el_coord_norm not in ("local", "global"):
+                raise ValueError(
+                    f"Unsupported MJCF compiler coordinate {el_attrs['coordinate']!r}; only 'local' is supported."
+                )
+        if "inertiafromgeom" in el_attrs:
+            el_ifg_norm = el_attrs["inertiafromgeom"].strip(_XML_WS).lower()
+            if el_ifg_norm not in ("auto", "false", "true"):
+                raise ValueError(
+                    f"Unsupported MJCF compiler inertiafromgeom {el_attrs['inertiafromgeom']!r}; "
+                    "only 'auto' and 'false' are supported."
+                )
+        for bool_comp_attr in ("balanceinertia", "fusestatic", "alignfree"):
+            if bool_comp_attr in el_attrs:
+                _parse_bool_attr(
+                    el_attrs[bool_comp_attr], label=f"MJCF compiler {bool_comp_attr}"
+                )
+        for min_comp_attr in ("boundmass", "boundinertia"):
+            if min_comp_attr in el_attrs:
+                raw_min = el_attrs[min_comp_attr]
+                (min_val,) = _floats(raw_min, 1)
+                if not math.isfinite(min_val) or min_val < 0.0:
+                    raise ValueError(
+                        f"MJCF compiler {min_comp_attr} must be finite and non-negative, got {raw_min!r}."
+                    )
+        if "settotalmass" in el_attrs:
+            raw_total = el_attrs["settotalmass"]
+            (total_mass_val,) = _floats(raw_total, 1)
+            if not math.isfinite(total_mass_val):
+                raise ValueError(
+                    f"MJCF compiler settotalmass must be finite, got {raw_total!r}."
+                )
+        compiler_attrs.update(el_attrs)
+
+    angle_raw = compiler_attrs.get("angle", "degree")
+    angle_norm = angle_raw.strip(_XML_WS).lower()
+    angle_deg = angle_norm == "degree"
+    eulerseq = _parse_eulerseq(compiler_attrs.get("eulerseq"))
+
     autolimits_attr = compiler_attrs.get("autolimits")
     autolimits = (
         True
@@ -1600,10 +1716,6 @@ def translate_robot(
         raw_min = compiler_attrs.get(min_comp_attr)
         if raw_min is not None:
             (min_val,) = _floats(raw_min, 1)
-            if not math.isfinite(min_val) or min_val < 0.0:
-                raise ValueError(
-                    f"MJCF compiler {min_comp_attr} must be finite and non-negative, got {raw_min!r}."
-                )
             if min_val > 0.0:
                 raise ValueError(
                     f"Unsupported MJCF compiler {min_comp_attr}={raw_min!r}; "
@@ -1612,10 +1724,6 @@ def translate_robot(
     settotalmass_raw = compiler_attrs.get("settotalmass")
     if settotalmass_raw is not None:
         (total_mass_val,) = _floats(settotalmass_raw, 1)
-        if not math.isfinite(total_mass_val):
-            raise ValueError(
-                f"MJCF compiler settotalmass must be finite, got {settotalmass_raw!r}."
-            )
         if total_mass_val > 0.0:
             raise ValueError(
                 f"Unsupported MJCF compiler settotalmass={settotalmass_raw!r}; "
@@ -1639,6 +1747,9 @@ def translate_robot(
                     key="robot_model",
                 )
             for body in worldbody.iter("body"):
+                childclass = body.get("childclass")
+                if childclass and childclass not in defaults:
+                    raise ValueError(f"Unknown MJCF default class {childclass!r}.")
                 bname = body.get("name")
                 if bname:
                     if bname == "world":
@@ -1695,59 +1806,65 @@ def translate_robot(
     if worldbodies:
         seen_world_site_names: set[str] = set()
 
-        def _collect_robot_geom_names(
-            b_el: ET.Element, inherited_cls: str, in_robot: bool, in_dynamic: bool
-        ) -> None:
-            cur_in_robot = in_robot or (b_el is base_el)
-            cur_in_dynamic = (
-                False
-                if cur_in_robot
-                else (in_dynamic or any(c.tag in ("joint", "freejoint") for c in b_el))
-            )
-            cur_cls = b_el.get("childclass") or inherited_cls
-            for g_el in b_el.findall("geom"):
-                g_name = _merged_attrs(g_el, "geom", defaults, cur_cls).get("name")
-                if g_name:
-                    if g_name in seen_world_geom_names:
-                        raise ContractValidationError(
-                            f"duplicate MJCF geom name {g_name!r} in {model_path}.",
-                            key="robot_model",
-                        )
-                    seen_world_geom_names.add(g_name)
-                    if cur_in_robot:
-                        robot_geom_names.add(g_name)
-                    elif cur_in_dynamic:
-                        non_robot_dynamic_geom_names.add(g_name)
-            for s_el in b_el.findall("site"):
-                s_name = s_el.get("name")
-                if s_name:
-                    if s_name in seen_world_site_names:
-                        raise ContractValidationError(
-                            f"duplicate MJCF site name {s_name!r} in {model_path}.",
-                            key="robot_model",
-                        )
-                    seen_world_site_names.add(s_name)
-            for j_el in b_el:
-                if j_el.tag == "freejoint":
-                    j_name = j_el.get("name") or ""
-                elif j_el.tag == "joint":
-                    j_name = (
-                        _merged_attrs(j_el, "joint", defaults, cur_cls).get("name")
-                        or ""
+        def _collect_robot_geom_names(root_body: ET.Element) -> None:
+            stack: list[tuple[ET.Element, str, bool, bool]] = [
+                (root_body, "", False, False)
+            ]
+            while stack:
+                b_el, inherited_cls, in_robot, in_dynamic = stack.pop()
+                cur_in_robot = in_robot or (b_el is base_el)
+                cur_in_dynamic = (
+                    False
+                    if cur_in_robot
+                    else (
+                        in_dynamic or any(c.tag in ("joint", "freejoint") for c in b_el)
                     )
-                else:
-                    continue
-                if j_name:
-                    if j_name in seen_world_joint_names:
-                        raise ContractValidationError(
-                            f"duplicate MJCF joint name {j_name!r} in {model_path}.",
-                            key="robot_model",
-                        )
-                    seen_world_joint_names.add(j_name)
-            for child_b in b_el.findall("body"):
-                _collect_robot_geom_names(
-                    child_b, cur_cls, cur_in_robot, cur_in_dynamic
                 )
+                cur_cls = b_el.get("childclass") or inherited_cls
+                for g_el in b_el.findall("geom"):
+                    g_name = _merged_attrs(g_el, "geom", defaults, cur_cls).get("name")
+                    if g_name:
+                        if g_name in seen_world_geom_names:
+                            raise ContractValidationError(
+                                f"duplicate MJCF geom name {g_name!r} in {model_path}.",
+                                key="robot_model",
+                            )
+                        seen_world_geom_names.add(g_name)
+                        if cur_in_robot:
+                            robot_geom_names.add(g_name)
+                        elif cur_in_dynamic:
+                            non_robot_dynamic_geom_names.add(g_name)
+                for s_el in b_el.findall("site"):
+                    s_cls = s_el.get("class")
+                    if s_cls and s_cls not in defaults:
+                        raise ValueError(f"Unknown MJCF default class {s_cls!r}.")
+                    s_name = s_el.get("name")
+                    if s_name:
+                        if s_name in seen_world_site_names:
+                            raise ContractValidationError(
+                                f"duplicate MJCF site name {s_name!r} in {model_path}.",
+                                key="robot_model",
+                            )
+                        seen_world_site_names.add(s_name)
+                for j_el in b_el:
+                    if j_el.tag == "freejoint":
+                        j_name = j_el.get("name") or ""
+                    elif j_el.tag == "joint":
+                        j_name = (
+                            _merged_attrs(j_el, "joint", defaults, cur_cls).get("name")
+                            or ""
+                        )
+                    else:
+                        continue
+                    if j_name:
+                        if j_name in seen_world_joint_names:
+                            raise ContractValidationError(
+                                f"duplicate MJCF joint name {j_name!r} in {model_path}.",
+                                key="robot_model",
+                            )
+                        seen_world_joint_names.add(j_name)
+                for child_b in reversed(b_el.findall("body")):
+                    stack.append((child_b, cur_cls, cur_in_robot, cur_in_dynamic))
 
         for worldbody in worldbodies:
             for g_el in worldbody.findall("geom"):
@@ -1760,6 +1877,9 @@ def translate_robot(
                         )
                     seen_world_geom_names.add(g_name)
             for s_el in worldbody.findall("site"):
+                s_cls = s_el.get("class")
+                if s_cls and s_cls not in defaults:
+                    raise ValueError(f"Unknown MJCF default class {s_cls!r}.")
                 s_name = s_el.get("name")
                 if s_name:
                     if s_name in seen_world_site_names:
@@ -1769,7 +1889,7 @@ def translate_robot(
                         )
                     seen_world_site_names.add(s_name)
             for top_body in worldbody.findall("body"):
-                _collect_robot_geom_names(top_body, "", False, False)
+                _collect_robot_geom_names(top_body)
     used_joint_names: set[str] = set(seen_world_joint_names)
     joint_names_by_el: dict[ET.Element, str] = {}
     used_geom_names: set[str] = (
@@ -1828,6 +1948,18 @@ def translate_robot(
                 "supported types are 'motor', 'position', 'velocity'.",
                 key="robot_model",
             )
+        for bad_trn_attr in _NON_JOINT_ACTUATOR_TRANSMISSION_ATTRS:
+            if bad_trn_attr in attrs:
+                raise ContractValidationError(
+                    f"Unsupported MJCF transmission attribute {bad_trn_attr!r} on "
+                    f"actuator {aname!r}; only joint transmissions are supported.",
+                    key="robot_model",
+                )
+        if "lengthrange" in attrs:
+            _parse_range(
+                attrs["lengthrange"],
+                label=f"MJCF actuator {aname!r} lengthrange",
+            )
         jname = attrs.get("joint")
         if not jname:
             continue
@@ -1872,6 +2004,8 @@ def translate_robot(
         else:
             unlimited_effort_joints.add(jname)
 
+    explicit_joint_names: set[str] = set()
+
     def walk_body(
         body_el: ET.Element,
         parent_name: str | None,
@@ -1879,7 +2013,16 @@ def translate_robot(
         parent_quat: tuple[float, float, float, float],
         inherited_class: str,
         is_base: bool,
-    ) -> None:
+    ) -> list[
+        tuple[
+            ET.Element,
+            str | None,
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            str,
+            bool,
+        ]
+    ]:
         nonlocal base_has_freejoint
         name = body_el.get("name")
         if not name:
@@ -1937,6 +2080,11 @@ def translate_robot(
             "local_pos": [0.0, 0.0, 0.0],
             "local_quat": [1.0, 0.0, 0.0, 0.0],
         }
+        if len(body_el.findall("inertial")) > 1:
+            raise ContractValidationError(
+                f"duplicate MJCF <inertial> element on body {name!r} in {model_path}.",
+                key="robot_model",
+            )
         # In MuJoCo, objtype/reftype="body" refers to the inertial frame (xipos/ximat);
         # "xbody" refers to the body origin frame (xpos/xquat). When <inertial> is
         # absent, we fall back to the origin rather than deriving CoM from geoms.
@@ -2153,6 +2301,7 @@ def translate_robot(
                 continue
             if explicit_name:
                 jname = explicit_name
+                explicit_joint_names.add(explicit_name)
             else:
                 jname = f"{name}_joint"
                 if jname in used_joint_names:
@@ -2329,12 +2478,32 @@ def translate_robot(
                 }
             )
 
-        for sub_body in body_el.findall("body"):
-            walk_body(sub_body, name, body_pos, body_quat, active_class, False)
+        return [
+            (sub_body, name, body_pos, body_quat, active_class, False)
+            for sub_body in reversed(body_el.findall("body"))
+        ]
 
-    walk_body(
-        base_el, None, (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0), base_inherited_class, True
-    )
+    body_stack: list[
+        tuple[
+            ET.Element,
+            str | None,
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            str,
+            bool,
+        ]
+    ] = [
+        (
+            base_el,
+            None,
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            base_inherited_class,
+            True,
+        )
+    ]
+    while body_stack:
+        body_stack.extend(walk_body(*body_stack.pop()))
 
     joints_by_name = {j["name"]: j for j in joints_meta}
     actuators_by_name: dict[str, dict[str, Any]] = {}
@@ -2353,6 +2522,7 @@ def translate_robot(
             not aname
             or aname not in requested_act_set
             or not jname
+            or jname not in explicit_joint_names
             or jname not in joints_by_name
         ):
             continue
@@ -2526,7 +2696,9 @@ def translate_robot(
     sensors_by_name: dict[str, dict[str, Any]] = {}
     for sensor_block in root.findall("sensor"):
         for s_el in sensor_block:
-            sname = s_el.get("name")
+            stype = s_el.tag
+            s_attrs = _merged_attrs(s_el, stype, defaults, "")
+            sname = s_attrs.get("name")
             if not sname:
                 continue
             if sname in seen_sensor_names:
@@ -2535,8 +2707,6 @@ def translate_robot(
                     key="robot_model",
                 )
             seen_sensor_names.add(sname)
-            stype = s_el.tag
-            s_attrs = _merged_attrs(s_el, stype, defaults, "")
             if stype in ("velocimeter", "gyro", "accelerometer"):
                 site_name = s_attrs.get("site")
                 if site_name and site_name in sites_by_name:
@@ -2744,47 +2914,54 @@ def translate_robot(
             base_joint_kinds = dict(qpos_joint_order)
             world_qpos_slots: list[tuple[str | None, str, int]] = []
 
-            def _collect_world_qpos(
-                body_el: ET.Element, inherited_class: str, in_base: bool
-            ) -> None:
-                active_class = body_el.get("childclass") or inherited_class
-                inside = in_base or (body_el is base_el)
-                # MuJoCo orders all joints of a body before any joints of its child bodies.
-                for child in body_el:
-                    if child.tag == "freejoint":
-                        jname = child.get("name") or ""
-                        world_qpos_slots.append((jname if inside else None, "free", 7))
-                    elif child.tag == "joint":
-                        j_attrs = _merged_attrs(child, "joint", defaults, active_class)
-                        jtype = j_attrs.get("type", "hinge")
-                        explicit_name = j_attrs.get("name") or ""
-                        if jtype == "free":
+            def _collect_world_qpos(root_body: ET.Element) -> None:
+                qpos_stack: list[tuple[ET.Element, str, bool]] = [
+                    (root_body, "", False)
+                ]
+                while qpos_stack:
+                    body_el, inherited_class, in_base = qpos_stack.pop()
+                    active_class = body_el.get("childclass") or inherited_class
+                    inside = in_base or (body_el is base_el)
+                    # MuJoCo orders all joints of a body before any joints of its child bodies.
+                    for child in body_el:
+                        if child.tag == "freejoint":
+                            jname = child.get("name") or ""
                             world_qpos_slots.append(
-                                (explicit_name if inside else None, "free", 7)
+                                (jname if inside else None, "free", 7)
                             )
-                            continue
-                        jname = (
-                            joint_names_by_el.get(child)
-                            or explicit_name
-                            or f"{body_el.get('name') or ''}_joint"
-                        )
-                        if jtype not in ("ball", "hinge", "slide"):
-                            raise ContractValidationError(
-                                f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
-                                key="robot_model",
+                        elif child.tag == "joint":
+                            j_attrs = _merged_attrs(
+                                child, "joint", defaults, active_class
                             )
-                        width = 4 if jtype == "ball" else 1
-                        if inside and jtype in ("hinge", "slide"):
-                            world_qpos_slots.append((jname, jtype, width))
-                        else:
-                            world_qpos_slots.append((None, jtype, width))
-                for child in body_el.findall("body"):
-                    _collect_world_qpos(child, active_class, inside)
+                            jtype = j_attrs.get("type", "hinge")
+                            explicit_name = j_attrs.get("name") or ""
+                            if jtype == "free":
+                                world_qpos_slots.append(
+                                    (explicit_name if inside else None, "free", 7)
+                                )
+                                continue
+                            jname = (
+                                joint_names_by_el.get(child)
+                                or explicit_name
+                                or f"{body_el.get('name') or ''}_joint"
+                            )
+                            if jtype not in ("ball", "hinge", "slide"):
+                                raise ContractValidationError(
+                                    f"Unsupported MJCF joint type {jtype!r} on joint {jname!r}.",
+                                    key="robot_model",
+                                )
+                            width = 4 if jtype == "ball" else 1
+                            if inside and jtype in ("hinge", "slide"):
+                                world_qpos_slots.append((jname, jtype, width))
+                            else:
+                                world_qpos_slots.append((None, jtype, width))
+                    for child in reversed(body_el.findall("body")):
+                        qpos_stack.append((child, active_class, inside))
 
             if worldbodies:
                 for worldbody_el in worldbodies:
                     for top_body in worldbody_el.findall("body"):
-                        _collect_world_qpos(top_body, "", False)
+                        _collect_world_qpos(top_body)
             else:
                 for jname, jkind in qpos_joint_order:
                     world_qpos_slots.append((jname, jkind, 7 if jkind == "free" else 1))

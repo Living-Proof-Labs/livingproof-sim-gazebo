@@ -7420,3 +7420,273 @@ def test_mjcf_fromto_pairs_keyframe_include_defaults_and_actuator_tags(
             with pytest.raises(OSError) as exc_swap:
                 mjcf_to_sdf.translate_robot(_model(wrapper_swap))
             assert exc_swap.value.errno == errno.ELOOP
+
+
+def test_mjcf_recursion_compiler_defaults_inertial_geom_actuator_and_pair_hardening(
+    tmp_path,
+):
+    from livingproof_sim_gazebo import mjcf_to_sdf
+    from livingproof_sim_gazebo.mjcf_to_sdf import ContractValidationError
+
+    # 1. Deep XML, <default>, and <body> nesting (> Python recursion limit 1000).
+    depth = 1200
+    deep_xml = (
+        "<mujoco>"
+        + "<a>" * depth
+        + "</a>" * depth
+        + '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+    )
+    _translate_xml(tmp_path, deep_xml)
+
+    deep_default_xml = (
+        "<mujoco>"
+        + "".join(f'<default class="d{i}">' for i in range(depth))
+        + '<geom size="0.1"/>'
+        + "</default>" * depth
+        + '<worldbody><body name="base"><freejoint/>'
+        f'<geom name="g" class="d{depth - 1}" type="sphere"/>'
+        "</body></worldbody></mujoco>"
+    )
+    tr_def = _translate_xml(tmp_path, deep_default_xml)
+    assert tr_def.colliders[0]["params"]["radius"] == pytest.approx(0.1)
+
+    deep_body_xml = (
+        "<mujoco><worldbody>"
+        + '<body name="base"><freejoint/>'
+        + "".join(
+            f'<body name="b{i}"><joint name="j{i}" type="hinge" axis="0 1 0"/>'
+            for i in range(depth)
+        )
+        + "</body>" * (depth + 1)
+        + "</worldbody>"
+        f'<keyframe><key name="k" qpos="0 0 0 1 0 0 0 {" ".join(["0"] * depth)}"/></keyframe>'
+        "</mujoco>"
+    )
+    tr_body = _translate_xml(tmp_path, deep_body_xml, keyframe="k")
+    assert len(tr_body.joints) == depth
+
+    deep_base_xml = (
+        "<mujoco><worldbody>"
+        + "".join(f'<body name="anc{i}">' for i in range(depth))
+        + '<body name="base"><freejoint/></body>'
+        + "</body>" * depth
+        + "</worldbody></mujoco>"
+    )
+    tr_base = _translate_xml(tmp_path, deep_base_xml)
+    assert tr_base.base_pose == (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+
+    # 2. Per-element <compiler> syntax/domain validation and non-root rejection.
+    masked_invalid = [
+        ('<compiler angle="bogus"/>', '<compiler angle="radian"/>', "compiler angle"),
+        ('<compiler eulerseq="BAD"/>', '<compiler eulerseq="xyz"/>', "eulerseq"),
+        (
+            '<compiler autolimits="maybe"/>',
+            '<compiler autolimits="true"/>',
+            "autolimits",
+        ),
+        (
+            '<compiler coordinate="bogus"/>',
+            '<compiler coordinate="local"/>',
+            "coordinate",
+        ),
+        (
+            '<compiler inertiafromgeom="bogus"/>',
+            '<compiler inertiafromgeom="false"/>',
+            "inertiafromgeom",
+        ),
+        (
+            '<compiler balanceinertia="maybe"/>',
+            '<compiler balanceinertia="false"/>',
+            "balanceinertia",
+        ),
+        ('<compiler boundmass="-1"/>', '<compiler boundmass="0"/>', "boundmass"),
+        (
+            '<compiler boundinertia="nan"/>',
+            '<compiler boundinertia="0"/>',
+            "boundinertia",
+        ),
+        (
+            '<compiler settotalmass="nan"/>',
+            '<compiler settotalmass="-1"/>',
+            "settotalmass",
+        ),
+    ]
+    for first, second, match in masked_invalid:
+        xml = (
+            f"<mujoco>{first}{second}"
+            '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+        )
+        with pytest.raises(ValueError, match=match):
+            _translate_xml(tmp_path, xml)
+
+    # Valid-in-MuJoCo unsupported flags reset by a later <compiler> remain accepted.
+    override_xml = (
+        '<mujoco><compiler coordinate="global" inertiafromgeom="true" '
+        'balanceinertia="true" fusestatic="true" alignfree="true" '
+        'boundmass="0.01" boundinertia="0.01" settotalmass="5.0"/>'
+        '<compiler coordinate="local" inertiafromgeom="false" '
+        'balanceinertia="false" fusestatic="false" alignfree="false" '
+        'boundmass="0" boundinertia="0" settotalmass="-1"/>'
+        '<worldbody><body name="base"><freejoint/></body></worldbody></mujoco>'
+    )
+    _translate_xml(tmp_path, override_xml)
+
+    bad_inc = tmp_path / "nested_compiler.xml"
+    bad_inc.write_text(
+        '<mujocoinclude><compiler angle="bogus"/><body name="base"><freejoint/></body></mujocoinclude>',
+        encoding="utf-8",
+    )
+    non_root_comp = (
+        '<mujoco><worldbody><include file="nested_compiler.xml"/></worldbody></mujoco>'
+    )
+    with pytest.raises(ValueError, match="direct child of <mujoco>"):
+        _translate_xml(tmp_path, non_root_comp)
+
+    # 3. Unknown childclass on <body> and class on <site>/unnamed <sensor>.
+    unknown_class_cases = [
+        '<mujoco><worldbody><body name="base" childclass="missing"><freejoint/></body></worldbody></mujoco>',
+        '<mujoco><default class="ok"><geom size="0.1"/></default><worldbody><body name="base" childclass="missing"><freejoint/><geom name="g" class="ok" type="sphere"/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="other" childclass="missing"/><body name="base"><freejoint/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><site name="ws" class="missing"/><body name="base"><freejoint/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="base"><freejoint/><site class="missing"/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="base"><freejoint/><site name="s1"/></body></worldbody><sensor><gyro class="missing" site="s1"/></sensor></mujoco>',
+    ]
+    for xml in unknown_class_cases:
+        with pytest.raises(ValueError, match="Unknown MJCF default class 'missing'"):
+            _translate_xml(tmp_path, xml)
+
+    # 4. Non-joint actuator transmission attributes and lengthrange validation.
+    for attr in (
+        'tendon="t1"',
+        'site="s1"',
+        'refsite="rs1"',
+        'slidersite="ss1"',
+        'cranklength="0.2"',
+        'body="arm"',
+        'jointinparent="jp"',
+    ):
+        xml = (
+            '<mujoco><worldbody><body name="base"><freejoint/>'
+            '<body name="arm"><joint name="j1" type="hinge" axis="0 1 0"/></body>'
+            "</body></worldbody><actuator>"
+            f'<motor name="m" joint="j1" {attr}/>'
+            "</actuator></mujoco>"
+        )
+        with pytest.raises(ContractValidationError, match="transmission attribute"):
+            _translate_xml(tmp_path, xml, actuators=["m"])
+
+    # Inherited from <default> and without joint attribute also fail clearly.
+    inh_trn_xml = (
+        '<mujoco><default><general tendon="t_def"/></default>'
+        '<worldbody><body name="base"><freejoint/>'
+        '<body name="arm"><joint name="j1" type="hinge" axis="0 1 0"/></body>'
+        '</body></worldbody><actuator><motor name="m"/></actuator></mujoco>'
+    )
+    with pytest.raises(ContractValidationError, match="transmission attribute"):
+        _translate_xml(tmp_path, inh_trn_xml, actuators=["m"])
+
+    for bad_lr in ("5 -5", "nan 1", "1"):
+        lr_xml = (
+            '<mujoco><worldbody><body name="base"><freejoint/>'
+            '<body name="arm"><joint name="j1" type="hinge" axis="0 1 0"/></body>'
+            f'</body></worldbody><actuator><motor name="m" joint="j1" lengthrange="{bad_lr}"/>'
+            "</actuator></mujoco>"
+        )
+        with pytest.raises(ValueError, match="lengthrange|expected 2 numbers"):
+            _translate_xml(tmp_path, lr_xml, actuators=["m"])
+
+    ok_lr_xml = (
+        '<mujoco><worldbody><body name="base"><freejoint/>'
+        '<body name="arm"><joint name="j1" type="hinge" axis="0 1 0"/></body>'
+        '</body></worldbody><actuator><motor name="m" joint="j1" lengthrange="0 1"/>'
+        "</actuator></mujoco>"
+    )
+    _translate_xml(tmp_path, ok_lr_xml, actuators=["m"])
+
+    # 5. Actuator cannot bind to synthesized unnamed joint name.
+    synth_xml = (
+        '<mujoco><worldbody><body name="base"><freejoint/>'
+        '<body name="arm"><joint type="hinge" axis="0 1 0"/></body>'
+        '</body></worldbody><actuator><motor name="m" joint="arm_joint"/></actuator></mujoco>'
+    )
+    with pytest.raises(ContractValidationError, match="actuator 'm' not found"):
+        _translate_xml(tmp_path, synth_xml, actuators=["m"])
+
+    # 6. Duplicate <inertial> elements fail translation.
+    dup_inertial_xml = (
+        '<mujoco><worldbody><body name="base"><freejoint/>'
+        '<inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>'
+        '<inertial pos="nan 0 0" mass="-5" diaginertia="-1 -1 -1"/>'
+        "</body></worldbody></mujoco>"
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF <inertial>"):
+        _translate_xml(tmp_path, dup_inertial_xml)
+
+    # 7. Missing geom size fails instead of defaulting to 0.01.
+    for geom_xml in (
+        '<geom name="g" type="sphere"/>',
+        '<geom name="g"/>',
+        '<geom name="g" type="capsule" fromto="0 0 0 0 0 1"/>',
+        '<geom name="g" type="cylinder" fromto="0 0 0 0 0 1"/>',
+    ):
+        xml = f'<mujoco><worldbody><body name="base"><freejoint/>{geom_xml}</body></worldbody></mujoco>'
+        with pytest.raises(ValueError, match="requires a radius size value"):
+            _translate_xml(tmp_path, xml)
+
+    # 8. Symlinked root model resolves relative <include> against target directory.
+    real_dir = tmp_path / "real"
+    link_dir = tmp_path / "link"
+    real_dir.mkdir()
+    link_dir.mkdir()
+    (real_dir / "part.xml").write_text(
+        '<mujocoinclude><geom name="g" type="sphere" size="0.05"/></mujocoinclude>',
+        encoding="utf-8",
+    )
+    real_main = real_dir / "main.xml"
+    real_main.write_text(
+        '<mujoco><worldbody><body name="base"><freejoint/><include file="part.xml"/></body></worldbody></mujoco>',
+        encoding="utf-8",
+    )
+    link_main = link_dir / "main.xml"
+    link_main.symlink_to(real_main)
+    sha = hashlib.sha256(real_main.read_bytes()).hexdigest()
+    tr_sym = mjcf_to_sdf.translate_robot(
+        {
+            "format": "mjcf",
+            "path": str(link_main),
+            "sha256": sha,
+            "base_body": "base",
+            "actuators": [],
+            "sensors": [],
+        }
+    )
+    assert [c["name"] for c in tr_sym.colliders] == ["g"]
+
+    # 9. <contact><pair> strips XML whitespace on geom1/geom2.
+    pair_ws_xml = (
+        '<mujoco><worldbody><geom name="floor" type="plane" size="1 1 0.1"/>'
+        '<body name="base"><freejoint/>'
+        '<geom name="foot" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></worldbody>"
+        '<contact><pair geom1=" foot " geom2="\tfloor\n" friction="0.6"/>'
+        '<exclude body1=" world " body2=" base "/></contact></mujoco>'
+    )
+    tr_pair_ws = _translate_xml(tmp_path, pair_ws_xml)
+    assert [c["name"] for c in tr_pair_ws.colliders] == ["foot"]
+
+    # 10. Sensor name inherits from <default> (lookup and duplicate check).
+    sensor_def_xml = (
+        '<mujoco><default><default class="sc"><rangefinder name="rf_def" site="s1"/></default></default>'
+        '<worldbody><body name="base"><freejoint/><site name="s1"/></body></worldbody>'
+        '<sensor><rangefinder class="sc"/></sensor></mujoco>'
+    )
+    tr_sdef = _translate_xml(tmp_path, sensor_def_xml, sensors=["rf_def"])
+    assert [s["name"] for s in tr_sdef.sensors] == ["rf_def"]
+
+    sensor_dup_xml = (
+        '<mujoco><default><default class="sc"><rangefinder name="rf_def" site="s1"/></default></default>'
+        '<worldbody><body name="base"><freejoint/><site name="s1"/></body></worldbody>'
+        '<sensor><rangefinder class="sc"/><rangefinder class="sc"/></sensor></mujoco>'
+    )
+    with pytest.raises(ContractValidationError, match="duplicate MJCF sensor name"):
+        _translate_xml(tmp_path, sensor_dup_xml)
