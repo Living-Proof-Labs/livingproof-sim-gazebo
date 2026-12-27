@@ -84,7 +84,7 @@ jobs:
           path: dist/
           retention-days: 14
       - name: Publish and verify the tested release assets
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@443714d1a9baed67e8274e3f8bb2da7241939d95 # v10.0.57
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@b9b651f15cc11d167a4cd07d6f977e5ef9233636 # v10.0.58
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           asset-policy: strict
@@ -128,7 +128,7 @@ jobs:
       - run: task setup
         timeout-minutes: 25
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@706cbb547971a96ad7423bf88f48a6564dc874a8 # v2.9.4
+        uses: Living-Proof-Labs/living-proof-labs.github.io@519c77a7574705a0e33cf7d784a337514b6ddb02 # v2.9.5
         with:
           destination: artifacts/docs-brand.css
       - run: task docs -- --release artifacts/manual-release.json
@@ -239,7 +239,7 @@ jobs:
           tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
           test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@706cbb547971a96ad7423bf88f48a6564dc874a8 # v2.9.4
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@519c77a7574705a0e33cf7d784a337514b6ddb02 # v2.9.5
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -291,6 +291,6 @@ jobs:
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@706cbb547971a96ad7423bf88f48a6564dc874a8 # v2.9.4
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@519c77a7574705a0e33cf7d784a337514b6ddb02 # v2.9.5
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
