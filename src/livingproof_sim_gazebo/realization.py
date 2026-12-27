@@ -21,7 +21,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import uuid
 from collections import UserString
 from collections.abc import Collection, Sequence
@@ -31,9 +30,10 @@ from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 from livingproof_sim_gazebo._worker_errors import (
-    MAX_WAIT_SLICE,
+    MAX_JSON_FILE_BYTES,
     linux_pdeathsig_command,
     mask_stop_signals,
+    read_bounded_worker_stdout,
     read_regular_file_text,
     signal_process_group,
     strict_json_loads,
@@ -3228,9 +3228,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                text=False,
                 env=env,
                 start_new_session=True,
             )
@@ -3240,24 +3238,9 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 "(category=world_worker_launch_error)"
             ) from None
         try:
-            remaining = float(timeout)
-            if remaining <= MAX_WAIT_SLICE:
-                stdout, _stderr = proc.communicate(timeout=remaining)
-            else:
-                deadline = time.monotonic() + remaining
-                while True:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        raise subprocess.TimeoutExpired(
-                            getattr(proc, "args", "world_worker"), timeout
-                        )
-                    slice_timeout = min(left, MAX_WAIT_SLICE)
-                    try:
-                        stdout, _stderr = proc.communicate(timeout=slice_timeout)
-                        break
-                    except subprocess.TimeoutExpired:
-                        if slice_timeout == left or time.monotonic() >= deadline:
-                            raise
+            raw_stdout = read_bounded_worker_stdout(
+                proc, float(timeout), MAX_JSON_FILE_BYTES, label="world worker"
+            )
         except subprocess.TimeoutExpired:
             with mask_stop_signals():
                 with suppress(OSError):
@@ -3265,7 +3248,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 with suppress(
                     subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
                 ):
-                    proc.communicate(timeout=5)
+                    proc.wait(timeout=5)
             raise RuntimeError(
                 f"Gazebo world worker timed out after {timeout:g}s "
                 "(category=world_worker_timeout)"
@@ -3277,7 +3260,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 with suppress(
                     subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
                 ):
-                    proc.communicate(timeout=5)
+                    proc.wait(timeout=5)
             raise RuntimeError(
                 "Gazebo world worker I/O failed (category=world_worker_io_error)"
             ) from None
@@ -3288,7 +3271,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 with suppress(
                     subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
                 ):
-                    proc.communicate(timeout=5)
+                    proc.wait(timeout=5)
             raise
         finally:
             for stream_name in ("stdout", "stderr"):
@@ -3305,6 +3288,16 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             f"Gazebo world worker failed "
             f"(category=world_worker_exit, rc={proc.returncode})"
         )
+    if isinstance(raw_stdout, (bytes, bytearray)):
+        try:
+            stdout = raw_stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            raise RuntimeError(
+                "Gazebo world worker returned invalid JSON "
+                "(category=world_worker_invalid_json)"
+            ) from None
+    else:
+        stdout = raw_stdout
     lines = stdout.strip().splitlines()
     if not lines:
         raise RuntimeError(

@@ -1936,10 +1936,48 @@ def translate_robot(
                 limited_attr if limited_attr is not None else autolimits
             ) and has_range
             lo, hi = (range_lo, range_hi) if limited else (-1e6, 1e6)
-            if jname in unlimited_effort_joints:
-                effort = max(1e6, joint_effort_by_joint.get(jname, 0.0))
+            actfrc_limited_attr = _parse_bool_attr(
+                j_attrs.get("actuatorfrclimited"),
+                label=f"MJCF joint {jname!r} actuatorfrclimited",
+                allow_auto=True,
+            )
+            has_actfrc_range = "actuatorfrcrange" in j_attrs
+            if has_actfrc_range:
+                actfrc_lo, actfrc_hi = _parse_range(
+                    j_attrs["actuatorfrcrange"],
+                    label=f"MJCF joint {jname!r} actuatorfrcrange",
+                )
             else:
-                effort = joint_effort_by_joint.get(jname, 1e6)
+                actfrc_lo, actfrc_hi = -1e6, 1e6
+            if actfrc_limited_attr is True and not has_actfrc_range:
+                raise ValueError(
+                    f"MJCF joint {jname!r} sets actuatorfrclimited='true' without "
+                    "actuatorfrcrange."
+                )
+            actfrc_limited = (
+                (actfrc_limited_attr if actfrc_limited_attr is not None else autolimits)
+                and has_actfrc_range
+                and (actfrc_limited_attr is True or actfrc_lo < actfrc_hi)
+            )
+            if actfrc_limited:
+                actfrc_effort = max(abs(actfrc_lo), abs(actfrc_hi))
+                actfrc_range_meta = [actfrc_lo, actfrc_hi]
+            else:
+                actfrc_effort = None
+                actfrc_range_meta = [-1e6, 1e6]
+            if jname in unlimited_effort_joints:
+                if actfrc_effort is not None:
+                    effort = actfrc_effort
+                else:
+                    effort = max(1e6, joint_effort_by_joint.get(jname, 0.0))
+            elif jname in joint_effort_by_joint:
+                effort = (
+                    min(joint_effort_by_joint[jname], actfrc_effort)
+                    if actfrc_effort is not None
+                    else joint_effort_by_joint[jname]
+                )
+            else:
+                effort = actfrc_effort if actfrc_effort is not None else 1e6
             sdf_jtype = "revolute" if jtype == "hinge" else "prismatic"
             sdf_jname = jname
             while sdf_jname in all_link_names or sdf_jname in used_sdf_joint_names:
@@ -1970,6 +2008,8 @@ def translate_robot(
                     "range": [range_lo, range_hi],
                     "has_range": has_range,
                     "limited": limited,
+                    "actuatorfrclimited": actfrc_limited,
+                    "actuatorfrcrange": actfrc_range_meta,
                     "damping": damping,
                     "friction": friction,
                 }

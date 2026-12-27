@@ -6630,3 +6630,166 @@ def test_fullinertia_body_frame_and_unrequested_rangefinder_cutoff(tmp_path):
         ),
         abs=1e-12,
     )
+
+
+def test_joint_actuatorfrcrange(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    from livingproof_sim_gazebo._robot_worker import compute_joint_torques
+
+    # Joint actuatorfrcrange (implicit auto with autolimits="true", default inheritance,
+    # no degree scaling, asymmetric torque clamping after actuator forcerange & gear,
+    # free joint ignored, and degenerate "0 0" unlimited under auto).
+    xml = """<mujoco>
+      <compiler angle="degree" autolimits="true"/>
+      <default>
+        <default class="g1_arm"><joint actuatorfrcrange="-25 25"/></default>
+      </default>
+      <worldbody>
+        <body name="base">
+          <freejoint name="root" actuatorfrcrange="-1 1"/>
+          <body name="b_auto">
+            <joint name="j_auto" type="hinge" class="g1_arm" axis="0 1 0"/>
+          </body>
+          <body name="b_asym">
+            <joint name="j_asym" type="hinge" axis="0 1 0" actuatorfrcrange="-10 50"/>
+          </body>
+          <body name="b_cap">
+            <joint name="j_cap" type="hinge" axis="0 1 0" actuatorfrcrange="-30 30"/>
+          </body>
+          <body name="b_lower">
+            <joint name="j_lower" type="hinge" axis="0 1 0" actuatorfrcrange="-100 100"/>
+          </body>
+          <body name="b_zero_auto">
+            <joint name="j_zero_auto" type="hinge" axis="0 1 0" actuatorfrcrange="0 0"/>
+          </body>
+          <body name="b_zero_true">
+            <joint name="j_zero_true" type="hinge" axis="0 1 0"
+                   actuatorfrclimited="true" actuatorfrcrange="0 0"/>
+          </body>
+          <body name="b_false">
+            <joint name="j_false" type="hinge" axis="0 1 0"
+                   actuatorfrclimited="false" actuatorfrcrange="-5 5"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="m_auto" joint="j_auto"/>
+        <motor name="m_asym" joint="j_asym"/>
+        <motor name="m_cap1" joint="j_cap" forcerange="-20 20" gear="2"/>
+        <motor name="m_cap2" joint="j_cap" forcerange="-20 20"/>
+        <motor name="m_lower" joint="j_lower" forcerange="-15 15"/>
+        <motor name="m_zero_auto" joint="j_zero_auto"/>
+        <motor name="m_zero_true" joint="j_zero_true"/>
+        <motor name="m_false" joint="j_false"/>
+      </actuator>
+    </mujoco>"""
+    tr = _translate_xml(
+        tmp_path,
+        xml,
+        actuators=[
+            "m_auto",
+            "m_asym",
+            "m_cap1",
+            "m_cap2",
+            "m_lower",
+            "m_zero_auto",
+            "m_zero_true",
+            "m_false",
+        ],
+    )
+    root = ET.fromstring(tr.sdf)
+    efforts = {
+        j.attrib["name"]: float(j.find("./axis/limit/effort").text)
+        for j in root.findall(".//joint")
+    }
+    assert efforts["j_auto"] == pytest.approx(25.0)
+    assert efforts["j_asym"] == pytest.approx(50.0)
+    assert efforts["j_cap"] == pytest.approx(30.0)
+    assert efforts["j_lower"] == pytest.approx(15.0)
+    assert efforts["j_zero_auto"] == pytest.approx(1e6)
+    assert efforts["j_zero_true"] == pytest.approx(0.0)
+    assert efforts["j_false"] == pytest.approx(1e6)
+
+    by_name = {j["name"]: j for j in tr.joints}
+    assert by_name["j_auto"]["actuatorfrclimited"] is True
+    assert by_name["j_auto"]["actuatorfrcrange"] == [-25.0, 25.0]
+    assert by_name["j_zero_auto"]["actuatorfrclimited"] is False
+    assert by_name["j_zero_true"]["actuatorfrclimited"] is True
+    assert by_name["j_zero_true"]["actuatorfrcrange"] == [0.0, 0.0]
+    assert by_name["j_false"]["actuatorfrclimited"] is False
+
+    states = {j["name"]: (0.0, 0.0) for j in tr.joints}
+    torques = compute_joint_torques(
+        tr.actuators,
+        {
+            "m_auto": 100.0,
+            "m_asym": -40.0,
+            "m_cap1": 20.0,
+            "m_cap2": 10.0,
+            "m_lower": 100.0,
+            "m_zero_auto": 500.0,
+            "m_zero_true": 50.0,
+            "m_false": 40.0,
+        },
+        states,
+        joints_meta=tr.joints,
+    )
+    assert torques["j_auto"] == pytest.approx(25.0)
+    assert torques["j_asym"] == pytest.approx(-10.0)
+    assert torques["j_cap"] == pytest.approx(30.0)
+    assert torques["j_lower"] == pytest.approx(15.0)
+    assert torques["j_zero_auto"] == pytest.approx(500.0)
+    assert torques["j_zero_true"] == pytest.approx(0.0)
+    assert torques["j_false"] == pytest.approx(40.0)
+
+    # autolimits="false" leaves omitted/auto actuatorfrclimited unlimited.
+    xml_no_auto = """<mujoco>
+      <compiler autolimits="false"/>
+      <worldbody><body name="base"><freejoint/>
+        <body name="b"><joint name="j" type="hinge" actuatorfrcrange="-5 5"/></body>
+      </body></worldbody>
+      <actuator><motor name="m" joint="j"/></actuator>
+    </mujoco>"""
+    tr_no_auto = _translate_xml(tmp_path, xml_no_auto, actuators=["m"])
+    assert tr_no_auto.joints[0]["actuatorfrclimited"] is False
+
+    # Joint with active actuatorfrcrange and no driving actuator still emits SDF effort,
+    # and mixing an unlimited actuator with actuatorfrcrange caps effort at actfrc_effort.
+    xml_unlim_mix = """<mujoco>
+      <worldbody><body name="base"><freejoint/>
+        <body name="b_none"><joint name="j_none" type="hinge" actuatorfrcrange="-12 8"/></body>
+        <body name="b_mix"><joint name="j_mix" type="hinge" actuatorfrcrange="-10 20"/></body>
+      </body></worldbody>
+      <actuator>
+        <motor name="m_unlim" joint="j_mix"/>
+        <motor name="m_lim" joint="j_mix" forcerange="-50 50"/>
+      </actuator>
+    </mujoco>"""
+    tr_mix = _translate_xml(tmp_path, xml_unlim_mix, actuators=["m_unlim", "m_lim"])
+    mix_efforts = {
+        j.attrib["name"]: float(j.find("./axis/limit/effort").text)
+        for j in ET.fromstring(tr_mix.sdf).findall(".//joint")
+    }
+    assert mix_efforts["j_none"] == pytest.approx(12.0)
+    assert mix_efforts["j_mix"] == pytest.approx(20.0)
+
+    # Invalid actuatorfrclimited/actuatorfrcrange rejected.
+    for bad_attrs, pattern in (
+        ('actuatorfrclimited="true"', "without actuatorfrcrange"),
+        ('actuatorfrcrange="5 -5"', "requires finite lo <= hi"),
+        ('actuatorfrcrange="nan 1"', "requires finite lo <= hi"),
+        (
+            'actuatorfrclimited="false" actuatorfrcrange="2 -2"',
+            "requires finite lo <= hi",
+        ),
+        (
+            'actuatorfrclimited="maybe" actuatorfrcrange="-1 1"',
+            "must be 'true', 'false', or 'auto'",
+        ),
+    ):
+        bad_xml = f"""<mujoco><worldbody><body name="base"><freejoint/>
+          <body name="b"><joint name="j" type="hinge" {bad_attrs}/></body>
+        </body></worldbody></mujoco>"""
+        with pytest.raises(ValueError, match=pattern):
+            _translate_xml(tmp_path, bad_xml)

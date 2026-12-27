@@ -5661,3 +5661,161 @@ def test_step_control_period_rejects_excess_steps_and_camera_mover_handles_none(
     assert mover.move((0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)) is False
     mover.close()
     assert mover._node is None
+
+
+def test_pre_update_clamps_actuatorfrcrange_and_teardown_interrupts(
+    monkeypatch, tmp_path
+):
+    import os
+    import signal
+
+    import livingproof_sim_gazebo._robot_worker as rw
+
+    # 1. make_pre_update forwards joints_meta so actuatorfrcrange clamps summed torques.
+    applied = {}
+
+    class _Joint:
+        def reset_position(self, _ecm, _vals):
+            pass
+
+        def position(self, _ecm):
+            return [0.0]
+
+        def velocity(self, _ecm):
+            return [0.0]
+
+        def set_force(self, _ecm, vals):
+            applied["j"] = vals[0]
+
+    state = {
+        "error": None,
+        "initialized": True,
+        "iterations": 1,
+        "targets": {"m1": 40.0, "m2": 30.0},
+        "joints": {"j": _Joint()},
+    }
+    pre = rw.make_pre_update(
+        resolve_entities=lambda _ecm: None,
+        state=state,
+        actuators_meta=[
+            {
+                "name": "m1",
+                "joint": "j",
+                "kind": "motor",
+                "ctrllimited": False,
+                "forcelimited": False,
+            },
+            {
+                "name": "m2",
+                "joint": "j",
+                "kind": "motor",
+                "ctrllimited": False,
+                "forcelimited": False,
+            },
+        ],
+        initial_joint_positions={},
+        joints_meta=[
+            {"name": "j", "actuatorfrclimited": True, "actuatorfrcrange": [-25.0, 25.0]}
+        ],
+    )
+    pre(type("_Info", (), {"paused": False})(), object())
+    assert applied["j"] == pytest.approx(25.0)
+
+    # 2. _stop_topic_echo invokes kill+wait when interrupted before proc.wait().
+    killed = []
+
+    class _EchoProc:
+        pid = 99999
+        returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            killed.append("term")
+
+        def kill(self):
+            killed.append("kill")
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            killed.append(("wait", timeout))
+            return self.returncode
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._topic_echo = _EchoProc()
+
+    def _interrupt_getpgid(_pid):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(os, "getpgid", _interrupt_getpgid)
+    with pytest.raises(KeyboardInterrupt):
+        rec._stop_topic_echo()
+    assert killed == ["kill", ("wait", 2)]
+
+    # 3. main() non-exception else branch does not swallow KeyboardInterrupt from cast.abort().
+    import json
+    import sys
+    import types
+
+    class _AbortKB:
+        paused_server_started = False
+
+        def __init__(self, *_a):
+            pass
+
+        def abort(self):
+            raise KeyboardInterrupt()
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _AbortKB)
+    monkeypatch.setattr(rw, "emit_step0_snapshot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: False)
+    monkeypatch.setattr(rw, "make_entity_resolver", lambda **_kw: lambda _e: None)
+    monkeypatch.setattr(rw, "make_post_update", lambda **_kw: lambda _i, _e: None)
+    monkeypatch.setattr(signal, "getsignal", lambda _s: signal.SIG_IGN)
+    gz_mod = types.ModuleType("gz")
+    gz_math7 = types.ModuleType("gz.math7")
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = object
+    gz_sim.Link = object
+    gz_sim.Model = object
+    gz_sim.TestFixture = lambda _p: type(
+        "_F",
+        (),
+        {
+            "on_pre_update": lambda *_a: None,
+            "on_post_update": lambda *_a: None,
+            "finalize": lambda *_a: None,
+            "server": lambda *_a: object(),
+        },
+    )()
+    gz_sim.World = object
+    gz_sim.world_entity = lambda _e: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math7)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim)
+    meta = {
+        "model_name": "r",
+        "base_body": "base",
+        "joints": [],
+        "actuators": [],
+        "sensors": [],
+        "colliders": [],
+        "geometry": [],
+        "gravity": [0.0, 0.0, -9.81],
+        "period_steps": 1,
+        "timestep": 0.002,
+        "initial_joint_positions": {},
+        "initial_actuator_targets": {},
+        "initial_link_states": {},
+        "screencast": {"dir": str(tmp_path), "name": "t"},
+    }
+    meta_path = tmp_path / "meta.json"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["_robot_worker", str(tmp_path / "nonexistent.sdf"), str(meta_path)],
+    )
+    with pytest.raises(KeyboardInterrupt):
+        rw.main()

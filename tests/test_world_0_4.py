@@ -17088,6 +17088,9 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
         def kill(self):
             self.killed = True
 
+        def wait(self, timeout=None):
+            return self.returncode
+
     created_procs = []
 
     def _make_popen(**resp):
@@ -17112,8 +17115,7 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
     assert created_procs[-1].scenario_data == {"models": ["m"], "markers": []}
     _cmd, popen_kw = calls[-1]
     assert popen_kw["start_new_session"] is True
-    assert popen_kw["encoding"] == "utf-8"
-    assert popen_kw["errors"] == "replace"
+    assert popen_kw["text"] is False
     assert popen_kw["env"]["GZ_IP"] == "127.0.0.1"
     assert popen_kw["env"]["GZ_PARTITION"].startswith("livingproof_world_")
 
@@ -17598,7 +17600,7 @@ def test_realization_and_world_worker_hardening(tmp_path, monkeypatch):
         realization.load_realizations(bad_dir)
 
     # 2. realization._worker() rejects 1e309 and excess nesting depth as RuntimeError,
-    #    and bounds post-kill communicate(timeout=5) without masking TimeoutExpired.
+    #    and bounds post-kill wait(timeout=5) without masking TimeoutExpired.
     class _FakeProc:
         def __init__(self, returncode, stdout, stderr, *, timeout_always=False):
             self.pid = 555
@@ -17607,12 +17609,19 @@ def test_realization_and_world_worker_hardening(tmp_path, monkeypatch):
             self._stderr = stderr
             self._timeout_always = timeout_always
             self.timeouts = []
+            self.wait_timeouts = []
 
         def communicate(self, timeout=None):
             self.timeouts.append(timeout)
             if self._timeout_always:
                 raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
             return self._stdout, self._stderr
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            if self._timeout_always:
+                raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
+            return self.returncode
 
     for bad_stdout in ('{"x": 1e309}\n', "[" * 10000 + "]" * 10000 + "\n"):
         fake = _FakeProc(0, bad_stdout, "")
@@ -17632,7 +17641,8 @@ def test_realization_and_world_worker_hardening(tmp_path, monkeypatch):
         realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=3.0)
     assert exc_to.value.__cause__ is None
     assert killed == [hung]
-    assert hung.timeouts == [3.0, 5]
+    assert hung.timeouts == [3.0]
+    assert hung.wait_timeouts == [5]
 
     # 3. _world_worker _require_entity, _load_scenario, paused ticks, and stride > 1 live pose.
     callbacks = {}
@@ -18200,13 +18210,14 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
         realization._kill_worker_group(fake_proc)
     assert seen_calls == [(fake_proc, signal.SIGKILL, True)]
 
-    # 5. _worker() suppresses ValueError and UnicodeError during cleanup communicate()
+    # 5. _worker() suppresses ValueError and UnicodeError during cleanup wait()
     #    and still closes stdout/stderr in finally.
     for cleanup_exc in (
         ValueError("closed pipe"),
         UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad"),
     ):
         calls = {"count": 0}
+        wait_calls = []
         closed = []
 
         class _FakeStream:
@@ -18220,7 +18231,9 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
                 self._closed_log.append(self._name)
                 self.closed = True
 
-        def _make_cleanup_popen(counter, exc, closed_log, stream_cls=_FakeStream):
+        def _make_cleanup_popen(
+            counter, exc, closed_log, waits, stream_cls=_FakeStream
+        ):
             class _CleanupPopen:
                 returncode = None
                 pid = 12345
@@ -18231,8 +18244,10 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
 
                 def communicate(self, timeout=None):
                     counter["count"] += 1
-                    if counter["count"] == 1:
-                        raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout)
+                    raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout)
+
+                def wait(self, timeout=None):
+                    waits.append(timeout)
                     raise exc
 
             return _CleanupPopen()
@@ -18244,13 +18259,15 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
             mp.setattr(
                 subprocess,
                 "Popen",
-                lambda *_a, _c=calls, _e=cleanup_exc, _log=closed, **_kw: (
-                    _make_cleanup_popen(_c, _e, _log)
+                lambda *_a, _c=calls, _e=cleanup_exc, _log=closed, _w=wait_calls, **_kw: (
+                    _make_cleanup_popen(_c, _e, _log, _w)
                 ),
             )
             with pytest.raises(RuntimeError, match="category=world_worker_timeout"):
                 realization._worker("<sdf/>", {"models": [], "markers": []})
         kill_mock.assert_called_once()
+        assert calls["count"] == 1
+        assert wait_calls == [5]
         assert closed == ["stdout", "stderr"]
 
 
@@ -18693,6 +18710,9 @@ def test_world_worker_sanitizes_errors_and_suppresses_cleanup_oserror(monkeypatc
 
         def communicate(self, timeout=None):
             raise OSError(f"io boom {secret}")
+
+        def wait(self, timeout=None):
+            return self.returncode
 
     monkeypatch.setattr(realization.subprocess, "Popen", lambda *_a, **_kw: _IoProc())
     monkeypatch.setattr(realization, "_kill_worker_group", lambda _p: None)
@@ -19196,6 +19216,9 @@ def test_world_worker_timeout_slicing_and_worker_validation(tmp_path, monkeypatc
         def communicate(self, timeout=None):
             raise subprocess.TimeoutExpired(self.args, timeout)
 
+        def wait(self, timeout=None):
+            return self.returncode
+
     monkeypatch.setattr(
         realization.subprocess,
         "Popen",
@@ -19565,3 +19588,54 @@ def test_accelerometer_lever_arm_and_exact_fallback():
         Fraction(1e308) - Fraction(2e154) * Fraction(2e154) * Fraction(0.5)
     )
     assert out_ov[0] == expected_ov_x
+
+
+def test_world_worker_bounded_stdout_and_strict_utf8(monkeypatch):
+    import subprocess
+    import sys
+
+    # 1. Oversize stdout (> MAX_JSON_FILE_BYTES) is rejected without buffering unbounded bytes.
+    orig_popen = subprocess.Popen
+
+    def _big_popen(_cmd, **_kw):
+        return orig_popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'x' * (16 * 1024 * 1024 + 1024))",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=False,
+            start_new_session=True,
+        )
+
+    monkeypatch.setattr(realization.subprocess, "Popen", _big_popen)
+    with pytest.raises(RuntimeError, match="category=world_worker_io_error"):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=10.0)
+
+    # 2. Invalid UTF-8 bytes map to world_worker_invalid_json on rc=0 and preserve exit code on rc!=0.
+    def _utf8_popen(rc):
+        def _spawn(_cmd, **_kw):
+            return orig_popen(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import sys; sys.stdout.buffer.write(b'\\xffbad'); sys.exit({rc})",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=False,
+                start_new_session=True,
+            )
+
+        return _spawn
+
+    monkeypatch.setattr(realization.subprocess, "Popen", _utf8_popen(0))
+    with pytest.raises(RuntimeError, match="category=world_worker_invalid_json"):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=5.0)
+    monkeypatch.setattr(realization.subprocess, "Popen", _utf8_popen(7))
+    with pytest.raises(RuntimeError, match="category=world_worker_exit, rc=7"):
+        realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=5.0)
