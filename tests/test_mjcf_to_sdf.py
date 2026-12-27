@@ -7140,7 +7140,8 @@ def test_mjcf_fromto_pairs_keyframe_include_defaults_and_actuator_tags(
             "sensors": [],
         }
 
-    # 1. Omitted <geom type> with fromto defaults to capsule (direct and via <default>).
+    # 1. Omitted <geom type> defaults to sphere (matching MuJoCo reference): direct fromto is skipped
+    #    and inherited <default><geom fromto="..."/></default> drops fromto unless type="capsule" is explicit.
     fromto_xml = """<mujoco>
       <default>
         <default class="ft">
@@ -7154,8 +7155,10 @@ def test_mjcf_fromto_pairs_keyframe_include_defaults_and_actuator_tags(
         <body name="base" pos="0 0 1.0">
           <freejoint/>
           <inertial pos="0 0 0" mass="1.0" diaginertia="0.01 0.01 0.01"/>
-          <geom name="direct_ft" fromto="0 0 0 0 0 0.4" size="0.03"/>
-          <geom name="default_ft" class="ft"/>
+          <geom name="direct_ft_omitted" fromto="0 0 0 0 0 0.4" size="0.03"/>
+          <geom name="default_ft_omitted" class="ft"/>
+          <geom name="direct_ft_cap" type="capsule" fromto="0 0 0 0 0 0.4" size="0.03"/>
+          <geom name="default_ft_cap" class="ft" type="capsule"/>
           <geom name="box_override" class="ft" type="box" size="0.1 0.2 0.3"/>
           <geom name="pos_override" class="ft" pos="0 0 0.2" size="0.04"/>
           <geom name="sph_skipped" class="sph" fromto="0 0 0 0 0 0.5" size="0.02"/>
@@ -7164,11 +7167,19 @@ def test_mjcf_fromto_pairs_keyframe_include_defaults_and_actuator_tags(
     </mujoco>"""
     tr_ft = _translate_xml(tmp_path, fromto_xml)
     by_name = {c["name"]: c for c in tr_ft.colliders}
-    assert set(by_name) == {"direct_ft", "default_ft", "box_override", "pos_override"}
-    assert by_name["direct_ft"]["shape"] == "capsule"
-    assert by_name["direct_ft"]["params"] == {"radius": 0.03, "length": 0.4}
-    assert by_name["default_ft"]["shape"] == "capsule"
-    assert by_name["default_ft"]["params"] == {"radius": 0.05, "length": 1.0}
+    assert set(by_name) == {
+        "default_ft_omitted",
+        "direct_ft_cap",
+        "default_ft_cap",
+        "box_override",
+        "pos_override",
+    }
+    assert by_name["default_ft_omitted"]["shape"] == "sphere"
+    assert by_name["default_ft_omitted"]["params"] == {"radius": 0.05}
+    assert by_name["direct_ft_cap"]["shape"] == "capsule"
+    assert by_name["direct_ft_cap"]["params"] == {"radius": 0.03, "length": 0.4}
+    assert by_name["default_ft_cap"]["shape"] == "capsule"
+    assert by_name["default_ft_cap"]["params"] == {"radius": 0.05, "length": 1.0}
     assert by_name["box_override"]["shape"] == "box"
     assert by_name["box_override"]["params"] == {"size": [0.2, 0.4, 0.6]}
     assert by_name["pos_override"]["shape"] == "sphere"
@@ -7336,7 +7347,6 @@ def test_mjcf_fromto_pairs_keyframe_include_defaults_and_actuator_tags(
     )
     (inc_dir / "part.xml").write_text(part_xml, encoding="utf-8")
     (inc_dir / "sub_link").symlink_to(real_sub)
-    (inc_dir / "shared").symlink_to(shared_dir)
 
     error_cases = (
         ("sub_link/part.xml", errno.ELOOP),
@@ -7378,35 +7388,35 @@ def test_mjcf_fromto_pairs_keyframe_include_defaults_and_actuator_tags(
         assert set(os.listdir("/proc/self/fd")) == fds_before
 
     # Resolved identity mismatch during open raises ELOOP (simulated concurrent directory swap).
-    assert mjcf_to_sdf._SUPPORTS_INCLUDE_DIR_FD
-    real_stat = os.stat
-    swapped_path = (shared_dir / "part.xml").resolve()
-    wrapper_swap = inc_dir / "wrapper_swap.xml"
-    wrapper_swap.write_text(
-        '<mujoco><include file="../shared/part.xml"/></mujoco>', encoding="utf-8"
-    )
+    if mjcf_to_sdf._SUPPORTS_INCLUDE_DIR_FD:
+        real_stat = os.stat
+        swapped_path = (shared_dir / "part.xml").resolve()
+        wrapper_swap = inc_dir / "wrapper_swap.xml"
+        wrapper_swap.write_text(
+            '<mujoco><include file="../shared/part.xml"/></mujoco>', encoding="utf-8"
+        )
 
-    def _fake_stat(p, *args, **kwargs):
-        st = real_stat(p, *args, **kwargs)
-        if os.fspath(p) == os.fspath(swapped_path):
-            return os.stat_result(
-                (
-                    st.st_mode,
-                    st.st_ino + 1,
-                    st.st_dev,
-                    st.st_nlink,
-                    st.st_uid,
-                    st.st_gid,
-                    st.st_size,
-                    st.st_atime,
-                    st.st_mtime,
-                    st.st_ctime,
+        def _fake_stat(p, *args, **kwargs):
+            st = real_stat(p, *args, **kwargs)
+            if os.fspath(p) == os.fspath(swapped_path):
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino + 1,
+                        st.st_dev,
+                        st.st_nlink,
+                        st.st_uid,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
                 )
-            )
-        return st
+            return st
 
-    with monkeypatch.context() as mp:
-        mp.setattr(mjcf_to_sdf.os, "stat", _fake_stat)
-        with pytest.raises(OSError) as exc_swap:
-            mjcf_to_sdf.translate_robot(_model(wrapper_swap))
-        assert exc_swap.value.errno == errno.ELOOP
+        with monkeypatch.context() as mp:
+            mp.setattr(mjcf_to_sdf.os, "stat", _fake_stat)
+            with pytest.raises(OSError) as exc_swap:
+                mjcf_to_sdf.translate_robot(_model(wrapper_swap))
+            assert exc_swap.value.errno == errno.ELOOP

@@ -1163,7 +1163,7 @@ def _geom_spec(
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Return (is_collidable, sdf_collision_xml, collider_metadata) for one MJCF geom."""
     attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
-    gtype = attrs.get("type", "capsule" if "fromto" in attrs else "sphere")
+    gtype = attrs.get("type", "sphere")
     if gtype == "mesh":
         return False, "", None
     geom_cls = geom_el.get("class") or active_class
