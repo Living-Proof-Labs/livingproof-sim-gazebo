@@ -382,13 +382,13 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
         )
         monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
         assert cli.main() == 2
-    assert popen_calls[0]["encoding"] == "utf-8"
-    assert popen_calls[0]["errors"] == "replace"
+    assert popen_calls[0]["text"] is False
+    assert popen_calls[0]["stderr"] is not subprocess.PIPE
     assert popen_calls[0]["env"]["GZ_IP"] == "127.0.0.1"
     assert popen_calls[0]["env"]["GZ_PARTITION"].startswith("livingproof_demo_")
 
     # killpg ProcessLookupError race during timeout still returns 124 cleanly,
-    # ignores SIGINT/SIGTERM during cleanup, and bounds post-SIGKILL communicate().
+    # ignores SIGINT/SIGTERM during cleanup, and bounds post-SIGKILL wait().
     import signal
 
     signal_events = []
@@ -409,6 +409,10 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
 
         def communicate(self, timeout=None):
             self.calls += 1
+            self.timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
+
+        def wait(self, timeout=None):
             self.timeouts.append(timeout)
             raise subprocess.TimeoutExpired(cmd="gz", timeout=timeout or 1)
 
@@ -494,6 +498,10 @@ def test_cli_and_render_cleanup_and_signal_guards(tmp_path, monkeypatch):
             if len(self.timeouts) == 1:
                 raise OSError("synthetic communicate error")
             return "", ""
+
+        def wait(self, timeout=None):
+            self.timeouts.append(timeout)
+            return 0
 
     # Non-timeout communicate error still terminates worker group and restores signals.
     monkeypatch.setattr(cli, "identity", lambda _t: {"version": "0.0.0"})
@@ -686,9 +694,14 @@ def test_cli_help_stderr_cap_atomic_output_and_worker_steps_cap(
         returncode = 1
 
         def communicate(self, timeout=None):
-            return ("", "X" * 3500)
+            return ("", "")
 
-    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _FailProc())
+    def _spawn_fail(*_a, **kw):
+        kw["stderr"].write(b"X" * 3500)
+        kw["stderr"].flush()
+        return _FailProc()
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _spawn_fail)
     monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
     assert cli.main() == 2
     err = capsys.readouterr().err
@@ -966,6 +979,11 @@ def test_cli_installs_signal_handlers_before_popen(tmp_path, monkeypatch, capsys
             terminated.append(("communicate", timeout))
             self.returncode = -signal.SIGTERM
             return ("", "")
+
+        def wait(self, timeout=None):
+            terminated.append(("wait", timeout))
+            self.returncode = -signal.SIGTERM
+            return self.returncode
 
     def _deferred_popen(*args, **kwargs):
         cmd = args[0] if args else kwargs.get("args", ())
@@ -2253,3 +2271,151 @@ def test_strict_png_validation_render_guards_and_cli_nul_pdeathsig(
     if sys.platform == "linux":
         assert seen_cmds[0][:3] == [sys.executable, "-I", "-c"]
         assert "prctl" in seen_cmds[0][3]
+
+
+def test_cli_bounds_stdout_preserves_sig_ign_and_handles_deep_json(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import signal
+
+    from livingproof_sim_gazebo import cli
+
+    monkeypatch.setattr(
+        cli, "identity", lambda _t=10: {"engine": "Gazebo Sim, version 8.0.0"}
+    )
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+
+    # 1. Worker stdout exceeding MAX_WORKER_STDOUT_BYTES returns exit 2 cleanly via pipe fd.
+    r_fd, w_fd = os.pipe()
+    payload = b"{" + b"a" * 32 + b"}"
+    os.write(w_fd, payload)
+    os.close(w_fd)
+    r_file = os.fdopen(r_fd, "rb")
+    try:
+
+        class _BigProc:
+            args = ("_worker",)
+            pid = 424242
+            returncode = 0
+            stdout = r_file
+            stderr = None
+
+            def wait(self, timeout=None):
+                return 0
+
+        monkeypatch.setattr(cli, "MAX_WORKER_STDOUT_BYTES", 8)
+        monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _BigProc())
+        monkeypatch.setattr(cli, "signal_process_group", lambda *_a: True)
+        assert cli.main() == 2
+        assert "invalid evidence" in capsys.readouterr().err
+    finally:
+        r_file.close()
+
+    # 2. Inherited SIG_IGN on SIGINT/SIGTERM is not overwritten.
+    monkeypatch.setattr(cli, "MAX_WORKER_STDOUT_BYTES", 16 * 1024 * 1024)
+    installed = []
+    real_signal = signal.signal
+
+    def _track_signal(num, handler):
+        if num in (signal.SIGINT, signal.SIGTERM):
+            installed.append((num, handler))
+        return real_signal(num, handler)
+
+    class _DeepProc:
+        args = ("_worker",)
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return "[" * 1000 + "0" + "]" * 1000, ""
+
+    orig_getsignal = signal.getsignal
+    monkeypatch.setattr(
+        cli.signal,
+        "getsignal",
+        lambda n: (
+            signal.SIG_IGN
+            if n in (signal.SIGINT, signal.SIGTERM)
+            else orig_getsignal(n)
+        ),
+    )
+    monkeypatch.setattr(cli.signal, "signal", _track_signal)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _DeepProc())
+    assert cli.main() == 2
+    assert installed == []
+
+    # 3. Deeply nested JSON dict triggering RecursionError in json.dumps(indent=2) exits 2 cleanly.
+    monkeypatch.setattr(cli.signal, "getsignal", orig_getsignal)
+    monkeypatch.setattr(cli.signal, "signal", real_signal)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--output",
+            str(tmp_path / "deep.json"),
+        ],
+    )
+
+    class _DeepDictProc:
+        args = ("_worker",)
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return '{"a":' * 1000 + "0" + "}" * 1000 + "\n", ""
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _DeepDictProc())
+    assert cli.main() == 2
+    assert "invalid evidence" in capsys.readouterr().err
+
+
+def test_cli_closes_stdout_before_sigterm_wait_on_overflow(monkeypatch, capsys):
+    import subprocess
+    import time
+
+    from livingproof_sim_gazebo import cli
+
+    child_code = (
+        "import os, signal, sys\n"
+        "def _on_term(_sig, _frame):\n"
+        "    try:\n"
+        "        os.write(1, b'X' * 1024)\n"
+        "    except BrokenPipeError:\n"
+        "        pass\n"
+        "    os._exit(0)\n"
+        "signal.signal(signal.SIGTERM, _on_term)\n"
+        "os.write(1, b'A' * (128 * 1024))\n"
+        "signal.pause()\n"
+    )
+    real_popen = subprocess.Popen
+
+    def _spawn_flooder(*_args, **kwargs):
+        return real_popen(
+            [sys.executable, "-c", child_code],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            text=kwargs["text"],
+            env=kwargs["env"],
+            start_new_session=kwargs["start_new_session"],
+        )
+
+    monkeypatch.setattr(
+        cli, "identity", lambda _t=10: {"engine": "Gazebo Sim, version 8.0.0"}
+    )
+    monkeypatch.setattr(cli, "MAX_WORKER_STDOUT_BYTES", 1024)
+    monkeypatch.setattr(cli.subprocess, "Popen", _spawn_flooder)
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    t0 = time.monotonic()
+    assert cli.main() == 2
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, (
+        f"expected clean BrokenPipe exit without 2s stall, took {elapsed:.3f}s"
+    )
+    assert "invalid evidence" in capsys.readouterr().err

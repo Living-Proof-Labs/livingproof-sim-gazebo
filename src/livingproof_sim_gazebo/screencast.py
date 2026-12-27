@@ -24,6 +24,7 @@ import os
 import re
 import signal
 import stat
+import tempfile
 import threading
 import time
 from contextlib import suppress
@@ -208,20 +209,74 @@ def tracking_pose(
     return (cx, cy, cz, cy_ * cp, -sy_ * sp, cy_ * sp, sy_ * cp)
 
 
+def _validate_output_name(name: str) -> str:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "\x00" in name
+        or os.sep in name
+        or (os.altsep is not None and os.altsep in name)
+        or os.path.isabs(name)
+    ):
+        raise ValueError(
+            f"screencast output name must be a plain filename, got {name!r}"
+        )
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"screencast output name must be valid UTF-8, got {name!r}"
+        ) from exc
+    return name
+
+
+def _fsync_dir(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    with suppress(OSError):
+        dir_fd = os.open(directory, flags)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
 class Encoder:
     """Encode RGB frames into a partial WebM, then move it to its final name."""
 
     def __init__(self, directory: Path, name: str) -> None:
+        _validate_output_name(name)
         av = require_encoder()
         self._av = av
         self._directory = directory
         self.name = name
         self.frames = 0
         self._last_pts = -1
-        self._partial = directory / f".{name}.partial"
+        self._partial: Path | None = None
+        self._owns_partial = False
+        self._partial_stat: tuple[int, int] | None = None
+        self._promoted_path: Path | None = None
         self._container = None
         self._stream = None
         self._close_failed = False
+        fd, raw_partial = tempfile.mkstemp(
+            dir=directory, prefix=f".{name}.", suffix=".partial"
+        )
+        try:
+            try:
+                st = os.fstat(fd)
+                self._partial = Path(raw_partial)
+                self._partial_stat = (st.st_dev, st.st_ino)
+                self._owns_partial = True
+            finally:
+                os.close(fd)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(raw_partial)
+            self._partial = None
+            self._owns_partial = False
+            self._partial_stat = None
+            raise
         try:
             self._container = av.open(str(self._partial), mode="w", format="webm")
             stream = self._container.add_stream(_ENCODER, rate=FPS)
@@ -236,6 +291,51 @@ class Encoder:
             raise RuntimeError(f"cannot start the trial screencast: {exc}") from exc
         except BaseException:
             self.abort()
+            raise
+
+    def _owned_partial_matches(self) -> bool:
+        partial = self._partial
+        if partial is None or not getattr(self, "_owns_partial", True):
+            return False
+        try:
+            st = os.lstat(partial)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        expected = getattr(self, "_partial_stat", None)
+        return expected is None or (st.st_dev, st.st_ino) == expected
+
+    def _unlink_owned_partial(self) -> None:
+        partial = self._partial
+        if partial is None or not getattr(self, "_owns_partial", True):
+            return
+        if (
+            isinstance(partial, (str, os.PathLike))
+            and not self._owned_partial_matches()
+        ):
+            return
+        partial.unlink(missing_ok=True)
+
+    def _open_partial_for_read(self) -> Any:
+        partial = self._partial
+        if partial is None:
+            raise OSError("screencast partial file is missing")
+        flags = (
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(partial, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("screencast partial file is not a regular file")
+            expected = getattr(self, "_partial_stat", None)
+            if expected is not None and (st.st_dev, st.st_ino) != expected:
+                raise OSError("screencast partial file was replaced")
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            with suppress(OSError):
+                os.close(fd)
             raise
 
     def due(self, time_s: float) -> bool:
@@ -311,18 +411,20 @@ class Encoder:
             self._close()
             if getattr(self, "_close_failed", False):
                 with suppress(OSError):
-                    self._partial.unlink(missing_ok=True)
+                    self._unlink_owned_partial()
                 raise RuntimeError("screencast encoder failed to close")
             if not self.frames:
                 with suppress(OSError):
-                    self._partial.unlink(missing_ok=True)
+                    self._unlink_owned_partial()
                 return None
             hasher = hashlib.sha256()
             size = 0
-            with self._partial.open("rb") as fh:
+            with self._open_partial_for_read() as fh:
                 while chunk := fh.read(65536):
                     hasher.update(chunk)
                     size += len(chunk)
+                with suppress(OSError):
+                    os.fsync(fh.fileno())
             digest = hasher.hexdigest()
             target = self._directory / self.name
             prev_mask = None
@@ -333,13 +435,14 @@ class Encoder:
             try:
                 os.replace(self._partial, target)
                 self._promoted_path = target
+                _fsync_dir(self._directory)
             finally:
                 if prev_mask is not None:
                     signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
         except BaseException:
             self._close_failed = True
             with suppress(OSError):
-                self._partial.unlink(missing_ok=True)
+                self._unlink_owned_partial()
             raise
         return {
             "role": "video",
@@ -364,20 +467,23 @@ class Encoder:
                 closed = True
             if closed and self.frames and not getattr(self, "_close_failed", False):
                 with suppress(Exception):
-                    if self._partial.exists():
+                    if self._owned_partial_matches():
+                        target = self._directory / self.name
                         prev_mask = None
                         if hasattr(signal, "pthread_sigmask"):
                             prev_mask = signal.pthread_sigmask(
                                 signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
                             )
                         try:
-                            os.replace(self._partial, self._directory / self.name)
+                            os.replace(self._partial, target)
+                            self._promoted_path = target
+                            _fsync_dir(self._directory)
                         finally:
                             if prev_mask is not None:
                                 signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
         finally:
-            with suppress(BaseException):
-                self._partial.unlink(missing_ok=True)
+            with suppress(OSError):
+                self._unlink_owned_partial()
 
 
 class CameraFeed:

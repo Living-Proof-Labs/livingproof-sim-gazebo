@@ -4097,19 +4097,21 @@ def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
 
     monkeypatch.setattr(screencast.os, "replace", _track_replace)
 
-    orig_open = screencast.Path.open
+    orig_os_open = screencast.os.open
 
-    def _track_open(self, *args, **kwargs):
-        if self == enc_ok._partial:
-            order.append(("read", self.name))
-        return orig_open(self, *args, **kwargs)
+    def _track_os_open(path, flags, *args, **kwargs):
+        if Path(path) == enc_ok._partial:
+            assert flags & screencast.os.O_NOFOLLOW
+            assert flags & screencast.os.O_NONBLOCK
+            order.append(("read", Path(path).name))
+        return orig_os_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(screencast.Path, "open", _track_open)
+    monkeypatch.setattr(screencast.os, "open", _track_os_open)
     ref = enc_ok.finish()
     assert order == [("read", ".good.webm.partial"), ("replace", b"existing-target")]
     assert ref is not None and ref["bytes"] == len(b"new-video-bytes")
     monkeypatch.setattr(screencast.os, "replace", real_replace)
-    monkeypatch.setattr(screencast.Path, "open", orig_open)
+    monkeypatch.setattr(screencast.os, "open", orig_os_open)
 
     # open() failure in finish() marks _close_failed and unlinks partial so abort()
     # cannot overwrite an existing target.
@@ -4125,21 +4127,19 @@ def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
     enc_rfail._stream = None
     enc_rfail._close_failed = False
 
-    orig_open = screencast.Path.open
-
-    def _fail_open_partial(self, *args, **kwargs):
-        if self == enc_rfail._partial:
+    def _fail_os_open(path, flags, *args, **kwargs):
+        if Path(path) == enc_rfail._partial:
             raise OSError("disk read error")
-        return orig_open(self, *args, **kwargs)
+        return orig_os_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(screencast.Path, "open", _fail_open_partial)
+    monkeypatch.setattr(screencast.os, "open", _fail_os_open)
     with pytest.raises(OSError, match="disk read error"):
         enc_rfail.finish()
     enc_rfail.abort()
     assert enc_rfail._close_failed is True
     assert not enc_rfail._partial.exists()
     assert orig_read_bytes(keep_target) == b"original-video"
-    monkeypatch.setattr(screencast.Path, "open", orig_open)
+    monkeypatch.setattr(screencast.os, "open", orig_os_open)
 
     # 3. CameraFeed rejects non-RGB_INT8 pixel_format_type when enum is present.
     captured = {}
@@ -5819,3 +5819,250 @@ def test_pre_update_clamps_actuatorfrcrange_and_teardown_interrupts(
     )
     with pytest.raises(KeyboardInterrupt):
         rw.main()
+
+
+def test_encoder_hardening_stop_topic_echo_and_torque_overflow(tmp_path, monkeypatch):
+    import errno
+    import os
+    import signal
+    import stat
+    import subprocess
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    # 1. Encoder rejects invalid/path-escaping output names.
+    for bad_name in (
+        "",
+        ".",
+        "..",
+        "../out.webm",
+        "/tmp/out.webm",
+        "a/b.webm",
+        "a\x00.webm",
+    ):
+        with pytest.raises(ValueError, match="plain filename"):
+            screencast.Encoder(tmp_path, bad_name)
+    with pytest.raises(ValueError, match="UTF-8"):
+        screencast.Encoder(tmp_path, "bad\ud800.webm")
+
+    # 2. Encoder uses unique mkstemp partial file (0o600), ignores symlink at legacy path,
+    #    and preserves foreign files on av.open() failure.
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"keep-me")
+    legacy_partial = tmp_path / ".clip.webm.partial"
+    legacy_partial.symlink_to(victim)
+    seen_paths = []
+
+    class _FailAv:
+        @staticmethod
+        def open(path, **_kw):
+            seen_paths.append(Path(path))
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+            assert mode == 0o600
+            raise OSError("boom")
+
+    monkeypatch.setitem(sys.modules, "av", _FailAv)
+    with pytest.raises(RuntimeError, match="boom"):
+        screencast.Encoder(tmp_path, "clip.webm")
+    assert len(seen_paths) == 1
+    assert seen_paths[0] != legacy_partial
+    assert not seen_paths[0].exists()
+    assert legacy_partial.is_symlink()
+    assert victim.read_bytes() == b"keep-me"
+
+    # 3. Encoder.finish refuses a replaced/symlinked partial file and leaves foreign inode intact.
+    owned = tmp_path / ".owned.webm.abc.partial"
+    owned.write_bytes(b"old")
+    owned_stat = os.lstat(owned)
+    owned.rename(tmp_path / ".owned.old")
+    owned.write_bytes(b"replacement")
+    enc = object.__new__(screencast.Encoder)
+    enc._directory = tmp_path
+    enc.name = "owned.webm"
+    enc._partial = owned
+    enc._owns_partial = True
+    enc._partial_stat = (owned_stat.st_dev, owned_stat.st_ino)
+    enc._container = None
+    enc._stream = None
+    enc._close_failed = False
+    enc.frames = 1
+    enc._last_pts = 40
+    with pytest.raises(OSError, match="replaced"):
+        enc.finish()
+    assert owned.exists() and owned.read_bytes() == b"replacement"
+
+    sym_partial = tmp_path / ".sym.webm.abc.partial"
+    sym_partial.symlink_to(victim)
+    enc_sym = object.__new__(screencast.Encoder)
+    enc_sym._directory = tmp_path
+    enc_sym.name = "sym.webm"
+    enc_sym._partial = sym_partial
+    enc_sym._owns_partial = True
+    enc_sym._partial_stat = None
+    enc_sym._container = None
+    enc_sym._stream = None
+    enc_sym._close_failed = False
+    enc_sym.frames = 1
+    enc_sym._last_pts = 40
+    with pytest.raises(OSError):
+        enc_sym.finish()
+    assert victim.read_bytes() == b"keep-me"
+
+    # 4. Encoder.abort refuses symlinked partial and sets _promoted_path on regular promotion;
+    #    ScreencastRecorder.finish removes a file promoted by abort() when result_written is False.
+    enc_abort = object.__new__(screencast.Encoder)
+    enc_abort._directory = tmp_path
+    enc_abort.name = "abort_ok.webm"
+    real_partial = tmp_path / ".abort_ok.webm.xyz.partial"
+    real_partial.write_bytes(b"frames")
+    rst = os.lstat(real_partial)
+    enc_abort._partial = real_partial
+    enc_abort._owns_partial = True
+    enc_abort._partial_stat = (rst.st_dev, rst.st_ino)
+    enc_abort._promoted_path = None
+    enc_abort._container = None
+    enc_abort._stream = None
+    enc_abort._close_failed = False
+    enc_abort.frames = 1
+    enc_abort.abort()
+    assert enc_abort._promoted_path == tmp_path / "abort_ok.webm"
+    assert (tmp_path / "abort_ok.webm").read_bytes() == b"frames"
+
+    orphan = tmp_path / "orphan.webm"
+
+    class _PromotingAbortEncoder:
+        _directory = tmp_path
+        _promoted_path = None
+        frames = 1
+
+        def finish(self):
+            raise RuntimeError("interrupted before finish")
+
+        def abort(self):
+            orphan.write_bytes(b"orphan-video")
+            self._promoted_path = orphan
+
+    rec_orphan = object.__new__(rw.ScreencastRecorder)
+    rec_orphan._done = False
+    rec_orphan._encoder = _PromotingAbortEncoder()
+    rec_orphan._result_path = tmp_path / "media.json"
+    rec_orphan._ticks = 1
+    rec_orphan._on_teardown = None
+    rec_orphan._start_pose = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+    rec_orphan._feed = types.SimpleNamespace(latest=lambda: (0.0, b""), count=lambda: 0)
+    rec_orphan._frames_dir = None
+    with pytest.raises(RuntimeError, match="interrupted before finish"):
+        rec_orphan.finish()
+    assert not orphan.exists()
+
+    # 5. _stop_topic_echo falls back to terminate/kill on non-ESRCH killpg OSError,
+    #    skips fallback on ESRCH, and escalates non-ECHILD wait() OSError.
+    actions = []
+
+    class _FallbackProc:
+        pid = 777
+        returncode = None
+
+        def __init__(self, wait_exc=None):
+            self._wait_exc = wait_exc
+            self._waits = 0
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            actions.append("terminate")
+
+        def kill(self):
+            actions.append("kill")
+
+        def wait(self, timeout=None):
+            self._waits += 1
+            actions.append(("wait", timeout))
+            if self._wait_exc is not None and self._waits == 1:
+                raise self._wait_exc
+            return 0
+
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+
+    def _eperm_killpg(pid, sig):
+        actions.append(("killpg", pid, sig))
+        raise OSError(errno.EPERM, "not permitted")
+
+    monkeypatch.setattr(os, "killpg", _eperm_killpg)
+    rec_fb = object.__new__(rw.ScreencastRecorder)
+    rec_fb._topic_echo = _FallbackProc(
+        wait_exc=subprocess.TimeoutExpired(cmd="gz", timeout=2)
+    )
+    rec_fb._stop_topic_echo()
+    assert actions == [
+        ("killpg", 777, signal.SIGTERM),
+        "terminate",
+        ("wait", 2),
+        ("killpg", 777, signal.SIGKILL),
+        "kill",
+        ("wait", 2),
+    ]
+
+    actions.clear()
+
+    def _esrch_killpg(pid, sig):
+        actions.append(("killpg", pid, sig))
+        raise OSError(errno.ESRCH, "no such process")
+
+    monkeypatch.setattr(os, "killpg", _esrch_killpg)
+    rec_fb._topic_echo = _FallbackProc(wait_exc=OSError(errno.EIO, "io error"))
+    rec_fb._stop_topic_echo()
+    assert ("killpg", 777, signal.SIGTERM) in actions
+    assert "terminate" not in actions
+    assert ("killpg", 777, signal.SIGKILL) in actions
+    assert "kill" not in actions
+
+    actions.clear()
+    rec_fb._topic_echo = _FallbackProc(wait_exc=OSError(errno.ECHILD, "no child"))
+    rec_fb._stop_topic_echo()
+    assert actions == [("killpg", 777, signal.SIGTERM), ("wait", 2)]
+
+    # 6. compute_actuator_force / compute_joint_torques convert 10**400 OverflowError to ValueError.
+    act = {
+        "name": "m",
+        "joint": "j",
+        "kind": "motor",
+        "gear": 1.0,
+        "ctrllimited": False,
+        "forcelimited": False,
+    }
+    with pytest.raises(ValueError, match="finite"):
+        rw.compute_actuator_force(act, 10**400, 0.0, 0.0)
+    with pytest.raises(ValueError, match="finite") as exc_huge:
+        rw.compute_actuator_force(act, 10**5000, 0.0, 0.0)
+    assert "4300 digits" not in str(exc_huge.value)
+    assert "must be finite" not in str(exc_huge.value)
+    with pytest.raises(ValueError, match="finite"):
+        rw.compute_joint_torques([act], {"m": 10**400}, {"j": (0.0, 0.0)})
+    with pytest.raises(ValueError, match="finite"):
+        rw.compute_joint_torques(
+            [act],
+            {"m": 0.0},
+            {"j": (0.0, 0.0)},
+            joints_meta=[
+                {
+                    "name": "j",
+                    "actuatorfrclimited": True,
+                    "actuatorfrcrange": [-1, 10**400],
+                }
+            ],
+        )
+    # _unlink_owned_partial must not unlink a symlink even when _partial_stat is None.
+    sym_keep = tmp_path / ".sym_keep.webm.partial"
+    sym_keep.symlink_to(victim)
+    enc_sym_none = object.__new__(screencast.Encoder)
+    enc_sym_none._partial = sym_keep
+    enc_sym_none._owns_partial = True
+    enc_sym_none._partial_stat = None
+    enc_sym_none._unlink_owned_partial()
+    assert sym_keep.is_symlink()
+    assert victim.read_bytes() == b"keep-me"
