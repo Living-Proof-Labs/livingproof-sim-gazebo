@@ -416,14 +416,17 @@ def test_demo_worker_transport_and_callback_guards(tmp_path, monkeypatch):
     assert signal.getsignal(signal.SIGINT) is prev_sigint
     assert signal.getsignal(signal.SIGTERM) is prev_sigterm
 
-    # render_output read_bytes OSError returns exit 2 instead of a raw traceback.
+    # render.capture() or render.sdf read_bytes() OSError returns exit 2 instead of a raw traceback.
     monkeypatch.setattr(cli.signal, "signal", real_signal)
     monkeypatch.setattr(
         cli.subprocess, "Popen", lambda *a, **kw: _FakeProc('{"steps": 1}\n')
     )
     from livingproof_sim_gazebo import render as render_mod
 
-    monkeypatch.setattr(render_mod, "capture", lambda *_a, **_kw: None)
+    def _fail_capture(*_a, **_kw):
+        raise OSError("missing render frame")
+
+    monkeypatch.setattr(render_mod, "capture", _fail_capture)
     missing_render = cli.Path("/nonexistent/render-missing.png")
     monkeypatch.setattr(
         sys,
@@ -1175,3 +1178,218 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
     with pytest.raises(TimeoutError, match="before the deadline"):
         render.capture(out_late, 15.0)
     assert not out_late.exists()
+
+
+def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
+    tmp_path, monkeypatch, capsys
+):
+    import errno
+    import hashlib
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import _worker_errors, cli, render
+
+    # 1. write_atomic_bytes fails fast with ENXIO on a FIFO with no reader and refuses symlink-to-dir.
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "no-reader.fifo"
+        os.mkfifo(fifo)
+        with pytest.raises(OSError) as exc_info:
+            _worker_errors.write_atomic_bytes(fifo, b"hello")
+        assert exc_info.value.errno == errno.ENXIO
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    dir_link = tmp_path / "dir_link"
+    dir_link.symlink_to(real_dir, target_is_directory=True)
+    with pytest.raises(IsADirectoryError):
+        _worker_errors.write_atomic_bytes(dir_link, b"nope")
+    assert dir_link.is_symlink() and real_dir.is_dir()
+
+    # 2. Pre-flight rejects /dev/null/out.json (not S_ISDIR), /dev/null/sub/out.json (ENOTDIR),
+    #    and broken-symlink parent directories before identity() or Popen.
+    broken_parent = tmp_path / "broken_parent"
+    broken_parent.symlink_to(tmp_path / "does_not_exist")
+    called = []
+    monkeypatch.setattr(cli, "identity", lambda _t: called.append("identity") or {})
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda *a, **kw: called.append("popen")
+    )
+    for bad_path, expected_msg in (
+        ("/dev/null/out.json", "not a directory"),
+        ("/dev/null/sub/out.json", "not a directory"),
+        (str(broken_parent / "sub" / "out.json"), "broken symlink"),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["livingproof-sim-gazebo", "--steps", "1", "--output", bad_path],
+        )
+        assert cli.main() == 2
+        assert expected_msg in capsys.readouterr().err.lower()
+    assert called == []
+
+    # 2b. FIFO write > 64 KiB completes cleanly to an active reader after clearing O_NONBLOCK.
+    if hasattr(os, "mkfifo"):
+        import threading
+
+        big_fifo = tmp_path / "big.fifo"
+        os.mkfifo(big_fifo)
+        big_payload = b"X" * (128 * 1024)
+        chunks = []
+        rfd = os.open(big_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        reader_done = threading.Event()
+
+        def _drain():
+            import select
+
+            try:
+                while len(b"".join(chunks)) < len(big_payload):
+                    ready, _, _ = select.select([rfd], [], [], 2.0)
+                    if not ready:
+                        break
+                    chunk = os.read(rfd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            finally:
+                reader_done.set()
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
+        try:
+            _worker_errors.write_atomic_bytes(big_fifo, big_payload)
+            assert reader_done.wait(timeout=5.0)
+            assert b"".join(chunks) == big_payload
+        finally:
+            os.close(rfd)
+
+    # 3. Huge finite --timeout slices communicate() instead of overflowing INT32 ms,
+    #    retrying on intermediate TimeoutExpired without losing buffered output;
+    #    --render-output /dev/null records the PNG payload digest rather than sha256(b"").
+    seen_timeouts = []
+    seen_stdin = []
+    comm_calls = {"n": 0}
+
+    class _OkProc:
+        args = ("worker",)
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            seen_timeouts.append(timeout)
+            comm_calls["n"] += 1
+            if comm_calls["n"] == 1:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            return ('{"steps": 1, "trajectory": []}\n', "")
+
+    def _ok_popen(*_a, **kw):
+        seen_stdin.append(kw.get("stdin"))
+        return _OkProc()
+
+    valid_png = render._PNG_SIGNATURE + b"frame-bytes" + render._PNG_IEND
+    expected_sha = hashlib.sha256(valid_png).hexdigest()
+    monkeypatch.setattr(
+        cli, "identity", lambda _t: {"engine": "Gazebo Sim, version 8.0"}
+    )
+    monkeypatch.setattr(cli.subprocess, "Popen", _ok_popen)
+    monkeypatch.setattr(render, "capture", lambda _out, _dl: expected_sha)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--timeout",
+            "1000000000",
+            "--render-output",
+            "/dev/null",
+        ],
+    )
+    assert cli.main() == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["render_sha256"] == expected_sha
+    assert seen_timeouts == [2_000_000.0, 2_000_000.0]
+    assert seen_stdin == [subprocess.DEVNULL]
+
+    # 4. ValueError escaping render.capture() maps to exit code 2.
+    def _boom_capture(_out, _dl):
+        raise ValueError("bad env byte")
+
+    monkeypatch.setattr(render, "capture", _boom_capture)
+    assert cli.main() == 2
+    assert "Headless camera capture failed: bad env byte" in capsys.readouterr().err
+
+    # 5. render.capture() returns SHA-256, skips invalid-magic images[0] when images[1] is valid,
+    #    re-globs after the 0.2s wait, and clamps sleeps to remaining deadline.
+    monkeypatch.undo()
+    slept = []
+    clock = {"now": 100.0}
+
+    class _RenderProc:
+        def __init__(self, pid, frames_dir=None, write_on_sleep=False):
+            self.pid = pid
+            self.returncode = None
+            self._frames = frames_dir
+            self._write_on_sleep = write_on_sleep
+            self._polled = False
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            self.returncode = 0
+            return 0
+
+    sim_ref = {}
+
+    def _magic_and_reglob_popen(cmd, **kw):
+        assert kw.get("stdin") is subprocess.DEVNULL
+        if cmd[1] == "sim":
+            frames_dir = Path(cmd[-1]).parent / "frames"
+            (frames_dir / "001.png").write_bytes(b"NOT_A_PNG")
+            p = _RenderProc(111, frames_dir=frames_dir, write_on_sleep=True)
+            sim_ref["proc"] = p
+            return p
+        return _RenderProc(112)
+
+    def _sleep_writes_valid(secs):
+        slept.append(secs)
+        clock["now"] += secs
+        if "proc" in sim_ref and sim_ref["proc"]._write_on_sleep:
+            sim_ref["proc"]._write_on_sleep = False
+            (sim_ref["proc"]._frames / "002.png").write_bytes(valid_png)
+            sim_ref["proc"].returncode = 0
+
+    monkeypatch.setattr(render.subprocess, "Popen", _magic_and_reglob_popen)
+    monkeypatch.setattr(render.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(render.time, "sleep", _sleep_writes_valid)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    out_png = tmp_path / "reglob.png"
+    assert render.capture(out_png, 105.0) == expected_sha
+    assert out_png.read_bytes() == valid_png
+    assert slept == [0.2]
+
+    # 6. Clamped sleep never overshoots deadline and skips trailing 0.1s sleep.
+    slept.clear()
+    clock["now"] = 100.0
+
+    def _trunc_popen(cmd, **kw):
+        assert kw.get("stdin") is subprocess.DEVNULL
+        if cmd[1] == "sim":
+            frames_dir = Path(cmd[-1]).parent / "frames"
+            (frames_dir / "001.png").write_bytes(render._PNG_SIGNATURE + b"trunc")
+        return _RenderProc(113)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _trunc_popen)
+    out_clamped = tmp_path / "clamped.png"
+    with pytest.raises(TimeoutError, match="before the deadline"):
+        render.capture(out_clamped, 100.05)
+    assert not out_clamped.exists()
+    assert len(slept) == 1 and abs(slept[0] - 0.05) < 1e-9

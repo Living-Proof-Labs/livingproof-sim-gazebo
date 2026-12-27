@@ -2950,34 +2950,65 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
         env["GZ_IP"] = "127.0.0.1"
     if not env.get("GZ_PARTITION"):
         env["GZ_PARTITION"] = f"livingproof_world_{uuid.uuid4().hex}"
-    with tempfile.TemporaryDirectory(prefix="gazebo-world-") as tmp:
-        tmp_path = Path(tmp)
-        path = tmp_path / "world.sdf"
-        scenario_path = tmp_path / "scenario.json"
-        path.write_text(sdf, encoding="utf-8")
-        scenario_path.write_text(
-            json.dumps(scenario, allow_nan=False), encoding="utf-8"
-        )
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "livingproof_sim_gazebo._world_worker",
-                str(path),
-                f"@{scenario_path}",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            start_new_session=True,
-        )
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-world-")
+            tmp_path = Path(tmp_dir.name)
+            path = tmp_path / "world.sdf"
+            scenario_path = tmp_path / "scenario.json"
+            path.write_text(sdf, encoding="utf-8")
+            scenario_path.write_text(
+                json.dumps(scenario, allow_nan=False), encoding="utf-8"
+            )
+        except OSError:
+            raise RuntimeError(
+                "Gazebo world worker setup failed (category=world_worker_setup_error)"
+            ) from None
+        try:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "livingproof_sim_gazebo._world_worker",
+                    str(path),
+                    f"@{scenario_path}",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                start_new_session=True,
+            )
+        except (OSError, ValueError, TypeError):
+            raise RuntimeError(
+                "Gazebo world worker could not be started "
+                "(category=world_worker_launch_error)"
+            ) from None
+        try:
+            stdout, _stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                _kill_worker_group(proc)
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
+                proc.communicate(timeout=5)
+            raise RuntimeError(
+                f"Gazebo world worker timed out after {timeout:g}s "
+                "(category=world_worker_timeout)"
+            ) from None
+        except (OSError, ValueError, UnicodeError):
+            with suppress(OSError):
+                _kill_worker_group(proc)
+            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
+                proc.communicate(timeout=5)
+            raise RuntimeError(
+                "Gazebo world worker I/O failed (category=world_worker_io_error)"
+            ) from None
         except BaseException:
-            _kill_worker_group(proc)
+            with suppress(OSError):
+                _kill_worker_group(proc)
             with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise
@@ -2987,22 +3018,32 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 if stream is not None and not getattr(stream, "closed", True):
                     with suppress(OSError):
                         stream.close()
+    finally:
+        if tmp_dir is not None:
+            with suppress(OSError):
+                tmp_dir.cleanup()
     if proc.returncode != 0:
-        detail = (stderr.strip() or stdout.strip())[-2000:]
-        raise RuntimeError(f"Gazebo worker failed ({proc.returncode}): {detail}")
+        raise RuntimeError(
+            f"Gazebo world worker failed "
+            f"(category=world_worker_exit, rc={proc.returncode})"
+        )
     lines = stdout.strip().splitlines()
     if not lines:
-        detail = (stderr.strip() or stdout.strip())[-2000:]
-        raise RuntimeError(f"Gazebo worker returned no output: {detail}")
+        raise RuntimeError(
+            f"Gazebo world worker returned no output "
+            f"(category=world_worker_no_output, rc={proc.returncode})"
+        )
     try:
         payload = strict_json_loads(lines[-1])
-    except ValueError as exc:
-        detail = (stderr.strip() or stdout.strip())[-2000:]
-        suffix = f"; worker output: {detail}" if detail else ""
-        raise RuntimeError(f"Gazebo worker returned invalid JSON{suffix}") from exc
+    except ValueError:
+        raise RuntimeError(
+            "Gazebo world worker returned invalid JSON "
+            "(category=world_worker_invalid_json)"
+        ) from None
     if not isinstance(payload, dict):
         raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
-            f"Gazebo worker returned non-object JSON payload ({type(payload).__name__})"
+            "Gazebo world worker returned invalid JSON payload "
+            "(category=world_worker_invalid_json)"
         )
     return payload
 

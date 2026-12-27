@@ -4590,8 +4590,10 @@ class ScreencastRecorder:
         self._encoder = screencast.Encoder(
             Path(config["media_dir"]), config["file_name"]
         )
+        self._feed = None
         self._topic_echo = None
         self._paused_server_started = False
+        self._last_time_s = 0.0
         try:
             self._feed = screencast.CameraFeed()
             self._mover = screencast.CameraMover(world_name)
@@ -4610,6 +4612,9 @@ class ScreencastRecorder:
             if self._topic_echo is not None:
                 with suppress(BaseException):
                     self._stop_topic_echo()
+            if self._feed is not None and hasattr(self._feed, "close"):
+                with suppress(BaseException):
+                    self._feed.close()
             with suppress(BaseException):
                 self._encoder.abort()
             raise
@@ -4622,15 +4627,46 @@ class ScreencastRecorder:
         """Subscribe with gz topic, as the headless camera capture does."""
         import subprocess
 
+        if sys.platform == "linux":
+            # Run PR_SET_PDEATHSIG in a fresh single-threaded process before execvp
+            # rather than via preexec_fn after gz.sim/gz.transport spawn threads.
+            trampoline = (
+                "import ctypes, os, signal, sys\n"
+                "parent_pid = int(sys.argv[1])\n"
+                "topic = sys.argv[2]\n"
+                "try:\n"
+                "    libc = ctypes.CDLL('libc.so.6')\n"
+                "    prctl = libc.prctl\n"
+                "    prctl.argtypes = (\n"
+                "        ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,\n"
+                "        ctypes.c_ulong, ctypes.c_ulong,\n"
+                "    )\n"
+                "    prctl.restype = ctypes.c_int\n"
+                "    prctl(1, int(signal.SIGKILL), 0, 0, 0)\n"
+                "except (ImportError, OSError, AttributeError):\n"
+                "    pass\n"
+                "if os.getppid() != parent_pid:\n"
+                "    os._exit(1)\n"
+                "os.execvp('gz', ['gz', 'topic', '-e', '-t', topic])\n"
+            )
+            cmd = [
+                sys.executable,
+                "-c",
+                trampoline,
+                str(os.getpid()),
+                str(self._sc.CAMERA_TOPIC),
+            ]
+        else:
+            cmd = ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC]
         try:
             return subprocess.Popen(
-                ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC],
+                cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-        except OSError:
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             return None
 
     def _stop_topic_echo(self) -> None:
@@ -4756,6 +4792,7 @@ class ScreencastRecorder:
             if sim_time_s is not None
             else self._ticks * self._period_s
         )
+        self._last_time_s = time_s
         self._capture(snapshot, time_s)
 
     def finish(self, server: Any = None) -> bool:
@@ -4790,10 +4827,11 @@ class ScreencastRecorder:
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.02)
+                late_time_s = float(getattr(self, "_last_time_s", 0.0))
                 if latest is not None:
-                    self._encoder.encode(latest[1], 0.0)
+                    self._encoder.encode(latest[1], late_time_s)
                 elif saved is not None:
-                    self._encoder.encode(saved, 0.0)
+                    self._encoder.encode(saved, late_time_s)
             if not self._encoder.frames:
                 raise _CategorizedWorkerError(
                     self._missing_image_error(), category="screencast_no_image"
@@ -4823,12 +4861,20 @@ class ScreencastRecorder:
             raise
         finally:
             self._stop_topic_echo()
+            feed = getattr(self, "_feed", None)
+            if feed is not None and hasattr(feed, "close"):
+                with suppress(BaseException):
+                    feed.close()
 
     def abort(self) -> None:
         if self._done:
             return
         self._done = True
         self._stop_topic_echo()
+        feed = getattr(self, "_feed", None)
+        if feed is not None and hasattr(feed, "close"):
+            with suppress(BaseException):
+                feed.close()
         self._encoder.abort()
 
 
@@ -4912,8 +4958,11 @@ def run_command_loop(
             )
             _emit_worker_error(stdout, category)
             raise SystemExit(1) from exc
-        stdout.write(encoded + "\n")
-        stdout.flush()
+        try:
+            stdout.write(encoded + "\n")
+            stdout.flush()
+        except OSError:
+            return False
 
 
 def configure_transport_env() -> None:
@@ -5214,8 +5263,11 @@ def emit_step0_snapshot(
         _report_local_stderr(f"step 0 error: {type(exc).__name__}: {exc}")
         _emit_worker_error(stdout, worker_exception_category("worker_error", exc))
         raise SystemExit(1) from exc
-    stdout.write(encoded + "\n")
-    stdout.flush()
+    try:
+        stdout.write(encoded + "\n")
+        stdout.flush()
+    except OSError:
+        raise SystemExit(1) from None
 
 
 def _parse_finite_mapping(
@@ -5396,31 +5448,66 @@ def main() -> None:
             )
             _emit_worker_error(sys.stdout, category)
             raise SystemExit(1) from exc
-    try:
-        stopped_cleanly = run_command_loop(
-            sys.stdin.buffer, sys.stdout, fixture.server(), state, period_steps, cast
-        )
-    except BaseException:
-        if cast is not None:
-            cast.abort()
-        raise
+    prev_sigterm = None
+    installed_sigterm = False
     if cast is not None:
-        if stopped_cleanly:
-            try:
-                _finish_with_screencast(cast, fixture.server())
-            except Exception as exc:
-                _report_local_stderr(
-                    f"screencast finish error: {type(exc).__name__}: {exc}"
-                )
-                category = (
-                    exc.category
-                    if isinstance(exc, _CategorizedWorkerError)
-                    else worker_exception_category("worker_error", exc)
-                )
-                _emit_worker_error(sys.stdout, category)
-                raise SystemExit(1) from exc
-        else:
-            cast.abort()
+        import signal
+        import threading
+
+        if (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
+        ):
+
+            def _terminate(number: int, _frame: Any) -> None:
+                raise SystemExit(128 + number)
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
+            installed_sigterm = True
+    try:
+        try:
+            stopped_cleanly = run_command_loop(
+                sys.stdin.buffer,
+                sys.stdout,
+                fixture.server(),
+                state,
+                period_steps,
+                cast,
+            )
+        except BaseException:
+            if installed_sigterm:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if cast is not None:
+                cast.abort()
+            raise
+        if cast is not None:
+            if stopped_cleanly:
+                try:
+                    _finish_with_screencast(cast, fixture.server())
+                except Exception as exc:
+                    if installed_sigterm:
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    _report_local_stderr(
+                        f"screencast finish error: {type(exc).__name__}: {exc}"
+                    )
+                    category = (
+                        exc.category
+                        if isinstance(exc, _CategorizedWorkerError)
+                        else worker_exception_category("worker_error", exc)
+                    )
+                    _emit_worker_error(sys.stdout, category)
+                    raise SystemExit(1) from exc
+                except BaseException:
+                    if installed_sigterm:
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    raise
+            else:
+                if installed_sigterm:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                cast.abort()
+    finally:
+        if installed_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":

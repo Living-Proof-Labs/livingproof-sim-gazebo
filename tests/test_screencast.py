@@ -4247,3 +4247,230 @@ def test_emit_worker_error_encoder_finish_pixel_format_close_category_and_libgl(
     ):
         pass
     assert seen_envs[-1]["LIBGL_ALWAYS_SOFTWARE"] == "1"
+
+
+def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    # 1. Encoder.finish() unlinks .partial when _close() raises.
+    enc = object.__new__(screencast.Encoder)
+    enc._partial = tmp_path / ".clip.webm.partial"
+    enc._partial.write_bytes(b"partial")
+    enc._directory = tmp_path
+    enc.name = "clip.webm"
+    enc.frames = 1
+    enc._last_pts = 40
+    enc._close_failed = False
+
+    def _boom_close():
+        enc._close_failed = True
+        raise RuntimeError("mux boom")
+
+    enc._close = _boom_close
+    with pytest.raises(RuntimeError, match="mux boom"):
+        enc.finish()
+    assert not enc._partial.exists()
+
+    # 2. CameraFeed rejects UNKNOWN_PIXEL_FORMAT (0), bool format, zero dims,
+    #    non-finite/negative stamps, and out-of-order older frames; close() unsubscribes.
+    captured = {}
+    unsubscribed = []
+
+    class _FakeNode:
+        def subscribe(self, _cls, _topic, cb):
+            captured["cb"] = cb
+            return True
+
+        def unsubscribe(self, topic):
+            unsubscribed.append(topic)
+
+    gz_mod = types.ModuleType("gz")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_img = types.ModuleType("gz.msgs10.image_pb2")
+    gz_img.Image = object
+    gz_img.RGB_INT8 = 3
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _FakeNode
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.image_pb2", gz_img),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    feed = screencast.CameraFeed("/cam-strict")
+    payload = b"\x03" * (screencast.WIDTH * screencast.HEIGHT * 3)
+    good_header = types.SimpleNamespace(stamp=types.SimpleNamespace(sec=5, nsec=0))
+    for bad_msg in (
+        types.SimpleNamespace(
+            header=good_header,
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=0,
+            data=payload,
+        ),
+        types.SimpleNamespace(
+            header=good_header,
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=True,
+            data=payload,
+        ),
+        types.SimpleNamespace(
+            header=good_header,
+            width=0,
+            height=screencast.HEIGHT,
+            pixel_format_type=3,
+            data=payload,
+        ),
+        types.SimpleNamespace(
+            header=types.SimpleNamespace(
+                stamp=types.SimpleNamespace(sec=float("nan"), nsec=0)
+            ),
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=3,
+            data=payload,
+        ),
+        types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=-1, nsec=0)),
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=3,
+            data=payload,
+        ),
+    ):
+        captured["cb"](bad_msg)
+    assert feed.count() == 0
+    captured["cb"](
+        types.SimpleNamespace(
+            header=good_header,
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=3,
+            data=payload,
+        )
+    )
+    assert feed.count() == 1
+    captured["cb"](
+        types.SimpleNamespace(
+            header=types.SimpleNamespace(stamp=types.SimpleNamespace(sec=2, nsec=0)),
+            width=screencast.WIDTH,
+            height=screencast.HEIGHT,
+            pixel_format_type=3,
+            data=payload,
+        )
+    )
+    assert feed.count() == 1
+    assert feed.latest()[0] == 5.0
+    feed.close()
+    assert unsubscribed == ["/cam-strict"]
+    assert feed._cb is None and feed._node is None
+
+    # 3. ScreencastRecorder.finish() encodes late first frame at _last_time_s and closes feed.
+    encoded = []
+    closed_feeds = []
+
+    class _StubEncoder:
+        frames = 0
+        _directory = tmp_path
+
+        def encode(self, _data, t):
+            encoded.append(t)
+            self.frames += 1
+
+        def finish(self):
+            return {"path": "late.webm"}
+
+        def abort(self):
+            pass
+
+    class _StubFeed:
+        def latest(self):
+            return (1.25, b"img")
+
+        def close(self):
+            closed_feeds.append(True)
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._ticks = 3
+    rec._last_time_s = 1.25
+    rec._encoder = _StubEncoder()
+    rec._feed = _StubFeed()
+    rec._frames_dir = None
+    rec._result_path = tmp_path / "media.json"
+    rec._sc = types.SimpleNamespace(FRAME_WAIT_S=0.1)
+    rec._stop_topic_echo = lambda: None
+    rec.finish()
+    assert encoded == [1.25]
+    assert closed_feeds == [True]
+
+    # 4. run_command_loop() returns False cleanly on BrokenPipeError writing step response.
+    import io
+
+    class _BrokenOut:
+        def write(self, _s):
+            raise BrokenPipeError("reader gone")
+
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(
+        rw, "step_control_period", lambda *_a, **_kw: {"sensors": {}, "joints": {}}
+    )
+    assert (
+        rw.run_command_loop(
+            io.BytesIO(b'{"cmd": "step", "targets": {}}\n'),
+            _BrokenOut(),
+            object(),
+            {},
+            1,
+            None,
+        )
+        is False
+    )
+
+    # 5. _start_topic_echo() never passes preexec_fn (avoids fork-after-threads deadlock)
+    #    and keeps start_new_session=True with PR_SET_PDEATHSIG trampoline on Linux.
+    import os
+    import subprocess
+
+    seen_echo = []
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kw: (
+            seen_echo.append((cmd, kw)) or types.SimpleNamespace(poll=lambda: 0)
+        ),
+    )
+    rec_echo = object.__new__(rw.ScreencastRecorder)
+    rec_echo._sc = types.SimpleNamespace(CAMERA_TOPIC="/cam/trampoline")
+    rec_echo._start_topic_echo()
+    assert seen_echo
+    echo_cmd, echo_kw = seen_echo[0]
+    assert echo_kw["start_new_session"] is True
+    assert "preexec_fn" not in echo_kw
+    if sys.platform == "linux":
+        assert echo_cmd[0] == sys.executable
+        assert echo_cmd[1] == "-c"
+        assert "prctl(1, int(signal.SIGKILL)" in echo_cmd[2]
+        assert echo_cmd[3] == str(os.getpid())
+        assert echo_cmd[4] == "/cam/trampoline"
+
+    # 6. ScreencastRecorder.abort() closes CameraFeed.
+    abort_feeds = []
+    rec_abort = object.__new__(rw.ScreencastRecorder)
+    rec_abort._done = False
+    rec_abort._stop_topic_echo = lambda: None
+    rec_abort._feed = types.SimpleNamespace(close=lambda: abort_feeds.append(True))
+    rec_abort._encoder = types.SimpleNamespace(abort=lambda: None)
+    rec_abort.abort()
+    assert abort_feeds == [True]

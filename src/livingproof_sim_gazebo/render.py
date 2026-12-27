@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Capture one Gazebo camera frame through a finite headless OGRE2 run."""
 
+import hashlib
 import os
 import signal
 import subprocess
@@ -26,7 +27,14 @@ class RenderInterrupted(Exception):
         self.number = number
 
 
-def capture(output: Path, deadline: float):
+def _sleep_until(duration: float, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    time.sleep(min(duration, remaining))
+
+
+def capture(output: Path, deadline: float) -> str:
     template = (Path(__file__).parent / "models/render.sdf").read_text(encoding="utf-8")
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"
     if time.monotonic() >= deadline:
@@ -70,7 +78,7 @@ def capture(output: Path, deadline: float):
                     processes.append(proc)
                 else:
                     processes[replace_index] = proc
-            except (OSError, ValueError, TypeError):
+            except BaseException:
                 if stopped_signal is not None:
                     raise RenderInterrupted(stopped_signal) from None
                 raise
@@ -101,6 +109,7 @@ def capture(output: Path, deadline: float):
                             "1000",
                             str(world),
                         ],
+                        stdin=subprocess.DEVNULL,
                         stdout=log,
                         stderr=log,
                         env=env,
@@ -111,6 +120,7 @@ def capture(output: Path, deadline: float):
                 def subscribe():
                     return subprocess.Popen(
                         ["gz", "topic", "-e", "-t", topic],
+                        stdin=subprocess.DEVNULL,
                         stdout=null,
                         stderr=log,
                         env=env,
@@ -129,7 +139,9 @@ def capture(output: Path, deadline: float):
                                 break
                     if has_non_empty:
                         # ImageSaver writes synchronously; wait briefly for the write to finish.
-                        time.sleep(0.2)
+                        _sleep_until(0.2, deadline)
+                        images = sorted(frames.glob("*.png"))
+                        saw_invalid_png = False
                         for image in images:
                             try:
                                 frame_bytes = image.read_bytes()
@@ -137,14 +149,17 @@ def capture(output: Path, deadline: float):
                                 continue
                             if len(frame_bytes) >= 8:
                                 if frame_bytes[:8] != _PNG_SIGNATURE:
-                                    raise RuntimeError("camera output was not a PNG")
+                                    saw_invalid_png = True
+                                    continue
                                 if frame_bytes.endswith(_PNG_IEND):
                                     if time.monotonic() >= deadline:
                                         raise TimeoutError(
                                             "Gazebo camera did not produce a frame before the deadline"
                                         )
                                     write_atomic_bytes(output, frame_bytes)
-                                    return
+                                    return hashlib.sha256(frame_bytes).hexdigest()
+                        if saw_invalid_png:
+                            raise RuntimeError("camera output was not a PNG")
                     if processes[0].poll() is not None:
                         log.flush()
                         raise RuntimeError(
@@ -160,9 +175,9 @@ def capture(output: Path, deadline: float):
                                 + read_tail_text(root / "server.log")
                             )
                         _spawn_tracked(subscribe, replace_index=1)
-                        time.sleep(min(0.1 * topic_restarts, 0.5))
+                        _sleep_until(min(0.1 * topic_restarts, 0.5), deadline)
                         continue
-                    time.sleep(0.1)
+                    _sleep_until(0.1, deadline)
                 raise TimeoutError(
                     "Gazebo camera did not produce a frame before the deadline"
                 )

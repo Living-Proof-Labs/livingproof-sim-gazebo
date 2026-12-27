@@ -12481,7 +12481,7 @@ def test_world_04_unknown_keys_probe_and_worker_guards(monkeypatch):
 
     with monkeypatch.context() as mp:
         mp.setattr(subprocess, "Popen", lambda *args, **kwargs: _EmptyPopen())
-        with pytest.raises(RuntimeError, match="no output"):
+        with pytest.raises(RuntimeError, match="category=world_worker_no_output"):
             realization._worker("<sdf/>", {"models": [], "markers": []})
 
     # 7. _world_worker normalizes non-unit/subnormal/huge quaternions, rejects NaN/Inf, and formats axis safely.
@@ -17120,8 +17120,9 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
         "Popen",
         _make_popen(stdout_val="stdout failure detail\n", stderr_val="", rc=3),
     )
-    with pytest.raises(RuntimeError, match="stdout failure detail"):
+    with pytest.raises(RuntimeError, match="category=world_worker_exit, rc=3") as exc_i:
         realization._worker("<sdf/>", {"models": [], "markers": []})
+    assert "stdout failure detail" not in str(exc_i.value)
 
     for bad_stdout in ('{"x": NaN}\n', "[1, 2]\n"):
         monkeypatch.setattr(
@@ -17129,8 +17130,11 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
             "Popen",
             _make_popen(stdout_val=bad_stdout, stderr_val="", rc=0),
         )
-        with pytest.raises(RuntimeError, match="JSON"):
+        with pytest.raises(
+            RuntimeError, match="category=world_worker_invalid_json"
+        ) as exc_j:
             realization._worker("<sdf/>", {"models": [], "markers": []})
+        assert exc_j.value.__cause__ is None
 
     killed_pg = []
     monkeypatch.setattr(
@@ -17142,8 +17146,9 @@ def test_realization_worker_and_load_scenario_hardening(tmp_path, monkeypatch):
     monkeypatch.setattr(
         realization.os, "killpg", lambda pid, sig: killed_pg.append((pid, sig))
     )
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(RuntimeError, match="category=world_worker_timeout") as exc_t:
         realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=0.1)
+    assert exc_t.value.__cause__ is None
     assert killed_pg
 
     killed_pg.clear()
@@ -17309,7 +17314,7 @@ def test_realization_loader_duplicates_xml_version_and_worker_stderr(tmp_path):
     ):
         realization.supported(bad_ver_doc, bad_ver_ext)
 
-    # 4. _worker() falls back to stdout when stderr is whitespace-only.
+    # 4. _worker() emits sanitized categories without leaking raw stdout/stderr.
     class _FakeProc:
         def __init__(self, returncode, stdout, stderr):
             self.returncode = returncode
@@ -17325,10 +17330,28 @@ def test_realization_loader_duplicates_xml_version_and_worker_stderr(tmp_path):
         def communicate(self, timeout=None):
             return self._stdout, self._stderr
 
-    for returncode, stdout, stderr, expected in (
-        (1, "fallback-exit-detail\n", "  \n", "fallback-exit-detail"),
-        (0, "   \n", " \t ", "Gazebo worker returned no output: "),
-        (0, "not-json-detail\n", "\n  ", "not-json-detail"),
+    for returncode, stdout, stderr, expected, secret in (
+        (
+            1,
+            "fallback-exit-detail\n",
+            "  \n",
+            "category=world_worker_exit, rc=1",
+            "fallback-exit-detail",
+        ),
+        (
+            0,
+            "   \n",
+            "secret-no-output-stderr\t",
+            "category=world_worker_no_output, rc=0",
+            "secret-no-output-stderr",
+        ),
+        (
+            0,
+            "not-json-detail\n",
+            "\n  ",
+            "category=world_worker_invalid_json",
+            "not-json-detail",
+        ),
     ):
         fake = _FakeProc(returncode, stdout, stderr)
         with (
@@ -17336,10 +17359,9 @@ def test_realization_loader_duplicates_xml_version_and_worker_stderr(tmp_path):
             pytest.raises(RuntimeError) as raised_worker,
         ):
             realization._worker("<sdf/>", {"models": [], "markers": []})
-        if returncode == 0 and stdout.strip() == "":
-            assert str(raised_worker.value) == expected
-        else:
-            assert expected in str(raised_worker.value)
+        assert expected in str(raised_worker.value)
+        assert secret not in str(raised_worker.value)
+        assert raised_worker.value.__cause__ is None
 
     # 5. region-visual--<place> keeps '/' unchanged while marker links replace '/'.
     slash_world, _ = _load_fixture("obstacles.json")
@@ -17603,9 +17625,10 @@ def test_realization_and_world_worker_hardening(tmp_path, monkeypatch):
     with (
         patch.object(realization.subprocess, "Popen", return_value=hung),
         patch.object(realization, "_kill_worker_group", side_effect=killed.append),
-        pytest.raises(subprocess.TimeoutExpired),
+        pytest.raises(RuntimeError, match="category=world_worker_timeout") as exc_to,
     ):
         realization._worker("<sdf/>", {"models": [], "markers": []}, timeout=3.0)
+    assert exc_to.value.__cause__ is None
     assert killed == [hung]
     assert hung.timeouts == [3.0, 5]
 
@@ -18223,7 +18246,7 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
                     _make_cleanup_popen(_c, _e, _log)
                 ),
             )
-            with pytest.raises(subprocess.TimeoutExpired):
+            with pytest.raises(RuntimeError, match="category=world_worker_timeout"):
                 realization._worker("<sdf/>", {"models": [], "markers": []})
         kill_mock.assert_called_once()
         assert closed == ["stdout", "stderr"]
@@ -18616,3 +18639,62 @@ def test_world_aabb_rejects_inverted_box_and_load_realizations_rejects_file(
         realization.load_realizations(broken_link)
 
     assert realization.load_realizations(tmp_path / "does_not_exist") == []
+
+
+def test_world_worker_sanitizes_errors_and_suppresses_cleanup_oserror(monkeypatch):
+    import tempfile
+
+    secret = "/tmp/secret-world-path-92a1"
+
+    # Setup OSError maps to world_worker_setup_error without leaking path.
+    def _fail_tmpdir(*_a, **_kw):
+        raise PermissionError(f"denied {secret}")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _fail_tmpdir)
+    with pytest.raises(
+        RuntimeError, match="category=world_worker_setup_error"
+    ) as exc_setup:
+        realization._worker("<sdf/>", {"models": [], "markers": []})
+    assert secret not in str(exc_setup.value)
+    assert exc_setup.value.__cause__ is None
+
+    # TemporaryDirectory cleanup OSError does not mask launch or I/O error.
+    class _FailingCleanupDir:
+        def __init__(self, prefix="gazebo-world-"):
+            self._real = tempfile.mkdtemp(prefix=prefix)
+            self.name = self._real
+
+        def cleanup(self):
+            import shutil
+
+            shutil.rmtree(self._real, ignore_errors=True)
+            raise OSError(f"cleanup failed {secret}")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _FailingCleanupDir)
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError(secret)),
+    )
+    with pytest.raises(
+        RuntimeError, match="category=world_worker_launch_error"
+    ) as exc_launch:
+        realization._worker("<sdf/>", {"models": [], "markers": []})
+    assert secret not in str(exc_launch.value)
+    assert exc_launch.value.__cause__ is None
+
+    class _IoProc:
+        pid = 999
+        returncode = None
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            raise OSError(f"io boom {secret}")
+
+    monkeypatch.setattr(realization.subprocess, "Popen", lambda *_a, **_kw: _IoProc())
+    monkeypatch.setattr(realization, "_kill_worker_group", lambda _p: None)
+    with pytest.raises(RuntimeError, match="category=world_worker_io_error") as exc_io:
+        realization._worker("<sdf/>", {"models": [], "markers": []})
+    assert secret not in str(exc_io.value)
+    assert exc_io.value.__cause__ is None
