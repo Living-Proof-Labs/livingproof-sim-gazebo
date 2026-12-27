@@ -1953,6 +1953,8 @@ def test_world_worker_targeted_y_probe_reads_y_coordinate(monkeypatch, tmp_path:
             # First post populates sample (x=0.25, y=1.95); next pre computes velocity.
             callbacks["post"](_Info(1), None)
             callbacks["pre"](_Info(2), None)
+            for i in range(2, _steps + 1):
+                callbacks["post"](_Info(i), None)
 
     class _Fixture:
         def __init__(self, _sdf):
@@ -4904,6 +4906,8 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
     class _Server:
         def run(self, _blocking, _steps, _paused):
             captured_cb["on_contacts"](_ContactsMsg())
+            for i in range(1, _steps + 1):
+                captured_cb["post"](types.SimpleNamespace(iterations=i), None)
 
     class _Fixture:
         def __init__(self, _sdf):
@@ -4912,8 +4916,8 @@ def test_segment_and_cylinder_overflow_ray_nan_stepped_bounds_and_escaping(
         def on_pre_update(self, _cb):
             pass
 
-        def on_post_update(self, _cb):
-            pass
+        def on_post_update(self, cb):
+            captured_cb["post"] = cb
 
         def finalize(self):
             pass
@@ -10343,13 +10347,20 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
                     self.iterations = iterations
 
             if run_post_first[0]:
-                callbacks["post"](_Info(10), None)
+                for i in range(1, 11):
+                    callbacks["post"](_Info(i), None)
                 # Mutate pose after sampling to prove pre reads state["samples"][-1].
                 probe_pose[0] = (9.0, 9.0, 0.1)
                 callbacks["pre"](_Info(11), None)
+                for i in range(11, _steps + 1):
+                    callbacks["post"](_Info(i), None)
             else:
-                # Iteration 1 precedes stride=10 so state["samples"] is still empty.
-                callbacks["pre"](_Info(1), None)
+                # Iteration 0 precedes the first post sample so state["samples"] is still empty.
+                callbacks["pre"](_Info(0), None)
+                if probe_pose[0] is None:
+                    probe_pose[0] = (0.0, 0.0, 0.1)
+                for i in range(1, _steps + 1):
+                    callbacks["post"](_Info(i), None)
 
     class _Fixture:
         def __init__(self, _sdf):
@@ -16821,6 +16832,10 @@ def test_world_worker_transport_isolation_and_run_guards(
             if server_cfg["swallow"]:
                 callbacks["pre"](_Info(3), None)
                 callbacks["post"](_Info(3), None)
+            elif ret is not False:
+                for i in range(1, _steps + 1):
+                    callbacks["pre"](_Info(i - 1), None)
+                    callbacks["post"](_Info(i), None)
             return ret
 
     class _Fixture:
@@ -17936,8 +17951,12 @@ def test_world_worker_pre_settle_cutoff_matches_step_count(monkeypatch, tmp_path
 
         def run(self, _blocking, iterations, _paused):
             for i in range(1, iterations + 1):
-                info = types.SimpleNamespace(iterations=i, paused=False)
-                captured["pre"](info, object())
+                captured["pre"](
+                    types.SimpleNamespace(iterations=i - 1, paused=False), object()
+                )
+                captured["post"](
+                    types.SimpleNamespace(iterations=i, paused=False), object()
+                )
             return True
 
     class _FakeFixture:
@@ -17975,6 +17994,23 @@ def test_world_worker_pre_settle_cutoff_matches_step_count(monkeypatch, tmp_path
         def joint_by_name(self, _ecm, name):
             return "x" if name == "probe-x" else "y"
 
+    class _FakeVec:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self._x, self._y, self._z = x, y, z
+
+        def x(self):
+            return self._x
+
+        def y(self):
+            return self._y
+
+        def z(self):
+            return self._z
+
+    class _FakePose:
+        def pos(self):
+            return _FakeVec(0.0, 0.0, 0.1)
+
     class _FakeLink:
         def __init__(self, _ent):
             pass
@@ -17984,6 +18020,12 @@ def test_world_worker_pre_settle_cutoff_matches_step_count(monkeypatch, tmp_path
 
         def enable_velocity_checks(self, _ecm, _on):
             pass
+
+        def world_pose(self, _ecm):
+            return _FakePose()
+
+        def world_linear_velocity(self, _ecm):
+            return _FakeVec()
 
     class _FakeWorld:
         def __init__(self, _ent):
@@ -19732,3 +19774,305 @@ def test_read_bounded_worker_stdout_edge_cases():
         with pytest.raises(subprocess.TimeoutExpired) as exc_wait:
             we.read_bounded_worker_stdout(_WaitTimeoutProc(), 3.0, 16)
         assert exc_wait.value.timeout == 3.0
+
+
+def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
+    monkeypatch, tmp_path
+):
+    import importlib
+    import sys
+    import types
+
+    import livingproof_sim_gazebo as pkg
+
+    # 1. probe_start projects poses authored within 1 mm below flat or single pitched-ramp faces.
+    ext = realization.default_realization(
+        "probe-snap-test", "0.1.0", world_format=realization.FORMAT_04
+    )
+    radius = float(ext["probe"]["radius"])
+    step = {
+        "name": "step-1",
+        "role": "step",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.15],
+        "size": [2.0, 2.0, 0.30],
+    }
+    world_step = {
+        "geometry": [step],
+        "places": [{"name": "on-step", "type": "pose", "position": [0.0, 0.0, 0.2991]}],
+    }
+    start_step = realization.probe_start(world_step, ext, start="on-step")
+    assert start_step == pytest.approx([0.0, 0.0, 0.30 + radius], abs=1e-12)
+    assert (
+        realization.point_box_signed_distance(
+            start_step, realization.geometry_primitives([step])[0]
+        )
+        >= radius - 1e-12
+    )
+
+    # Overlapping higher flat top within 1 mm snaps to the highest face; poses above are unchanged.
+    step_hi = {
+        "name": "step-hi",
+        "role": "step",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.1504],
+        "size": [2.0, 2.0, 0.3008],
+    }
+    world_overlap = {
+        "geometry": [step, step_hi],
+        "places": [{"name": "p", "type": "pose", "position": [0.0, 0.0, 0.30]}],
+    }
+    assert realization.probe_start(world_overlap, ext, start="p") == pytest.approx(
+        [0.0, 0.0, 0.3008 + radius], abs=1e-12
+    )
+    world_above = {
+        "geometry": [step],
+        "places": [{"name": "p", "type": "pose", "position": [0.0, 0.0, 0.3005]}],
+    }
+    assert realization.probe_start(world_above, ext, start="p") == pytest.approx(
+        [0.0, 0.0, 0.3005 + radius], abs=1e-12
+    )
+
+    # Pitched ramp pose authored 0.9 mm below top face snaps along the outward normal.
+    ramp = {
+        "name": "ramp-1",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [2.0, 1.0, 0.2],
+        "axis": "x",
+        "pitch_deg": 20.0,
+    }
+    local_size, _, quat = realization.pitched_ramp_box(ramp)
+    normal = realization._quat_rotate(quat, (0.0, 0.0, 1.0))
+    hz = 0.5 * float(local_size[2])
+    below_ramp = [ramp["centre"][i] + (hz - 0.0009) * normal[i] for i in range(3)]
+    world_ramp = {
+        "geometry": [ramp],
+        "places": [{"name": "on-ramp", "type": "pose", "position": below_ramp}],
+    }
+    start_ramp = realization.probe_start(world_ramp, ext, start="on-ramp")
+    ramp_prim = realization.geometry_primitives([ramp])[0]
+    assert realization.point_box_signed_distance(
+        start_ramp, ramp_prim
+    ) == pytest.approx(radius, abs=1e-12)
+
+    # 2. _world_worker.main() checks pose/vel independently, rejects None/short runs,
+    #    and drives from iteration 0 when settle=0.0.
+    callbacks = {}
+    velocities = {"x": [], "y": []}
+    worker_cfg = {"pose": (0.0, 0.0, 0.1), "vel": (0.0, 0.0, 0.0), "emit_steps": None}
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Pose:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def pos(self):
+            return _Vec(*self._xyz)
+
+    class _Link:
+        def __init__(self, _ent):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _on):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _on):
+            pass
+
+        def world_pose(self, _ecm):
+            p = worker_cfg["pose"]
+            return None if p is None else _Pose(p)
+
+        def world_linear_velocity(self, _ecm):
+            v = worker_cfg["vel"]
+            return None if v is None else _Vec(*v)
+
+    class _Joint:
+        def __init__(self, ent):
+            self._ent = ent
+
+        def set_velocity(self, _ecm, vals):
+            velocities[self._ent].append(vals[0])
+
+    class _Model:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, _name):
+            return "ball"
+
+        def joint_by_name(self, _ecm, name):
+            return "x" if name == "probe-x" else "y"
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return "probe"
+
+    class _Server:
+        def run(self, _blocking, total, _paused):
+            count = (
+                total if worker_cfg["emit_steps"] is None else worker_cfg["emit_steps"]
+            )
+            for i in range(1, count + 1):
+                if "pre" in callbacks:
+                    callbacks["pre"](
+                        types.SimpleNamespace(iterations=i - 1, paused=False), None
+                    )
+                callbacks["post"](
+                    types.SimpleNamespace(iterations=i, paused=False), None
+                )
+            return True
+
+    class _Fixture:
+        def __init__(self, _path):
+            pass
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = _Joint
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: 1
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = type("_Node", (), {"subscribe": lambda self, *_a, **_kw: True})
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "w.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+
+    prev_ww = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_ww = hasattr(pkg, "_world_worker")
+    prev_ww_attr = getattr(pkg, "_world_worker", None)
+    prev_tw = sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+    had_tw = hasattr(pkg, "_trial_worker")
+    prev_tw_attr = getattr(pkg, "_trial_worker", None)
+    try:
+        ww = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        one_step_scenario = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": {"settle": 0.0, "seconds": 0.001, "axis": "x", "speed": 0.25},
+            }
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(sdf_path), one_step_scenario]
+        )
+        ww.main()
+        assert velocities["x"] == [0.25]
+
+        for pose, vel, match in (
+            (None, (0.0, 0.0, 0.0), "probe state unavailable at iteration 1"),
+            ((0.0, 0.0, 0.1), None, "probe state unavailable at iteration 1"),
+            ((math.nan, 0.0, 0.1), None, "non-finite probe state"),
+            (None, (0.0, math.inf, 0.0), "non-finite probe state"),
+        ):
+            callbacks.clear()
+            worker_cfg.update({"pose": pose, "vel": vel, "emit_steps": None})
+            with pytest.raises(RuntimeError, match=match):
+                ww.main()
+
+        callbacks.clear()
+        worker_cfg.update(
+            {"pose": (0.0, 0.0, 0.1), "vel": (0.0, 0.0, 0.0), "emit_steps": 1}
+        )
+        two_step_scenario = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": {"settle": 0.0, "seconds": 0.002, "axis": "x", "speed": 0.25},
+            }
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["_world_worker", str(sdf_path), two_step_scenario]
+        )
+        with pytest.raises(RuntimeError, match="expected 2 samples, got 1"):
+            ww.main()
+
+        # 3. _trial_worker.main() checks pose availability and finiteness on intermediate substeps.
+        tw = importlib.import_module("livingproof_sim_gazebo._trial_worker")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["_trial_worker", str(sdf_path), '{"periods": 1, "period_steps": 2}'],
+        )
+        for bad_pose, match in (
+            (None, "probe pose unavailable at iteration 1"),
+            ((math.nan, 0.0, 0.1), "non-finite probe state at iteration 1"),
+        ):
+            callbacks.clear()
+            worker_cfg.update(
+                {"pose": bad_pose, "vel": (0.0, 0.0, 0.0), "emit_steps": None}
+            )
+            with pytest.raises(RuntimeError, match=match):
+                tw.main()
+    finally:
+        for mod_name, prev_mod, had_attr, prev_attr, attr in (
+            (
+                "livingproof_sim_gazebo._world_worker",
+                prev_ww,
+                had_ww,
+                prev_ww_attr,
+                "_world_worker",
+            ),
+            (
+                "livingproof_sim_gazebo._trial_worker",
+                prev_tw,
+                had_tw,
+                prev_tw_attr,
+                "_trial_worker",
+            ),
+        ):
+            if prev_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev_mod
+            if had_attr:
+                setattr(pkg, attr, prev_attr)
+            elif hasattr(pkg, attr):
+                delattr(pkg, attr)

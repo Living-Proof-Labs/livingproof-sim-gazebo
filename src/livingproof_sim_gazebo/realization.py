@@ -3453,6 +3453,110 @@ def _local_z_is_positive(
     return _quat_rotate_rational(inv_q, rel_in)[2] > 0
 
 
+def _surface_pose_and_normal_at(
+    point: list[float] | tuple[float, float, float],
+    geometry: list[dict],
+    radius: float,
+) -> tuple[list[float], tuple[float, float, float]]:
+    """Surface contact point and upward unit normal for ``point``, else ``(point, +z)``.
+
+    Preserves the priority rules of ``_surface_normal_at`` and projects ``point``
+    onto the supporting top plane when it lies strictly below that face within
+    the 1 mm surface tolerance band (so ``probe_start`` does not penetrate the
+    surface). Tied pitched-ramp seams are not projected along either ramp normal
+    to avoid pushing into the opposing slope.
+    """
+    base = [float(point[0]), float(point[1]), float(point[2])]
+    candidates: list[tuple[float, float, tuple[float, float, float]]] = []
+    flat_dist: float | None = None
+    flat_inside = False
+    flat_snap_z = base[2]
+    for item in geometry:
+        if is_pitched_ramp(item):
+            local_size, _, quat = pitched_ramp_box(item)
+            centre = item["centre"]
+            rel = (
+                base[0] - float(centre[0]),
+                base[1] - float(centre[1]),
+                base[2] - float(centre[2]),
+            )
+            rel = _quat_rotate(_quat_conj(quat), rel)
+            hx, hy, hz = (0.5 * float(v) for v in local_size)
+            if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
+                continue
+            dist = abs(rel[2] - hz)
+            if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
+                normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
+                if normal[2] < 0.0:
+                    normal = (-normal[0], -normal[1], -normal[2])
+                    lift = 0.0
+                else:
+                    lift = max(0.0, hz - rel[2])
+                candidates.append((dist, lift, normal))
+        else:
+            if item.get("role") not in ("floor", "step", "ramp"):
+                continue
+            pz = base[2]
+            for prim in geometry_primitives([item]):
+                centre = prim["centre"]
+                hx, hy, hz = (0.5 * float(v) for v in prim["size"])
+                if (
+                    abs(base[0] - centre[0]) <= hx + _EPS
+                    and abs(base[1] - centre[1]) <= hy + _EPS
+                ):
+                    top = centre[2] + hz
+                    bottom = centre[2] - hz
+                    dist = abs(pz - top)
+                    if dist <= 1e-3:
+                        if bottom <= pz <= top:
+                            flat_inside = True
+                            flat_snap_z = max(flat_snap_z, top)
+                        elif pz > top and (flat_dist is None or dist < flat_dist):
+                            flat_dist = dist
+    if flat_inside:
+        return [base[0], base[1], flat_snap_z], (0.0, 0.0, 1.0)
+    if not candidates:
+        return base, (0.0, 0.0, 1.0)
+    min_ramp_dist = min(dist for dist, _, _ in candidates)
+    if flat_dist is not None and (
+        flat_dist <= _EPS or flat_dist <= min_ramp_dist + _EPS
+    ):
+        return base, (0.0, 0.0, 1.0)
+    in_band = [
+        (lift, normal)
+        for dist, lift, normal in candidates
+        if dist <= min_ramp_dist + _EPS
+    ]
+    if len(in_band) == 1:
+        lift, normal = in_band[0]
+        snapped = (
+            [
+                base[0] + lift * normal[0],
+                base[1] + lift * normal[1],
+                base[2] + lift * normal[2],
+            ]
+            if lift > 0.0
+            else base
+        )
+        return snapped, normal
+    primitives = geometry_primitives(geometry)
+    best_normal = (0.0, 0.0, 1.0)
+    best_clearance = -math.inf
+    for normal in [(0.0, 0.0, 1.0), *(n for _, n in in_band)]:
+        probe_pos = (
+            base[0] + radius * normal[0],
+            base[1] + radius * normal[1],
+            base[2] + radius * normal[2],
+        )
+        clearance = min(
+            point_box_signed_distance(probe_pos, prim) for prim in primitives
+        )
+        if clearance > best_clearance + 1e-12:
+            best_clearance = clearance
+            best_normal = normal
+    return base, best_normal
+
+
 def _surface_normal_at(
     point: list[float] | tuple[float, float, float],
     geometry: list[dict],
@@ -3476,72 +3580,7 @@ def _surface_normal_at(
     (including +z) with greatest minimum signed clearance across all world
     geometry.
     """
-    candidates: list[tuple[float, tuple[float, float, float]]] = []
-    flat_dist: float | None = None
-    for item in geometry:
-        if is_pitched_ramp(item):
-            local_size, _, quat = pitched_ramp_box(item)
-            centre = item["centre"]
-            rel = (
-                float(point[0]) - float(centre[0]),
-                float(point[1]) - float(centre[1]),
-                float(point[2]) - float(centre[2]),
-            )
-            rel = _quat_rotate(_quat_conj(quat), rel)
-            hx, hy, hz = (0.5 * float(v) for v in local_size)
-            if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
-                continue
-            dist = abs(rel[2] - hz)
-            if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
-                normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
-                if normal[2] < 0.0:
-                    normal = (-normal[0], -normal[1], -normal[2])
-                candidates.append((dist, normal))
-        else:
-            if item.get("role") not in ("floor", "step", "ramp"):
-                continue
-            pz = float(point[2])
-            for prim in geometry_primitives([item]):
-                centre = prim["centre"]
-                hx, hy, hz = (0.5 * float(v) for v in prim["size"])
-                if (
-                    abs(float(point[0]) - centre[0]) <= hx + _EPS
-                    and abs(float(point[1]) - centre[1]) <= hy + _EPS
-                ):
-                    top = centre[2] + hz
-                    bottom = centre[2] - hz
-                    dist = abs(pz - top)
-                    if dist <= 1e-3:
-                        if bottom <= pz <= top:
-                            return (0.0, 0.0, 1.0)
-                        if pz > top and (flat_dist is None or dist < flat_dist):
-                            flat_dist = dist
-    if not candidates:
-        return (0.0, 0.0, 1.0)
-    min_ramp_dist = min(dist for dist, _ in candidates)
-    if flat_dist is not None and (
-        flat_dist <= _EPS or flat_dist <= min_ramp_dist + _EPS
-    ):
-        return (0.0, 0.0, 1.0)
-    normals = [normal for dist, normal in candidates if dist <= min_ramp_dist + _EPS]
-    if len(normals) == 1:
-        return normals[0]
-    primitives = geometry_primitives(geometry)
-    best_normal = (0.0, 0.0, 1.0)
-    best_clearance = -math.inf
-    for normal in [(0.0, 0.0, 1.0), *normals]:
-        probe_pos = (
-            float(point[0]) + radius * normal[0],
-            float(point[1]) + radius * normal[1],
-            float(point[2]) + radius * normal[2],
-        )
-        clearance = min(
-            point_box_signed_distance(probe_pos, prim) for prim in primitives
-        )
-        if clearance > best_clearance + 1e-12:
-            best_clearance = clearance
-            best_normal = normal
-    return best_normal
+    return _surface_pose_and_normal_at(point, geometry, radius)[1]
 
 
 def probe_start(world: dict, extension: dict, start: str | None = None) -> list[float]:
@@ -3549,8 +3588,9 @@ def probe_start(world: dict, extension: dict, start: str | None = None) -> list[
 
     Offsets straight up on flat floors, stepped ramps, and flat-to-ramp
     junctions, or along the outward top-face normal when the pose lies
-    solely on a pitched ramp, so the probe starts tangent to the supporting
-    surface rather than penetrating it.
+    solely on a pitched ramp, projecting poses authored up to 1 mm below a
+    supporting surface plane onto that face first so the probe starts tangent
+    rather than penetrating it.
     """
     poses = [place for place in world["places"] if place["type"] == "pose"]
     if start is not None:
@@ -3581,11 +3621,13 @@ def probe_start(world: dict, extension: dict, start: str | None = None) -> list[
             poses[0]["position"] if poses else [0.0, 0.0, 0.0],
         )
     radius = float(extension["probe"]["radius"])
-    normal = _surface_normal_at(centre, world.get("geometry", []), radius)
+    snapped, normal = _surface_pose_and_normal_at(
+        centre, world.get("geometry", []), radius
+    )
     return [
-        float(centre[0]) + radius * normal[0],
-        float(centre[1]) + radius * normal[1],
-        float(centre[2]) + radius * normal[2],
+        snapped[0] + radius * normal[0],
+        snapped[1] + radius * normal[1],
+        snapped[2] + radius * normal[2],
     ]
 
 

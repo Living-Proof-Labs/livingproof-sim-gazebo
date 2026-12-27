@@ -80,8 +80,6 @@ def main():
         if state["error"] is not None or getattr(info, "paused", False):
             return
         try:
-            if info.iterations % period_steps:
-                return
             world = World(_require_entity(world_entity(ecm), "world", "world"))
             model = Model(
                 _require_entity(world.model_by_name(ecm, "probe"), "model", "probe")
@@ -98,6 +96,8 @@ def main():
                 raise RuntimeError(
                     f"non-finite probe state at iteration {info.iterations}"
                 )
+            if info.iterations % period_steps:
+                return
             samples.append(position)
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
             if state["error"] is None:
