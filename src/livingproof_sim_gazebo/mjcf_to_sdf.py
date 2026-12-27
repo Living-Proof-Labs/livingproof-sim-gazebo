@@ -412,8 +412,10 @@ def _expand_includes(
             rel = child.get("file")
             if not rel:
                 raise ValueError("<include> element missing file attribute.")
-            inc_path = (base_dir / rel).resolve()
-            if inc_path in _active:
+            raw_inc = base_dir / rel
+            is_symlink = raw_inc.is_symlink()
+            inc_path = raw_inc if is_symlink else raw_inc.resolve()
+            if not is_symlink and inc_path in _active:
                 raise ValueError(f"MJCF include cycle detected: {rel!r}")
             if _depth + 1 > _MAX_INCLUDE_DEPTH:
                 raise ValueError(
@@ -424,10 +426,10 @@ def _expand_includes(
                 raise ValueError(
                     f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
                 )
-            if not inc_path.is_file():
+            if not is_symlink and not inc_path.is_file():
                 raise FileNotFoundError(f"MJCF include file not found: {rel!r}")
             inc_bytes = read_regular_file_bytes(
-                inc_path, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
+                raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
             )
             inc_root = ET.fromstring(inc_bytes)
             if inc_root.tag not in ("mujoco", "mujocoinclude"):
@@ -454,6 +456,8 @@ def _expand_includes(
 
 
 _GEOM_NO_FROMTO_TAG = "#geom_no_fromto"
+_SITE_NO_FROMTO_TAG = "#site_no_fromto"
+_ACTUATOR_DEFAULT_TAGS = ("general", "motor", "position", "velocity")
 
 
 def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
@@ -494,9 +498,11 @@ def _collect_defaults_with_hierarchy(
     dict[str, dict[str, dict[str, str]]],
     dict[str, dict[str, dict[str, str]]],
     dict[str, str],
+    dict[str, list[tuple[str, dict[str, str]]]],
 ]:
-    """Build resolved defaults plus per-class own attributes and parent links."""
+    """Build resolved defaults, per-class own attributes, parent links, and ordered actuator entries."""
     own_by_class: dict[str, dict[str, dict[str, str]]] = {"": {}}
+    actuator_entries_by_class: dict[str, list[tuple[str, dict[str, str]]]] = {"": []}
     parents: dict[str, str] = {}
     all_parent_edges: dict[str, set[str]] = {}
 
@@ -526,13 +532,19 @@ def _collect_defaults_with_hierarchy(
             if cls not in parents:
                 parents[cls] = parent_cls
         own = own_by_class.setdefault(cls, {})
+        act_entries = actuator_entries_by_class.setdefault(cls, [])
         for child in node:
             if child.tag == "default":
                 continue
             _update_attrs(own.setdefault(child.tag, {}), child.attrib)
+            if child.tag in _ACTUATOR_DEFAULT_TAGS:
+                act_entries.append((child.tag, dict(child.attrib)))
             if child.tag == "geom":
                 non_fromto = {k: v for k, v in child.attrib.items() if k != "fromto"}
                 _update_attrs(own.setdefault(_GEOM_NO_FROMTO_TAG, {}), non_fromto)
+            elif child.tag == "site":
+                non_fromto = {k: v for k, v in child.attrib.items() if k != "fromto"}
+                _update_attrs(own.setdefault(_SITE_NO_FROMTO_TAG, {}), non_fromto)
         for child in node:
             if child.tag == "default":
                 walk(child, cls)
@@ -563,14 +575,14 @@ def _collect_defaults_with_hierarchy(
 
     for cls in own_by_class:
         resolve(cls, set())
-    return resolved, own_by_class, parents
+    return resolved, own_by_class, parents, actuator_entries_by_class
 
 
 def _collect_defaults(
     root: ET.Element,
 ) -> dict[str, dict[str, dict[str, str]]]:
     """Build class_name -> tag -> merged attributes from all <default> trees."""
-    resolved, _own, _parents = _collect_defaults_with_hierarchy(root)
+    resolved, _own, _parents, _act_entries = _collect_defaults_with_hierarchy(root)
     return resolved
 
 
@@ -593,6 +605,8 @@ def _actuator_attrs(
     defaults: dict[str, dict[str, dict[str, str]]],
     own_by_class: dict[str, dict[str, dict[str, str]]] | None = None,
     parents: dict[str, str] | None = None,
+    actuator_entries_by_class: dict[str, list[tuple[str, dict[str, str]]]]
+    | None = None,
 ) -> dict[str, str]:
     cls = element.get("class") or ""
     if cls and cls not in defaults:
@@ -615,9 +629,15 @@ def _actuator_attrs(
             else:
                 cur = None
         for level in reversed(chain):
-            level_own = own_by_class.get(level, {})
-            _update_attrs(base, level_own.get("general", {}))
-            _update_attrs(base, level_own.get(element.tag, {}))
+            if actuator_entries_by_class is not None:
+                # Replay <general> and this shortcut tag in document order within each class.
+                for tag, entry_attrs in actuator_entries_by_class.get(level, ()):
+                    if tag in ("general", element.tag):
+                        _update_attrs(base, entry_attrs)
+            else:
+                level_own = own_by_class.get(level, {})
+                _update_attrs(base, level_own.get("general", {}))
+                _update_attrs(base, level_own.get(element.tag, {}))
     else:
         cls_defaults = defaults.get(cls, {})
         if is_shortcut:
@@ -721,6 +741,44 @@ def _inertial_sdf(
     )
 
 
+def _fromto_pose(
+    fromto_raw: str, label: str
+) -> tuple[tuple[float, float, float], tuple[float, float, float, float], float]:
+    """Return (midpoint, quat, length) for an MJCF 6-float fromto attribute."""
+    x1, y1, z1, x2, y2, z2 = _floats(fromto_raw, 6)
+    pos = (
+        0.5 * s if math.isfinite(s := x1 + x2) else 0.5 * x1 + 0.5 * x2,
+        0.5 * s if math.isfinite(s := y1 + y2) else 0.5 * y1 + 0.5 * y2,
+        0.5 * s if math.isfinite(s := z1 + z2) else 0.5 * z1 + 0.5 * z2,
+    )
+    if not all(math.isfinite(v) for v in pos):
+        raise ValueError(f"{label} has non-finite fromto midpoint {pos!r}.")
+    dx, dy, dz = x2 - x1, y2 - y1, z2 - z1
+    length = math.hypot(dx, dy, dz)
+    quat = _quat_from_z_to((dx, dy, dz))
+    return pos, quat, length
+
+
+def _parse_sensor_cutoff(
+    s_attrs: dict[str, str], stype: str, sname: str
+) -> float | None:
+    """Validate optional MJCF sensor cutoff; return positive float or None when disabled."""
+    cutoff_raw = s_attrs.get("cutoff")
+    if cutoff_raw is None:
+        return None
+    try:
+        cutoff = _parse_strict_float(cutoff_raw)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(
+            f"MJCF {stype} sensor {sname!r} requires finite cutoff, got {cutoff_raw!r}."
+        ) from exc
+    if not math.isfinite(cutoff):
+        raise ValueError(
+            f"MJCF {stype} sensor {sname!r} requires finite cutoff, got {cutoff_raw!r}."
+        )
+    return cutoff if cutoff > 0.0 else None
+
+
 def _geom_spec(
     geom_el: ET.Element,
     defaults: dict[str, dict[str, dict[str, str]]],
@@ -761,19 +819,7 @@ def _geom_spec(
             return False, "", None
         use_fromto = False
     if use_fromto:
-        x1, y1, z1, x2, y2, z2 = _floats(attrs["fromto"], 6)
-        pos = (
-            0.5 * s if math.isfinite(s := x1 + x2) else 0.5 * x1 + 0.5 * x2,
-            0.5 * s if math.isfinite(s := y1 + y2) else 0.5 * y1 + 0.5 * y2,
-            0.5 * s if math.isfinite(s := z1 + z2) else 0.5 * z1 + 0.5 * z2,
-        )
-        if not all(math.isfinite(v) for v in pos):
-            raise ValueError(
-                f"MJCF {gtype} geom {name!r} has non-finite fromto midpoint {pos!r}."
-            )
-        dx, dy, dz = x2 - x1, y2 - y1, z2 - z1
-        length = math.hypot(dx, dy, dz)
-        quat = _quat_from_z_to((dx, dy, dz))
+        pos, quat, length = _fromto_pose(attrs["fromto"], f"MJCF {gtype} geom {name!r}")
         sizes = _floats(attrs.get("size"))
         if "size" in attrs and not sizes:
             raise ValueError(
@@ -1096,7 +1142,12 @@ def translate_robot(
         else bool(_parse_bool_attr(autolimits_attr, label="MJCF compiler autolimits"))
     )
 
-    defaults, defaults_own, defaults_parents = _collect_defaults_with_hierarchy(root)
+    (
+        defaults,
+        defaults_own,
+        defaults_parents,
+        defaults_actuator_entries,
+    ) = _collect_defaults_with_hierarchy(root)
     worldbodies = root.findall("worldbody")
     if worldbodies:
         all_world_body_names: set[str] = set()
@@ -1254,7 +1305,13 @@ def translate_robot(
     joint_effort_by_joint: dict[str, float] = {}
     unlimited_effort_joints: set[str] = set()
     for act_el in actuator_elements:
-        attrs = _actuator_attrs(act_el, defaults, defaults_own, defaults_parents)
+        attrs = _actuator_attrs(
+            act_el,
+            defaults,
+            defaults_own,
+            defaults_parents,
+            defaults_actuator_entries,
+        )
         aname = attrs.get("name")
         if aname:
             if aname in seen_mjcf_actuator_names:
@@ -1397,18 +1454,49 @@ def translate_robot(
                 )
             seen_site_names.add(sname)
             s_attrs = _merged_attrs(site_el, "site", defaults, active_class)
-            s_pos = (
-                _floats(s_attrs.get("pos"), 3) if "pos" in s_attrs else [0.0, 0.0, 0.0]
-            )
-            if not all(math.isfinite(v) for v in s_pos):
-                raise ValueError(
-                    f"MJCF site {sname!r} requires finite pos, got {tuple(s_pos)!r}."
+            use_site_fromto = "fromto" in s_attrs
+            if use_site_fromto:
+                site_type = s_attrs.get("type")
+                if site_type is not None and site_type not in (
+                    "capsule",
+                    "cylinder",
+                    "box",
+                    "ellipsoid",
+                ):
+                    if "fromto" in site_el.attrib:
+                        raise ValueError(
+                            f"MJCF site {sname!r} with type {site_type!r} cannot use fromto."
+                        )
+                    s_attrs = _merged_attrs(
+                        site_el, _SITE_NO_FROMTO_TAG, defaults, active_class
+                    )
+                    use_site_fromto = False
+            if use_site_fromto:
+                site_type = s_attrs.get("type") or "capsule"
+                s_pos_t, s_quat, s_length = _fromto_pose(
+                    s_attrs["fromto"], f"MJCF {site_type} site {sname!r}"
                 )
-            s_quat = _quat_from_attrs(s_attrs, angle_deg, eulerseq)
-            if not all(math.isfinite(v) for v in s_quat):
-                raise ValueError(
-                    f"MJCF site {sname!r} requires finite orientation, got {s_quat!r}."
+                if not math.isfinite(s_length) or s_length <= 0.0:
+                    raise ValueError(
+                        f"MJCF {site_type} site {sname!r} requires finite positive "
+                        f"fromto length, got {s_length!r}."
+                    )
+                s_pos = list(s_pos_t)
+            else:
+                s_pos = (
+                    _floats(s_attrs.get("pos"), 3)
+                    if "pos" in s_attrs
+                    else [0.0, 0.0, 0.0]
                 )
+                if not all(math.isfinite(v) for v in s_pos):
+                    raise ValueError(
+                        f"MJCF site {sname!r} requires finite pos, got {tuple(s_pos)!r}."
+                    )
+                s_quat = _quat_from_attrs(s_attrs, angle_deg, eulerseq)
+                if not all(math.isfinite(v) for v in s_quat):
+                    raise ValueError(
+                        f"MJCF site {sname!r} requires finite orientation, got {s_quat!r}."
+                    )
             sites_by_name[sname] = {
                 "link": name,
                 "local_pos": s_pos,
@@ -1676,7 +1764,13 @@ def translate_robot(
     joints_by_name = {j["name"]: j for j in joints_meta}
     actuators_by_name: dict[str, dict[str, Any]] = {}
     for act_el in actuator_elements:
-        attrs = _actuator_attrs(act_el, defaults, defaults_own, defaults_parents)
+        attrs = _actuator_attrs(
+            act_el,
+            defaults,
+            defaults_own,
+            defaults_parents,
+            defaults_actuator_entries,
+        )
         aname = attrs.get("name")
         jname = attrs.get("joint")
         if (
@@ -1689,6 +1783,44 @@ def translate_robot(
         kind = act_el.tag
         if kind not in supported_actuator_kinds:
             continue
+        dyntype = attrs.get("dyntype", "none").strip(_XML_WS).lower()
+        if dyntype != "none":
+            raise ValueError(
+                f"MJCF actuator {aname!r} does not support dyntype={attrs['dyntype']!r}."
+            )
+        if "timeconst" in attrs:
+            timeconst = _parse_strict_float(attrs["timeconst"])
+            if not math.isfinite(timeconst) or timeconst != 0.0:
+                raise ValueError(
+                    f"MJCF actuator {aname!r} does not support "
+                    f"timeconst={attrs['timeconst']!r}."
+                )
+        gaintype = attrs.get("gaintype", "fixed").strip(_XML_WS).lower()
+        if gaintype != "fixed":
+            raise ValueError(
+                f"MJCF actuator {aname!r} does not support gaintype={attrs['gaintype']!r}."
+            )
+        expected_biastype = "none" if kind == "motor" else "affine"
+        biastype = attrs.get("biastype", expected_biastype).strip(_XML_WS).lower()
+        if biastype != expected_biastype:
+            raise ValueError(
+                f"MJCF actuator {aname!r} does not support biastype={attrs['biastype']!r}."
+            )
+        for unsupported_attr in ("dynprm", "gainprm", "biasprm", "actrange"):
+            if unsupported_attr in attrs:
+                raise ValueError(
+                    f"MJCF actuator {aname!r} attribute {unsupported_attr!r} is not supported."
+                )
+        if "actlimited" in attrs:
+            act_limited = _parse_bool_attr(
+                attrs["actlimited"],
+                label=f"MJCF actuator {aname!r} actlimited",
+                allow_auto=True,
+            )
+            if act_limited is True:
+                raise ValueError(
+                    f"MJCF actuator {aname!r} does not support actlimited='true'."
+                )
         kp = _parse_strict_float(
             attrs.get("kp", "1.0" if kind == "position" else "0.0")
         )
@@ -1809,6 +1941,7 @@ def translate_robot(
         "local_quat": [1.0, 0.0, 0.0, 0.0],
     }
 
+    requested_sensor_set = set(robot_model["sensors"])
     seen_sensor_names: set[str] = set()
     sensors_by_name: dict[str, dict[str, Any]] = {}
     for sensor_block in root.findall("sensor"):
@@ -1827,6 +1960,13 @@ def translate_robot(
             if stype in ("velocimeter", "gyro", "accelerometer"):
                 site_name = s_attrs.get("site")
                 if site_name and site_name in sites_by_name:
+                    if sname in requested_sensor_set:
+                        cutoff = _parse_sensor_cutoff(s_attrs, stype, sname)
+                        if cutoff is not None:
+                            raise ValueError(
+                                f"MJCF {stype} sensor {sname!r} does not support "
+                                f"positive cutoff {cutoff!r}."
+                            )
                     sensors_by_name[sname] = {
                         "name": sname,
                         "type": stype,
@@ -1880,6 +2020,13 @@ def translate_robot(
                             ref_target = sites_by_name.get(refname)
                         elif reftype in ("body", "xbody"):
                             if refname == "world":
+                                if sname in requested_sensor_set:
+                                    cutoff = _parse_sensor_cutoff(s_attrs, stype, sname)
+                                    if cutoff is not None:
+                                        raise ValueError(
+                                            f"MJCF {stype} sensor {sname!r} does not "
+                                            f"support positive cutoff {cutoff!r}."
+                                        )
                                 # MuJoCo treats body/xbody "world" like omitting ref.
                                 sensors_by_name[sname] = entry
                                 continue
@@ -1894,6 +2041,13 @@ def translate_robot(
                         if ref_target is None:
                             continue
                         entry["ref"] = _copy_frame_spec(ref_target)
+                    if sname in requested_sensor_set:
+                        cutoff = _parse_sensor_cutoff(s_attrs, stype, sname)
+                        if cutoff is not None:
+                            raise ValueError(
+                                f"MJCF {stype} sensor {sname!r} does not support "
+                                f"positive cutoff {cutoff!r}."
+                            )
                     sensors_by_name[sname] = entry
             elif stype == "rangefinder":
                 site_name = s_attrs.get("site")
@@ -1903,22 +2057,9 @@ def translate_robot(
                         "type": "rangefinder",
                         **_copy_frame_spec(sites_by_name[site_name]),
                     }
-                    cutoff_raw = s_attrs.get("cutoff")
-                    if cutoff_raw is not None:
-                        try:
-                            cutoff = _parse_strict_float(cutoff_raw)
-                        except (OverflowError, ValueError) as exc:
-                            raise ValueError(
-                                f"MJCF rangefinder sensor {sname!r} requires finite "
-                                f"cutoff, got {cutoff_raw!r}."
-                            ) from exc
-                        if not math.isfinite(cutoff):
-                            raise ValueError(
-                                f"MJCF rangefinder sensor {sname!r} requires finite "
-                                f"cutoff, got {cutoff_raw!r}."
-                            )
-                        if cutoff > 0.0:
-                            rf_entry["cutoff"] = cutoff
+                    cutoff = _parse_sensor_cutoff(s_attrs, "rangefinder", sname)
+                    if cutoff is not None:
+                        rf_entry["cutoff"] = cutoff
                     sensors_by_name[sname] = rf_entry
 
     requested_sensors: list[dict[str, Any]] = []
@@ -2142,7 +2283,11 @@ def translate_robot(
                     )
             for idx, act_el in enumerate(actuator_elements):
                 aname = _actuator_attrs(
-                    act_el, defaults, defaults_own, defaults_parents
+                    act_el,
+                    defaults,
+                    defaults_own,
+                    defaults_parents,
+                    defaults_actuator_entries,
                 ).get("name")
                 if aname in requested_actuator_names:
                     initial_actuator_targets[aname] = ctrl_vals[idx]

@@ -4615,8 +4615,9 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     rec_false._stop_topic_echo = lambda: None
     rec_false._feed = types.SimpleNamespace(latest=lambda: None, close=lambda: None)
     rec_false._missing_image_error = lambda: "no image"
-    with pytest.raises(rw._CategorizedWorkerError):
+    with pytest.raises(rw._CategorizedWorkerError) as exc_false:
         rec_false.finish(_FalseServer())
+    assert exc_false.value.category == "server_run_failed"
     assert rec_false._paused_server_started is False
 
     # 10. BaseException between Encoder.finish() os.replace and return still unlinks promoted file.
@@ -5330,3 +5331,163 @@ def test_camera_feed_wait_new_returns_none_with_existing_stale_frame(monkeypatch
     feed._count = 1
     assert feed.wait_new(1, timeout=0.01) is None
     assert feed.wait_after(2.0, timeout=0.01) is None
+
+
+def test_screencast_finish_paused_false_fails_without_waiting_and_base_exc_aborts(
+    monkeypatch, tmp_path
+):
+    import json
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(rw.time, "sleep", lambda dt: sleeps.append(dt))
+
+    class _FalseServer:
+        def run(self, *_a):
+            return False
+
+    # 1. With FIRST_FRAME_WAIT_S=45.0, paused server.run()=False fails immediately with
+    #    server_run_failed without sleeping.
+    rec_false = object.__new__(rw.ScreencastRecorder)
+    rec_false._done = False
+    rec_false._ticks = 0
+    rec_false._frames_dir = None
+    rec_false._sc = types.SimpleNamespace(FRAME_WAIT_S=45.0, FIRST_FRAME_WAIT_S=45.0)
+    rec_false._result_path = tmp_path / "media_false.json"
+    rec_false._encoder = types.SimpleNamespace(frames=0, abort=lambda: None)
+    rec_false._stop_topic_echo = lambda: None
+    rec_false._feed = types.SimpleNamespace(latest=lambda: None, close=lambda: None)
+    rec_false._missing_image_error = lambda: "no image"
+    with pytest.raises(rw._CategorizedWorkerError) as exc_false:
+        rec_false.finish(_FalseServer())
+    assert exc_false.value.category == "server_run_failed"
+    assert rec_false._paused_server_started is False
+    assert sleeps == []
+
+    # 2. If a frame is already available, paused server.run()=False still encodes it
+    #    without sleeping.
+    encoded: list[tuple[bytes, float]] = []
+
+    class _Enc:
+        frames = 0
+
+        def encode(self, rgb, t):
+            encoded.append((rgb, t))
+            self.frames += 1
+
+        def finish(self):
+            return {"path": "out.webm", "frames": self.frames}
+
+        def abort(self):
+            pass
+
+    rec_ready = object.__new__(rw.ScreencastRecorder)
+    rec_ready._done = False
+    rec_ready._ticks = 0
+    rec_ready._last_time_s = 0.0
+    rec_ready._frames_dir = None
+    rec_ready._sc = types.SimpleNamespace(FRAME_WAIT_S=45.0, FIRST_FRAME_WAIT_S=45.0)
+    rec_ready._result_path = tmp_path / "media_ready.json"
+    rec_ready._encoder = _Enc()
+    rec_ready._stop_topic_echo = lambda: None
+    rec_ready._feed = types.SimpleNamespace(
+        latest=lambda: (0.0, b"rgb"), close=lambda: None
+    )
+    rec_ready._missing_image_error = lambda: "no image"
+    assert rec_ready.finish(_FalseServer()) is False
+    assert encoded == [(b"rgb", 0.0)]
+    assert sleeps == []
+
+    # 3. server=None with ticks==0 keeps the screencast_no_image path.
+    rec_none = object.__new__(rw.ScreencastRecorder)
+    rec_none._done = False
+    rec_none._ticks = 0
+    rec_none._frames_dir = None
+    rec_none._sc = types.SimpleNamespace(FRAME_WAIT_S=0.0, FIRST_FRAME_WAIT_S=0.0)
+    rec_none._result_path = tmp_path / "media_none.json"
+    rec_none._encoder = types.SimpleNamespace(frames=0, abort=lambda: None)
+    rec_none._stop_topic_echo = lambda: None
+    rec_none._feed = types.SimpleNamespace(latest=lambda: None, close=lambda: None)
+    rec_none._missing_image_error = lambda: "no image"
+    with pytest.raises(rw._CategorizedWorkerError) as exc_none:
+        rec_none.finish(None)
+    assert exc_none.value.category == "screencast_no_image"
+
+    # 4. BaseException before cast.finish() enters try still calls cast.abort().
+    sdf = tmp_path / "w.sdf"
+    sdf.write_text("<sdf/>", encoding="utf-8")
+    meta = tmp_path / "meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "model_name": "bot",
+                "base_body": "base",
+                "joints": [],
+                "actuators": [],
+                "sensors": [],
+                "colliders": [],
+                "geometry": [],
+                "gravity": [0.0, 0.0, -9.81],
+                "period_steps": 1,
+                "initial_link_states": {},
+                "initial_joint_positions": {},
+                "initial_actuator_targets": {},
+                "screencast": {"dir": str(tmp_path), "file": "out.webm"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Fixture:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def on_pre_update(self, _fn):
+            pass
+
+        def on_post_update(self, _fn):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return object()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = object
+    gz_sim.Link = object
+    gz_sim.Model = object
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = object
+    gz_sim.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim)
+    monkeypatch.setattr(rw, "configure_transport_env", lambda: None)
+    monkeypatch.setattr(rw, "emit_step0_snapshot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: True)
+    aborted: list[bool] = []
+
+    class _StubCast:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def abort(self):
+            aborted.append(True)
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _StubCast)
+
+    def _raise_base(*_a, **_kw):
+        raise KeyboardInterrupt("sigterm gap")
+
+    monkeypatch.setattr(rw, "_finish_with_screencast", _raise_base)
+    monkeypatch.setattr(rw.sys, "argv", ["worker", str(sdf), str(meta)])
+    with pytest.raises(KeyboardInterrupt, match="sigterm gap"):
+        rw.main()
+    assert aborted == [True]
