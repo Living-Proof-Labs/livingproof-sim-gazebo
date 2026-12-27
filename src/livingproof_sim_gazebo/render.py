@@ -57,6 +57,10 @@ def _classify_png(frame_bytes: bytes) -> str:
             return "incomplete"
         length = struct.unpack(">I", frame_bytes[offset : offset + 4])[0]
         chunk_type = frame_bytes[offset + 4 : offset + 8]
+        if length > 0x7FFFFFFF or not all(
+            65 <= b <= 90 or 97 <= b <= 122 for b in chunk_type
+        ):
+            return "invalid"
         if not saw_ihdr and chunk_type != b"IHDR":
             return "invalid"
         if chunk_type == b"IHDR":
@@ -70,7 +74,9 @@ def _classify_png(frame_bytes: bytes) -> str:
         data_start = offset + 8
         data_end = data_start + length
         expected_crc = struct.unpack(">I", frame_bytes[data_end:chunk_end])[0]
-        actual_crc = zlib.crc32(frame_bytes[offset + 4 : data_end]) & 0xFFFFFFFF
+        actual_crc = (
+            zlib.crc32(memoryview(frame_bytes)[offset + 4 : data_end]) & 0xFFFFFFFF
+        )
         if actual_crc != expected_crc:
             return "invalid"
         if chunk_type == b"IHDR":
@@ -159,9 +165,15 @@ def capture(output: Path, deadline: float) -> str:
         if not env.get("GZ_IP"):
             env["GZ_IP"] = "127.0.0.1"
         home = env.get("HOME", "")
-        if not home or not os.access(home, os.W_OK):
+        if not home or not os.path.isdir(home) or not os.access(home, os.W_OK):
             env["HOME"] = str(root)
             env["XDG_CACHE_HOME"] = str(root)
+        else:
+            cache_home = env.get("XDG_CACHE_HOME", "")
+            if cache_home and (
+                not os.path.isdir(cache_home) or not os.access(cache_home, os.W_OK)
+            ):
+                env["XDG_CACHE_HOME"] = str(root)
         processes = []
         spawning = False
         stopped_signal = None

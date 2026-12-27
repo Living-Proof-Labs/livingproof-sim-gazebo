@@ -1184,12 +1184,15 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
     render.capture(out_png, time.monotonic() + 5.0)
     assert out_png.read_bytes() == valid_png
 
-    # Deadline expiry during the final 0.2s wait prevents writing output.
+    # Deadline expiry during the final 0.2s wait prevents writing output even if valid PNG lands.
+    late_ref: dict[str, Path] = {}
+
     def _write_incomplete_png(cmd, **_kw):
         if cmd[cmd.index("gz") + 1] == "sim":
             world_path = Path(cmd[-1])
             frames_dir = world_path.parent / "frames"
             (frames_dir / "001.png").write_bytes(render._PNG_SIGNATURE + b"trunc")
+            late_ref["frame"] = frames_dir / "001.png"
             return _Proc(903)
         return _Proc(904)
 
@@ -1199,6 +1202,8 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
         return clock["now"]
 
     def _advance_clock(_s):
+        if "frame" in late_ref:
+            late_ref["frame"].write_bytes(valid_png)
         clock["now"] = 20.0
 
     monkeypatch.setattr(render.subprocess, "Popen", _write_incomplete_png)
@@ -1891,8 +1896,23 @@ def test_render_capture_nan_deadline_png_chunks_races_and_home_fallback(
     valid_png = _make_test_png()
     bad_crc = bytearray(valid_png)
     bad_crc[20] ^= 0xFF
+    ihdr_data = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    ihdr_chunk = (
+        struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr_data
+        + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF)
+    )
     bad_payloads = [
         render._PNG_SIGNATURE + render._PNG_IEND,
+        render._PNG_SIGNATURE + ihdr_chunk + render._PNG_IEND,
+        render._PNG_SIGNATURE + ihdr_chunk + struct.pack(">I", 0x80000000) + b"IDAT",
+        render._PNG_SIGNATURE
+        + ihdr_chunk
+        + struct.pack(">I", 0)
+        + b"\x00\x01\x02\x03"
+        + struct.pack(">I", zlib.crc32(b"\x00\x01\x02\x03") & 0xFFFFFFFF)
+        + render._PNG_IEND,
         bytes(bad_crc),
         valid_png + b"extra",
         render._PNG_SIGNATURE
@@ -1949,6 +1969,27 @@ def test_render_capture_nan_deadline_png_chunks_races_and_home_fallback(
     assert slept == []
     assert envs[0]["HOME"] and envs[0]["XDG_CACHE_HOME"] == envs[0]["HOME"]
 
+    # Non-directory HOME and non-directory XDG_CACHE_HOME also fall back cleanly.
+    not_a_dir = tmp_path / "not_a_dir"
+    not_a_dir.write_text("x", encoding="utf-8")
+    envs.clear()
+    monkeypatch.setenv("HOME", str(not_a_dir))
+    assert (
+        render.capture(tmp_path / "fast_file_home.png", 100.05)
+        == hashlib.sha256(valid_png).hexdigest()
+    )
+    assert envs[0]["HOME"] != str(not_a_dir)
+    assert envs[0]["XDG_CACHE_HOME"] == envs[0]["HOME"]
+    envs.clear()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(not_a_dir))
+    assert (
+        render.capture(tmp_path / "fast_bad_cache.png", 100.05)
+        == hashlib.sha256(valid_png).hexdigest()
+    )
+    assert envs[0]["HOME"] == str(tmp_path)
+    assert envs[0]["XDG_CACHE_HOME"] != str(not_a_dir)
+
     # 4. PNG written right before gz sim exits (poll() == 0) is still captured.
     clock["now"] = 100.0
     sim_box: dict[str, _SimProc] = {}
@@ -1979,6 +2020,8 @@ def test_write_atomic_bytes_cleans_temp_file_when_path_wrapper_fails(
     tmp_path, monkeypatch
 ):
     """If Path(raw_path) fails after mkstemp(), close FD and unlink the temp file."""
+    from pathlib import Path
+
     import pytest
 
     from livingproof_sim_gazebo import _worker_errors as we
@@ -1997,8 +2040,6 @@ def test_write_atomic_bytes_cleans_temp_file_when_path_wrapper_fails(
         if created and str(val) == created[0][1]:
             raise MemoryError("Path wrapper boom")
         return Path(val)
-
-    from pathlib import Path
 
     def _track_close(fd):
         closed_fds.append(fd)

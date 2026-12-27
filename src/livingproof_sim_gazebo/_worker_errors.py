@@ -166,7 +166,7 @@ def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"duplicate JSON key: {key!r}")
+            raise ValueError(f"duplicate JSON key: {_token_preview(key)!r}")
         obj[key] = value
     return obj
 

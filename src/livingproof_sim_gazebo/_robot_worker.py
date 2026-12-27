@@ -4662,6 +4662,8 @@ class ScreencastRecorder:
                 proc.terminate()
 
         def _kill_and_wait() -> None:
+            if getattr(proc, "returncode", None) is not None:
+                return
             block_sigs = (
                 {signal.SIGINT, signal.SIGTERM}
                 if hasattr(signal, "pthread_sigmask")
