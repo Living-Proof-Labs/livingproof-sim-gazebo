@@ -4905,7 +4905,7 @@ def test_screencast_recorder_keyboard_interrupt_completes_teardown(
         frames = 1
 
         def finish(self):
-            return {"file": "cast.mp4", "path": str(tmp_path / "cast.mp4")}
+            return {"file": "cast.mp4", "path": "cast.mp4"}
 
         def abort(self):
             events.append("encoder.abort")
@@ -6314,14 +6314,27 @@ def test_encoder_dirfd_name_max_clearing_and_inode_guarded_rollback(
     assert enc_flush_fail._dir_fd is None
 
     # 9. Tiny PC_NAME_MAX closes dir_fd, and FileExistsError retry succeeds.
-    fds_before = len(os.listdir("/proc/self/fd"))
+    real_open = screencast.os.open
+    real_close = screencast.os.close
+    opened_name_max: list[int] = []
+    closed_name_max: set[int] = set()
+
+    def _track_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_name_max.append(fd)
+        return fd
+
+    def _track_close(fd):
+        closed_name_max.add(fd)
+        return real_close(fd)
+
     with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "open", _track_open)
+        mp.setattr(screencast.os, "close", _track_close)
         mp.setattr(screencast.os, "fpathconf", lambda _fd, _name: 16)
         with pytest.raises(ValueError, match="NAME_MAX"):
             screencast.Encoder(tmp_path, "ok.webm")
-    assert len(os.listdir("/proc/self/fd")) == fds_before
-
-    real_open = screencast.os.open
+    assert opened_name_max and set(opened_name_max).issubset(closed_name_max)
     open_attempts = {"n": 0}
 
     def _retry_once_open(path, flags, *args, **kwargs):
@@ -6369,7 +6382,8 @@ def test_encoder_dirfd_name_max_clearing_and_inode_guarded_rollback(
     assert not rel_file.exists()
 
     # 11. ScreencastRecorder.finish(): single _on_teardown() even when it raises,
-    #     and mismatched reference["path"] vs _promoted_path preserves ref_target and removes proven output.
+    #     and invalid/mismatched metadata fails before writing media.json while
+    #     preserving ref_target and removing only the proven promoted output.
     events_td = []
 
     def _boom_teardown():
@@ -6398,35 +6412,81 @@ def test_encoder_dirfd_name_max_clearing_and_inode_guarded_rollback(
 
     ref_target = tmp_path / "ref_target.webm"
     ref_target.write_bytes(b"keep-ref-target")
-    real_promoted = tmp_path / "real_promoted.webm"
-    real_promoted.write_bytes(b"orphan-real")
-    real_st = os.lstat(real_promoted)
+    other_dir = tmp_path / "other_media_dir"
+    other_dir.mkdir()
+    real_write_atomic = rw.write_atomic_bytes
+    monkeypatch.setattr(rw, "write_atomic_bytes", real_write_atomic)
+    for case_idx, (ret_ref, enc_name, enc_dir, expected_cat, match_pat) in enumerate(
+        (
+            (
+                {"path": "ref_target.webm"},
+                None,
+                tmp_path,
+                "worker_error:ValueError",
+                "does not match promoted file",
+            ),
+            (
+                None,
+                None,
+                tmp_path,
+                "worker_error:TypeError",
+                "non-object media metadata",
+            ),
+            (
+                {"path": "../escape.webm"},
+                None,
+                tmp_path,
+                "worker_error:ValueError",
+                "invalid",
+            ),
+            (
+                {"path": "real_promoted.webm"},
+                "expected.webm",
+                tmp_path,
+                "worker_error:ValueError",
+                "does not match encoder name",
+            ),
+            (
+                {"path": "real_promoted.webm"},
+                "real_promoted.webm",
+                other_dir,
+                "worker_error:ValueError",
+                "parent does not match encoder directory",
+            ),
+        )
+    ):
+        real_promoted = tmp_path / "real_promoted.webm"
+        real_promoted.write_bytes(b"orphan-real")
+        real_st = os.lstat(real_promoted)
 
-    class _MismatchedEncoder:
-        _directory = tmp_path
-        _promoted_path = real_promoted
-        _promoted_stat = (real_st.st_dev, real_st.st_ino)
-        frames = 1
+        class _InvalidRefEncoder:
+            _directory = enc_dir
+            _promoted_path = real_promoted
+            _promoted_stat = (real_st.st_dev, real_st.st_ino)
+            name = enc_name
+            frames = 1
 
-        def finish(self):
-            return {"path": "ref_target.webm"}
+            def finish(self, _ref=ret_ref):
+                return _ref
 
-        def abort(self):
-            pass
+            def abort(self):
+                pass
 
-    rec_mm = object.__new__(rw.ScreencastRecorder)
-    rec_mm._done = False
-    rec_mm._ticks = 1
-    rec_mm._frames_dir = None
-    rec_mm._result_path = tmp_path / "media_mm.json"
-    rec_mm._on_teardown = lambda: None
-    rec_mm._encoder = _MismatchedEncoder()
-    rec_mm._stop_topic_echo = lambda: None
-    rec_mm._feed = types.SimpleNamespace(close=lambda: None)
-    with pytest.raises(OSError, match="disk full"):
-        rec_mm.finish()
-    assert ref_target.read_bytes() == b"keep-ref-target"
-    assert not real_promoted.exists()
+        rec_mm = object.__new__(rw.ScreencastRecorder)
+        rec_mm._done = False
+        rec_mm._ticks = 1
+        rec_mm._frames_dir = None
+        rec_mm._result_path = tmp_path / f"media_mm_{case_idx}.json"
+        rec_mm._on_teardown = lambda: None
+        rec_mm._encoder = _InvalidRefEncoder()
+        rec_mm._stop_topic_echo = lambda: None
+        rec_mm._feed = types.SimpleNamespace(close=lambda: None)
+        with pytest.raises(rw._CategorizedWorkerError, match=match_pat) as exc_mm:
+            rec_mm.finish()
+        assert exc_mm.value.category == expected_cat
+        assert not rec_mm._result_path.exists()
+        assert ref_target.read_bytes() == b"keep-ref-target"
+        assert not real_promoted.exists()
 
 
 def test_screencast_ownership_rollback_and_directory_identity(tmp_path, monkeypatch):
@@ -6831,8 +6891,20 @@ def test_screencast_ownership_rollback_and_directory_identity(tmp_path, monkeypa
     init_dir.mkdir()
     init_old = tmp_path / "init_old"
     real_lstat = screencast.os.lstat
+    real_open = screencast.os.open
+    real_close = screencast.os.close
     swapped = {"done": False}
-    fds_before = len(os.listdir("/proc/self/fd"))
+    opened_init: list[int] = []
+    closed_init: set[int] = set()
+
+    def _track_init_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_init.append(fd)
+        return fd
+
+    def _track_init_close(fd):
+        closed_init.add(fd)
+        return real_close(fd)
 
     def _swap_during_init(path):
         if Path(path) == init_dir and not swapped["done"]:
@@ -6842,10 +6914,12 @@ def test_screencast_ownership_rollback_and_directory_identity(tmp_path, monkeypa
         return real_lstat(path)
 
     with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "open", _track_init_open)
+        mp.setattr(screencast.os, "close", _track_init_close)
         mp.setattr(screencast.os, "lstat", _swap_during_init)
         with pytest.raises(OSError, match="directory was replaced"):
             screencast.Encoder(init_dir, "init.webm")
-    assert len(os.listdir("/proc/self/fd")) == fds_before
+    assert opened_init and set(opened_init).issubset(closed_init)
     assert not list(init_old.glob(".*.partial"))
     assert not list(init_dir.glob(".*.partial"))
 

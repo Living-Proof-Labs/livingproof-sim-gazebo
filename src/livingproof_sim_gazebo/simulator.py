@@ -234,6 +234,35 @@ class _RobotWorkerSession:
         self.last_stderr = self._stderr_tail().strip()
         return rc
 
+    def _wait_for_error_exit(self) -> int | None:
+        stdin = getattr(self._proc, "stdin", None)
+        if stdin is not None and not getattr(stdin, "closed", True):
+            with suppress(OSError):
+                stdin.close()
+        rc = self.returncode
+        timed_out = False
+        if rc is None and not self._killed:
+            try:
+                rc = self._proc.wait(timeout=ABORT_WAIT_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            except OSError:
+                rc = self.returncode
+        if timed_out:
+            with _mask_stop_signals():
+                killed = False
+                with suppress(OSError):
+                    killed = _kill_process_group(self._proc, fallback_kill=False)
+                if killed:
+                    self._killed = True
+                try:
+                    rc = self._proc.wait(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+        self.returncode = rc
+        self.last_stderr = self._stderr_tail().strip()
+        return rc
+
     def _decode_ipc_line(self, raw_line: bytes) -> str:
         try:
             return raw_line.decode("utf-8")
@@ -346,8 +375,9 @@ class _RobotWorkerSession:
             raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             )
-        if payload.get("ok") is not True:
-            self._abort_and_wait()
+        ok_val = payload.get("ok")
+        if ok_val is False:
+            self._wait_for_error_exit()
             tail = self.last_stderr
             err_val = payload.get("error")
             raw_error = err_val.strip()[-1000:] if isinstance(err_val, str) else ""
@@ -358,6 +388,10 @@ class _RobotWorkerSession:
             category = _safe_worker_error_category(payload)
             self.last_error_category = category
             raise RuntimeError(f"Gazebo robot worker error (category={category})")
+        if ok_val is not True:
+            self._abort_and_wait()
+            self.last_error_category = "worker_error"
+            raise RuntimeError("Gazebo robot worker error (category=worker_error)")
         if "values" not in payload or not isinstance(payload["values"], dict):
             self._abort_and_wait()
             raise RuntimeError(
@@ -406,14 +440,15 @@ class _RobotWorkerSession:
                 "(category=worker_timeout)"
             ) from None
         except OSError:
-            rc = self._abort_and_wait()
             if not getattr(self, "_aborted", False):
                 category = self._read_error_category(timeout_s=1.0)
                 if category is not None:
+                    self._wait_for_error_exit()
                     self.last_error_category = category
                     raise RuntimeError(
                         f"Gazebo robot worker error (category={category})"
                     ) from None
+            rc = self._abort_and_wait()
             raise RuntimeError(
                 f"Gazebo robot worker exited unexpectedly "
                 f"(category=worker_pipe_closed, rc={rc})"
@@ -844,7 +879,7 @@ class GazeboSimulator:
             observations = self._robot_loop(sdf, meta, steps, command, robot)
             if cast_name is not None and result_path is not None and observations:
                 reference = _read_media_result(result_path)
-                if reference is None:
+                if not _validate_media_reference(reference, expected_path=cast_name):
                     raise RuntimeError(
                         "Gazebo robot worker did not emit valid media metadata "
                         "(category=invalid_media_metadata)"
@@ -859,7 +894,7 @@ class GazeboSimulator:
                 )
         finally:
             if session_tmp is not None:
-                with suppress(OSError):
+                with _mask_stop_signals(), suppress(OSError):
                     session_tmp.cleanup()
         return observations
 
@@ -874,6 +909,11 @@ class GazeboSimulator:
         observations: list[SimulationObservation] = []
         with _open_robot_session(sdf, meta) as session:
             values0 = session.read_observation()
+            if "media" in values0:
+                raise RuntimeError(
+                    "Gazebo robot worker emitted unexpected media metadata "
+                    "(category=invalid_media_metadata)"
+                )
             validate_values(values0)
             observations.append(
                 SimulationObservation(step=0, time_s=0.0, values=values0)
@@ -895,6 +935,11 @@ class GazeboSimulator:
                     validate_targets(returned, self._robot_model)
                     targets = {str(k): float(v) for k, v in returned.items()}
                 values = session.step(targets)
+                if "media" in values:
+                    raise RuntimeError(
+                        "Gazebo robot worker emitted unexpected media metadata "
+                        "(category=invalid_media_metadata)"
+                    )
                 validate_values(values)
                 time_s = round(tick * self._period_steps * self._timestep, 9)
                 observations.append(
@@ -1142,6 +1187,71 @@ def _read_media_result(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+_MEDIA_REF_KEYS = frozenset(
+    {
+        "role",
+        "path",
+        "media_type",
+        "codec",
+        "sha256",
+        "bytes",
+        "width",
+        "height",
+        "frames",
+        "duration_s",
+    }
+)
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def _validate_media_reference(
+    reference: dict[str, Any] | None, *, expected_path: str
+) -> bool:
+    """Return True only when reference matches screencast.Encoder.finish() output."""
+    if not isinstance(reference, dict) or set(reference) != _MEDIA_REF_KEYS:
+        return False
+    if reference["role"] != "video" or reference["path"] != expected_path:
+        return False
+    if (
+        reference["media_type"] != screencast.MEDIA_TYPE
+        or reference["codec"] != screencast.CODEC
+    ):
+        return False
+    sha256 = reference["sha256"]
+    if not isinstance(sha256, str) or len(sha256) != 64:
+        return False
+    if any(ch not in _HEX_LOWER for ch in sha256):
+        return False
+    size = reference["bytes"]
+    width = reference["width"]
+    height = reference["height"]
+    frames = reference["frames"]
+    duration_s = reference["duration_s"]
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        return False
+    if (
+        isinstance(width, bool)
+        or not isinstance(width, int)
+        or width != screencast.WIDTH
+    ):
+        return False
+    if (
+        isinstance(height, bool)
+        or not isinstance(height, int)
+        or height != screencast.HEIGHT
+    ):
+        return False
+    if isinstance(frames, bool) or not isinstance(frames, int) or frames < 1:
+        return False
+    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+        return False
+    try:
+        duration_f = float(duration_s)
+    except OverflowError:
+        return False
+    return math.isfinite(duration_f) and duration_f >= 0.0
+
+
 _PROBE_CONTACT_TOL = 1e-6
 
 
@@ -1233,15 +1343,23 @@ def _contacts(
                 else math.inf
             )
             depth_guard = 4.0 * depth_err + 4.0 * sys.float_info.min
-            guard = (
-                1e-9 * max(_PROBE_CONTACT_TOL, abs(radius_f), abs(distance))
-                + 4.0 * sys.float_info.min
-            )
             sum_tol = depth + _PROBE_CONTACT_TOL
+            err_sum_tol = abs(realization._two_sum_err(depth, _PROBE_CONTACT_TOL))
+            tol_err = (
+                depth_err + err_sum_tol
+                if math.isfinite(depth_err) and math.isfinite(err_sum_tol)
+                else math.inf
+            )
+            guard = max(
+                1e-9 * max(_PROBE_CONTACT_TOL, abs(radius_f), abs(distance))
+                + 4.0 * sys.float_info.min,
+                4.0 * tol_err + 4.0 * sys.float_info.min,
+            )
             if (
                 not math.isfinite(depth)
                 or not math.isfinite(sum_tol)
                 or not math.isfinite(depth_guard)
+                or not math.isfinite(guard)
                 or abs(sum_tol) <= guard
                 or (
                     depth_err > 0.0

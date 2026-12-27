@@ -3114,6 +3114,8 @@ def test_session_read_observation_aborts_on_malformed_payload(tmp_path, monkeypa
             ("not-json", r"category=invalid_json"),
             ("[1, 2]", r"category=invalid_json"),
             ('{"ok": true, "values": []}', r"category=invalid_json"),
+            ('{"ok": 1, "values": {}}', r"category=worker_error"),
+            ('{"values": {}}', r"category=worker_error"),
             ('{"ok": false, "error": "boom"}', r"category=worker_error"),
         )
     ):
@@ -3140,7 +3142,280 @@ def test_session_read_observation_aborts_on_malformed_payload(tmp_path, monkeypa
                 assert "boom" in sess.last_stderr
         finally:
             r_file.close()
-    assert killed_pids == [9000, 9001, 9002, 9003]
+    assert killed_pids == [9000, 9001, 9002, 9003, 9004]
+
+
+def test_session_error_exit_graceful_wait_timeout_and_step_pipe(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("cleanup complete\n", encoding="utf-8")
+    killed: list[tuple[int, bool]] = []
+    monkeypatch.setattr(
+        sim_mod,
+        "_kill_process_group",
+        lambda proc, *, fallback_kill=True: (
+            killed.append((proc.pid, fallback_kill)),
+            True,
+        )[1],
+    )
+
+    class _CloseableStdin:
+        def __init__(self, *, fail_write: bool = False):
+            self.closed = False
+            self._fail_write = fail_write
+
+        def fileno(self):
+            raise OSError("no fd")
+
+        def write(self, _data):
+            if self._fail_write:
+                raise BrokenPipeError("worker exiting")
+            return len(_data)
+
+        def flush(self):
+            if self._fail_write:
+                raise BrokenPipeError("worker exiting")
+
+        def close(self):
+            self.closed = True
+
+    # 1. Cooperative ok: False closes stdin and escalates to SIGKILL only on TimeoutExpired.
+    r_fd, w_fd = os.pipe()
+    os.write(w_fd, b'{"ok": false, "category": "screencast_no_image"}\n')
+    os.close(w_fd)
+    r_file = os.fdopen(r_fd, "rb")
+    try:
+        waits: list[float | None] = []
+        stdin_hang = _CloseableStdin()
+
+        class _HungErrorProc:
+            pid = 9100
+            stdout = r_file
+            stdin = stdin_hang
+
+            def wait(self, timeout=None):
+                waits.append(timeout)
+                if len(waits) == 1:
+                    raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+                return -9
+
+        sess = sim_mod._RobotWorkerSession(_HungErrorProc(), stderr_path)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="category=screencast_no_image"):
+            sess.read_observation()
+        assert stdin_hang.closed is True
+        assert waits == [sim_mod.ABORT_WAIT_TIMEOUT_S, 5]
+        assert killed == [(9100, False)]
+        assert sess._killed is True
+        assert sess.returncode == -9
+    finally:
+        r_file.close()
+
+    # 2. step() BrokenPipeError reads cooperative ok: False and waits gracefully without SIGKILL.
+    killed.clear()
+    r_fd2, w_fd2 = os.pipe()
+    os.write(w_fd2, b'{"ok": false, "category": "worker_callback_error"}\n')
+    os.close(w_fd2)
+    r_file2 = os.fdopen(r_fd2, "rb")
+    try:
+        waits2: list[float | None] = []
+        stdin_bp = _CloseableStdin(fail_write=True)
+
+        class _ExitingProc:
+            pid = 9101
+            stdout = r_file2
+            stdin = stdin_bp
+
+            def wait(self, timeout=None):
+                waits2.append(timeout)
+                return 1
+
+        monkeypatch.setattr(
+            sim_mod,
+            "_write_stdin_line",
+            lambda *_a, **_kw: (_ for _ in ()).throw(BrokenPipeError("pipe closed")),
+        )
+        sess2 = sim_mod._RobotWorkerSession(_ExitingProc(), stderr_path)  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="category=worker_callback_error"):
+            sess2.step({})
+        assert stdin_bp.closed is True
+        assert waits2 == [sim_mod.ABORT_WAIT_TIMEOUT_S]
+        assert killed == []
+        assert sess2._killed is False
+        assert sess2.returncode == 1
+        assert "cleanup complete" in sess2.last_stderr
+    finally:
+        r_file2.close()
+
+
+def test_media_reference_validation_worker_media_rejection_and_masked_cleanup(
+    tmp_path, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import screencast
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    valid = {
+        "role": "video",
+        "path": "trial-0.webm",
+        "media_type": screencast.MEDIA_TYPE,
+        "codec": screencast.CODEC,
+        "sha256": "a" * 64,
+        "bytes": 128,
+        "width": screencast.WIDTH,
+        "height": screencast.HEIGHT,
+        "frames": 1,
+        "duration_s": 0.0,
+    }
+    assert sim_mod._validate_media_reference(valid, expected_path="trial-0.webm")
+
+    bad_cases = [
+        None,
+        {**valid, "extra": 1},
+        {k: v for k, v in valid.items() if k != "sha256"},
+        {**valid, "role": "image"},
+        {**valid, "path": "other.webm"},
+        {**valid, "path": "../trial-0.webm"},
+        {**valid, "media_type": "video/mp4"},
+        {**valid, "codec": "h264"},
+        {**valid, "sha256": "A" * 64},
+        {**valid, "sha256": "a" * 63},
+        {**valid, "bytes": 0},
+        {**valid, "bytes": True},
+        {**valid, "width": float(screencast.WIDTH)},
+        {**valid, "height": float(screencast.HEIGHT)},
+        {**valid, "frames": 0},
+        {**valid, "frames": False},
+        {**valid, "duration_s": -0.1},
+        {**valid, "duration_s": float("nan")},
+        {**valid, "duration_s": True},
+    ]
+    for bad in bad_cases:
+        assert not sim_mod._validate_media_reference(bad, expected_path="trial-0.webm")
+
+    # _execute_robot rejects mismatched media.json and masks stop signals during cleanup.
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    sim = sim_mod.GazeboSimulator()
+    sim._ready = True
+    sim._sdf = '<sdf version="1.9"><world name="w"/></sdf>'
+    sim._geometry = []
+    sim._period_steps = 1
+    sim._timestep = 0.02
+    sim._media_dir = media_dir
+    sim._gravity = (0.0, 0.0, -9.81)
+    sim._robot_model = {"actuators": []}
+    sim._translated = SimpleNamespace(
+        model_name="bot",
+        base_body="base",
+        joints=[],
+        actuators=[],
+        sensors=[],
+        colliders=[],
+        initial_joint_positions={},
+        initial_actuator_targets={},
+        initial_link_states={"base": {"pos": [0.0, 0.0, 0.25], "quat": [1, 0, 0, 0]}},
+    )
+    obs0 = [
+        SimpleNamespace(
+            step=0,
+            time_s=0.0,
+            values={
+                "sensors": {},
+                "joints": {},
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.25],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            },
+        )
+    ]
+
+    mask_events: list[str] = []
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _track_mask():
+        mask_events.append("enter")
+        try:
+            yield frozenset()
+        finally:
+            mask_events.append("exit")
+
+    monkeypatch.setattr(sim_mod, "_mask_stop_signals", _track_mask)
+    monkeypatch.setattr(sim_mod.screencast, "add_camera", lambda sdf, _base, _dir: sdf)
+
+    def _fake_loop(_sdf, meta, _steps, _cmd, _robot):
+        Path(meta["screencast"]["result_path"]).write_text(
+            json.dumps({**valid, "path": "wrong-file.webm"}), encoding="utf-8"
+        )
+        return list(obs0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sim, "_robot_loop", _fake_loop)
+        with pytest.raises(RuntimeError, match="category=invalid_media_metadata"):
+            sim._execute_robot(0, {}, None, {"name": "t", "steps": 0})
+    assert mask_events == ["enter", "exit"]
+
+    # _robot_loop rejects worker-supplied "media" on initial and step observations.
+    base_values = {
+        "sensors": {},
+        "joints": {},
+        "base_pose": {"position": [0.0, 0.0, 0.25], "quaternion": [1.0, 0.0, 0.0, 0.0]},
+        "contacts": [],
+    }
+    for fail_on_step in (False, True):
+
+        class _MediaSession:
+            returncode = 0
+            _killed = False
+            _close_timed_out = False
+            _wait_failed = False
+
+            def read_observation(self, _fail_on_step=fail_on_step):
+                if not _fail_on_step:
+                    return {**base_values, "media": [valid]}
+                return dict(base_values)
+
+            def step(self, _targets):
+                return {**base_values, "media": [valid]}
+
+        @contextmanager
+        def _fake_open(_sdf, _meta):
+            yield _MediaSession()
+
+        monkeypatch.setattr(sim_mod, "_open_robot_session", _fake_open)
+        with pytest.raises(RuntimeError, match="category=invalid_media_metadata"):
+            sim._robot_loop(sim._sdf, {}, 1 if fail_on_step else 0, {}, None)
+
+
+def test_contacts_tolerance_guard_uses_depth_err_near_probe_tol(monkeypatch):
+    from livingproof_sim_gazebo import realization
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    prim = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0], "quat": [1, 0, 0, 0]}
+    calls: list[tuple[list[float], float]] = []
+    monkeypatch.setattr(realization, "geometry_primitives", lambda _items: [prim])
+    monkeypatch.setattr(
+        realization,
+        "_point_box_signed_distance_with_err",
+        lambda _centre, _prim: (0.05000101, 2e-7),
+    )
+
+    def _spy_exact(centre, _prim, radius, _tol):
+        calls.append((centre, radius))
+        return (True, 0.0)
+
+    monkeypatch.setattr(sim_mod, "_point_box_within_probe_tol", _spy_exact)
+    result = sim_mod._contacts([0.0, 0.0, 0.0], 0.05, [{"name": "floor"}])
+    assert calls == [([0.0, 0.0, 0.0], 0.05)]
+    assert result == [{"geom_a": "floor", "geom_b": "probe", "depth": 0.0}]
 
 
 def test_write_stdin_line_enforces_deadline_on_full_pipe():
