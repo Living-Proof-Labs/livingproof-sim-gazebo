@@ -17341,9 +17341,9 @@ def test_realization_loader_duplicates_xml_version_and_worker_stderr(tmp_path):
         (
             0,
             "   \n",
-            " \t ",
+            "secret-no-output-stderr\t",
             "category=world_worker_no_output, rc=0",
-            "world_worker_exit",
+            "secret-no-output-stderr",
         ),
         (
             0,

@@ -1207,39 +1207,82 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
         _worker_errors.write_atomic_bytes(dir_link, b"nope")
     assert dir_link.is_symlink() and real_dir.is_dir()
 
-    # 2. Pre-flight rejects /dev/null/sub/out.json before identity() or Popen.
+    # 2. Pre-flight rejects /dev/null/out.json (not S_ISDIR), /dev/null/sub/out.json (ENOTDIR),
+    #    and broken-symlink parent directories before identity() or Popen.
+    broken_parent = tmp_path / "broken_parent"
+    broken_parent.symlink_to(tmp_path / "does_not_exist")
     called = []
     monkeypatch.setattr(cli, "identity", lambda _t: called.append("identity") or {})
     monkeypatch.setattr(
         cli.subprocess, "Popen", lambda *a, **kw: called.append("popen")
     )
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "livingproof-sim-gazebo",
-            "--steps",
-            "1",
-            "--output",
-            "/dev/null/sub/out.json",
-        ],
-    )
-    assert cli.main() == 2
-    assert "not a directory" in capsys.readouterr().err.lower()
+    for bad_path, expected_msg in (
+        ("/dev/null/out.json", "not a directory"),
+        ("/dev/null/sub/out.json", "not a directory"),
+        (str(broken_parent / "sub" / "out.json"), "broken symlink"),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["livingproof-sim-gazebo", "--steps", "1", "--output", bad_path],
+        )
+        assert cli.main() == 2
+        assert expected_msg in capsys.readouterr().err.lower()
     assert called == []
 
-    # 3. Huge finite --timeout slices communicate() instead of overflowing INT32 ms;
+    # 2b. FIFO write > 64 KiB completes cleanly to an active reader after clearing O_NONBLOCK.
+    if hasattr(os, "mkfifo"):
+        import threading
+
+        big_fifo = tmp_path / "big.fifo"
+        os.mkfifo(big_fifo)
+        big_payload = b"X" * (128 * 1024)
+        chunks = []
+        rfd = os.open(big_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        reader_done = threading.Event()
+
+        def _drain():
+            import select
+
+            try:
+                while len(b"".join(chunks)) < len(big_payload):
+                    ready, _, _ = select.select([rfd], [], [], 2.0)
+                    if not ready:
+                        break
+                    chunk = os.read(rfd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+            finally:
+                reader_done.set()
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
+        try:
+            _worker_errors.write_atomic_bytes(big_fifo, big_payload)
+            assert reader_done.wait(timeout=5.0)
+            assert b"".join(chunks) == big_payload
+        finally:
+            os.close(rfd)
+
+    # 3. Huge finite --timeout slices communicate() instead of overflowing INT32 ms,
+    #    retrying on intermediate TimeoutExpired without losing buffered output;
     #    --render-output /dev/null records the PNG payload digest rather than sha256(b"").
     seen_timeouts = []
     seen_stdin = []
+    comm_calls = {"n": 0}
 
     class _OkProc:
+        args = ("worker",)
         returncode = 0
         stdout = None
         stderr = None
 
         def communicate(self, timeout=None):
             seen_timeouts.append(timeout)
+            comm_calls["n"] += 1
+            if comm_calls["n"] == 1:
+                raise subprocess.TimeoutExpired(self.args, timeout)
             return ('{"steps": 1, "trajectory": []}\n', "")
 
     def _ok_popen(*_a, **kw):
@@ -1269,7 +1312,7 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
     assert cli.main() == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["render_sha256"] == expected_sha
-    assert seen_timeouts == [2_000_000.0]
+    assert seen_timeouts == [2_000_000.0, 2_000_000.0]
     assert seen_stdin == [subprocess.DEVNULL]
 
     # 4. ValueError escaping render.capture() maps to exit code 2.

@@ -136,21 +136,23 @@ def main():
             )
             return 2
 
-    def _check_output_target(path: Path, prefix: str) -> str | None:
+    def _check_output_target(path: Path, prefix: str, dir_message: str) -> str | None:
         try:
             is_dir = path.is_dir()
         except OSError as exc:
             return f"{prefix}: {exc}"
         if is_dir:
-            return (
-                f"{prefix}: {path} is a directory."
-                if prefix.startswith("Headless")
-                else f"{prefix}: path is a directory."
-            )
+            return f"{prefix}: {dir_message}"
         for parent in (path.parent, *path.parent.parents):
             try:
                 pst = os.stat(parent)
             except FileNotFoundError:
+                try:
+                    lst = os.lstat(parent)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode):
+                    return f"{prefix}: parent path {parent} is a broken symlink."
                 continue
             except OSError as exc:
                 return f"{prefix}: {exc}"
@@ -161,14 +163,18 @@ def main():
 
     if args.output:
         error = _check_output_target(
-            args.output, f"Cannot write evidence to {args.output}"
+            args.output,
+            f"Cannot write evidence to {args.output}",
+            "path is a directory.",
         )
         if error is not None:
             print(error, file=sys.stderr)
             return 2
     if args.render_output:
         error = _check_output_target(
-            args.render_output, "Headless camera capture failed"
+            args.render_output,
+            "Headless camera capture failed",
+            f"{args.render_output} is a directory.",
         )
         if error is not None:
             print(error, file=sys.stderr)

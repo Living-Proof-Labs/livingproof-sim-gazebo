@@ -89,7 +89,7 @@ def _transport_env(
 def _kill_process_group(
     proc: subprocess.Popen[bytes], *, fallback_kill: bool = True
 ) -> bool:
-    """Kill a worker's dedicated process group (including child helpers like gz topic).
+    """Kill a worker's dedicated process group (detached helpers like gz topic use PR_SET_PDEATHSIG and explicit teardown).
 
     Returns True when a SIGKILL signal was sent (via ``killpg`` or ``proc.kill``).
     """

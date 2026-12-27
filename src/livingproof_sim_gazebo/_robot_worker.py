@@ -4625,48 +4625,48 @@ class ScreencastRecorder:
 
     def _start_topic_echo(self):
         """Subscribe with gz topic, as the headless camera capture does."""
-        import signal
         import subprocess
 
-        preexec_fn = None
         if sys.platform == "linux":
-            with suppress(OSError, AttributeError):
-                import ctypes
-
-                libc = ctypes.CDLL("libc.so.6")
-                prctl = libc.prctl
-                prctl.argtypes = (
-                    ctypes.c_int,
-                    ctypes.c_ulong,
-                    ctypes.c_ulong,
-                    ctypes.c_ulong,
-                    ctypes.c_ulong,
-                )
-                prctl.restype = ctypes.c_int
-                parent_pid = os.getpid()
-                sigkill = signal.SIGKILL
-
-                def _die_with_parent() -> None:
-                    # PR_SET_PDEATHSIG = 1; re-check ppid to close the fork race.
-                    prctl(1, sigkill, 0, 0, 0)
-                    if os.getppid() != parent_pid:
-                        os._exit(1)
-
-                preexec_fn = _die_with_parent
-        try:
-            kwargs: dict[str, Any] = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-                "start_new_session": True,
-            }
-            if preexec_fn is not None:
-                kwargs["preexec_fn"] = preexec_fn
-            return subprocess.Popen(
-                ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC],
-                **kwargs,
+            # Run PR_SET_PDEATHSIG in a fresh single-threaded process before execvp
+            # rather than via preexec_fn after gz.sim/gz.transport spawn threads.
+            trampoline = (
+                "import ctypes, os, signal, sys\n"
+                "parent_pid = int(sys.argv[1])\n"
+                "topic = sys.argv[2]\n"
+                "try:\n"
+                "    libc = ctypes.CDLL('libc.so.6')\n"
+                "    prctl = libc.prctl\n"
+                "    prctl.argtypes = (\n"
+                "        ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,\n"
+                "        ctypes.c_ulong, ctypes.c_ulong,\n"
+                "    )\n"
+                "    prctl.restype = ctypes.c_int\n"
+                "    prctl(1, int(signal.SIGKILL), 0, 0, 0)\n"
+                "except (ImportError, OSError, AttributeError):\n"
+                "    pass\n"
+                "if os.getppid() != parent_pid:\n"
+                "    os._exit(1)\n"
+                "os.execvp('gz', ['gz', 'topic', '-e', '-t', topic])\n"
             )
-        except OSError:
+            cmd = [
+                sys.executable,
+                "-c",
+                trampoline,
+                str(os.getpid()),
+                str(self._sc.CAMERA_TOPIC),
+            ]
+        else:
+            cmd = ["gz", "topic", "-e", "-t", self._sc.CAMERA_TOPIC]
+        try:
+            return subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
             return None
 
     def _stop_topic_echo(self) -> None:
@@ -5454,7 +5454,10 @@ def main() -> None:
         import signal
         import threading
 
-        if threading.current_thread() is threading.main_thread():
+        if (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
+        ):
 
             def _terminate(number: int, _frame: Any) -> None:
                 raise SystemExit(128 + number)
@@ -5494,6 +5497,10 @@ def main() -> None:
                     )
                     _emit_worker_error(sys.stdout, category)
                     raise SystemExit(1) from exc
+                except BaseException:
+                    if installed_sigterm:
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    raise
             else:
                 if installed_sigterm:
                     signal.signal(signal.SIGTERM, signal.SIG_IGN)

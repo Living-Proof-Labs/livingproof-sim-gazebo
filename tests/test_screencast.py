@@ -4437,3 +4437,40 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         )
         is False
     )
+
+    # 5. _start_topic_echo() never passes preexec_fn (avoids fork-after-threads deadlock)
+    #    and keeps start_new_session=True with PR_SET_PDEATHSIG trampoline on Linux.
+    import os
+    import subprocess
+
+    seen_echo = []
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kw: (
+            seen_echo.append((cmd, kw)) or types.SimpleNamespace(poll=lambda: 0)
+        ),
+    )
+    rec_echo = object.__new__(rw.ScreencastRecorder)
+    rec_echo._sc = types.SimpleNamespace(CAMERA_TOPIC="/cam/trampoline")
+    rec_echo._start_topic_echo()
+    assert seen_echo
+    echo_cmd, echo_kw = seen_echo[0]
+    assert echo_kw["start_new_session"] is True
+    assert "preexec_fn" not in echo_kw
+    if sys.platform == "linux":
+        assert echo_cmd[0] == sys.executable
+        assert echo_cmd[1] == "-c"
+        assert "prctl(1, int(signal.SIGKILL)" in echo_cmd[2]
+        assert echo_cmd[3] == str(os.getpid())
+        assert echo_cmd[4] == "/cam/trampoline"
+
+    # 6. ScreencastRecorder.abort() closes CameraFeed.
+    abort_feeds = []
+    rec_abort = object.__new__(rw.ScreencastRecorder)
+    rec_abort._done = False
+    rec_abort._stop_topic_echo = lambda: None
+    rec_abort._feed = types.SimpleNamespace(close=lambda: abort_feeds.append(True))
+    rec_abort._encoder = types.SimpleNamespace(abort=lambda: None)
+    rec_abort.abort()
+    assert abort_feeds == [True]

@@ -2995,7 +2995,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 proc.communicate(timeout=5)
             raise RuntimeError(
-                f"Gazebo world worker timed out after {timeout:.0f}s "
+                f"Gazebo world worker timed out after {timeout:g}s "
                 "(category=world_worker_timeout)"
             ) from None
         except (OSError, ValueError, UnicodeError):
