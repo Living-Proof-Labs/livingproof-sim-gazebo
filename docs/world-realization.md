@@ -200,8 +200,9 @@ Gazebo is not started in any of these cases.
   pose or a segment reference keeps the place name (with `/` replaced by `--`).
   Each segment or polyline point `i` becomes `<place>--<i>`. A region becomes
   `<place>--min` and `<place>--max` at the region's `z` (default `0.0`), with a
-  visual slab `region-visual--<place>` at `z + 0.0006` (keeping any `/` in
-  `<place>` unchanged, unlike marker links). Generated link names inside
+  visual slab `region-visual--<place>` at `z + 0.0006` (0.001 m thick,
+  compared with MuJoCo's 0.002 m visual slab centred at `z`, and keeping any `/`
+  in `<place>` unchanged, unlike marker links). Generated link names inside
   `places` must be unique.
 - The world SDF has no robot and no probe. A probe is added only when a check
   asks for one.

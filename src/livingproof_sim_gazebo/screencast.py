@@ -22,6 +22,7 @@ import io
 import math
 import os
 import re
+import signal
 import threading
 import time
 from contextlib import suppress
@@ -253,6 +254,7 @@ class Encoder:
 
     def finish(self) -> dict[str, Any] | None:
         """Close the file; return its media reference, or None when no frame was encoded."""
+        self._promoted_path: Path | None = None
         try:
             self._close()
             if getattr(self, "_close_failed", False):
@@ -267,7 +269,15 @@ class Encoder:
             digest = hashlib.sha256(content).hexdigest()
             size = len(content)
             target = self._directory / self.name
-            os.replace(self._partial, target)
+            prev_mask = None
+            if hasattr(signal, "pthread_sigmask"):
+                prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                os.replace(self._partial, target)
+                self._promoted_path = target
+            finally:
+                if prev_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
         except BaseException:
             self._close_failed = True
             with suppress(OSError):

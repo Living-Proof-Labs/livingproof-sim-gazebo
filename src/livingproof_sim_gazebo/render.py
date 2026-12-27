@@ -170,6 +170,8 @@ def capture(output: Path, deadline: float) -> str:
                                 saw_incomplete_png = True
                             elif frame_bytes and _PNG_SIGNATURE.startswith(frame_bytes):
                                 saw_incomplete_png = True
+                            elif frame_bytes:
+                                saw_invalid_png = True
                         if saw_invalid_png and not saw_incomplete_png:
                             raise RuntimeError("camera output was not a PNG")
                     if processes[0].poll() is not None:

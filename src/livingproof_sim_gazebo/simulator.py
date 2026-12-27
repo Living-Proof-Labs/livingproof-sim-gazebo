@@ -135,13 +135,14 @@ class _RobotWorkerSession:
     def _abort_and_wait(self) -> int | None:
         killed = False
         with suppress(OSError):
-            killed = _kill_process_group(self._proc, fallback_kill=False)
+            killed = _kill_process_group(self._proc)
+        if killed:
+            self._killed = True
         rc = self.returncode
         try:
             rc = self._proc.wait(timeout=5)
         except (subprocess.TimeoutExpired, OSError):
-            if killed:
-                self._killed = True
+            pass
         self.returncode = rc
         self.last_stderr = self._stderr_tail().strip()
         return rc
@@ -1100,6 +1101,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
                     str(path),
                     request,
                 ],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,

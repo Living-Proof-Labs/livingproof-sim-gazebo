@@ -1607,3 +1607,168 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
             assert cmd[0] == sys.executable
             assert cmd[1:3] == ["-I", "-c"]
             assert "prctl(1, int(signal.SIGKILL)" in cmd[3]
+
+
+def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
+    tmp_path, monkeypatch
+):
+    """Large FIFO deadlines slice sel.select() instead of raising OverflowError."""
+    import errno
+    import os
+    import selectors
+    import signal
+    import threading
+    import time
+
+    import pytest
+
+    from livingproof_sim_gazebo import _worker_errors as we
+
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX FIFOs required")
+
+    fifo = tmp_path / "out.fifo"
+    os.mkfifo(fifo)
+    payload = b"X" * (256 * 1024)
+    seen_timeouts: list[float] = []
+    real_poll_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
+
+    class _SpySelector:
+        def __init__(self):
+            self._inner = real_poll_cls()
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+        def register(self, fileobj, events, data=None):
+            return self._inner.register(fileobj, events, data)
+
+        def select(self, timeout=None):
+            seen_timeouts.append(timeout)
+            return self._inner.select(timeout)
+
+    monkeypatch.setattr(we.selectors, "PollSelector", _SpySelector)
+    chunks: list[bytes] = []
+    reader_ready = threading.Event()
+
+    def _reader():
+        fd = os.open(fifo, os.O_RDONLY)
+        reader_ready.set()
+        time.sleep(0.05)
+        try:
+            while True:
+                buf = os.read(fd, 65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+        finally:
+            os.close(fd)
+
+    t = threading.Thread(target=_reader, daemon=True)
+    t.start()
+    reader_ready.wait(timeout=2.0)
+    we.write_atomic_bytes(fifo, payload, deadline=time.monotonic() + 1_000_000_000.0)
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert b"".join(chunks) == payload
+    assert seen_timeouts and max(seen_timeouts) <= we.MAX_WAIT_SLICE
+
+    # Expired deadline fails before creating a regular file.
+    missing = tmp_path / "expired.json"
+    with pytest.raises(TimeoutError, match="timed out writing"):
+        we.write_atomic_bytes(missing, b"{}", deadline=time.monotonic() - 0.1)
+    assert not missing.exists()
+
+    # SelectSelector fallback + closed reader propagates BrokenPipeError (EPIPE).
+    monkeypatch.delattr(we.selectors, "PollSelector", raising=False)
+    epipe_fifo = tmp_path / "epipe.fifo"
+    os.mkfifo(epipe_fifo)
+    r_fd = os.open(epipe_fifo, os.O_RDONLY | os.O_NONBLOCK)
+    w_fd = os.open(epipe_fifo, os.O_WRONLY | os.O_NONBLOCK)
+    os.close(r_fd)
+    try:
+        with pytest.raises(BrokenPipeError) as exc_ep:
+            we._write_nonblocking_with_deadline(
+                w_fd, b"abc", epipe_fifo, time.monotonic() + 1_000_000_000.0
+            )
+        assert exc_ep.value.errno == errno.EPIPE
+    finally:
+        os.close(w_fd)
+
+    # Atomic replace, dir fsync, fdopen handoff, and cleanup all run with signals blocked.
+    if hasattr(signal, "pthread_sigmask"):
+        blocked_depth = 0
+        events: list[tuple[str, bool]] = []
+        real_mask = signal.pthread_sigmask
+        real_replace = we.os.replace
+        real_fsync = we.os.fsync
+        real_fdopen = we.os.fdopen
+
+        def _spy_mask(how, mask):
+            nonlocal blocked_depth
+            if how == signal.SIG_BLOCK:
+                blocked_depth += 1
+            elif how == signal.SIG_SETMASK:
+                blocked_depth = max(0, blocked_depth - 1)
+            return real_mask(how, mask)
+
+        def _spy_replace(src, dst):
+            events.append(("replace", blocked_depth > 0))
+            return real_replace(src, dst)
+
+        def _spy_fsync(fd):
+            events.append(("fsync", blocked_depth > 0))
+            return real_fsync(fd)
+
+        def _spy_fdopen(fd, *a, **kw):
+            events.append(("fdopen", blocked_depth > 0))
+            return real_fdopen(fd, *a, **kw)
+
+        monkeypatch.setattr(we.signal, "pthread_sigmask", _spy_mask)
+        monkeypatch.setattr(we.os, "replace", _spy_replace)
+        monkeypatch.setattr(we.os, "fsync", _spy_fsync)
+        monkeypatch.setattr(we.os, "fdopen", _spy_fdopen)
+        out = tmp_path / "masked.json"
+        we.write_atomic_bytes(out, b"{}")
+        assert out.read_bytes() == b"{}"
+        assert ("fdopen", True) in events
+        assert ("replace", True) in events
+        replace_idx = events.index(("replace", True))
+        assert ("fsync", True) in events[replace_idx + 1 :]
+
+
+def test_render_capture_short_non_png_fails_fast(tmp_path, monkeypatch):
+    """A 1-7 byte non-PNG frame fails fast instead of polling until TimeoutError."""
+    import time
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import render
+
+    class _SimProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _popen(cmd, **_kw):
+        if cmd[cmd.index("gz") + 1] == "sim":
+            frames_dir = Path(cmd[-1]).parent / "frames"
+            (frames_dir / "001.png").write_bytes(b"BAD")
+            return _SimProc(911)
+        return _SimProc(912)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _popen)
+    monkeypatch.setattr(render.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    with pytest.raises(RuntimeError, match="camera output was not a PNG"):
+        render.capture(tmp_path / "bad.png", time.monotonic() + 5.0)

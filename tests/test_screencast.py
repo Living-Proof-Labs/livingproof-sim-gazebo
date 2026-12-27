@@ -4526,3 +4526,145 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     assert "encoder_abort" in events
     assert "stop_echo" in events
     assert "feed_close" in events
+
+    # 9. paused_server_started is set before server.run(False, 0, True) and reset on False.
+    class _RaisingServer:
+        def run(self, *_a):
+            assert rec_pause._paused_server_started is True
+            raise SystemExit(143)
+
+    rec_pause = object.__new__(rw.ScreencastRecorder)
+    rec_pause._done = False
+    rec_pause._ticks = 0
+    rec_pause._frames_dir = None
+    rec_pause._result_path = tmp_path / "media.json"
+    rec_pause._encoder = types.SimpleNamespace(frames=0, abort=lambda: None)
+    rec_pause._stop_topic_echo = lambda: None
+    rec_pause._feed = types.SimpleNamespace(close=lambda: None)
+    with pytest.raises(SystemExit):
+        rec_pause.finish(_RaisingServer())
+    assert rec_pause._paused_server_started is True
+
+    # 10. BaseException between Encoder.finish() os.replace and return still unlinks promoted file.
+    orphan = tmp_path / "orphan.webm"
+    orphan.write_bytes(b"webm")
+
+    class _InterruptAfterPromote:
+        frames = 1
+        _directory = tmp_path
+        _promoted_path = None
+
+        def finish(self):
+            self._promoted_path = orphan
+            raise SystemExit(143)
+
+        def abort(self):
+            events.append("orphan_abort")
+
+    rec_orphan = object.__new__(rw.ScreencastRecorder)
+    rec_orphan._done = False
+    rec_orphan._ticks = 1
+    rec_orphan._frames_dir = None
+    rec_orphan._result_path = tmp_path / "orphan_media.json"
+    rec_orphan._on_teardown = lambda: None
+    rec_orphan._encoder = _InterruptAfterPromote()
+    rec_orphan._stop_topic_echo = lambda: None
+    rec_orphan._feed = types.SimpleNamespace(close=lambda: None)
+    with pytest.raises(SystemExit):
+        rec_orphan.finish()
+    assert not orphan.exists()
+
+    # 11. Retrying _on_teardown preserves original OSError and unlinks promoted file.
+    import signal as _signal
+    from contextlib import suppress as _suppress
+
+    promoted_retry = tmp_path / "retry.webm"
+    promoted_retry.write_bytes(b"webm")
+    sig_calls = {"n": 0}
+    real_signal = _signal.signal
+    tearing_down = False
+
+    def _retry_ignore():
+        nonlocal tearing_down
+        tearing_down = True
+        while True:
+            try:
+                _signal.signal(_signal.SIGTERM, _signal.SIG_IGN)
+                break
+            except SystemExit:
+                continue
+
+    def _flaky_signal(sig, handler):
+        if sig == _signal.SIGTERM and handler is _signal.SIG_IGN:
+            sig_calls["n"] += 1
+            if sig_calls["n"] == 1:
+                raise SystemExit(143)
+            return _signal.SIG_DFL
+        return real_signal(sig, handler)
+
+    class _DiskFullResult:
+        def write_text(self, *_a, **_kw):
+            raise OSError("disk full")
+
+    rec_retry = object.__new__(rw.ScreencastRecorder)
+    rec_retry._done = False
+    rec_retry._ticks = 1
+    rec_retry._frames_dir = None
+    rec_retry._result_path = _DiskFullResult()
+    rec_retry._on_teardown = _retry_ignore
+    rec_retry._encoder = types.SimpleNamespace(
+        frames=1,
+        _directory=tmp_path,
+        finish=lambda: {"path": "retry.webm"},
+        abort=lambda: None,
+    )
+    rec_retry._stop_topic_echo = lambda: None
+    rec_retry._feed = types.SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(_signal, "signal", _flaky_signal)
+    with pytest.raises(OSError, match="disk full"):
+        rec_retry.finish()
+    assert tearing_down is True
+    assert sig_calls["n"] >= 2
+    assert not promoted_retry.exists()
+    with _suppress(Exception):
+        monkeypatch.setattr(_signal, "signal", real_signal)
+
+    # 12. Encoder.finish() sets _promoted_path while SIGTERM is blocked.
+    from livingproof_sim_gazebo import screencast as sc
+
+    if hasattr(_signal, "pthread_sigmask"):
+        enc_dir = tmp_path / "enc"
+        enc_dir.mkdir()
+        partial = enc_dir / ".trial.webm.partial"
+        partial.write_bytes(b"webm-data")
+        mask_depth = 0
+        saw_blocked_replace = {"ok": False}
+        real_mask = _signal.pthread_sigmask
+        real_replace = os.replace
+
+        def _spy_mask(how, mask):
+            nonlocal mask_depth
+            if how == _signal.SIG_BLOCK:
+                mask_depth += 1
+            elif how == _signal.SIG_SETMASK:
+                mask_depth = max(0, mask_depth - 1)
+            return real_mask(how, mask)
+
+        def _spy_replace(src, dst):
+            saw_blocked_replace["ok"] = mask_depth > 0
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(_signal, "pthread_sigmask", _spy_mask)
+        monkeypatch.setattr(os, "replace", _spy_replace)
+        enc = object.__new__(sc.Encoder)
+        enc._directory = enc_dir
+        enc.name = "trial.webm"
+        enc._partial = partial
+        enc.frames = 1
+        enc._last_pts = 40
+        enc._close_failed = False
+        enc._close = lambda: None
+        ref = enc.finish()
+        assert ref["path"] == "trial.webm"
+        assert enc._promoted_path == enc_dir / "trial.webm"
+        assert saw_blocked_replace["ok"] is True

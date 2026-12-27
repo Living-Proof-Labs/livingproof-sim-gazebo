@@ -5217,3 +5217,89 @@ def test_empty_floats_and_sensor_defaults(tmp_path):
     assert by_sensor["rf_cls"]["cutoff"] == pytest.approx(2.5)
     assert by_sensor["rf_cls"]["local_pos"] == pytest.approx([0.1, 0.0, 0.0])
     assert by_sensor["acc_cls"]["local_pos"] == pytest.approx([0.1, 0.0, 0.0])
+
+
+def test_nested_base_body_empty_size_friction_and_near_antiparallel(tmp_path):
+    """Compose nested base_body transforms, reject empty size/friction, and keep -z precision."""
+    import xml.etree.ElementTree as ET
+
+    from livingproof_sim_gazebo import mjcf_to_sdf as m2s
+
+    # 1. Nested base_body composes multi-level ancestor pos and euler/quat.
+    nested_xml = """<mujoco model="nested_mount">
+  <worldbody>
+    <body name="mount" pos="1 2 0" euler="0 0 90">
+      <body name="base" pos="1 0 0.5">
+        <geom name="g" type="box" size="0.1 0.1 0.1"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    tr = _translate_xml(tmp_path, nested_xml)
+    assert tr.initial_link_states["base"]["pos"] == pytest.approx([1.0, 3.0, 0.5])
+    assert tr.initial_link_states["base"]["quat"] == pytest.approx(
+        [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)], abs=1e-9
+    )
+    model_el = ET.fromstring(tr.model_sdf)
+    pose_vals = [float(v) for v in (model_el.findtext("pose") or "").split()]
+    assert pose_vals[:3] == pytest.approx([1.0, 3.0, 0.5])
+    assert pose_vals[5] == pytest.approx(math.pi / 2.0, abs=1e-9)
+
+    overflow_xml = """<mujoco model="nested_overflow">
+  <worldbody>
+    <body name="mount" pos="1e308 0 0">
+      <body name="base" pos="1e308 0 0">
+        <geom name="g" type="sphere" size="0.1"/>
+      </body>
+    </body>
+  </worldbody>
+</mujoco>
+"""
+    with pytest.raises(ValueError, match="overflows composed base pose"):
+        _translate_xml(tmp_path, overflow_xml)
+
+    # 2. Explicit empty/whitespace size and friction attributes fail instead of defaulting.
+    for bad_xml, pattern in (
+        (
+            (
+                '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+                '<geom name="s" type="sphere" size="   "/></body></worldbody></mujoco>'
+            ),
+            "empty size",
+        ),
+        (
+            (
+                '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+                '<geom name="c" type="capsule" fromto="0 0 0 0 0 1" size="   "/></body></worldbody></mujoco>'
+            ),
+            "empty size",
+        ),
+        (
+            (
+                '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+                '<geom name="s" type="sphere" size="0.05" friction="   "/></body></worldbody></mujoco>'
+            ),
+            "empty friction",
+        ),
+        (
+            (
+                '<mujoco><worldbody><geom name="floor" type="plane" size="1 1 0.1"/>'
+                '<body name="base" pos="0 0 0.5"><freejoint/>'
+                '<geom name="s" type="sphere" size="0.05"/></body></worldbody>'
+                '<contact><pair geom1="s" geom2="floor" friction="   "/></contact></mujoco>'
+            ),
+            "empty friction",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            _translate_xml(tmp_path, bad_xml)
+
+    # 3. Near-antiparallel _quat_from_z_to preserves small transverse direction.
+    target = (4e-5, 0.0, -1.0)
+    unit = m2s._normalize_vec3(target)
+    assert unit is not None
+    q = m2s._quat_from_z_to(target)
+    rotated = m2s.quat_rotate(q, (0.0, 0.0, 1.0))
+    assert rotated == pytest.approx(unit, abs=1e-12)
+    assert m2s._quat_from_z_to((0.0, 0.0, -1.0)) == (0.0, 1.0, 0.0, 0.0)

@@ -18833,3 +18833,43 @@ def test_nan_key_multiset_worker_value_error_and_load_scenario_oserror(
             pkg._world_worker = prev_attr
         elif hasattr(pkg, "_world_worker"):
             delattr(pkg, "_world_worker")
+
+
+def test_realization_worker_typeerror_devnull_and_load_realizations_errors(
+    tmp_path, monkeypatch
+):
+    """Sanitize TypeError in _worker setup, pass stdin=DEVNULL, and wrap path errors."""
+    import subprocess
+
+    with pytest.raises(RuntimeError, match="category=world_worker_setup_error"):
+        realization._worker("<sdf/>", {"bad": object()})
+    with pytest.raises(RuntimeError, match="category=world_worker_setup_error"):
+        realization._worker(None, {"models": [], "markers": []})  # type: ignore[arg-type]
+
+    popen_kwargs: list[dict] = []
+
+    class _WorldProc:
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return ('{"ok": true}\n', "")
+
+    def _spy_popen(*_a, **kw):
+        popen_kwargs.append(kw)
+        return _WorldProc()
+
+    monkeypatch.setattr(realization.subprocess, "Popen", _spy_popen)
+    assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {"ok": True}
+    assert popen_kwargs[0]["stdin"] is subprocess.DEVNULL
+
+    marker_file = tmp_path / "regular.txt"
+    marker_file.write_text("x", encoding="utf-8")
+    for bad_root in (
+        Path("x" * 500),
+        marker_file / "child",
+        Path("bad\x00path"),
+    ):
+        with pytest.raises(realization.SpecError, match="could not be accessed"):
+            realization.load_realizations(bad_root)
