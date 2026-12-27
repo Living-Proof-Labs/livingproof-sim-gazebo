@@ -392,7 +392,7 @@ class CameraFeed:
         deadline = time.monotonic() + timeout
         while self.count() <= before:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not (remaining > 0):
                 break
             time.sleep(min(0.005, remaining))
         return self.latest()
@@ -405,7 +405,7 @@ class CameraFeed:
             if latest is not None and latest[0] + 1e-6 >= count_marker:
                 return latest
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not (remaining > 0):
                 return latest
             time.sleep(min(0.005, remaining))
 
@@ -511,9 +511,10 @@ def wait_saved_frame(
             data = read_saved_frame(path)
             if data is not None:
                 return data
-        if time.monotonic() > deadline:
+        remaining = deadline - time.monotonic()
+        if not (remaining > 0):
             return None
-        time.sleep(0.02)
+        time.sleep(min(0.02, remaining))
 
 
 def _log_excerpt(text: str) -> str:

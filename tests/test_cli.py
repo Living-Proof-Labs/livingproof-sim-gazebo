@@ -3,8 +3,25 @@
 
 import json
 import os
+import struct
 import subprocess
 import sys
+import zlib
+
+
+def _make_test_png(width: int = 1, height: int = 1) -> bytes:
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    raw = b"\x00" + b"\x00\x00\x00" * width
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw * height))
+        + _chunk(b"IEND", b"")
+    )
 
 
 def command(*args):
@@ -1151,7 +1168,7 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
     assert topic_spawns["n"] == 6  # initial launch + 5 restarts
 
     # Truncated images[0] does not block a complete images[1].
-    valid_png = render._PNG_SIGNATURE + b"payload" + render._PNG_IEND
+    valid_png = _make_test_png()
 
     def _write_two_pngs(cmd, **_kw):
         if cmd[cmd.index("gz") + 1] == "sim":
@@ -1167,15 +1184,29 @@ def test_render_capture_signal_deferral_restart_cap_multi_png_and_deadline(
     render.capture(out_png, time.monotonic() + 5.0)
     assert out_png.read_bytes() == valid_png
 
-    # Deadline expiry during the final 0.2s wait prevents writing output.
+    # Deadline expiry during the final 0.2s wait prevents writing output even if valid PNG lands.
+    late_ref: dict[str, Path] = {}
+
+    def _write_incomplete_png(cmd, **_kw):
+        if cmd[cmd.index("gz") + 1] == "sim":
+            world_path = Path(cmd[-1])
+            frames_dir = world_path.parent / "frames"
+            (frames_dir / "001.png").write_bytes(render._PNG_SIGNATURE + b"trunc")
+            late_ref["frame"] = frames_dir / "001.png"
+            return _Proc(903)
+        return _Proc(904)
+
     clock = {"now": 10.0}
 
     def _fake_monotonic():
         return clock["now"]
 
     def _advance_clock(_s):
+        if "frame" in late_ref:
+            late_ref["frame"].write_bytes(valid_png)
         clock["now"] = 20.0
 
+    monkeypatch.setattr(render.subprocess, "Popen", _write_incomplete_png)
     monkeypatch.setattr(render.time, "monotonic", _fake_monotonic)
     monkeypatch.setattr(render.time, "sleep", _advance_clock)
     out_late = tmp_path / "late.png"
@@ -1296,7 +1327,7 @@ def test_cli_render_hash_fifo_nonblock_parent_stat_timeout_and_render_guards(
         seen_stdin.append(kw.get("stdin"))
         return _OkProc()
 
-    valid_png = render._PNG_SIGNATURE + b"frame-bytes" + render._PNG_IEND
+    valid_png = _make_test_png()
     expected_sha = hashlib.sha256(valid_png).hexdigest()
     monkeypatch.setattr(
         cli, "identity", lambda _t: {"engine": "Gazebo Sim, version 8.0"}
@@ -1556,7 +1587,7 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
     #    PNG signature prefix or an incomplete PNG without IEND.
     monkeypatch.undo()
     seen_cmds = []
-    valid_png = render._PNG_SIGNATURE + b"ok" + render._PNG_IEND
+    valid_png = _make_test_png()
     frames_ref = {}
     sleeps = {"n": 0}
     render_deadlines = []
@@ -1825,3 +1856,200 @@ def test_render_capture_short_non_png_fails_fast(tmp_path, monkeypatch):
     monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
     with pytest.raises(RuntimeError, match="camera output was not a PNG"):
         render.capture(tmp_path / "bad.png", time.monotonic() + 5.0)
+
+
+def test_render_capture_nan_deadline_png_chunks_races_and_home_fallback(
+    tmp_path, monkeypatch
+):
+    """Cover NaN deadlines, chunk validation, polling/exit races, and writable HOME fallback."""
+    import hashlib
+    import time
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import render
+
+    spawned: list[list[str]] = []
+    envs: list[dict] = []
+
+    class _SimProc:
+        def __init__(self, pid, returncode=None):
+            self.pid = pid
+            self.returncode = returncode
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return 0
+
+    # 1. NaN deadline fails before spawning subprocesses.
+    monkeypatch.setattr(
+        render.subprocess, "Popen", lambda cmd, **_kw: spawned.append(cmd)
+    )
+    with pytest.raises(TimeoutError, match="before the deadline"):
+        render.capture(tmp_path / "nan.png", float("nan"))
+    assert spawned == []
+
+    # 2. Invalid PNG chunk structures are rejected even with valid signature and IEND.
+    valid_png = _make_test_png()
+    bad_crc = bytearray(valid_png)
+    bad_crc[20] ^= 0xFF
+    ihdr_data = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    ihdr_chunk = (
+        struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr_data
+        + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr_data) & 0xFFFFFFFF)
+    )
+    bad_payloads = [
+        render._PNG_SIGNATURE + render._PNG_IEND,
+        render._PNG_SIGNATURE + ihdr_chunk + render._PNG_IEND,
+        render._PNG_SIGNATURE + ihdr_chunk + struct.pack(">I", 0x80000000) + b"IDAT",
+        render._PNG_SIGNATURE
+        + ihdr_chunk
+        + struct.pack(">I", 0)
+        + b"\x00\x01\x02\x03"
+        + struct.pack(">I", zlib.crc32(b"\x00\x01\x02\x03") & 0xFFFFFFFF)
+        + render._PNG_IEND,
+        bytes(bad_crc),
+        valid_png + b"extra",
+        render._PNG_SIGNATURE
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + struct.pack(">IIBBBBB", 0, 1, 8, 2, 0, 0, 0)
+        + struct.pack(
+            ">I",
+            zlib.crc32(b"IHDR" + struct.pack(">IIBBBBB", 0, 1, 8, 2, 0, 0, 0))
+            & 0xFFFFFFFF,
+        )
+        + render._PNG_IEND,
+    ]
+    monkeypatch.setattr(render.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
+    for idx, payload in enumerate(bad_payloads):
+
+        def _bad_popen(cmd, _payload=payload, **_kw):
+            if cmd[cmd.index("gz") + 1] == "sim":
+                frames_dir = Path(cmd[-1]).parent / "frames"
+                (frames_dir / "001.png").write_bytes(_payload)
+                return _SimProc(920)
+            return _SimProc(921)
+
+        out = tmp_path / f"bad_chunk_{idx}.png"
+        monkeypatch.setattr(render.subprocess, "Popen", _bad_popen)
+        with pytest.raises(RuntimeError, match="camera output was not a PNG"):
+            render.capture(out, time.monotonic() + 5.0)
+        assert not out.exists()
+
+    # 3. Complete PNG present with <0.2s remaining returns without sleeping into timeout.
+    clock = {"now": 100.0}
+    slept: list[float] = []
+
+    def _sleep_advance(secs):
+        slept.append(secs)
+        clock["now"] += secs
+
+    def _immediate_valid_popen(cmd, **kw):
+        envs.append(kw.get("env", {}))
+        if cmd[cmd.index("gz") + 1] == "sim":
+            frames_dir = Path(cmd[-1]).parent / "frames"
+            (frames_dir / "001.png").write_bytes(valid_png)
+            return _SimProc(930)
+        return _SimProc(931)
+
+    monkeypatch.setenv("HOME", "")
+    monkeypatch.setattr(render.subprocess, "Popen", _immediate_valid_popen)
+    monkeypatch.setattr(render.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(render.time, "sleep", _sleep_advance)
+    out_fast = tmp_path / "fast.png"
+    assert render.capture(out_fast, 100.05) == hashlib.sha256(valid_png).hexdigest()
+    assert out_fast.read_bytes() == valid_png
+    assert slept == []
+    assert envs[0]["HOME"] and envs[0]["XDG_CACHE_HOME"] == envs[0]["HOME"]
+
+    # Non-directory HOME and non-directory XDG_CACHE_HOME also fall back cleanly.
+    not_a_dir = tmp_path / "not_a_dir"
+    not_a_dir.write_text("x", encoding="utf-8")
+    envs.clear()
+    monkeypatch.setenv("HOME", str(not_a_dir))
+    assert (
+        render.capture(tmp_path / "fast_file_home.png", 100.05)
+        == hashlib.sha256(valid_png).hexdigest()
+    )
+    assert envs[0]["HOME"] != str(not_a_dir)
+    assert envs[0]["XDG_CACHE_HOME"] == envs[0]["HOME"]
+    envs.clear()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(not_a_dir))
+    assert (
+        render.capture(tmp_path / "fast_bad_cache.png", 100.05)
+        == hashlib.sha256(valid_png).hexdigest()
+    )
+    assert envs[0]["HOME"] == str(tmp_path)
+    assert envs[0]["XDG_CACHE_HOME"] != str(not_a_dir)
+
+    # 4. PNG written right before gz sim exits (poll() == 0) is still captured.
+    clock["now"] = 100.0
+    sim_box: dict[str, _SimProc] = {}
+
+    def _exit_race_popen(cmd, **_kw):
+        if cmd[cmd.index("gz") + 1] == "sim":
+            frames_dir = Path(cmd[-1]).parent / "frames"
+            p = _SimProc(940)
+            p._frames = frames_dir  # type: ignore[attr-defined]
+            sim_box["sim"] = p
+            return p
+        return _SimProc(941)
+
+    def _sleep_write_and_exit(secs):
+        clock["now"] += secs
+        p = sim_box["sim"]
+        (p._frames / "001.png").write_bytes(valid_png)  # type: ignore[attr-defined]
+        p.returncode = 0
+
+    monkeypatch.setattr(render.subprocess, "Popen", _exit_race_popen)
+    monkeypatch.setattr(render.time, "sleep", _sleep_write_and_exit)
+    out_race = tmp_path / "race.png"
+    assert render.capture(out_race, 105.0) == hashlib.sha256(valid_png).hexdigest()
+    assert out_race.read_bytes() == valid_png
+
+
+def test_write_atomic_bytes_cleans_temp_file_when_path_wrapper_fails(
+    tmp_path, monkeypatch
+):
+    """If Path(raw_path) fails after mkstemp(), close FD and unlink the temp file."""
+    from pathlib import Path
+
+    import pytest
+
+    from livingproof_sim_gazebo import _worker_errors as we
+
+    created: list[tuple[int, str]] = []
+    closed_fds: list[int] = []
+    real_mkstemp = we.tempfile.mkstemp
+    real_close = we.os.close
+
+    def _spy_mkstemp(*a, **kw):
+        fd, raw_path = real_mkstemp(*a, **kw)
+        created.append((fd, raw_path))
+        return fd, raw_path
+
+    def _boom_path(val):
+        if created and str(val) == created[0][1]:
+            raise MemoryError("Path wrapper boom")
+        return Path(val)
+
+    def _track_close(fd):
+        closed_fds.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(we.tempfile, "mkstemp", _spy_mkstemp)
+    monkeypatch.setattr(we, "Path", _boom_path)
+    monkeypatch.setattr(we.os, "close", _track_close)
+    with pytest.raises(MemoryError, match="Path wrapper boom"):
+        we.write_atomic_bytes(tmp_path / "target.json", b"{}")
+    assert len(created) == 1
+    assert closed_fds == [created[0][0]]
+    assert list(tmp_path.iterdir()) == []

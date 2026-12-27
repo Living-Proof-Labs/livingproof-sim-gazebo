@@ -30,6 +30,7 @@ from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 from livingproof_sim_gazebo._worker_errors import (
+    read_regular_file_text,
     signal_process_group,
     strict_json_loads,
 )
@@ -371,13 +372,12 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
         raise SpecError(f"{root_path} could not be listed: {detail}.") from exc
     for path in paths:
         try:
-            text = path.read_text(encoding="utf-8")
+            text = read_regular_file_text(path)
         except UnicodeDecodeError as exc:
             raise SpecError(f"{path.name} is not valid UTF-8: {exc.reason}.") from exc
-        except OSError as exc:
-            raise SpecError(
-                f"{path.name} could not be read: {exc.strerror or exc}."
-            ) from exc
+        except (OSError, ValueError) as exc:
+            detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+            raise SpecError(f"{path.name} could not be read: {detail}.") from exc
         try:
             data = strict_json_loads(text)
         except json.JSONDecodeError as exc:
@@ -3186,7 +3186,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 ],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 encoding="utf-8",
                 errors="replace",

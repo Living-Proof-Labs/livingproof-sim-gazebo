@@ -5392,3 +5392,20 @@ def test_mjcf_nested_frame_default_and_strict_numeric_validation(tmp_path):
     ):
         with pytest.raises(ValueError, match="invalid MJCF (integer|float) literal"):
             _translate_xml(tmp_path, bad_xml)
+
+    # 7. Non-XML Unicode whitespace is rejected and 4300+ digit ints are handled cleanly.
+    for bad_ws_xml in (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="0.1" contype="\xa01\xa0"/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="\u20280.1\u2028"/></body></worldbody></mujoco>',
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="0.1" pos="0\xa00\u20280.5"/></body></worldbody></mujoco>',
+        '<mujoco><compiler angle="\xa0radian\xa0"/><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="0.1"/></body></worldbody></mujoco>',
+        '<mujoco><compiler autolimits="\xa0false\xa0"/><worldbody><body name="base" pos="0 0 0.5"><freejoint/><geom name="g" type="sphere" size="0.1"/></body></worldbody></mujoco>',
+    ):
+        with pytest.raises(ValueError):
+            _translate_xml(tmp_path, bad_ws_xml)
+
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    assert mjcf_to_sdf._parse_strict_int("0" * 4301) == 0
+    with pytest.raises(ValueError, match="invalid MJCF integer literal"):
+        mjcf_to_sdf._parse_strict_int("9" * 4301)

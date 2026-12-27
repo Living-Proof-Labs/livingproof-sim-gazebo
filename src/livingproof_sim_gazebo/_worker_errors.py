@@ -162,16 +162,44 @@ def _parse_finite_float(token: str) -> float:
     return value
 
 
+def _no_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {_token_preview(key)!r}")
+        obj[key] = value
+    return obj
+
+
 def strict_json_loads(text: str) -> Any:
-    """Parse JSON while rejecting non-finite constants, float overflow, and excess depth."""
+    """Parse JSON while rejecting non-finite constants, duplicate keys, float overflow, and excess depth."""
     try:
         return json.loads(
             text,
+            object_pairs_hook=_no_duplicate_json_keys,
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_float,
         )
     except RecursionError as exc:
         raise ValueError("JSON nesting depth exceeded") from exc
+
+
+def read_regular_file_text(path: Path) -> str:
+    """Read UTF-8 text from a regular file without blocking on FIFOs or reading devices."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    owned = True
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+        owned = False
+        with fh:
+            return fh.read()
+    finally:
+        if owned:
+            with suppress(OSError):
+                os.close(fd)
 
 
 def is_valid_entity(entity: Any) -> bool:
@@ -317,9 +345,8 @@ def write_atomic_bytes(
                 fh.write(data)
             return
         finally:
-            if raw_fd is not None:
-                with suppress(OSError):
-                    os.close(raw_fd)
+            with suppress(OSError):
+                os.close(raw_fd)
     if st is not None and stat.S_ISLNK(st.st_mode):
         try:
             target_st = os.stat(target)
@@ -335,6 +362,7 @@ def write_atomic_bytes(
         {signal.SIGINT, signal.SIGTERM} if hasattr(signal, "pthread_sigmask") else None
     )
     tmp_path: Path | None = None
+    raw_path: str | None = None
     fd: int | None = None
     try:
         prev_mask = None
@@ -347,6 +375,7 @@ def write_atomic_bytes(
                 suffix=".tmp",
             )
             tmp_path = Path(raw_path)
+            raw_path = None
         except BaseException:
             if fd is not None:
                 with suppress(OSError):
@@ -356,6 +385,10 @@ def write_atomic_bytes(
                 with suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
                 tmp_path = None
+            elif raw_path is not None:
+                with suppress(OSError):
+                    os.unlink(raw_path)
+                raw_path = None
             raise
         finally:
             if prev_mask is not None:
@@ -391,10 +424,6 @@ def write_atomic_bytes(
                         with suppress(OSError):
                             os.close(dir_fd)
         except BaseException:
-            if fd is not None:
-                with suppress(OSError):
-                    os.close(fd)
-                fd = None
             if tmp_path is not None:
                 with suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
