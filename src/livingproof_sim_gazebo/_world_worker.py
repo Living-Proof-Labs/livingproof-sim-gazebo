@@ -622,11 +622,20 @@ def main():
             )
             ball = Link(ball_ent)
             pose, vel = ball.world_pose(ecm), ball.world_linear_velocity(ecm)
-            if pose is None or vel is None:
-                return
-            p, v = vec(pose.pos()), vec(vel)
-            if not all(math.isfinite(a) for a in p + v):
-                raise RuntimeError("non-finite probe state")
+            p = None if pose is None else vec(pose.pos())
+            v = None if vel is None else vec(vel)
+            if p is not None and not all(math.isfinite(a) for a in p):
+                raise RuntimeError(
+                    f"non-finite probe state at iteration {info.iterations}"
+                )
+            if v is not None and not all(math.isfinite(a) for a in v):
+                raise RuntimeError(
+                    f"non-finite probe state at iteration {info.iterations}"
+                )
+            if p is None or v is None:
+                raise RuntimeError(
+                    f"probe state unavailable at iteration {info.iterations}"
+                )
             if info.iterations % stride:
                 return  # sample at the shared rate: every stride-th physics step
             state["samples"].append(
@@ -659,6 +668,11 @@ def main():
             raise RuntimeError("loaded world returned no bounding boxes")
         print(json.dumps(state["read"], allow_nan=False))
         return
+    expected_samples = steps // stride
+    if len(state["samples"]) != expected_samples:
+        raise RuntimeError(
+            f"expected {expected_samples} samples, got {len(state['samples'])}"
+        )
     # No wall-clock wait for contact messages: whatever has arrived is supplementary only.
     with lock:
         found = sorted(contacts)
