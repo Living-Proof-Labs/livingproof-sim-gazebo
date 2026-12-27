@@ -109,15 +109,14 @@ def identity(timeout=10):
         common = version("livingproof-common")
     except PackageNotFoundError:
         common = "unavailable"
-    raw_stdout = subprocess.run(
+    raw_bytes = subprocess.run(
         ["gz", "sim", "--version"],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="strict",
+        text=False,
         timeout=timeout,
         check=True,
     ).stdout
+    raw_stdout = raw_bytes.decode("utf-8", errors="strict")
     engine = _split_ascii_lines(raw_stdout)[0]
     if not engine.startswith("Gazebo Sim, version 8."):
         raise ValueError(f"expected Gazebo Sim 8, got {engine}")

@@ -6261,3 +6261,153 @@ def test_encoder_dirfd_name_max_clearing_and_inode_guarded_rollback(
         rec.finish()
     assert teardown_calls == [True]
     assert replaced.read_bytes() == b"foreign-replacement"
+
+    # 7. Encoder.finish() with open _partial_fh rejects a replaced partial directory entry
+    #    before os.replace(), leaving the replacement and target untouched (Blocking #1).
+    monkeypatch.setitem(sys.modules, "av", _make_stub_av(close_fh=False))
+    target_keep = tmp_path / "keep_target.webm"
+    target_keep.write_bytes(b"original-target")
+    enc_swapped = screencast.Encoder(tmp_path, "keep_target.webm")
+    swapped_path = enc_swapped._partial
+    assert swapped_path is not None
+    swapped_path.unlink()
+    swapped_path.write_bytes(b"foreign-entry")
+    enc_swapped.frames = 1
+    enc_swapped._last_pts = 40
+    with pytest.raises(OSError, match="replaced"):
+        enc_swapped.finish()
+    assert target_keep.read_bytes() == b"original-target"
+    assert swapped_path.read_bytes() == b"foreign-entry"
+    assert enc_swapped._dir_fd is None
+    assert enc_swapped._partial_fh is None
+
+    # 8. Encoder.abort() refuses to promote when open _partial_fh.flush() fails.
+    enc_flush_fail = screencast.Encoder(tmp_path, "flush_fail.webm")
+    real_fh = enc_flush_fail._partial_fh
+    enc_flush_fail._partial_fh = types.SimpleNamespace(
+        closed=False,
+        flush=lambda: (_ for _ in ()).throw(OSError("ENOSPC")),
+        fileno=real_fh.fileno,
+        close=real_fh.close,
+    )
+    enc_flush_fail.frames = 1
+    enc_flush_fail._last_pts = 40
+    enc_flush_fail.abort()
+    assert not (tmp_path / "flush_fail.webm").exists()
+    assert not enc_flush_fail._partial.exists()
+    assert enc_flush_fail._dir_fd is None
+
+    # 9. Tiny PC_NAME_MAX closes dir_fd, and FileExistsError retry succeeds.
+    fds_before = len(os.listdir("/proc/self/fd"))
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "fpathconf", lambda _fd, _name: 16)
+        with pytest.raises(ValueError, match="NAME_MAX"):
+            screencast.Encoder(tmp_path, "ok.webm")
+    assert len(os.listdir("/proc/self/fd")) == fds_before
+
+    real_open = screencast.os.open
+    open_attempts = {"n": 0}
+
+    def _retry_once_open(path, flags, *args, **kwargs):
+        if (
+            kwargs.get("dir_fd") is not None
+            and isinstance(path, str)
+            and path.startswith(".lp-sc-")
+        ):
+            open_attempts["n"] += 1
+            if open_attempts["n"] == 1:
+                raise FileExistsError(errno.EEXIST, "collision")
+        return real_open(path, flags, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast.os, "open", _retry_once_open)
+        enc_retry = screencast.Encoder(tmp_path, "retry_ok.webm")
+    assert open_attempts["n"] == 2
+    enc_retry.abort()
+    assert enc_retry._dir_fd is None
+
+    # 10. unlink_regular_if_matches handles directories, missing/special names,
+    #     relative paths, and _SUPPORTS_DIR_FD=False.
+    subdir = tmp_path / "adir"
+    subdir.mkdir()
+    assert screencast.unlink_regular_if_matches(subdir, None) is False
+    assert subdir.is_dir()
+    assert (
+        screencast.unlink_regular_if_matches(tmp_path / "missing.webm", None) is False
+    )
+    assert screencast.unlink_regular_if_matches(Path("/"), None) is False
+    assert screencast.unlink_regular_if_matches(Path("."), None) is False
+    assert screencast.unlink_regular_if_matches(Path(".."), None) is False
+    monkeypatch.chdir(tmp_path)
+    rel_file = Path("rel.webm")
+    rel_file.write_bytes(b"rel")
+    rel_st = os.lstat(rel_file)
+    with monkeypatch.context() as mp:
+        mp.setattr(screencast, "_SUPPORTS_DIR_FD", False)
+        assert (
+            screencast.unlink_regular_if_matches(
+                rel_file, (rel_st.st_dev, rel_st.st_ino)
+            )
+            is True
+        )
+    assert not rel_file.exists()
+
+    # 11. ScreencastRecorder.finish(): single _on_teardown() even when it raises,
+    #     and mismatched reference["path"] vs _promoted_path cleans up abort-promoted file.
+    events_td = []
+
+    def _boom_teardown():
+        events_td.append("teardown")
+        raise RuntimeError("teardown boom")
+
+    rec_td = object.__new__(rw.ScreencastRecorder)
+    rec_td._done = False
+    rec_td._ticks = 1
+    rec_td._frames_dir = None
+    rec_td._result_path = tmp_path / "media_td.json"
+    rec_td._on_teardown = _boom_teardown
+    rec_td._encoder = types.SimpleNamespace(
+        frames=1,
+        _directory=tmp_path,
+        _promoted_path=None,
+        _promoted_stat=None,
+        finish=lambda: (_ for _ in ()).throw(OSError("encode fail")),
+        abort=lambda: events_td.append("abort"),
+    )
+    rec_td._stop_topic_echo = lambda: events_td.append("stop_echo")
+    rec_td._feed = types.SimpleNamespace(close=lambda: events_td.append("feed_close"))
+    with pytest.raises(RuntimeError, match="teardown boom"):
+        rec_td.finish()
+    assert events_td == ["teardown", "stop_echo", "feed_close"]
+
+    ref_target = tmp_path / "ref_target.webm"
+    ref_target.write_bytes(b"keep-ref-target")
+    real_promoted = tmp_path / "real_promoted.webm"
+    real_promoted.write_bytes(b"orphan-real")
+    real_st = os.lstat(real_promoted)
+
+    class _MismatchedEncoder:
+        _directory = tmp_path
+        _promoted_path = real_promoted
+        _promoted_stat = (real_st.st_dev, real_st.st_ino)
+        frames = 1
+
+        def finish(self):
+            return {"path": "ref_target.webm"}
+
+        def abort(self):
+            pass
+
+    rec_mm = object.__new__(rw.ScreencastRecorder)
+    rec_mm._done = False
+    rec_mm._ticks = 1
+    rec_mm._frames_dir = None
+    rec_mm._result_path = tmp_path / "media_mm.json"
+    rec_mm._on_teardown = lambda: None
+    rec_mm._encoder = _MismatchedEncoder()
+    rec_mm._stop_topic_echo = lambda: None
+    rec_mm._feed = types.SimpleNamespace(close=lambda: None)
+    with pytest.raises(OSError, match="disk full"):
+        rec_mm.finish()
+    assert not ref_target.exists()
+    assert not real_promoted.exists()

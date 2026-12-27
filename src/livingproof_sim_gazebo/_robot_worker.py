@@ -5036,6 +5036,15 @@ class ScreencastRecorder:
             if on_teardown is not None:
                 on_teardown()
 
+        def _valid_stat(raw: Any) -> tuple[int, int] | None:
+            if (
+                isinstance(raw, tuple)
+                and len(raw) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool) for v in raw)
+            ):
+                return raw
+            return None
+
         def _unlink_promoted(path: Path, expected_stat: tuple[int, int] | None) -> None:
             sc_mod = getattr(self, "_sc", None)
             helper = getattr(sc_mod, "unlink_regular_if_matches", None)
@@ -5111,18 +5120,22 @@ class ScreencastRecorder:
                     self._missing_image_error(), category="screencast_no_image"
                 )
             reference = self._encoder.finish()
-            encoder_dir = getattr(self._encoder, "_directory", None)
-            promoted_path = (
-                encoder_dir / reference["path"]
-                if isinstance(encoder_dir, Path)
-                and isinstance(reference, dict)
-                and isinstance(reference.get("path"), str)
-                else None
-            )
-            if promoted_path is not None:
-                raw_stat = getattr(self._encoder, "_promoted_stat", None)
-                if isinstance(raw_stat, tuple) and len(raw_stat) == 2:
-                    promoted_stat = raw_stat
+            with mask_stop_signals():
+                encoder_dir = getattr(self._encoder, "_directory", None)
+                next_promoted = (
+                    encoder_dir / reference["path"]
+                    if isinstance(encoder_dir, Path)
+                    and isinstance(reference, dict)
+                    and isinstance(reference.get("path"), str)
+                    else None
+                )
+                enc_promoted = getattr(self._encoder, "_promoted_path", None)
+                next_stat = (
+                    _valid_stat(getattr(self._encoder, "_promoted_stat", None))
+                    if next_promoted is not None and enc_promoted == next_promoted
+                    else None
+                )
+                promoted_path, promoted_stat = next_promoted, next_stat
             prev_sig_mask = None
             if hasattr(signal, "pthread_sigmask"):
                 prev_sig_mask = signal.pthread_sigmask(
@@ -5140,33 +5153,33 @@ class ScreencastRecorder:
             return paused_server_started
         except BaseException:
             _run_teardown()
-            rolled_back: tuple[Path, tuple[int, int] | None] | None = None
-            if not result_written:
-                if promoted_path is None:
+            with mask_stop_signals():
+                rolled_back: tuple[Path, tuple[int, int] | None] | None = None
+                if not result_written:
+                    enc_promoted = getattr(self._encoder, "_promoted_path", None)
+                    enc_stat = _valid_stat(
+                        getattr(self._encoder, "_promoted_stat", None)
+                    )
+                    if promoted_path is None:
+                        if isinstance(enc_promoted, Path):
+                            promoted_path, promoted_stat = enc_promoted, enc_stat
+                    elif promoted_stat is None and enc_promoted == promoted_path:
+                        promoted_stat = enc_stat
+                    if promoted_path is not None:
+                        with suppress(OSError):
+                            _unlink_promoted(promoted_path, promoted_stat)
+                        rolled_back = (promoted_path, promoted_stat)
+                with suppress(BaseException):
+                    self._encoder.abort()
+                if not result_written:
                     enc_promoted = getattr(self._encoder, "_promoted_path", None)
                     if isinstance(enc_promoted, Path):
-                        promoted_path = enc_promoted
-                        raw_stat = getattr(self._encoder, "_promoted_stat", None)
-                        if isinstance(raw_stat, tuple) and len(raw_stat) == 2:
-                            promoted_stat = raw_stat
-                if promoted_path is not None:
-                    with suppress(OSError):
-                        _unlink_promoted(promoted_path, promoted_stat)
-                    rolled_back = (promoted_path, promoted_stat)
-            with suppress(BaseException):
-                self._encoder.abort()
-            if not result_written:
-                enc_promoted = getattr(self._encoder, "_promoted_path", None)
-                if isinstance(enc_promoted, Path):
-                    raw_enc_stat = getattr(self._encoder, "_promoted_stat", None)
-                    enc_stat = (
-                        raw_enc_stat
-                        if isinstance(raw_enc_stat, tuple) and len(raw_enc_stat) == 2
-                        else None
-                    )
-                    if (enc_promoted, enc_stat) != rolled_back:
-                        with suppress(OSError):
-                            _unlink_promoted(enc_promoted, enc_stat)
+                        enc_stat = _valid_stat(
+                            getattr(self._encoder, "_promoted_stat", None)
+                        )
+                        if (enc_promoted, enc_stat) != rolled_back:
+                            with suppress(OSError):
+                                _unlink_promoted(enc_promoted, enc_stat)
             raise
         finally:
             try:

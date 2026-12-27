@@ -39,6 +39,7 @@ from livingproof_sim_gazebo._worker_errors import (
     PNG_IEND,  # noqa: F401 -- retained for tests
     PNG_SIGNATURE,  # noqa: F401 -- retained for tests
     classify_png,
+    mask_stop_signals,
     read_regular_file_bytes,
     read_tail_text,
 )
@@ -222,6 +223,7 @@ _SUPPORTS_DIR_FD = (
     hasattr(os, "O_DIRECTORY")
     and os.open in os.supports_dir_fd
     and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
     and os.unlink in os.supports_dir_fd
     and os.rename in os.supports_dir_fd
 )
@@ -370,11 +372,12 @@ class Encoder:
                         f"{_PARTIAL_SUFFIX}"
                     )
                     try:
-                        fd = os.open(
-                            candidate, create_flags, 0o600, dir_fd=self._dir_fd
-                        )
-                        partial_name = candidate
-                        raw_partial = str(directory / candidate)
+                        with mask_stop_signals():
+                            fd = os.open(
+                                candidate, create_flags, 0o600, dir_fd=self._dir_fd
+                            )
+                            partial_name = candidate
+                            raw_partial = str(directory / candidate)
                         break
                     except FileExistsError:
                         continue
@@ -484,6 +487,9 @@ class Encoder:
             and not self._owned_partial_matches()
         ):
             return
+        if isinstance(partial, str):
+            Path(partial).unlink(missing_ok=True)
+            return
         partial.unlink(missing_ok=True)
 
     def _open_partial_for_read(self) -> Any:
@@ -491,7 +497,10 @@ class Encoder:
         if partial is None:
             raise OSError("screencast partial file is missing")
         flags = (
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
         )
         dir_fd = getattr(self, "_dir_fd", None)
         partial_name = getattr(self, "_partial_name", None)
@@ -589,6 +598,8 @@ class Encoder:
                 signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
             )
         try:
+            if not self._owned_partial_matches():
+                raise OSError("screencast partial file was replaced")
             if dir_fd is not None and partial_name is not None and _SUPPORTS_DIR_FD:
                 os.replace(
                     partial_name, self.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
@@ -628,8 +639,8 @@ class Encoder:
                 size = 0
                 fh = getattr(self, "_partial_fh", None)
                 if fh is not None and not getattr(fh, "closed", True):
-                    self._partial_fh = None
                     with fh:
+                        self._partial_fh = None
                         fh.flush()
                         with suppress(OSError):
                             os.fsync(fh.fileno())
@@ -680,19 +691,30 @@ class Encoder:
         """Close after a failure, keeping any frames already recorded."""
         # Best effort: the trial's own error is the one to report.
         closed = False
+        flushed = True
         try:
             try:
                 with suppress(Exception):
                     self._close()
                     closed = True
+                should_promote = (
+                    closed and self.frames and not getattr(self, "_close_failed", False)
+                )
                 fh = getattr(self, "_partial_fh", None)
-                if fh is not None and not getattr(fh, "closed", True):
-                    with suppress(Exception):
+                if (
+                    should_promote
+                    and fh is not None
+                    and not getattr(fh, "closed", True)
+                ):
+                    try:
                         fh.flush()
+                    except Exception:  # noqa: BLE001 -- best-effort abort; skip promotion if flush fails
+                        flushed = False
+                    else:
                         with suppress(OSError):
                             os.fsync(fh.fileno())
                 self._close_partial_fh()
-                if closed and self.frames and not getattr(self, "_close_failed", False):
+                if should_promote and flushed:
                     with suppress(Exception):
                         if self._owned_partial_matches():
                             self._promote_partial()
