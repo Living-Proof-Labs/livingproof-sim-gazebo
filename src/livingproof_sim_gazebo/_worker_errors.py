@@ -280,8 +280,9 @@ def write_atomic_bytes(
     Existing non-symlink character devices (such as ``/dev/null``) and FIFOs
     are written directly so non-root callers succeed and device nodes are never
     replaced with regular files. When ``deadline`` (``time.monotonic()``) is
-    provided, special-file writes keep ``O_NONBLOCK`` set and fail with
-    ``TimeoutError`` if a connected reader stalls past ``deadline``.
+    provided, an already-expired deadline fails before writing any file and
+    special-file writes keep ``O_NONBLOCK`` set and fail with ``TimeoutError``
+    if a connected reader stalls past ``deadline``.
     """
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError(f"timed out writing to {target}")

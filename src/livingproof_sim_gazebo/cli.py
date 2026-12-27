@@ -395,6 +395,16 @@ def main():
             raise _WriteStopped(number)
 
         old_write_handlers = {}
+
+        def _ignore_write_signals() -> None:
+            while True:
+                try:
+                    for number in old_write_handlers:
+                        signal.signal(number, signal.SIG_IGN)
+                    break
+                except _WriteStopped:
+                    continue
+
         try:
             for number in (signal.SIGINT, signal.SIGTERM):
                 old_write_handlers[number] = signal.signal(number, _stop_write)
@@ -404,8 +414,10 @@ def main():
                 deadline=started + args.timeout,
             )
         except _WriteStopped as exc:
+            _ignore_write_signals()
             return 128 + exc.number
         except TimeoutError:
+            _ignore_write_signals()
             print(
                 f"Gazebo exceeded {args.timeout:g}s while writing evidence to {args.output}. "
                 "Try --timeout 120.",
@@ -413,9 +425,11 @@ def main():
             )
             return 124
         except OSError as exc:
+            _ignore_write_signals()
             print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
             return 2
         finally:
+            _ignore_write_signals()
             for number, handler in old_write_handlers.items():
                 signal.signal(number, handler)
     print(summary_json)

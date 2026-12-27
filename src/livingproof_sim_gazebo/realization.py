@@ -401,80 +401,244 @@ def _unvalidated_key_sig(key) -> tuple | None:
     return tuple(tokens)
 
 
-def _same_unvalidated_value(
-    left, right, _seen: set[tuple[int, int]] | None = None
-) -> bool:
+def _same_unvalidated_value(left, right) -> bool:
     """Compare identity values iteratively with exact types, treating NaN as equal to NaN."""
-    seen: set[tuple[int, int]] = set() if _seen is None else _seen
-    stack = [(left, right)]
-    while stack:
-        a, b = stack.pop()
-        a_type = type(a)
-        if a_type is not type(b):
-            return False
-        if a_type is float:
-            if not ((math.isnan(a) and math.isnan(b)) or a == b):
-                return False
-        elif a_type in _EXACT_SCALAR_TYPES:
-            if a != b:
-                return False
-        elif a_type in (list, tuple):
-            if len(a) != len(b):
-                return False
-            pair = (id(a), id(b))
-            if pair in seen:
-                continue
-            seen.add(pair)
-            stack.extend(zip(a, b))
-        elif a_type is dict:
-            if len(a) != len(b):
-                return False
-            pair = (id(a), id(b))
-            if pair in seen:
-                continue
-            seen.add(pair)
-            if all(type(k) is str for k in a) and all(type(k) is str for k in b):
-                for key, value in a.items():
-                    if key not in b:
-                        return False
-                    stack.append((value, b[key]))
-            else:
-                a_groups: dict[tuple, list] = {}
-                b_groups: dict[tuple, list] = {}
-                for key, value in a.items():
-                    sig = _unvalidated_key_sig(key)
-                    if sig is None:
-                        return False
-                    a_groups.setdefault(sig, []).append(value)
-                for key, value in b.items():
-                    sig = _unvalidated_key_sig(key)
-                    if sig is None:
-                        return False
-                    b_groups.setdefault(sig, []).append(value)
-                if len(a_groups) != len(b_groups):
-                    return False
-                for sig, a_vals in a_groups.items():
-                    b_vals = b_groups.get(sig)
-                    if b_vals is None or len(a_vals) != len(b_vals):
-                        return False
-                    if len(a_vals) == 1:
-                        stack.append((a_vals[0], b_vals[0]))
+    memo: dict[tuple[int, int], bool] = {}
+    active: list[tuple[int, int]] = []
+    active_index: dict[tuple[int, int], int] = {}
+    inf_dep = 1 << 60
+    frames: list[dict] = []
+    result = True
+    result_dep = inf_dep
+    pending: tuple[object, object] | None = (left, right)
+
+    while True:
+        if pending is not None:
+            a, b = pending
+            pending = None
+            a_type = type(a)
+            if a_type is not type(b):
+                result, result_dep = False, inf_dep
+            elif a_type is float:
+                result, result_dep = (
+                    ((math.isnan(a) and math.isnan(b)) or a == b),
+                    inf_dep,
+                )
+            elif a_type in _EXACT_SCALAR_TYPES:
+                result, result_dep = (a == b), inf_dep
+            elif a is b:
+                result, result_dep = True, inf_dep
+            elif a_type in (list, tuple):
+                if len(a) != len(b):
+                    result, result_dep = False, inf_dep
+                elif not a:
+                    result, result_dep = True, inf_dep
+                else:
+                    pair = (id(a), id(b))
+                    cached = memo.get(pair)
+                    if cached is not None:
+                        result, result_dep = cached, inf_dep
+                    elif (hit := active_index.get(pair)) is not None:
+                        result, result_dep = True, hit
                     else:
-                        unmatched = list(range(len(b_vals)))
-                        for a_val in a_vals:
-                            matched_pos = None
-                            for pos, b_idx in enumerate(unmatched):
-                                if _same_unvalidated_value(
-                                    a_val, b_vals[b_idx], _seen=seen.copy()
-                                ):
-                                    matched_pos = pos
+                        pairs = list(zip(a, b))
+                        entry = len(active)
+                        active.append(pair)
+                        active_index[pair] = entry
+                        frames.append(
+                            {
+                                "kind": "pairs",
+                                "pair": pair,
+                                "entry": entry,
+                                "min_dep": inf_dep,
+                                "pairs": pairs,
+                                "idx": 0,
+                            }
+                        )
+                        pending = pairs[0]
+                        continue
+            elif a_type is dict:
+                if len(a) != len(b):
+                    result, result_dep = False, inf_dep
+                elif not a:
+                    result, result_dep = True, inf_dep
+                else:
+                    pair = (id(a), id(b))
+                    cached = memo.get(pair)
+                    if cached is not None:
+                        result, result_dep = cached, inf_dep
+                    elif (hit := active_index.get(pair)) is not None:
+                        result, result_dep = True, hit
+                    elif all(type(k) is str for k in a) and all(
+                        type(k) is str for k in b
+                    ):
+                        pairs = []
+                        missing = False
+                        for key, value in a.items():
+                            if key not in b:
+                                missing = True
+                                break
+                            pairs.append((value, b[key]))
+                        if missing:
+                            result, result_dep = False, inf_dep
+                        else:
+                            entry = len(active)
+                            active.append(pair)
+                            active_index[pair] = entry
+                            frames.append(
+                                {
+                                    "kind": "pairs",
+                                    "pair": pair,
+                                    "entry": entry,
+                                    "min_dep": inf_dep,
+                                    "pairs": pairs,
+                                    "idx": 0,
+                                }
+                            )
+                            pending = pairs[0]
+                            continue
+                    else:
+                        a_groups: dict[tuple, list] = {}
+                        b_groups: dict[tuple, list] = {}
+                        valid = True
+                        for key, value in a.items():
+                            sig = _unvalidated_key_sig(key)
+                            if sig is None:
+                                valid = False
+                                break
+                            a_groups.setdefault(sig, []).append(value)
+                        if valid:
+                            for key, value in b.items():
+                                sig = _unvalidated_key_sig(key)
+                                if sig is None:
+                                    valid = False
                                     break
-                            if matched_pos is None:
-                                return False
-                            unmatched.pop(matched_pos)
+                                b_groups.setdefault(sig, []).append(value)
+                        if not valid or len(a_groups) != len(b_groups):
+                            result, result_dep = False, inf_dep
+                        else:
+                            singles = []
+                            multis = []
+                            for sig, a_vals in a_groups.items():
+                                b_vals = b_groups.get(sig)
+                                if b_vals is None or len(a_vals) != len(b_vals):
+                                    valid = False
+                                    break
+                                if len(a_vals) == 1:
+                                    singles.append((a_vals[0], b_vals[0]))
+                                else:
+                                    multis.append((a_vals, b_vals))
+                            if not valid:
+                                result, result_dep = False, inf_dep
+                            else:
+                                entry = len(active)
+                                active.append(pair)
+                                active_index[pair] = entry
+                                if multis:
+                                    frame = {
+                                        "kind": "groups",
+                                        "pair": pair,
+                                        "entry": entry,
+                                        "min_dep": inf_dep,
+                                        "singles": singles,
+                                        "s_idx": 0,
+                                        "multis": multis,
+                                        "m_idx": 0,
+                                        "a_idx": 0,
+                                        "unmatched": [],
+                                        "u_pos": 0,
+                                    }
+                                    frames.append(frame)
+                                    if singles:
+                                        pending = singles[0]
+                                    else:
+                                        a_vals, b_vals = multis[0]
+                                        frame["unmatched"] = list(range(len(b_vals)))
+                                        pending = (a_vals[0], b_vals[0])
+                                else:
+                                    frames.append(
+                                        {
+                                            "kind": "pairs",
+                                            "pair": pair,
+                                            "entry": entry,
+                                            "min_dep": inf_dep,
+                                            "pairs": singles,
+                                            "idx": 0,
+                                        }
+                                    )
+                                    pending = singles[0]
+                                continue
+            else:
+                result, result_dep = False, inf_dep
+
+        while frames:
+            frame = frames[-1]
+            frame["min_dep"] = min(frame["min_dep"], result_dep)
+            if frame["kind"] == "pairs":
+                if not result:
+                    done_val = False
+                else:
+                    frame["idx"] += 1
+                    if frame["idx"] < len(frame["pairs"]):
+                        pending = frame["pairs"][frame["idx"]]
+                        break
+                    done_val = True
+            elif frame["s_idx"] < len(frame["singles"]):
+                if not result:
+                    done_val = False
+                else:
+                    frame["s_idx"] += 1
+                    if frame["s_idx"] < len(frame["singles"]):
+                        pending = frame["singles"][frame["s_idx"]]
+                        break
+                    a_vals, b_vals = frame["multis"][0]
+                    frame["unmatched"] = list(range(len(b_vals)))
+                    pending = (a_vals[0], b_vals[0])
+                    break
+            else:
+                a_vals, b_vals = frame["multis"][frame["m_idx"]]
+                if result:
+                    frame["unmatched"].pop(frame["u_pos"])
+                    frame["a_idx"] += 1
+                    if frame["a_idx"] < len(a_vals):
+                        frame["u_pos"] = 0
+                        pending = (
+                            a_vals[frame["a_idx"]],
+                            b_vals[frame["unmatched"][0]],
+                        )
+                        break
+                    frame["m_idx"] += 1
+                    if frame["m_idx"] < len(frame["multis"]):
+                        next_a, next_b = frame["multis"][frame["m_idx"]]
+                        frame["a_idx"] = 0
+                        frame["unmatched"] = list(range(len(next_b)))
+                        frame["u_pos"] = 0
+                        pending = (next_a[0], next_b[0])
+                        break
+                    done_val = True
+                else:
+                    frame["u_pos"] += 1
+                    if frame["u_pos"] < len(frame["unmatched"]):
+                        pending = (
+                            a_vals[frame["a_idx"]],
+                            b_vals[frame["unmatched"][frame["u_pos"]]],
+                        )
+                        break
+                    done_val = False
+
+            frames.pop()
+            pair = frame["pair"]
+            active.pop()
+            active_index.pop(pair)
+            dep = frame["min_dep"]
+            if dep >= frame["entry"]:
+                memo[pair] = done_val
+                result_dep = inf_dep
+            else:
+                result_dep = dep
+            result = done_val
         else:
-            return False
-    return True
+            return result
 
 
 def _same_unvalidated_identity(left: tuple, right: tuple) -> bool:

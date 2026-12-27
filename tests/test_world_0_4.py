@@ -18711,10 +18711,62 @@ def test_nan_key_multiset_worker_value_error_and_load_scenario_oserror(
     import sys
     import types
 
-    # 1. Duplicate NaN keys compare as a multiset regardless of insertion order.
+    # 1. Duplicate NaN keys compare as a multiset regardless of insertion order,
+    #    stay iterative at depth > 1000, memoize DAGs, and handle tuple/cyclic keys.
     k1, k2 = float("nan"), float("nan")
     assert realization._same_unvalidated_value({k1: 1, k2: 2}, {k1: 2, k2: 1}) is True
     assert realization._same_unvalidated_value({k1: 1, k2: 2}, {k1: 2, k2: 3}) is False
+    assert (
+        realization._same_unvalidated_value(
+            {k1: 1, k2: 2, "s": 9}, {k1: 2, k2: 1, "s": 9}
+        )
+        is True
+    )
+    assert (
+        realization._same_unvalidated_value(
+            {k1: 1, k2: 2, "s": 9}, {k1: 2, k2: 1, "s": 8}
+        )
+        is False
+    )
+    assert (
+        realization._same_unvalidated_value(
+            {(k1, 1): [10], (k2, 1): [20]}, {(k1, 1): [20], (k2, 1): [10]}
+        )
+        is True
+    )
+    assert (
+        realization._same_unvalidated_value(
+            {(k1, 1): [10], (k2, 1): [20]}, {(k1, 1): [20], (k2, 1): [30]}
+        )
+        is False
+    )
+    dag_a = dag_b = 1
+    dag_c = 2
+    for _ in range(40):
+        dag_a = {k1: dag_a, k2: dag_a}
+        dag_b = {k1: dag_b, k2: dag_b}
+        dag_c = {k1: dag_c, k2: dag_c}
+    assert realization._same_unvalidated_value(dag_a, dag_b) is True
+    assert realization._same_unvalidated_value(dag_a, dag_c) is False
+    chain_a = chain_b = 1
+    for _ in range(1500):
+        chain_a = {k1: chain_a, k2: 0}
+        chain_b = {k1: 0, k2: chain_b}
+    assert realization._same_unvalidated_value(chain_a, chain_b) is True
+    cyc_a1: dict = {}
+    cyc_a2: dict = {}
+    cyc_b1: dict = {}
+    cyc_b2: dict = {}
+    cyc_a1[k1], cyc_a1[k2] = cyc_a2, 1
+    cyc_a2[k1], cyc_a2[k2] = cyc_a1, 2
+    cyc_b1[k1], cyc_b1[k2] = 1, cyc_b2
+    cyc_b2[k1], cyc_b2[k2] = 2, cyc_b1
+    assert realization._same_unvalidated_value(cyc_a1, cyc_b1) is True
+    cyc_c: dict = {}
+    cyc_d: dict = {}
+    cyc_c[k1], cyc_c[k2] = cyc_c, 1
+    cyc_d[k1], cyc_d[k2] = cyc_d, 2
+    assert realization._same_unvalidated_value(cyc_c, cyc_d) is False
 
     # 2. _worker() sanitizes UnicodeEncodeError and ValueError during setup.
     with pytest.raises(

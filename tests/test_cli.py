@@ -1524,13 +1524,43 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
     assert signal.getsignal(signal.SIGINT) is prev_int
     assert signal.getsignal(signal.SIGTERM) is prev_term
 
+    # Signal arriving while switching to SIG_IGN retries cleanly and restores handlers.
+    real_sig = signal.signal
+    flaky_done = {"done": False}
+
+    def _flaky_write_sig(num, handler):
+        if (
+            handler is signal.SIG_IGN
+            and num == signal.SIGTERM
+            and not flaky_done["done"]
+        ):
+            flaky_done["done"] = True
+            cur = signal.getsignal(signal.SIGTERM)
+            cur(signal.SIGTERM, None)
+        return real_sig(num, handler)
+
+    monkeypatch.setattr(cli.signal, "signal", _flaky_write_sig)
+    monkeypatch.setattr(cli, "write_atomic_bytes", _timeout_write)
+    assert cli.main() == 124
+    assert flaky_done["done"] is True
+    assert signal.getsignal(signal.SIGINT) is prev_int
+    assert signal.getsignal(signal.SIGTERM) is prev_term
+    monkeypatch.setattr(cli.signal, "signal", real_sig)
+
     # 4. render.capture() wraps gz sim and gz topic with isolated PR_SET_PDEATHSIG on Linux
-    #    and keeps polling when images[0] is invalid magic while images[1] is an incomplete PNG.
+    #    and keeps polling when images[0] is invalid magic while images[1] is a 4-byte
+    #    PNG signature prefix or an incomplete PNG without IEND.
     monkeypatch.undo()
     seen_cmds = []
     valid_png = render._PNG_SIGNATURE + b"ok" + render._PNG_IEND
     frames_ref = {}
     sleeps = {"n": 0}
+    render_deadlines = []
+    real_write_atomic = render.write_atomic_bytes
+
+    def _spy_write(target, data, *, deadline=None):
+        render_deadlines.append(deadline)
+        return real_write_atomic(target, data, deadline=deadline)
 
     class _SimProc:
         def __init__(self, pid):
@@ -1549,22 +1579,29 @@ def test_fifo_deadline_cli_write_signals_and_incomplete_png_polling(
             frames_dir = Path(cmd[-1]).parent / "frames"
             frames_ref["dir"] = frames_dir
             (frames_dir / "001.png").write_bytes(b"NOT_A_PNG")
-            (frames_dir / "002.png").write_bytes(render._PNG_SIGNATURE + b"writing")
+            (frames_dir / "002.png").write_bytes(render._PNG_SIGNATURE[:4])
             return _SimProc(901)
         return _SimProc(902)
 
     def _sleep(_secs):
         sleeps["n"] += 1
-        if sleeps["n"] == 2:
+        if sleeps["n"] == 1:
+            (frames_ref["dir"] / "002.png").write_bytes(
+                render._PNG_SIGNATURE + b"writing"
+            )
+        elif sleeps["n"] == 3:
             (frames_ref["dir"] / "002.png").write_bytes(valid_png)
 
+    monkeypatch.setattr(render, "write_atomic_bytes", _spy_write)
     monkeypatch.setattr(render.subprocess, "Popen", _popen)
     monkeypatch.setattr(render.time, "sleep", _sleep)
     monkeypatch.setattr(render, "signal_process_group", lambda _p, _s: True)
     out_png = tmp_path / "mixed.png"
-    render.capture(out_png, time.monotonic() + 5.0)
+    target_deadline = time.monotonic() + 5.0
+    render.capture(out_png, target_deadline)
     assert out_png.read_bytes() == valid_png
-    assert sleeps["n"] >= 2
+    assert render_deadlines == [target_deadline]
+    assert sleeps["n"] >= 3
     if sys.platform == "linux":
         for cmd in seen_cmds:
             assert cmd[0] == sys.executable
