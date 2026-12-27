@@ -488,10 +488,14 @@ def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
     dst.update(src)
 
 
-def _collect_defaults(
+def _collect_defaults_with_hierarchy(
     root: ET.Element,
-) -> dict[str, dict[str, dict[str, str]]]:
-    """Build class_name -> tag -> merged attributes from all <default> trees."""
+) -> tuple[
+    dict[str, dict[str, dict[str, str]]],
+    dict[str, dict[str, dict[str, str]]],
+    dict[str, str],
+]:
+    """Build resolved defaults plus per-class own attributes and parent links."""
     own_by_class: dict[str, dict[str, dict[str, str]]] = {"": {}}
     parents: dict[str, str] = {}
     all_parent_edges: dict[str, set[str]] = {}
@@ -559,6 +563,14 @@ def _collect_defaults(
 
     for cls in own_by_class:
         resolve(cls, set())
+    return resolved, own_by_class, parents
+
+
+def _collect_defaults(
+    root: ET.Element,
+) -> dict[str, dict[str, dict[str, str]]]:
+    """Build class_name -> tag -> merged attributes from all <default> trees."""
+    resolved, _own, _parents = _collect_defaults_with_hierarchy(root)
     return resolved
 
 
@@ -579,16 +591,39 @@ def _merged_attrs(
 def _actuator_attrs(
     element: ET.Element,
     defaults: dict[str, dict[str, dict[str, str]]],
+    own_by_class: dict[str, dict[str, dict[str, str]]] | None = None,
+    parents: dict[str, str] | None = None,
 ) -> dict[str, str]:
     cls = element.get("class") or ""
     if cls and cls not in defaults:
         raise ValueError(f"Unknown MJCF default class {cls!r}.")
-    cls_defaults = defaults.get(cls, {})
     base: dict[str, str] = {}
-    if element.tag in ("motor", "position", "velocity"):
-        # In MuJoCo, <motor>, <position>, and <velocity> are shortcuts for <general>.
-        base = dict(cls_defaults.get("general", {}))
-    _update_attrs(base, cls_defaults.get(element.tag, {}))
+    is_shortcut = element.tag in ("motor", "position", "velocity")
+    if own_by_class is not None and parents is not None and is_shortcut:
+        # Walk root -> leaf so a child <general> overrides a parent <motor>/<position>/<velocity>
+        # without sibling shortcut tags leaking into one another within the same class.
+        chain: list[str] = []
+        cur: str | None = cls
+        seen: set[str] = set()
+        while cur is not None and cur not in seen:
+            seen.add(cur)
+            chain.append(cur)
+            if cur in parents:
+                cur = parents[cur]
+            elif cur != "":
+                cur = ""
+            else:
+                cur = None
+        for level in reversed(chain):
+            level_own = own_by_class.get(level, {})
+            _update_attrs(base, level_own.get("general", {}))
+            _update_attrs(base, level_own.get(element.tag, {}))
+    else:
+        cls_defaults = defaults.get(cls, {})
+        if is_shortcut:
+            # In MuJoCo, <motor>, <position>, and <velocity> are shortcuts for <general>.
+            base = dict(cls_defaults.get("general", {}))
+        _update_attrs(base, cls_defaults.get(element.tag, {}))
     _update_attrs(base, element.attrib)
     return base
 
@@ -610,7 +645,14 @@ def _inertial_pose(
     return pos, quat
 
 
-def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -> str:
+def _inertial_sdf(
+    body_el: ET.Element,
+    angle_deg: bool,
+    eulerseq: str = "xyz",
+    *,
+    pose: tuple[tuple[float, float, float], tuple[float, float, float, float]]
+    | None = None,
+) -> str:
     inertial = body_el.find("inertial")
     if inertial is None:
         return (
@@ -626,7 +668,9 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -
         )
     if mass == 0.0:
         mass = 1e-4
-    pos, quat = _inertial_pose(body_el, angle_deg, eulerseq)
+    pos, quat = (
+        pose if pose is not None else _inertial_pose(body_el, angle_deg, eulerseq)
+    )
     if "diaginertia" in attrs and "fullinertia" in attrs:
         raise ValueError(
             "MJCF inertial cannot specify both 'diaginertia' and 'fullinertia'."
@@ -1052,7 +1096,7 @@ def translate_robot(
         else bool(_parse_bool_attr(autolimits_attr, label="MJCF compiler autolimits"))
     )
 
-    defaults = _collect_defaults(root)
+    defaults, defaults_own, defaults_parents = _collect_defaults_with_hierarchy(root)
     worldbodies = root.findall("worldbody")
     if worldbodies:
         all_world_body_names: set[str] = set()
@@ -1113,9 +1157,9 @@ def translate_robot(
     seen_joint_names: set[str] = set()
     seen_geom_names: set[str] = set()
     robot_geom_names: set[str] = set()
+    seen_world_geom_names: set[str] = set()
     seen_world_joint_names: set[str] = set()
     if worldbodies:
-        seen_world_geom_names: set[str] = set()
         seen_world_site_names: set[str] = set()
 
         def _collect_robot_geom_names(
@@ -1186,7 +1230,9 @@ def translate_robot(
                 _collect_robot_geom_names(top_body, "", False)
     used_joint_names: set[str] = set(seen_world_joint_names)
     joint_names_by_el: dict[ET.Element, str] = {}
-    used_geom_names: set[str] = set(robot_geom_names)
+    used_geom_names: set[str] = (
+        set(seen_world_geom_names) if worldbodies else set(robot_geom_names)
+    )
     external_pair_overrides = _collect_external_pair_overrides(
         root, defaults, robot_geom_names
     )
@@ -1208,7 +1254,7 @@ def translate_robot(
     joint_effort_by_joint: dict[str, float] = {}
     unlimited_effort_joints: set[str] = set()
     for act_el in actuator_elements:
-        attrs = _actuator_attrs(act_el, defaults)
+        attrs = _actuator_attrs(act_el, defaults, defaults_own, defaults_parents)
         aname = attrs.get("name")
         if aname:
             if aname in seen_mjcf_actuator_names:
@@ -1414,7 +1460,7 @@ def translate_robot(
         link_xml = (
             f"      <link name={quoteattr(name)}>"
             f"<pose>{_pose_str(body_pos, body_quat)}</pose>"
-            f"{_inertial_sdf(body_el, angle_deg, eulerseq)}"
+            f"{_inertial_sdf(body_el, angle_deg, eulerseq, pose=(inertial_pos, inertial_quat))}"
             f"{''.join(collision_parts)}{''.join(visual_parts)}"
             "</link>"
         )
@@ -1630,7 +1676,7 @@ def translate_robot(
     joints_by_name = {j["name"]: j for j in joints_meta}
     actuators_by_name: dict[str, dict[str, Any]] = {}
     for act_el in actuator_elements:
-        attrs = _actuator_attrs(act_el, defaults)
+        attrs = _actuator_attrs(act_el, defaults, defaults_own, defaults_parents)
         aname = attrs.get("name")
         jname = attrs.get("joint")
         if (
@@ -2095,7 +2141,9 @@ def translate_robot(
                         f"index {idx}: {val!r}."
                     )
             for idx, act_el in enumerate(actuator_elements):
-                aname = _actuator_attrs(act_el, defaults).get("name")
+                aname = _actuator_attrs(
+                    act_el, defaults, defaults_own, defaults_parents
+                ).get("name")
                 if aname in requested_actuator_names:
                     initial_actuator_targets[aname] = ctrl_vals[idx]
     if not all(math.isfinite(v) for v in (*base_pos, *base_quat)):

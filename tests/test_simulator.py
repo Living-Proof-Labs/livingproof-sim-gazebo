@@ -2813,15 +2813,19 @@ def test_simulator_ipc_close_interrupt_actuators_and_contact_guards():
     # 1. Invalid UTF-8 bytes decode with replacement and surface invalid_json.
     sess_utf8 = object.__new__(sim_mod._RobotWorkerSession)
     sess_utf8._stdout_buf = bytearray(b"\xff\xfe\n")
-    sess_utf8._proc = SimpleNamespace(stdout=object())
+    sess_utf8._proc = SimpleNamespace(stdout=object(), wait=lambda timeout=None: 1)
+    sess_utf8.returncode = None
+    sess_utf8._killed = False
     sess_utf8._stderr_tail = lambda: ""
     with pytest.raises(RuntimeError, match="category=invalid_json"):
         sess_utf8.read_observation()
 
     # 2. read_observation ignores non-string payload['error'].
     sess_err = object.__new__(sim_mod._RobotWorkerSession)
-    sess_err._proc = SimpleNamespace(stdout=object())
-    sess_err._read_stdout_line = lambda: json.dumps(
+    sess_err._proc = SimpleNamespace(stdout=object(), wait=lambda timeout=None: 1)
+    sess_err.returncode = None
+    sess_err._killed = False
+    sess_err._read_stdout_line = lambda timeout_s=None: json.dumps(
         {"ok": False, "category": "worker_error", "error": ["huge", 123]}
     )
     sess_err._stderr_tail = lambda: ""
@@ -3122,8 +3126,9 @@ def test_session_read_observation_aborts_on_malformed_payload(tmp_path, monkeypa
             sess = sim_mod._RobotWorkerSession(_Proc(), stderr_path)  # type: ignore[arg-type]
             with pytest.raises(RuntimeError, match=match_pat):
                 sess.read_observation()
+            assert sess.returncode == -9
+            assert "stderr note" in sess.last_stderr
             if "boom" in line:
-                assert "stderr note" in sess.last_stderr
                 assert "boom" in sess.last_stderr
         finally:
             r_file.close()
@@ -3131,8 +3136,9 @@ def test_session_read_observation_aborts_on_malformed_payload(tmp_path, monkeypa
 
 
 def test_write_stdin_line_enforces_deadline_on_full_pipe():
-    import fcntl as _fcntl
     import os
+
+    _fcntl = pytest.importorskip("fcntl")
 
     from livingproof_sim_gazebo import simulator as sim_mod
 
@@ -3164,6 +3170,9 @@ def test_read_tail_text_and_read_media_result_reject_symlinks(tmp_path):
     secret.write_text('{"path": "out.webm"}', encoding="utf-8")
     link = tmp_path / "link.json"
     link.symlink_to(secret)
+    oversized = tmp_path / "big.json"
+    oversized.write_bytes(b" " * (we.MAX_JSON_FILE_BYTES + 1))
     assert we.read_tail_text(link) == ""
     assert sim_mod._read_media_result(link) is None
+    assert sim_mod._read_media_result(oversized) is None
     assert sim_mod._read_media_result(secret) == {"path": "out.webm"}

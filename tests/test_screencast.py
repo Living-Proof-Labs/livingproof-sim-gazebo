@@ -5262,31 +5262,54 @@ def test_screencast_finish_preserves_first_frame_total_wait_budget(
     assert clock[0] - 100.0 == pytest.approx(10.0, abs=0.05)
 
 
-def test_encoder_encode_rejects_overflow_and_int64_pts_without_close_failed():
+def test_encoder_encode_rejects_overflow_and_int64_pts_sets_close_failed():
     from livingproof_sim_gazebo import screencast
 
     rgb = bytes(screencast.WIDTH * screencast.HEIGHT * 3)
-    enc = object.__new__(screencast.Encoder)
-    enc.frames = 0
-    enc._last_pts = -1
-    enc._close_failed = False
-    enc._av = None
-    enc._stream = None
-    enc._container = None
-
-    for bad_time in (1e306, 10**400, 1e16, float("inf"), float("nan"), True):
+    for bad_time in (
+        1e306,
+        -1e306,
+        10**400,
+        -(10**400),
+        1e16,
+        9223372036854775,
+        9223372036854776,
+        float("inf"),
+        float("nan"),
+        True,
+    ):
+        enc = object.__new__(screencast.Encoder)
+        enc.frames = 0
+        enc._last_pts = -1
+        enc._close_failed = False
+        enc._av = None
+        enc._stream = None
+        enc._container = None
         with pytest.raises(ValueError):
             enc.encode(rgb, bad_time)
-        assert enc._close_failed is False
+        assert enc._close_failed is True
 
+    enc_rgb = object.__new__(screencast.Encoder)
+    enc_rgb.frames = 0
+    enc_rgb._last_pts = -1
+    enc_rgb._close_failed = False
+    enc_rgb._av = None
+    enc_rgb._stream = None
+    enc_rgb._container = None
     with pytest.raises(ValueError):
-        enc.encode(b"short", 0.0)
-    assert enc._close_failed is False
+        enc_rgb.encode(b"short", 0.0)
+    assert enc_rgb._close_failed is True
 
-    enc._last_pts = (1 << 63) - 1
+    enc_max = object.__new__(screencast.Encoder)
+    enc_max.frames = 1
+    enc_max._last_pts = (1 << 63) - 1
+    enc_max._close_failed = False
+    enc_max._av = None
+    enc_max._stream = None
+    enc_max._container = None
     with pytest.raises(ValueError, match="int64 PTS range"):
-        enc.encode(rgb, 0.0)
-    assert enc._close_failed is False
+        enc_max.encode(rgb, -1.0)
+    assert enc_max._close_failed is True
 
 
 def test_camera_feed_wait_new_returns_none_with_existing_stale_frame(monkeypatch):

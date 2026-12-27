@@ -243,35 +243,37 @@ class Encoder:
 
     def encode(self, rgb: bytes, time_s: float) -> None:
         max_pts = (1 << 63) - 1
-        if isinstance(time_s, bool) or not isinstance(time_s, (int, float)):
-            raise ValueError(  # noqa: TRY004 -- preserve ValueError contract for time_s
-                f"screencast frame time_s must be finite, got {time_s!r}"
-            )
         try:
-            ftime = float(time_s)
-            scaled = ftime * 1000.0
-        except OverflowError as exc:
-            raise ValueError(
-                f"screencast frame time_s must be finite, got {time_s!r}"
-            ) from exc
-        if not math.isfinite(ftime) or not math.isfinite(scaled):
-            raise ValueError(f"screencast frame time_s must be finite, got {time_s!r}")
-        pts = round(scaled)
-        if pts > max_pts:
-            raise ValueError(
-                f"screencast frame time_s exceeds int64 PTS range: {time_s!r}"
-            )
-        if len(rgb) != WIDTH * HEIGHT * 3:
-            raise ValueError(
-                f"screencast RGB frame must be {WIDTH * HEIGHT * 3} bytes, got {len(rgb)}"
-            )
-        if pts <= self._last_pts:
-            if self._last_pts >= max_pts:
+            if isinstance(time_s, bool) or not isinstance(time_s, (int, float)):
+                raise ValueError(  # noqa: TRY004 -- preserve ValueError contract for time_s
+                    f"screencast frame time_s must be finite, got {time_s!r}"
+                )
+            try:
+                ftime = float(time_s)
+                scaled = ftime * 1000.0
+            except OverflowError as exc:
+                raise ValueError(
+                    f"screencast frame time_s must be finite, got {time_s!r}"
+                ) from exc
+            if not math.isfinite(ftime) or not math.isfinite(scaled):
+                raise ValueError(
+                    f"screencast frame time_s must be finite, got {time_s!r}"
+                )
+            pts = round(scaled)
+            if pts > max_pts:
                 raise ValueError(
                     f"screencast frame time_s exceeds int64 PTS range: {time_s!r}"
                 )
-            pts = self._last_pts + 1
-        try:
+            if len(rgb) != WIDTH * HEIGHT * 3:
+                raise ValueError(
+                    f"screencast RGB frame must be {WIDTH * HEIGHT * 3} bytes, got {len(rgb)}"
+                )
+            if pts <= self._last_pts:
+                if self._last_pts >= max_pts:
+                    raise ValueError(
+                        f"screencast frame time_s exceeds int64 PTS range: {time_s!r}"
+                    )
+                pts = self._last_pts + 1
             frame = self._av.VideoFrame(WIDTH, HEIGHT, "rgb24")
             frame.planes[0].update(rgb)
             frame.pts = pts

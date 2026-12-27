@@ -5371,7 +5371,8 @@ def test_mjcf_nested_frame_default_and_strict_numeric_validation(tmp_path):
     with pytest.raises(ContractValidationError, match="duplicate MJCF body name 'dup'"):
         _translate_xml(tmp_path, dup_outer_body)
 
-    # 5. Pair with geom on ancestor/sibling body is treated as robot-robot, not external.
+    # 5. Pair with geom on ancestor/external body applies external pair friction;
+    #    pair between two robot geoms inside base_body stays robot-robot (uncollided).
     anc_pair = (
         '<mujoco><worldbody><body name="anc" pos="0 0 1">'
         '<geom name="g_anc" type="sphere" size="0.1"/>'
@@ -5381,7 +5382,23 @@ def test_mjcf_nested_frame_default_and_strict_numeric_validation(tmp_path):
         '<contact><pair geom1="g_rob" geom2="g_anc" friction="0.3"/></contact></mujoco>'
     )
     res_anc = _translate_xml(tmp_path, anc_pair)
-    assert res_anc.colliders == ()
+    assert [c["name"] for c in res_anc.colliders] == ["g_rob"]
+    anc_col = next(
+        el
+        for el in ET.fromstring(res_anc.sdf).findall(".//collision")
+        if el.get("name") == "g_rob"
+    )
+    assert float(anc_col.findtext(".//ode/mu")) == pytest.approx(0.3)
+
+    self_pair = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5">'
+        '<geom name="g_a" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        '<body name="child" pos="0 0 0.2">'
+        '<geom name="g_b" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></body></worldbody>"
+        '<contact><pair geom1="g_a" geom2="g_b" friction="0.3"/></contact></mujoco>'
+    )
+    assert _translate_xml(tmp_path, self_pair).colliders == ()
 
     # 6. Strict ASCII numeric syntax rejects underscores and non-ASCII digits.
     for bad_xml in (
@@ -5890,12 +5907,33 @@ def test_frame_sensors_distinguish_body_inertial_from_xbody_origin(tmp_path):
     assert by_name["p_no_in"]["local_pos"] == pytest.approx([0.0, 0.0, 0.0])
     assert by_name["p_no_in"]["local_quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
 
+    link_states = {
+        "base": {
+            "pos": [1.0, 2.0, 3.0],
+            "quat": rz90,
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "no_inertial": {
+            "pos": [2.0, 2.0, 3.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    vals = compute_sensor_values(tr.sensors, link_states, (0.0, 0.0, -9.81), [])
+    assert vals["p_xbody"] == pytest.approx([1.0, 2.0, 3.0])
+    assert vals["p_body"] == pytest.approx([1.0, 2.2, 3.3])
+
 
 def test_actuator_inherits_default_general_attrs_with_specific_override(tmp_path):
     xml = """<mujoco model="general_defaults">
   <default>
+    <position kp="100" forcerange="-100 100" forcelimited="true"/>
     <default class="knee">
-      <general kp="50" forcerange="-80 80" forcelimited="true"/>
+      <general kp="50" forcerange="-80 80"/>
     </default>
     <default class="hip">
       <general kp="30" forcerange="-60 60" forcelimited="true"/>
@@ -5939,6 +5977,7 @@ def test_actuator_inherits_default_general_attrs_with_specific_override(tmp_path
     assert by_name["hip_act"]["kp"] == pytest.approx(75.0)
     assert by_name["hip_act"]["forcelimited"] is True
     assert by_name["hip_act"]["forcerange"] == pytest.approx([-60.0, 60.0])
+    assert by_name["key_act"]["forcelimited"] is False
     assert tr.initial_actuator_targets["key_act"] == pytest.approx(0.3)
 
 
@@ -6064,3 +6103,10 @@ def test_make_post_update_populates_angacc_when_available():
 
     s_nan = _run(_AngAccLink(_Vec(float("nan"), 0.0, 0.0)))
     assert "non-finite kinematics" in str(s_nan["error"])
+
+    class _RaisingAngAccLink(_BaseLink):
+        def world_angular_acceleration(self, _ecm):
+            raise RuntimeError("angacc boom")
+
+    s_err = _run(_RaisingAngAccLink())
+    assert "angacc boom" in str(s_err["error"])
