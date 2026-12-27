@@ -11,6 +11,7 @@ Gazebo starts.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import math
 import os
@@ -344,14 +345,27 @@ def load_realizations(root: Path = REALIZATIONS) -> list[dict]:
         try:
             st = os.stat(root_path)
         except OSError as exc:
-            raise SpecError(f"{root_path} is not a directory.") from exc
+            if isinstance(exc, (FileNotFoundError, NotADirectoryError)) or (
+                exc.errno == errno.ELOOP
+            ):
+                raise SpecError(f"{root_path} is not a directory.") from exc
+            detail = exc.strerror or exc
+            raise SpecError(f"{root_path} could not be accessed: {detail}.") from exc
     else:
         st = lst
     if not stat.S_ISDIR(st.st_mode):
         raise SpecError(f"{root_path} is not a directory.")
     loaded = []
     try:
-        paths = sorted(root_path.glob("*.gazebo.json"))
+        with os.scandir(root_path) as it:
+            paths = sorted(
+                (
+                    Path(entry.path)
+                    for entry in it
+                    if entry.name.endswith(".gazebo.json")
+                ),
+                key=str,
+            )
     except (OSError, ValueError) as exc:
         detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
         raise SpecError(f"{root_path} could not be listed: {detail}.") from exc

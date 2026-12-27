@@ -1656,8 +1656,8 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
     reader_ready = threading.Event()
 
     def _reader():
-        fd = os.open(fifo, os.O_RDONLY)
         reader_ready.set()
+        fd = os.open(fifo, os.O_RDONLY)
         time.sleep(0.05)
         try:
             while True:
@@ -1677,11 +1677,12 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
     assert b"".join(chunks) == payload
     assert seen_timeouts and max(seen_timeouts) <= we.MAX_WAIT_SLICE
 
-    # Expired deadline fails before creating a regular file.
+    # Expired and NaN deadlines fail before creating a regular file.
     missing = tmp_path / "expired.json"
-    with pytest.raises(TimeoutError, match="timed out writing"):
-        we.write_atomic_bytes(missing, b"{}", deadline=time.monotonic() - 0.1)
-    assert not missing.exists()
+    for bad_deadline in (time.monotonic() - 0.1, float("nan")):
+        with pytest.raises(TimeoutError, match="timed out writing"):
+            we.write_atomic_bytes(missing, b"{}", deadline=bad_deadline)
+        assert not missing.exists()
 
     # SelectSelector fallback + closed reader propagates BrokenPipeError (EPIPE).
     monkeypatch.delattr(we.selectors, "PollSelector", raising=False)
@@ -1699,7 +1700,7 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
     finally:
         os.close(w_fd)
 
-    # Atomic replace, dir fsync, fdopen handoff, and cleanup all run with signals blocked.
+    # Atomic replace, dir fsync, fdopen handoff, and error cleanup run with signals blocked.
     if hasattr(signal, "pthread_sigmask"):
         blocked_depth = 0
         events: list[tuple[str, bool]] = []
@@ -1707,6 +1708,7 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
         real_replace = we.os.replace
         real_fsync = we.os.fsync
         real_fdopen = we.os.fdopen
+        real_unlink = we.Path.unlink
 
         def _spy_mask(how, mask):
             nonlocal blocked_depth
@@ -1728,10 +1730,15 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
             events.append(("fdopen", blocked_depth > 0))
             return real_fdopen(fd, *a, **kw)
 
+        def _spy_unlink(self, *a, **kw):
+            events.append(("unlink", blocked_depth > 0))
+            return real_unlink(self, *a, **kw)
+
         monkeypatch.setattr(we.signal, "pthread_sigmask", _spy_mask)
         monkeypatch.setattr(we.os, "replace", _spy_replace)
         monkeypatch.setattr(we.os, "fsync", _spy_fsync)
         monkeypatch.setattr(we.os, "fdopen", _spy_fdopen)
+        monkeypatch.setattr(we.Path, "unlink", _spy_unlink)
         out = tmp_path / "masked.json"
         we.write_atomic_bytes(out, b"{}")
         assert out.read_bytes() == b"{}"
@@ -1739,6 +1746,15 @@ def test_fifo_large_deadline_slices_selector_and_covers_edge_cases(
         assert ("replace", True) in events
         replace_idx = events.index(("replace", True))
         assert ("fsync", True) in events[replace_idx + 1 :]
+
+        def _boom_replace(_src, _dst):
+            raise OSError("replace failed")
+
+        events.clear()
+        monkeypatch.setattr(we.os, "replace", _boom_replace)
+        with pytest.raises(OSError, match="replace failed"):
+            we.write_atomic_bytes(tmp_path / "cleanup.json", b"{}")
+        assert ("unlink", True) in events
 
 
 def test_render_capture_short_non_png_fails_fast(tmp_path, monkeypatch):

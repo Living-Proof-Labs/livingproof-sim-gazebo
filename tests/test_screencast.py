@@ -4545,6 +4545,23 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         rec_pause.finish(_RaisingServer())
     assert rec_pause._paused_server_started is True
 
+    class _FalseServer:
+        def run(self, *_a):
+            assert rec_false._paused_server_started is True
+            return False
+
+    rec_false = object.__new__(rw.ScreencastRecorder)
+    rec_false._done = False
+    rec_false._ticks = 0
+    rec_false._frames_dir = None
+    rec_false._result_path = tmp_path / "media_false.json"
+    rec_false._encoder = types.SimpleNamespace(frames=0, abort=lambda: None)
+    rec_false._stop_topic_echo = lambda: None
+    rec_false._feed = types.SimpleNamespace(close=lambda: None)
+    with pytest.raises(rw._CategorizedWorkerError):
+        rec_false.finish(_FalseServer())
+    assert rec_false._paused_server_started is False
+
     # 10. BaseException between Encoder.finish() os.replace and return still unlinks promoted file.
     orphan = tmp_path / "orphan.webm"
     orphan.write_bytes(b"webm")
@@ -4574,30 +4591,21 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         rec_orphan.finish()
     assert not orphan.exists()
 
-    # 11. Retrying _on_teardown preserves original OSError and unlinks promoted file.
+    # 11. Real _make_sigterm_guard() retries SIG_IGN and ignores repeat SIGTERM during teardown.
     import signal as _signal
-    from contextlib import suppress as _suppress
 
     promoted_retry = tmp_path / "retry.webm"
     promoted_retry.write_bytes(b"webm")
     sig_calls = {"n": 0}
     real_signal = _signal.signal
-    tearing_down = False
-
-    def _retry_ignore():
-        nonlocal tearing_down
-        tearing_down = True
-        while True:
-            try:
-                _signal.signal(_signal.SIGTERM, _signal.SIG_IGN)
-                break
-            except SystemExit:
-                continue
+    terminate_cb, ignore_cb = rw._make_sigterm_guard()
 
     def _flaky_signal(sig, handler):
         if sig == _signal.SIGTERM and handler is _signal.SIG_IGN:
             sig_calls["n"] += 1
             if sig_calls["n"] == 1:
+                # Confirm _terminate becomes a no-op once teardown starts.
+                terminate_cb(_signal.SIGTERM, None)
                 raise SystemExit(143)
             return _signal.SIG_DFL
         return real_signal(sig, handler)
@@ -4611,7 +4619,7 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     rec_retry._ticks = 1
     rec_retry._frames_dir = None
     rec_retry._result_path = _DiskFullResult()
-    rec_retry._on_teardown = _retry_ignore
+    rec_retry._on_teardown = ignore_cb
     rec_retry._encoder = types.SimpleNamespace(
         frames=1,
         _directory=tmp_path,
@@ -4623,13 +4631,10 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
     monkeypatch.setattr(_signal, "signal", _flaky_signal)
     with pytest.raises(OSError, match="disk full"):
         rec_retry.finish()
-    assert tearing_down is True
     assert sig_calls["n"] >= 2
     assert not promoted_retry.exists()
-    with _suppress(Exception):
-        monkeypatch.setattr(_signal, "signal", real_signal)
 
-    # 12. Encoder.finish() sets _promoted_path while SIGTERM is blocked.
+    # 12. Encoder.finish() blocks SIGTERM across os.replace and _promoted_path assignment.
     from livingproof_sim_gazebo import screencast as sc
 
     if hasattr(_signal, "pthread_sigmask"):
@@ -4637,25 +4642,11 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         enc_dir.mkdir()
         partial = enc_dir / ".trial.webm.partial"
         partial.write_bytes(b"webm-data")
-        mask_depth = 0
+        sigterm_blocked = {"active": False}
         saw_blocked_replace = {"ok": False}
+        saw_promoted_before_unblock = {"ok": False}
         real_mask = _signal.pthread_sigmask
         real_replace = os.replace
-
-        def _spy_mask(how, mask):
-            nonlocal mask_depth
-            if how == _signal.SIG_BLOCK:
-                mask_depth += 1
-            elif how == _signal.SIG_SETMASK:
-                mask_depth = max(0, mask_depth - 1)
-            return real_mask(how, mask)
-
-        def _spy_replace(src, dst):
-            saw_blocked_replace["ok"] = mask_depth > 0
-            return real_replace(src, dst)
-
-        monkeypatch.setattr(_signal, "pthread_sigmask", _spy_mask)
-        monkeypatch.setattr(os, "replace", _spy_replace)
         enc = object.__new__(sc.Encoder)
         enc._directory = enc_dir
         enc.name = "trial.webm"
@@ -4664,7 +4655,25 @@ def test_screencast_encoder_cleanup_camera_feed_guards_close_and_late_timestamp(
         enc._last_pts = 40
         enc._close_failed = False
         enc._close = lambda: None
+
+        def _spy_mask(how, mask):
+            if how == _signal.SIG_BLOCK and _signal.SIGTERM in mask:
+                sigterm_blocked["active"] = True
+            elif how == _signal.SIG_SETMASK and sigterm_blocked["active"]:
+                saw_promoted_before_unblock["ok"] = (
+                    enc._promoted_path == enc_dir / "trial.webm"
+                )
+                sigterm_blocked["active"] = False
+            return real_mask(how, mask)
+
+        def _spy_replace(src, dst):
+            saw_blocked_replace["ok"] = sigterm_blocked["active"]
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(_signal, "pthread_sigmask", _spy_mask)
+        monkeypatch.setattr(os, "replace", _spy_replace)
         ref = enc.finish()
         assert ref["path"] == "trial.webm"
         assert enc._promoted_path == enc_dir / "trial.webm"
         assert saw_blocked_replace["ok"] is True
+        assert saw_promoted_before_unblock["ok"] is True

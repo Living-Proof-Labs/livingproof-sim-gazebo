@@ -18873,3 +18873,29 @@ def test_realization_worker_typeerror_devnull_and_load_realizations_errors(
     ):
         with pytest.raises(realization.SpecError, match="could not be accessed"):
             realization.load_realizations(bad_root)
+
+    # PermissionError from os.scandir must raise SpecError rather than returning [].
+    real_scandir = realization.os.scandir
+
+    def _deny_scandir(path):
+        if Path(path) == tmp_path:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(realization.os, "scandir", _deny_scandir)
+    with pytest.raises(realization.SpecError, match="could not be listed"):
+        realization.load_realizations(tmp_path)
+
+    # PermissionError when resolving a symlink reports access failure rather than not-a-directory.
+    link = tmp_path / "denied_link"
+    link.symlink_to(tmp_path)
+    real_stat = realization.os.stat
+
+    def _deny_stat(path, *a, **kw):
+        if Path(path) == link:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_stat(path, *a, **kw)
+
+    monkeypatch.setattr(realization.os, "stat", _deny_stat)
+    with pytest.raises(realization.SpecError, match="could not be accessed"):
+        realization.load_realizations(link)

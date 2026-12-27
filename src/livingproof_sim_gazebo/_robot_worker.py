@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import sys
 import time
 import uuid
@@ -4821,10 +4822,19 @@ class ScreencastRecorder:
                 and isinstance(reference.get("path"), str)
                 else None
             )
-            self._result_path.write_text(
-                json.dumps(reference, allow_nan=False), encoding="utf-8"
-            )
-            result_written = True
+            prev_sigterm_mask = None
+            if hasattr(signal, "pthread_sigmask"):
+                prev_sigterm_mask = signal.pthread_sigmask(
+                    signal.SIG_BLOCK, {signal.SIGTERM}
+                )
+            try:
+                self._result_path.write_text(
+                    json.dumps(reference, allow_nan=False), encoding="utf-8"
+                )
+                result_written = True
+            finally:
+                if prev_sigterm_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sigterm_mask)
             return paused_server_started
         except BaseException:
             on_teardown = getattr(self, "_on_teardown", None)
@@ -5280,6 +5290,28 @@ def _parse_finite_mapping(
     return parsed
 
 
+def _make_sigterm_guard() -> tuple[Any, Any]:
+    """Return ``(terminate_handler, ignore_sigterm)`` for screencast worker teardown."""
+    tearing_down = False
+
+    def _terminate(number: int, _frame: Any) -> None:
+        if tearing_down:
+            return
+        raise SystemExit(128 + number)
+
+    def _ignore_sigterm() -> None:
+        nonlocal tearing_down
+        tearing_down = True
+        while True:
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                break
+            except SystemExit:
+                continue
+
+    return _terminate, _ignore_sigterm
+
+
 def main() -> None:
     sdf_path = Path(sys.argv[1])
     meta = strict_json_loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
@@ -5443,22 +5475,7 @@ def main() -> None:
             threading.current_thread() is threading.main_thread()
             and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
         ):
-            tearing_down = False
-
-            def _terminate(number: int, _frame: Any) -> None:
-                if tearing_down:
-                    return
-                raise SystemExit(128 + number)
-
-            def _ignore_sigterm() -> None:
-                nonlocal tearing_down
-                tearing_down = True
-                while True:
-                    try:
-                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-                        break
-                    except SystemExit:
-                        continue
+            _terminate, _ignore_sigterm = _make_sigterm_guard()
 
             prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
             installed_sigterm = True
