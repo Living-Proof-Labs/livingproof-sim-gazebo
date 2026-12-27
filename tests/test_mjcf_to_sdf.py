@@ -5371,7 +5371,8 @@ def test_mjcf_nested_frame_default_and_strict_numeric_validation(tmp_path):
     with pytest.raises(ContractValidationError, match="duplicate MJCF body name 'dup'"):
         _translate_xml(tmp_path, dup_outer_body)
 
-    # 5. Pair with geom on ancestor/sibling body is treated as robot-robot, not external.
+    # 5. Pair with geom on ancestor/external body applies external pair friction;
+    #    pair between two robot geoms inside base_body stays robot-robot (uncollided).
     anc_pair = (
         '<mujoco><worldbody><body name="anc" pos="0 0 1">'
         '<geom name="g_anc" type="sphere" size="0.1"/>'
@@ -5381,7 +5382,23 @@ def test_mjcf_nested_frame_default_and_strict_numeric_validation(tmp_path):
         '<contact><pair geom1="g_rob" geom2="g_anc" friction="0.3"/></contact></mujoco>'
     )
     res_anc = _translate_xml(tmp_path, anc_pair)
-    assert res_anc.colliders == ()
+    assert [c["name"] for c in res_anc.colliders] == ["g_rob"]
+    anc_col = next(
+        el
+        for el in ET.fromstring(res_anc.sdf).findall(".//collision")
+        if el.get("name") == "g_rob"
+    )
+    assert float(anc_col.findtext(".//ode/mu")) == pytest.approx(0.3)
+
+    self_pair = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5">'
+        '<geom name="g_a" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        '<body name="child" pos="0 0 0.2">'
+        '<geom name="g_b" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></body></worldbody>"
+        '<contact><pair geom1="g_a" geom2="g_b" friction="0.3"/></contact></mujoco>'
+    )
+    assert _translate_xml(tmp_path, self_pair).colliders == ()
 
     # 6. Strict ASCII numeric syntax rejects underscores and non-ASCII digits.
     for bad_xml in (
@@ -5805,3 +5822,291 @@ def test_multiple_worldbody_elements_are_merged_and_validated(tmp_path):
     ):
         with pytest.raises(ContractValidationError, match=pattern):
             _translate_xml(tmp_path, bad_xml)
+
+
+def test_external_body_geom_preserves_contact_pair_and_collider(tmp_path):
+    xml = """<mujoco model="ext_pair_bot">
+  <worldbody>
+    <body name="env">
+      <geom name="floor" type="plane" size="5 5 0.1"/>
+    </body>
+    <body name="base">
+      <freejoint/>
+      <geom name="foot" type="sphere" size="0.1" contype="4" conaffinity="0"/>
+    </body>
+  </worldbody>
+  <contact>
+    <pair geom1="foot" geom2="floor" friction="0.35 0.45"/>
+  </contact>
+</mujoco>
+"""
+    tr = _translate_xml(tmp_path, xml)
+    assert [c["name"] for c in tr.colliders] == ["foot"]
+    sdf_root = ET.fromstring(tr.sdf)
+    foot_col = next(
+        el for el in sdf_root.findall(".//collision") if el.get("name") == "foot"
+    )
+    assert float(foot_col.findtext(".//ode/mu")) == pytest.approx(0.35)
+    assert float(foot_col.findtext(".//ode/mu2")) == pytest.approx(0.45)
+
+    dup_xml = """<mujoco model="dup_ext_bot">
+  <worldbody>
+    <body name="env"><geom name="shared" type="plane" size="5 5 0.1"/></body>
+    <body name="base"><freejoint/><geom name="shared" type="sphere" size="0.1"/></body>
+  </worldbody>
+</mujoco>
+"""
+    with pytest.raises(ContractValidationError, match="duplicate MJCF geom name"):
+        _translate_xml(tmp_path, dup_xml)
+
+
+def test_frame_sensors_distinguish_body_inertial_from_xbody_origin(tmp_path):
+    xml = """<mujoco model="body_vs_xbody">
+  <compiler angle="degree"/>
+  <worldbody>
+    <body name="base">
+      <freejoint/>
+      <inertial pos="0.2 0 0.3" euler="0 0 90" mass="5" diaginertia="0.1 0.1 0.1"/>
+      <site name="origin_site" pos="0 0 0"/>
+      <body name="no_inertial" pos="1 0 0"/>
+    </body>
+  </worldbody>
+  <sensor>
+    <framepos name="p_body" objtype="body" objname="base"/>
+    <framequat name="q_body" objtype="body" objname="base"/>
+    <framepos name="p_xbody" objtype="xbody" objname="base"/>
+    <framequat name="q_xbody" objtype="xbody" objname="base"/>
+    <framepos name="p_ref_body" objtype="site" objname="origin_site" reftype="body" refname="base"/>
+    <framepos name="p_ref_xbody" objtype="site" objname="origin_site" reftype="xbody" refname="base"/>
+    <framepos name="p_no_in" objtype="body" objname="no_inertial"/>
+  </sensor>
+</mujoco>
+"""
+    names = [
+        "p_body",
+        "q_body",
+        "p_xbody",
+        "q_xbody",
+        "p_ref_body",
+        "p_ref_xbody",
+        "p_no_in",
+    ]
+    tr = _translate_xml(tmp_path, xml, sensors=names)
+    by_name = {s["name"]: s for s in tr.sensors}
+    rz90 = [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]
+    assert by_name["p_body"]["local_pos"] == pytest.approx([0.2, 0.0, 0.3])
+    assert by_name["q_body"]["local_quat"] == pytest.approx(rz90)
+    assert by_name["p_xbody"]["local_pos"] == pytest.approx([0.0, 0.0, 0.0])
+    assert by_name["q_xbody"]["local_quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
+    assert by_name["p_ref_body"]["ref"]["local_pos"] == pytest.approx([0.2, 0.0, 0.3])
+    assert by_name["p_ref_body"]["ref"]["local_quat"] == pytest.approx(rz90)
+    assert by_name["p_ref_xbody"]["ref"]["local_pos"] == pytest.approx([0.0, 0.0, 0.0])
+    assert by_name["p_ref_xbody"]["ref"]["local_quat"] == pytest.approx(
+        [1.0, 0.0, 0.0, 0.0]
+    )
+    assert by_name["p_no_in"]["local_pos"] == pytest.approx([0.0, 0.0, 0.0])
+    assert by_name["p_no_in"]["local_quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
+
+    link_states = {
+        "base": {
+            "pos": [1.0, 2.0, 3.0],
+            "quat": rz90,
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+        "no_inertial": {
+            "pos": [2.0, 2.0, 3.0],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        },
+    }
+    vals = compute_sensor_values(tr.sensors, link_states, (0.0, 0.0, -9.81), [])
+    assert vals["p_xbody"] == pytest.approx([1.0, 2.0, 3.0])
+    assert vals["p_body"] == pytest.approx([1.0, 2.2, 3.3])
+
+
+def test_actuator_inherits_default_general_attrs_with_specific_override(tmp_path):
+    xml = """<mujoco model="general_defaults">
+  <default>
+    <position kp="100" forcerange="-100 100" forcelimited="true"/>
+    <default class="knee">
+      <general kp="50" forcerange="-80 80"/>
+    </default>
+    <default class="hip">
+      <general kp="30" forcerange="-60 60" forcelimited="true"/>
+      <position kp="75"/>
+    </default>
+    <default class="named_act">
+      <general name="key_act"/>
+    </default>
+  </default>
+  <worldbody>
+    <body name="base">
+      <freejoint/>
+      <body name="c1">
+        <joint name="knee_j" type="hinge" axis="0 1 0"/>
+      </body>
+      <body name="c2">
+        <joint name="hip_j" type="hinge" axis="0 1 0"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="knee_act" class="knee" joint="knee_j"/>
+    <position name="hip_act" class="hip" joint="hip_j"/>
+    <motor class="named_act" joint="knee_j"/>
+  </actuator>
+  <keyframe>
+    <key name="init" qpos="0 0 0 1 0 0 0 0 0" ctrl="0.1 0.2 0.3"/>
+  </keyframe>
+</mujoco>
+"""
+    tr = _translate_xml(
+        tmp_path,
+        xml,
+        actuators=["knee_act", "hip_act", "key_act"],
+        keyframe="init",
+    )
+    by_name = {a["name"]: a for a in tr.actuators}
+    assert by_name["knee_act"]["kp"] == pytest.approx(50.0)
+    assert by_name["knee_act"]["forcelimited"] is True
+    assert by_name["knee_act"]["forcerange"] == pytest.approx([-80.0, 80.0])
+    assert by_name["hip_act"]["kp"] == pytest.approx(75.0)
+    assert by_name["hip_act"]["forcelimited"] is True
+    assert by_name["hip_act"]["forcerange"] == pytest.approx([-60.0, 60.0])
+    assert by_name["key_act"]["forcelimited"] is False
+    assert tr.initial_actuator_targets["key_act"] == pytest.approx(0.3)
+
+
+def test_quat_rotate_large_finite_vectors_do_not_overflow():
+    import sys
+
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_rotate
+    from livingproof_sim_gazebo.realization import _quat_rotate
+
+    c45 = math.sqrt(0.5)
+    half_max = 0.5 * sys.float_info.max
+    fmax = sys.float_info.max
+    for fn in (quat_rotate, _quat_rotate):
+        rx, ry, rz = fn((0.0, 0.0, c45, c45), (0.0, -half_max, half_max))
+        assert math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rz)
+        assert rx == pytest.approx(0.0)
+        assert ry == pytest.approx(half_max)
+        assert rz == pytest.approx(-half_max)
+        ox, oy, oz = fn((0.0, 0.0, 1.0, 0.0), (0.0, 0.0, fmax))
+        assert (ox, oy, oz) == pytest.approx((0.0, 0.0, -fmax))
+
+
+def test_make_post_update_populates_angacc_when_available():
+    from types import SimpleNamespace
+
+    class _Vec:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Rot:
+        def w(self):
+            return 1.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Pose:
+        def pos(self):
+            return _Vec(0.0, 0.0, 0.0)
+
+        def rot(self):
+            return _Rot()
+
+    class _BaseLink:
+        def world_pose(self, _ecm):
+            return _Pose()
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+        def world_angular_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+        def world_linear_acceleration(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _AngAccLink(_BaseLink):
+        def __init__(self, val):
+            self._val = val
+
+        def world_angular_acceleration(self, _ecm):
+            return self._val
+
+    def _run(link_obj):
+        state = {
+            "links": {"base": link_obj},
+            "joints": {},
+            "step_updates": 0,
+            "target_updates": None,
+            "iterations": 0,
+            "sim_time_s": 0.0,
+            "error": None,
+            "snapshot": None,
+        }
+        post = make_post_update(
+            resolve_entities=lambda _ecm: None,
+            state=state,
+            base_body="base",
+            joints_meta=[],
+            sensors_meta=[
+                {
+                    "name": "acc",
+                    "type": "accelerometer",
+                    "link": "base",
+                    "local_pos": [0.5, 0.0, 0.0],
+                    "local_quat": [1.0, 0.0, 0.0, 0.0],
+                }
+            ],
+            colliders_meta=[],
+            geometry=[],
+            gravity=(0.0, 0.0, -9.81),
+            initial_joint_positions={},
+        )
+        post(SimpleNamespace(iterations=1, sim_time=0.02, paused=False), None)
+        return state
+
+    s_ok = _run(_AngAccLink(_Vec(0.0, 0.0, 4.0)))
+    assert s_ok["error"] is None
+    assert s_ok["snapshot"]["sensors"]["acc"] == pytest.approx([0.0, 2.0, 9.81])
+
+    s_none = _run(_AngAccLink(None))
+    assert s_none["error"] is None
+    assert s_none["snapshot"]["sensors"]["acc"] == pytest.approx([0.0, 0.0, 9.81])
+
+    s_missing = _run(_BaseLink())
+    assert s_missing["error"] is None
+    assert s_missing["snapshot"]["sensors"]["acc"] == pytest.approx([0.0, 0.0, 9.81])
+
+    s_nan = _run(_AngAccLink(_Vec(float("nan"), 0.0, 0.0)))
+    assert "non-finite kinematics" in str(s_nan["error"])
+
+    class _RaisingAngAccLink(_BaseLink):
+        def world_angular_acceleration(self, _ecm):
+            raise RuntimeError("angacc boom")
+
+    s_err = _run(_RaisingAngAccLink())
+    assert "angacc boom" in str(s_err["error"])

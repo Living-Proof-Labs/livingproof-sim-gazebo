@@ -11,6 +11,8 @@ maker.
 from __future__ import annotations
 
 import copy
+import errno
+import io
 import json
 import math
 import os
@@ -26,6 +28,11 @@ from contextlib import contextmanager, suppress
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from livingproof_sim import (
     ContractValidationError,
@@ -44,7 +51,14 @@ from livingproof_sim.contract import (
 
 from livingproof_sim_gazebo import mjcf_to_sdf, realization, screencast
 from livingproof_sim_gazebo._worker_errors import (
+    MAX_JSON_FILE_BYTES,
+    _write_nonblocking_with_deadline,
+)
+from livingproof_sim_gazebo._worker_errors import (
     linux_pdeathsig_command as _linux_pdeathsig_command,
+)
+from livingproof_sim_gazebo._worker_errors import (
+    read_regular_file_text as _read_regular_file_text,
 )
 from livingproof_sim_gazebo._worker_errors import (
     read_tail_text as _read_tail_text,
@@ -71,6 +85,12 @@ WORKER_TIMEOUT_S = 600.0
 STEP_TIMEOUT_S = 120.0
 """Wall-clock limit for one robot control step response from the worker."""
 
+ABORT_WAIT_TIMEOUT_S = 10.0
+"""Exit timeout after abort(), covering cast.abort()'s bounded echo teardown without stalling on finish() waits."""
+
+CONTROL_WRITE_TIMEOUT_S = 2.0
+"""Deadline for writing short abort/stop IPC commands to a worker stdin pipe."""
+
 CLOSE_WAIT_TIMEOUT_S = (
     max(
         screencast.FRAME_WAIT_S,
@@ -80,6 +100,52 @@ CLOSE_WAIT_TIMEOUT_S = (
     + 15.0
 )
 """Graceful exit timeout on close(), exceeding screencast finish() fallback waits and echo teardown."""
+
+
+@contextmanager
+def _mask_stop_signals() -> Iterator[None]:
+    """Block SIGINT/SIGTERM while killing and reaping a child process."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    sigs = {signal.SIGINT, signal.SIGTERM}
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        yield
+    finally:
+        with suppress(OSError, ValueError):
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def _write_stdin_line(stdin: Any, data: bytes, timeout_s: float) -> None:
+    """Write ``data`` to worker stdin with a deadline when backed by a POSIX pipe."""
+    if getattr(stdin, "closed", False):
+        raise OSError(errno.EBADF, "worker stdin closed")
+    fd: int | None = None
+    with suppress(
+        AttributeError, OSError, ValueError, TypeError, io.UnsupportedOperation
+    ):
+        raw_fd = stdin.fileno()
+        if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
+            fd = raw_fd
+    if getattr(stdin, "closed", False):
+        raise OSError(errno.EBADF, "worker stdin closed")
+    if fd is None or fcntl is None or not hasattr(os, "O_NONBLOCK"):
+        try:
+            stdin.write(data)
+            stdin.flush()
+        except ValueError as exc:
+            raise OSError(errno.EBADF, "worker stdin closed") from exc
+        return
+    cur_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags | os.O_NONBLOCK)
+    try:
+        _write_nonblocking_with_deadline(
+            fd, data, Path("worker-stdin"), time.monotonic() + timeout_s
+        )
+    finally:
+        with suppress(OSError):
+            fcntl.fcntl(fd, fcntl.F_SETFL, cur_flags)
 
 
 def _transport_env(
@@ -143,16 +209,18 @@ class _RobotWorkerSession:
         return _read_tail_text(self._stderr_path)
 
     def _abort_and_wait(self) -> int | None:
-        killed = False
-        with suppress(OSError):
-            killed = _kill_process_group(self._proc, fallback_kill=False)
-        rc = self.returncode
-        try:
-            rc = self._proc.wait(timeout=5)
-        except (subprocess.TimeoutExpired, OSError):
+        with _mask_stop_signals():
+            killed = False
+            with suppress(OSError):
+                killed = _kill_process_group(self._proc, fallback_kill=False)
             if killed:
                 self._killed = True
-        self.returncode = rc
+            rc = self.returncode
+            try:
+                rc = self._proc.wait(timeout=5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            self.returncode = rc
         self.last_stderr = self._stderr_tail().strip()
         return rc
 
@@ -210,18 +278,19 @@ class _RobotWorkerSession:
         except (OSError, ValueError) as exc:
             raise _ReadIOError("stdout read failed") from exc
 
-    def read_observation(self) -> dict[str, Any]:
+    def read_observation(self, *, timeout_s: float | None = None) -> dict[str, Any]:
         assert self._proc.stdout is not None
         try:
-            line = self._read_stdout_line()
+            line = self._read_stdout_line(timeout_s=timeout_s)
         except _ReadTimeout:
-            killed = False
-            with suppress(OSError):
-                killed = _kill_process_group(self._proc)
-            if killed:
-                self._killed = True
-            with suppress(subprocess.TimeoutExpired, OSError):
-                self.returncode = self._proc.wait(timeout=5)
+            with _mask_stop_signals():
+                killed = False
+                with suppress(OSError):
+                    killed = _kill_process_group(self._proc)
+                if killed:
+                    self._killed = True
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    self.returncode = self._proc.wait(timeout=5)
             self.last_stderr = self._stderr_tail().strip()
             raise RuntimeError(
                 f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s "
@@ -242,17 +311,18 @@ class _RobotWorkerSession:
         try:
             payload = _strict_json_loads(line)
         except ValueError:
-            self.last_stderr = self._stderr_tail().strip()
+            self._abort_and_wait()
             raise RuntimeError(
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             ) from None
         if not isinstance(payload, dict):
-            self.last_stderr = self._stderr_tail().strip()
+            self._abort_and_wait()
             raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             )
         if payload.get("ok") is not True:
-            tail = self._stderr_tail().strip()
+            self._abort_and_wait()
+            tail = self.last_stderr
             err_val = payload.get("error")
             raw_error = err_val.strip()[-1000:] if isinstance(err_val, str) else ""
             if tail and raw_error:
@@ -262,7 +332,7 @@ class _RobotWorkerSession:
             category = _safe_worker_error_category(payload)
             raise RuntimeError(f"Gazebo robot worker error (category={category})")
         if "values" not in payload or not isinstance(payload["values"], dict):
-            self.last_stderr = self._stderr_tail().strip()
+            self._abort_and_wait()
             raise RuntimeError(
                 "Gazebo robot worker emitted invalid JSON (category=invalid_json)"
             )
@@ -289,9 +359,25 @@ class _RobotWorkerSession:
             raise ValueError(
                 f"step command exceeds maximum IPC line size ({MAX_IPC_LINE_BYTES} bytes)"
             )
+        deadline = time.monotonic() + STEP_TIMEOUT_S
         try:
-            self._proc.stdin.write(encoded)
-            self._proc.stdin.flush()
+            _write_stdin_line(
+                self._proc.stdin, encoded, max(0.0, deadline - time.monotonic())
+            )
+        except TimeoutError:
+            with _mask_stop_signals():
+                killed = False
+                with suppress(OSError):
+                    killed = _kill_process_group(self._proc)
+                if killed:
+                    self._killed = True
+                with suppress(subprocess.TimeoutExpired, OSError):
+                    self.returncode = self._proc.wait(timeout=5)
+            self.last_stderr = self._stderr_tail().strip()
+            raise RuntimeError(
+                f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s "
+                "(category=worker_timeout)"
+            ) from None
         except OSError:
             rc = self._abort_and_wait()
             if not getattr(self, "_aborted", False):
@@ -305,15 +391,15 @@ class _RobotWorkerSession:
                 f"Gazebo robot worker exited unexpectedly "
                 f"(category=worker_pipe_closed, rc={rc})"
             ) from None
-        return self.read_observation()
+        remaining = max(0.0, deadline - time.monotonic())
+        return self.read_observation(timeout_s=remaining)
 
     def abort(self) -> None:
         self._aborted = True
         stdin = getattr(self._proc, "stdin", None)
         if stdin is not None and not getattr(stdin, "closed", True):
-            with suppress(OSError):
-                stdin.write(b'{"cmd": "abort"}\n')
-                stdin.flush()
+            with suppress(OSError, TimeoutError):
+                _write_stdin_line(stdin, b'{"cmd": "abort"}\n', CONTROL_WRITE_TIMEOUT_S)
             with suppress(OSError):
                 stdin.close()
 
@@ -323,9 +409,10 @@ class _RobotWorkerSession:
                 stdin = getattr(self._proc, "stdin", None)
                 if stdin is not None and not getattr(stdin, "closed", True):
                     if not getattr(self, "_aborted", False):
-                        with suppress(OSError):
-                            stdin.write(b'{"cmd": "stop"}\n')
-                            stdin.flush()
+                        with suppress(OSError, TimeoutError):
+                            _write_stdin_line(
+                                stdin, b'{"cmd": "stop"}\n', CONTROL_WRITE_TIMEOUT_S
+                            )
                     with suppress(OSError):
                         stdin.close()
                 if self._killed:
@@ -333,29 +420,36 @@ class _RobotWorkerSession:
                         with suppress(subprocess.TimeoutExpired, OSError):
                             self.returncode = self._proc.wait(timeout=1)
                 else:
+                    wait_timeout = (
+                        ABORT_WAIT_TIMEOUT_S
+                        if getattr(self, "_aborted", False)
+                        else CLOSE_WAIT_TIMEOUT_S
+                    )
                     try:
-                        self.returncode = self._proc.wait(timeout=CLOSE_WAIT_TIMEOUT_S)
+                        self.returncode = self._proc.wait(timeout=wait_timeout)
                     except subprocess.TimeoutExpired:
                         self._close_timed_out = True
+                        with _mask_stop_signals():
+                            killed = False
+                            with suppress(OSError):
+                                killed = _kill_process_group(self._proc)
+                            if killed:
+                                self._killed = True
+                            with suppress(subprocess.TimeoutExpired, OSError):
+                                self.returncode = self._proc.wait(timeout=5)
+                    except OSError:
+                        pass
+            except BaseException:
+                with _mask_stop_signals():
+                    if not self._killed and self.returncode is None:
                         killed = False
                         with suppress(OSError):
                             killed = _kill_process_group(self._proc)
                         if killed:
                             self._killed = True
+                    if self.returncode is None:
                         with suppress(subprocess.TimeoutExpired, OSError):
                             self.returncode = self._proc.wait(timeout=5)
-                    except OSError:
-                        pass
-            except BaseException:
-                if not self._killed and self.returncode is None:
-                    killed = False
-                    with suppress(OSError):
-                        killed = _kill_process_group(self._proc)
-                    if killed:
-                        self._killed = True
-                if self.returncode is None:
-                    with suppress(subprocess.TimeoutExpired, OSError):
-                        self.returncode = self._proc.wait(timeout=5)
                 raise
             if self.returncode != 0:
                 if (
@@ -435,10 +529,11 @@ def _open_robot_session(
             if session is not None:
                 session.abort()
             else:
-                with suppress(OSError):
-                    _kill_process_group(proc)
-                with suppress(subprocess.TimeoutExpired, OSError, ValueError):
-                    proc.wait(timeout=5)
+                with _mask_stop_signals():
+                    with suppress(OSError):
+                        _kill_process_group(proc)
+                    with suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                        proc.wait(timeout=5)
                 for stream_name in ("stdin", "stdout", "stderr"):
                     stream = getattr(proc, stream_name, None)
                     if stream is not None and not getattr(stream, "closed", True):
@@ -971,7 +1066,9 @@ def _period_steps(control_dt_s: float, timestep: float) -> int:
 def _read_media_result(path: Path) -> dict[str, Any] | None:
     """The worker's media reference, or None when it recorded no frame."""
     try:
-        data = _strict_json_loads(path.read_text(encoding="utf-8"))
+        data = _strict_json_loads(
+            _read_regular_file_text(path, max_bytes=MAX_JSON_FILE_BYTES)
+        )
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -1154,27 +1251,36 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
         try:
             stdout, _stderr = proc.communicate(timeout=WORKER_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            with suppress(OSError):
-                _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
-                proc.communicate(timeout=5)
+            with _mask_stop_signals():
+                with suppress(OSError):
+                    _kill_process_group(proc)
+                with suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                ):
+                    proc.communicate(timeout=5)
             raise RuntimeError(
                 f"Gazebo trial worker timed out after {WORKER_TIMEOUT_S:.0f}s "
                 "(category=trial_worker_timeout)"
             ) from None
         except (OSError, ValueError, UnicodeError):
-            with suppress(OSError):
-                _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
-                proc.communicate(timeout=5)
+            with _mask_stop_signals():
+                with suppress(OSError):
+                    _kill_process_group(proc)
+                with suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                ):
+                    proc.communicate(timeout=5)
             raise RuntimeError(
                 "Gazebo trial worker I/O failed (category=trial_worker_io_error)"
             ) from None
         except BaseException:
-            with suppress(OSError):
-                _kill_process_group(proc)
-            with suppress(subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
-                proc.communicate(timeout=5)
+            with _mask_stop_signals():
+                with suppress(OSError):
+                    _kill_process_group(proc)
+                with suppress(
+                    subprocess.TimeoutExpired, OSError, ValueError, UnicodeError
+                ):
+                    proc.communicate(timeout=5)
             raise
         finally:
             for stream_name in ("stdout", "stderr"):

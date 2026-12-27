@@ -5200,13 +5200,24 @@ def make_post_update(
                     linacc = _vec3(raw_linacc)
                     if not all(math.isfinite(v) for v in (*linvel, *angvel, *linacc)):
                         raise RuntimeError(f"non-finite kinematics on link {lname!r}")
-                    link_states[lname] = {
+                    entry_state: dict[str, list[float]] = {
                         "pos": pos,
                         "quat": quat,
                         "linvel": linvel,
                         "angvel": angvel,
                         "linacc": linacc,
                     }
+                    angacc_fn = getattr(link, "world_angular_acceleration", None)
+                    if callable(angacc_fn):
+                        raw_angacc = angacc_fn(ecm)
+                        if raw_angacc is not None:
+                            angacc = _vec3(raw_angacc)
+                            if not all(math.isfinite(v) for v in angacc):
+                                raise RuntimeError(
+                                    f"non-finite kinematics on link {lname!r}"
+                                )
+                            entry_state["angacc"] = angacc
+                    link_states[lname] = entry_state
             joint_values: dict[str, dict[str, float]] = {}
             for j in joints_meta:
                 jname = j["name"]
