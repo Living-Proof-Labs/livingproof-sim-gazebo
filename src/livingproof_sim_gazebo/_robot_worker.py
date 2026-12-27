@@ -5168,20 +5168,56 @@ class ScreencastRecorder:
                     promoted_stat = None
                     promoted_dir_stat = None
                     promoted_dir_lstat = None
-            prev_sig_mask = None
-            if hasattr(signal, "pthread_sigmask"):
-                prev_sig_mask = signal.pthread_sigmask(
-                    signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
-                )
-            try:
+                if not isinstance(reference, dict):
+                    raise _CategorizedWorkerError(
+                        "screencast encoder returned non-object media metadata",
+                        category="worker_error:TypeError",
+                    )
+                ref_path = reference.get("path")
+                if not isinstance(ref_path, str):
+                    raise _CategorizedWorkerError(
+                        "screencast media metadata path must be a string",
+                        category="worker_error:ValueError",
+                    )
+                sc_mod = getattr(self, "_sc", None)
+                validate_name = getattr(sc_mod, "_validate_output_name", None)
+                if not callable(validate_name):
+                    from livingproof_sim_gazebo.screencast import (
+                        _validate_output_name as validate_name,
+                    )
+                try:
+                    validate_name(ref_path)
+                except ValueError as exc:
+                    raise _CategorizedWorkerError(
+                        f"screencast media metadata path is invalid: {exc}",
+                        category="worker_error:ValueError",
+                    ) from exc
+                expected_name = getattr(self._encoder, "name", None)
+                if expected_name is not None and ref_path != expected_name:
+                    raise _CategorizedWorkerError(
+                        f"screencast media metadata path {ref_path!r} does not match "
+                        f"encoder name {expected_name!r}",
+                        category="worker_error:ValueError",
+                    )
+                if isinstance(enc_promoted, Path):
+                    if enc_promoted.name != ref_path:
+                        raise _CategorizedWorkerError(
+                            f"screencast media metadata path {ref_path!r} does not "
+                            f"match promoted file {enc_promoted.name!r}",
+                            category="worker_error:ValueError",
+                        )
+                    enc_dir = getattr(self._encoder, "_directory", None)
+                    if isinstance(enc_dir, Path) and enc_promoted.parent != enc_dir:
+                        raise _CategorizedWorkerError(
+                            "screencast promoted file parent does not match "
+                            "encoder directory",
+                            category="worker_error:ValueError",
+                        )
                 write_atomic_bytes(
                     self._result_path,
                     json.dumps(reference, allow_nan=False).encode("utf-8"),
                 )
                 result_written = True
-            finally:
-                if prev_sig_mask is not None:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_sig_mask)
             return paused_server_started
         except BaseException:
             _run_teardown()
