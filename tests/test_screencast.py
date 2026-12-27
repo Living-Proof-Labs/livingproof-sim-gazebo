@@ -5260,3 +5260,44 @@ def test_screencast_finish_preserves_first_frame_total_wait_budget(
     rec.finish(server=None)
     assert encoded == [0.02]
     assert clock[0] - 100.0 == pytest.approx(10.0, abs=0.05)
+
+
+def test_encoder_encode_rejects_overflow_and_int64_pts_without_close_failed():
+    from livingproof_sim_gazebo import screencast
+
+    rgb = bytes(screencast.WIDTH * screencast.HEIGHT * 3)
+    enc = object.__new__(screencast.Encoder)
+    enc.frames = 0
+    enc._last_pts = -1
+    enc._close_failed = False
+    enc._av = None
+    enc._stream = None
+    enc._container = None
+
+    for bad_time in (1e306, 10**400, 1e16, float("inf"), float("nan"), True):
+        with pytest.raises(ValueError):
+            enc.encode(rgb, bad_time)
+        assert enc._close_failed is False
+
+    with pytest.raises(ValueError):
+        enc.encode(b"short", 0.0)
+    assert enc._close_failed is False
+
+    enc._last_pts = (1 << 63) - 1
+    with pytest.raises(ValueError, match="int64 PTS range"):
+        enc.encode(rgb, 0.0)
+    assert enc._close_failed is False
+
+
+def test_camera_feed_wait_new_returns_none_with_existing_stale_frame(monkeypatch):
+    import threading
+
+    from livingproof_sim_gazebo import screencast
+
+    monkeypatch.setattr(screencast.time, "sleep", lambda _dt: None)
+    feed = object.__new__(screencast.CameraFeed)
+    feed._lock = threading.Lock()
+    feed._latest = (1.0, b"rgb")
+    feed._count = 1
+    assert feed.wait_new(1, timeout=0.01) is None
+    assert feed.wait_after(2.0, timeout=0.01) is None

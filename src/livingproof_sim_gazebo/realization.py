@@ -1037,14 +1037,28 @@ def _quat_rotate(
 ) -> tuple[float, float, float]:
     w, x, y, z = q
     vx, vy, vz = v
-    tx = 2.0 * (y * vz - z * vy)
-    ty = 2.0 * (z * vx - x * vz)
-    tz = 2.0 * (x * vy - y * vx)
-    return (
-        vx + w * tx + (y * tz - z * ty),
-        vy + w * ty + (z * tx - x * tz),
-        vz + w * tz + (x * ty - y * tx),
-    )
+    max_abs = max(abs(vx), abs(vy), abs(vz))
+    scale = 1.0
+    if max_abs > 0.25 * sys.float_info.max and math.isfinite(max_abs):
+        # Exact power-of-two downscale keeps (2*y)*vz - (2*z)*vy finite without rounding.
+        vx *= 0.25
+        vy *= 0.25
+        vz *= 0.25
+        scale = 4.0
+    if math.isfinite(max_abs):
+        tx = (2.0 * y) * vz - (2.0 * z) * vy
+        ty = (2.0 * z) * vx - (2.0 * x) * vz
+        tz = (2.0 * x) * vy - (2.0 * y) * vx
+    else:
+        tx = 2.0 * (y * vz - z * vy)
+        ty = 2.0 * (z * vx - x * vz)
+        tz = 2.0 * (x * vy - y * vx)
+    rx = vx + w * tx + (y * tz - z * ty)
+    ry = vy + w * ty + (z * tx - x * tz)
+    rz = vz + w * tz + (x * ty - y * tx)
+    if scale != 1.0:
+        return (rx * scale, ry * scale, rz * scale)
+    return (rx, ry, rz)
 
 
 def pitched_ramp_box(

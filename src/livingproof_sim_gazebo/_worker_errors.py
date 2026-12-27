@@ -479,7 +479,7 @@ def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> s
     """Read at most ``max_bytes`` from the end of regular file ``path`` and return last ``limit`` chars."""
     if max_bytes <= 0 or limit <= 0:
         return ""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError:

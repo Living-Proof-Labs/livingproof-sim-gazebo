@@ -136,7 +136,15 @@ def quat_rotate(
 ) -> tuple[float, float, float]:
     w, x, y, z = quat_normalize(q)
     vx, vy, vz = v
-    if max(abs(vx), abs(vy), abs(vz)) <= 0.5 * sys.float_info.max:
+    max_abs = max(abs(vx), abs(vy), abs(vz))
+    scale = 1.0
+    if max_abs > 0.25 * sys.float_info.max and math.isfinite(max_abs):
+        # Exact power-of-two downscale keeps (2*y)*vz - (2*z)*vy finite without rounding.
+        vx *= 0.25
+        vy *= 0.25
+        vz *= 0.25
+        scale = 4.0
+    if math.isfinite(max_abs):
         tx = (2.0 * y) * vz - (2.0 * z) * vy
         ty = (2.0 * z) * vx - (2.0 * x) * vz
         tz = (2.0 * x) * vy - (2.0 * y) * vx
@@ -144,11 +152,12 @@ def quat_rotate(
         tx = 2.0 * (y * vz - z * vy)
         ty = 2.0 * (z * vx - x * vz)
         tz = 2.0 * (x * vy - y * vx)
-    return (
-        vx + w * tx + (y * tz - z * ty),
-        vy + w * ty + (z * tx - x * tz),
-        vz + w * tz + (x * ty - y * tx),
-    )
+    rx = vx + w * tx + (y * tz - z * ty)
+    ry = vy + w * ty + (z * tx - x * tz)
+    rz = vz + w * tz + (x * ty - y * tx)
+    if scale != 1.0:
+        return (rx * scale, ry * scale, rz * scale)
+    return (rx, ry, rz)
 
 
 def quat_from_yaw(yaw_rad: float) -> tuple[float, float, float, float]:
@@ -567,6 +576,40 @@ def _merged_attrs(
     return base
 
 
+def _actuator_attrs(
+    element: ET.Element,
+    defaults: dict[str, dict[str, dict[str, str]]],
+) -> dict[str, str]:
+    cls = element.get("class") or ""
+    if cls and cls not in defaults:
+        raise ValueError(f"Unknown MJCF default class {cls!r}.")
+    cls_defaults = defaults.get(cls, {})
+    base: dict[str, str] = {}
+    if element.tag in ("motor", "position", "velocity"):
+        # In MuJoCo, <motor>, <position>, and <velocity> are shortcuts for <general>.
+        base = dict(cls_defaults.get("general", {}))
+    _update_attrs(base, cls_defaults.get(element.tag, {}))
+    _update_attrs(base, element.attrib)
+    return base
+
+
+def _inertial_pose(
+    body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz"
+) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+    inertial = body_el.find("inertial")
+    if inertial is None:
+        return (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)
+    attrs = inertial.attrib
+    pos_list = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
+    pos = (pos_list[0], pos_list[1], pos_list[2])
+    if not all(math.isfinite(v) for v in pos):
+        raise ValueError(f"MJCF inertial requires finite pos, got {pos!r}.")
+    quat = _quat_from_attrs(attrs, angle_deg, eulerseq)
+    if not all(math.isfinite(v) for v in quat):
+        raise ValueError(f"MJCF inertial requires finite orientation, got {quat!r}.")
+    return pos, quat
+
+
 def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -> str:
     inertial = body_el.find("inertial")
     if inertial is None:
@@ -583,13 +626,7 @@ def _inertial_sdf(body_el: ET.Element, angle_deg: bool, eulerseq: str = "xyz") -
         )
     if mass == 0.0:
         mass = 1e-4
-    pos_list = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
-    pos = (pos_list[0], pos_list[1], pos_list[2])
-    if not all(math.isfinite(v) for v in pos):
-        raise ValueError(f"MJCF inertial requires finite pos, got {pos!r}.")
-    quat = _quat_from_attrs(attrs, angle_deg, eulerseq)
-    if not all(math.isfinite(v) for v in quat):
-        raise ValueError(f"MJCF inertial requires finite orientation, got {quat!r}.")
+    pos, quat = _inertial_pose(body_el, angle_deg, eulerseq)
     if "diaginertia" in attrs and "fullinertia" in attrs:
         raise ValueError(
             "MJCF inertial cannot specify both 'diaginertia' and 'fullinertia'."
@@ -1064,6 +1101,7 @@ def translate_robot(
     joints_meta: list[dict[str, Any]] = []
     sites_by_name: dict[str, dict[str, Any]] = {}
     bodies_by_name: dict[str, dict[str, Any]] = {}
+    xbodies_by_name: dict[str, dict[str, Any]] = {}
     colliders: list[dict[str, Any]] = []
     qpos_joint_order: list[tuple[str, str]] = []
     body_tree: list[dict[str, Any]] = []
@@ -1080,7 +1118,10 @@ def translate_robot(
         seen_world_geom_names: set[str] = set()
         seen_world_site_names: set[str] = set()
 
-        def _collect_robot_geom_names(b_el: ET.Element, inherited_cls: str) -> None:
+        def _collect_robot_geom_names(
+            b_el: ET.Element, inherited_cls: str, in_robot: bool
+        ) -> None:
+            cur_in_robot = in_robot or (b_el is base_el)
             cur_cls = b_el.get("childclass") or inherited_cls
             for g_el in b_el.findall("geom"):
                 g_name = _merged_attrs(g_el, "geom", defaults, cur_cls).get("name")
@@ -1091,7 +1132,8 @@ def translate_robot(
                             key="robot_model",
                         )
                     seen_world_geom_names.add(g_name)
-                    robot_geom_names.add(g_name)
+                    if cur_in_robot:
+                        robot_geom_names.add(g_name)
             for s_el in b_el.findall("site"):
                 s_name = s_el.get("name")
                 if s_name:
@@ -1119,7 +1161,7 @@ def translate_robot(
                         )
                     seen_world_joint_names.add(j_name)
             for child_b in b_el.findall("body"):
-                _collect_robot_geom_names(child_b, cur_cls)
+                _collect_robot_geom_names(child_b, cur_cls, cur_in_robot)
 
         for worldbody in worldbodies:
             for g_el in worldbody.findall("geom"):
@@ -1141,7 +1183,7 @@ def translate_robot(
                         )
                     seen_world_site_names.add(s_name)
             for top_body in worldbody.findall("body"):
-                _collect_robot_geom_names(top_body, "")
+                _collect_robot_geom_names(top_body, "", False)
     used_joint_names: set[str] = set(seen_world_joint_names)
     joint_names_by_el: dict[ET.Element, str] = {}
     used_geom_names: set[str] = set(robot_geom_names)
@@ -1166,7 +1208,7 @@ def translate_robot(
     joint_effort_by_joint: dict[str, float] = {}
     unlimited_effort_joints: set[str] = set()
     for act_el in actuator_elements:
-        attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
+        attrs = _actuator_attrs(act_el, defaults)
         aname = attrs.get("name")
         if aname:
             if aname in seen_mjcf_actuator_names:
@@ -1283,10 +1325,19 @@ def translate_robot(
         }
         body_tree.append(node_entry)
 
-        bodies_by_name[name] = {
+        xbodies_by_name[name] = {
             "link": name,
             "local_pos": [0.0, 0.0, 0.0],
             "local_quat": [1.0, 0.0, 0.0, 0.0],
+        }
+        # In MuJoCo, objtype/reftype="body" refers to the inertial frame (xipos/ximat);
+        # "xbody" refers to the body origin frame (xpos/xquat). When <inertial> is
+        # absent, we fall back to the origin rather than deriving CoM from geoms.
+        inertial_pos, inertial_quat = _inertial_pose(body_el, angle_deg, eulerseq)
+        bodies_by_name[name] = {
+            "link": name,
+            "local_pos": list(inertial_pos),
+            "local_quat": list(inertial_quat),
         }
 
         for site_el in body_el.findall("site"):
@@ -1579,7 +1630,7 @@ def translate_robot(
     joints_by_name = {j["name"]: j for j in joints_meta}
     actuators_by_name: dict[str, dict[str, Any]] = {}
     for act_el in actuator_elements:
-        attrs = _merged_attrs(act_el, act_el.tag, defaults, "")
+        attrs = _actuator_attrs(act_el, defaults)
         aname = attrs.get("name")
         jname = attrs.get("joint")
         if (
@@ -1760,10 +1811,11 @@ def translate_robot(
                         objname = s_attrs.get("objname")
                         if objname is None:
                             objname = s_attrs.get("body")
+                    body_map = xbodies_by_name if objtype == "xbody" else bodies_by_name
                     target = (
                         world_frame_spec
                         if objname == "world"
-                        else bodies_by_name.get(objname or "")
+                        else body_map.get(objname or "")
                     )
                 else:
                     target = None
@@ -1785,7 +1837,12 @@ def translate_robot(
                                 # MuJoCo treats body/xbody "world" like omitting ref.
                                 sensors_by_name[sname] = entry
                                 continue
-                            ref_target = bodies_by_name.get(refname)
+                            ref_map = (
+                                xbodies_by_name
+                                if reftype == "xbody"
+                                else bodies_by_name
+                            )
+                            ref_target = ref_map.get(refname)
                         else:
                             ref_target = None
                         if ref_target is None:
@@ -2038,7 +2095,7 @@ def translate_robot(
                         f"index {idx}: {val!r}."
                     )
             for idx, act_el in enumerate(actuator_elements):
-                aname = _merged_attrs(act_el, act_el.tag, defaults, "").get("name")
+                aname = _actuator_attrs(act_el, defaults).get("name")
                 if aname in requested_actuator_names:
                     initial_actuator_targets[aname] = ctrl_vals[idx]
     if not all(math.isfinite(v) for v in (*base_pos, *base_quat)):

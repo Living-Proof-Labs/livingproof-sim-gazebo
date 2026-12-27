@@ -3037,3 +3037,133 @@ def test_simulator_worker_launches_use_pdeathsig_on_linux(monkeypatch):
     assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
     assert seen_cmds[0][0] == sys.executable
     assert "livingproof_sim_gazebo._trial_worker" in seen_cmds[0]
+
+
+def test_session_close_uses_abort_wait_timeout_after_abort(tmp_path):
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("", encoding="utf-8")
+
+    class _Stream:
+        closed = False
+
+        def fileno(self):
+            raise OSError("no fd")
+
+        def write(self, _data):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    class _Proc:
+        def __init__(self):
+            self.stdin = _Stream()
+            self.stdout = _Stream()
+            self.stderr = _Stream()
+            self.wait_timeouts = []
+
+        def wait(self, timeout=None):
+            self.wait_timeouts.append(timeout)
+            return 0
+
+    p_aborted = _Proc()
+    sess = sim_mod._RobotWorkerSession(p_aborted, stderr_path)  # type: ignore[arg-type]
+    sess.abort()
+    sess.close()
+    assert p_aborted.wait_timeouts == [sim_mod.ABORT_WAIT_TIMEOUT_S]
+
+    p_normal = _Proc()
+    sess_ok = sim_mod._RobotWorkerSession(p_normal, stderr_path)  # type: ignore[arg-type]
+    sess_ok.close()
+    assert p_normal.wait_timeouts == [sim_mod.CLOSE_WAIT_TIMEOUT_S]
+
+
+def test_session_read_observation_aborts_on_malformed_payload(tmp_path, monkeypatch):
+    import os
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    stderr_path = tmp_path / "worker.stderr"
+    stderr_path.write_text("stderr note\n", encoding="utf-8")
+    killed_pids: list[int] = []
+    monkeypatch.setattr(
+        sim_mod,
+        "_kill_process_group",
+        lambda proc, *, fallback_kill=True: (killed_pids.append(proc.pid), True)[1],
+    )
+
+    for idx, (line, match_pat) in enumerate(
+        (
+            ("not-json", r"category=invalid_json"),
+            ("[1, 2]", r"category=invalid_json"),
+            ('{"ok": true, "values": []}', r"category=invalid_json"),
+            ('{"ok": false, "error": "boom"}', r"category=worker_error"),
+        )
+    ):
+        r_fd, w_fd = os.pipe()
+        os.write(w_fd, (line + "\n").encode("utf-8"))
+        os.close(w_fd)
+        r_file = os.fdopen(r_fd, "rb")
+        try:
+
+            class _Proc:
+                pid = 9000 + idx
+                stdout = r_file
+                stdin = None
+
+                def wait(self, timeout=None):
+                    return -9
+
+            sess = sim_mod._RobotWorkerSession(_Proc(), stderr_path)  # type: ignore[arg-type]
+            with pytest.raises(RuntimeError, match=match_pat):
+                sess.read_observation()
+            if "boom" in line:
+                assert "stderr note" in sess.last_stderr
+                assert "boom" in sess.last_stderr
+        finally:
+            r_file.close()
+    assert killed_pids == [9000, 9001, 9002, 9003]
+
+
+def test_write_stdin_line_enforces_deadline_on_full_pipe():
+    import fcntl as _fcntl
+    import os
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    r_fd, w_fd = os.pipe()
+    w_file = os.fdopen(w_fd, "wb", buffering=0)
+    try:
+        orig_flags = _fcntl.fcntl(w_fd, _fcntl.F_GETFL)
+        _fcntl.fcntl(w_fd, _fcntl.F_SETFL, orig_flags | os.O_NONBLOCK)
+        chunk = b"x" * 65536
+        while True:
+            try:
+                os.write(w_fd, chunk)
+            except BlockingIOError:
+                break
+        _fcntl.fcntl(w_fd, _fcntl.F_SETFL, orig_flags)
+        with pytest.raises(TimeoutError):
+            sim_mod._write_stdin_line(w_file, b'{"cmd": "abort"}\n', 0.05)
+        assert (_fcntl.fcntl(w_fd, _fcntl.F_GETFL) & os.O_NONBLOCK) == 0
+    finally:
+        w_file.close()
+        os.close(r_fd)
+
+
+def test_read_tail_text_and_read_media_result_reject_symlinks(tmp_path):
+    from livingproof_sim_gazebo import _worker_errors as we
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    secret = tmp_path / "secret.json"
+    secret.write_text('{"path": "out.webm"}', encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(secret)
+    assert we.read_tail_text(link) == ""
+    assert sim_mod._read_media_result(link) is None
+    assert sim_mod._read_media_result(secret) == {"path": "out.webm"}
