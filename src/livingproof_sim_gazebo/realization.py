@@ -3179,8 +3179,8 @@ def sdf_check(path: Path) -> dict:
     stripped_lines = [line.strip(" \t") for line in all_lines]
     has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
     has_error = any(
-        line in ("Invalid", "Invalid.")
-        or line.startswith(("Error:", "Error [", "Error "))
+        line in ("Invalid", "Invalid.", "Error")
+        or line.startswith(("Error:", "Error [", "Error ", "Error\t"))
         for line in stripped_lines
     )
     raw_text = done.stdout + done.stderr

@@ -5620,9 +5620,17 @@ def test_main_aborts_screencast_on_server_exception_and_sigterm_setup_error(
     assert exc.value.code == 1
     assert aborted == [True]
 
-    # Failure while installing SIGTERM guard must also abort cast.
+    # Failure while installing SIGTERM guard happens before ScreencastRecorder()
+    # is constructed, so no recorder is created or leaked.
     aborted.clear()
+    constructed: list[bool] = []
     _Fixture.calls = 0
+
+    class _TrackingCast(_StubCast):
+        def __init__(self, *_a, **_kw):
+            constructed.append(True)
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _TrackingCast)
 
     def _bad_signal(*_a, **_kw):
         raise ValueError("signal only works in main thread")
@@ -5630,6 +5638,27 @@ def test_main_aborts_screencast_on_server_exception_and_sigterm_setup_error(
     monkeypatch.setattr(rw.signal, "signal", _bad_signal)
     with pytest.raises(ValueError, match="main thread"):
         rw.main()
+    assert constructed == []
+    assert aborted == []
+
+    # Failure after ScreencastRecorder() returns (e.g., wiring _on_teardown) must abort cast.
+    aborted.clear()
+    _Fixture.calls = 0
+    monkeypatch.setattr(rw.signal, "signal", lambda *_a, **_kw: None)
+
+    class _RejectTeardownCast(_StubCast):
+        @property
+        def _on_teardown(self):
+            return None
+
+        @_on_teardown.setter
+        def _on_teardown(self, _value):
+            raise RuntimeError("teardown hook failed")
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _RejectTeardownCast)
+    with pytest.raises(SystemExit) as exc_hook:
+        rw.main()
+    assert exc_hook.value.code == 1
     assert aborted == [True]
 
 
@@ -7016,7 +7045,7 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
     assert rw._sim_time_seconds(
         types.SimpleNamespace(sim_time=datetime.timedelta(milliseconds=2))
     ) == pytest.approx(0.002)
-    for bad_time in (True, False, "0.1", math.nan, math.inf, -math.inf, 10**400):
+    for bad_time in (True, False, "0.1", math.nan, math.inf, -math.inf, 10**5000):
         with pytest.raises(RuntimeError, match="finite number"):
             rw._sim_time_seconds(types.SimpleNamespace(sim_time=bad_time))
 
@@ -7127,15 +7156,25 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
     assert st_time["error"] is None
     assert st_time["iterations"] == 1
     assert st_time["sim_time_s"] == pytest.approx(0.002)
-    post_time(types.SimpleNamespace(paused=False, iterations=2, sim_time=0.001), None)
-    assert "simulation time did not advance" in str(st_time["error"])
-    assert st_time["step_updates"] == 1
-    assert st_time["iterations"] == 1
-    assert st_time["sim_time_s"] == pytest.approx(0.002)
-    assert st_time["snapshot"] is None
+    for stalled_time in (0.002, 0.001):
+        st_time["error"] = None
+        post_time(
+            types.SimpleNamespace(paused=False, iterations=2, sim_time=stalled_time),
+            None,
+        )
+        assert "simulation time did not advance" in str(st_time["error"])
+        assert st_time["step_updates"] == 1
+        assert st_time["iterations"] == 1
+        assert st_time["sim_time_s"] == pytest.approx(0.002)
+        assert st_time["snapshot"] is None
 
-    # 4. step_control_period rejects NaN, bool, and overflowing start_sim_time_s.
-    for bad_start in (math.nan, True, 10**400):
+    # 4. step_control_period rejects NaN, bool, and overflowing start/end sim_time_s via _safe_repr.
+    for bad_start, bad_end in (
+        (math.nan, 0.002),
+        (True, 0.002),
+        (10**5000, 0.002),
+        (0.001, 10**5000),
+    ):
         st_step = {
             "error": None,
             "error_category": None,
@@ -7147,10 +7186,10 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
         }
 
         class _StepSrv:
-            def run(self, *_a, _st=st_step):
+            def run(self, *_a, _st=st_step, _end=bad_end):
                 _st["step_updates"] = 1
                 _st["iterations"] = 1
-                _st["sim_time_s"] = 0.002
+                _st["sim_time_s"] = _end
                 _st["snapshot"] = {"ok": True}
                 return True
 
@@ -7158,7 +7197,7 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
             rw.step_control_period(_StepSrv(), st_step, 1)
 
     # 5. _robot_worker.main() installs SIGTERM guard before ScreencastRecorder()
-    #    and suppresses BaseException from cast.abort() on unclean loop exit.
+    #    and propagates KeyboardInterrupt from cast.abort() on unclean loop exit.
     events = []
     sdf_path = tmp_path / "world.sdf"
     sdf_path.write_text("<sdf/>", encoding="utf-8")
@@ -7243,6 +7282,21 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
 
     events.clear()
 
+    def _exc_during_init(_sdf, _cfg):
+        events.append(
+            ("handler_installed", signal.getsignal(signal.SIGTERM) is not prev_handler)
+        )
+        raise ValueError("init failed")
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _exc_during_init)
+    with pytest.raises(SystemExit) as exc_init_val:
+        rw.main()
+    assert exc_init_val.value.code == 1
+    assert events == [("handler_installed", True), "ignore"]
+    assert signal.getsignal(signal.SIGTERM) is prev_handler
+
+    events.clear()
+
     class _AbortBaseExcCast:
         def __init__(self, _sdf, _cfg):
             events.append("init")
@@ -7254,7 +7308,8 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
 
     monkeypatch.setattr(rw, "ScreencastRecorder", _AbortBaseExcCast)
     monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: False)
-    rw.main()
+    with pytest.raises(KeyboardInterrupt, match="late interrupt"):
+        rw.main()
     assert events == ["init", "ignore", "abort"]
     assert signal.getsignal(signal.SIGTERM) is prev_handler
 
@@ -7290,4 +7345,4 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
     )
     with pytest.raises(OSError, match="no gz"):
         render.capture(tmp_path / "r.png", float("inf"))
-    assert in_mask and all(d >= 1 for d in in_mask)
+    assert in_mask == [1]

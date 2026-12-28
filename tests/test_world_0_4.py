@@ -21572,9 +21572,14 @@ def test_worker_exit_ast_safe_repr_pre_guard_and_sdf_check(tmp_path, monkeypatch
     assert exits == [0]
 
     # 3. read_regular_file_bytes and read_tail_text reject bool / non-int bounds.
+    import enum
+
+    class _BoundEnum(enum.IntEnum):
+        FIVE = 5
+
     regular = tmp_path / "data.txt"
     regular.write_bytes(b"hello")
-    for bad in (True, False, 1.5, "5"):
+    for bad in (None, True, False, 1.5, "5", _BoundEnum.FIVE):
         with pytest.raises(ValueError, match="non-negative integer"):
             we.read_regular_file_bytes(regular, max_bytes=bad)
         with pytest.raises(ValueError, match="must be integers"):
@@ -21588,9 +21593,13 @@ def test_worker_exit_ast_safe_repr_pre_guard_and_sdf_check(tmp_path, monkeypatch
     for stdout, stderr in (
         ("Invalid.\nValid.\n", ""),
         ("Error: foo\nValid\n", ""),
+        ("Error foo\nValid.\n", ""),
+        ("Error\nValid.\n", ""),
+        ("Error\tfoo\nValid.\n", ""),
         ("Error [Element.cc:1] bad\nValid.\n", ""),
         ("Valid.", "Error: bar"),
         ("Valid.", "Invalid."),
+        ("Val", "id.\n"),
     ):
         monkeypatch.setattr(
             realization.subprocess,
@@ -21800,4 +21809,5 @@ def test_worker_exit_ast_safe_repr_pre_guard_and_sdf_check(tmp_path, monkeypatch
                 _run_with_stub_gz(mod_name, gz_sim8, lambda m: m.main())
             assert needle in str(exc_info.value)
             if is_world and type(bad_iter) is not int:
+                assert "expected integer iteration" in str(exc_info.value)
                 assert vels == []

@@ -4793,9 +4793,12 @@ def step_control_period(
             or not math.isfinite(end_time)
             or end_time <= baseline_time
         ):
+            shown_start = (
+                "0.0" if start_sim_time_s is None else _safe_repr(start_sim_time_s)
+            )
             raise RuntimeError(
                 f"Gazebo simulation time did not advance "
-                f"({baseline_time!r} -> {end_sim_time_s!r})"
+                f"({shown_start} -> {_safe_repr(end_sim_time_s)})"
             )
     if state["snapshot"] is None:
         raise RuntimeError("missing step snapshot")
@@ -6087,7 +6090,7 @@ def main() -> None:
             else:
                 if installed_sigterm:
                     _ignore_sigterm()
-                with suppress(BaseException):
+                with suppress(Exception):
                     cast.abort()
     finally:
         if installed_sigterm and prev_sigterm is not None:
