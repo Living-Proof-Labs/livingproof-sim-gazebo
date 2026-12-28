@@ -23,11 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from livingproof_sim_gazebo._worker_errors import (
+    MAX_JSON_FILE_BYTES,
     exit_after_stdout_flush,
     is_valid_entity,
     linux_pdeathsig_command,
     mask_stop_signals,
     normalize_worker_error_category,
+    read_regular_file_text,
     strict_json_loads,
     worker_exception_category,
     write_atomic_bytes,
@@ -39,6 +41,7 @@ from livingproof_sim_gazebo.mjcf_to_sdf import (
 )
 from livingproof_sim_gazebo.realization import (
     _IDENTITY_QUAT,
+    MAX_RAMP_STEPS,
     MAX_UINT64,
     _fraction_to_float,
     _has_subnormal,
@@ -5893,12 +5896,35 @@ def _make_sigterm_guard() -> tuple[Any, Any]:
 
 
 def main() -> None:
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: _robot_worker <world.sdf> <meta.json>")
     sdf_path = Path(sys.argv[1])
-    meta = strict_json_loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    meta = strict_json_loads(
+        read_regular_file_text(Path(sys.argv[2]), max_bytes=MAX_JSON_FILE_BYTES)
+    )
     if not isinstance(meta, dict):
         raise TypeError(
             f"meta.json must contain a JSON object, got {type(meta).__name__}"
         )
+    raw_geometry = meta.get("geometry")
+    if not isinstance(raw_geometry, list) or not all(
+        isinstance(item, dict) for item in raw_geometry
+    ):
+        raise ValueError(
+            f"geometry must be a list of objects, got {_safe_repr(raw_geometry)}"
+        )
+    for item in raw_geometry:
+        if item.get("type") == "steps":
+            steps_val = item.get("steps")
+            if (
+                type(steps_val) is not int
+                or steps_val < 2
+                or steps_val > MAX_RAMP_STEPS
+            ):
+                raise ValueError(
+                    f"geometry {_safe_repr(item.get('name'))} steps must be an integer "
+                    f"in [2, {MAX_RAMP_STEPS}], got {_safe_repr(steps_val)}"
+                )
     if meta.get("screencast"):
         # Match the headless camera CLI, which renders with gz sim --headless-rendering.
         os.environ["DISPLAY"] = ""
@@ -5925,7 +5951,7 @@ def main() -> None:
     actuators_meta: list[dict[str, Any]] = meta["actuators"]
     sensors_meta: list[dict[str, Any]] = meta["sensors"]
     colliders_meta: list[dict[str, Any]] = meta["colliders"]
-    geometry: list[dict[str, Any]] = meta["geometry"]
+    geometry: list[dict[str, Any]] = raw_geometry
     raw_gravity = meta["gravity"]
     if not isinstance(raw_gravity, (list, tuple)) or len(raw_gravity) != 3:
         raise ValueError(

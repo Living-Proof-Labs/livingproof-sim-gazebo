@@ -11,10 +11,15 @@ Run the built-in falling-sphere world in Gazebo Harmonic without a display.
 
 options:
   -h, --help            show this help message and exit
-  --version             show package, provenance, and native engine versions
+  --version             print package, provenance, and native engine versions
+                        as JSON and exit
   --headless            run without a viewer (the default and only mode)
-  --steps STEPS         positive integer from 1 to 100000
-  --timeout TIMEOUT     wall deadline in seconds
+  --steps STEPS         positive integer from 1 to 100000 (default: 1000)
+  --timeout TIMEOUT     finite positive wall deadline in seconds covering the
+                        10s-capped identity check, worker run, optional render
+                        capture, and evidence write; shutdown cleanup may add
+                        up to 7s for the physics worker or 14s for render
+                        capture (default: 60.0)
   --output OUTPUT       write trajectory JSON to this path
   --render-output RENDER_OUTPUT
                         capture a finite headless OGRE2 PNG at this path

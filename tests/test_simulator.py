@@ -1365,7 +1365,7 @@ def test_validate_time_span_rejects_overflow_and_uint64_in_all_modes(monkeypatch
     sim._timestep = 0.001
     monkeypatch.setattr(sim_mod, "_check_robots_own_model", lambda _m: None)
 
-    def _fake_install(_world, _own, _start):
+    def _fake_install(_world, _own, _start, *, validated=None):
         sim._period_steps = 1
         sim._timestep = 1e300
 
@@ -4166,3 +4166,130 @@ def test_install_reuses_validated_world_snapshot():
     returned_ext["ext"]["probe"]["radius"] = 999.0
     assert sim_ext._extension["probe"]["radius"] == sim_ext._radius
     assert sim_ext._extension["probe"]["radius"] != 999.0
+
+
+def test_run_with_robot_reuses_validated_world_snapshot(monkeypatch):
+    import copy
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    spec_path = Path(__file__).parent / "fixtures" / "worlds-0.4" / "obstacles.json"
+    raw = spec_path.read_bytes()
+    base_spec = json.loads(raw.decode("utf-8"))
+    digest = hashlib.sha256(raw).hexdigest()
+
+    iter_calls = [0]
+
+    class _FlipAfterCopyList(list):
+        def __deepcopy__(self, memo):
+            return _FlipAfterCopyList(copy.deepcopy(list(self), memo))
+
+        def __iter__(self):
+            iter_calls[0] += 1
+            for item in list.__iter__(self):
+                if iter_calls[0] > 2 and item.get("name") == "crate-1":
+                    mutated = dict(item)
+                    mutated["size"] = [
+                        item["size"][0] + 1.0,
+                        item["size"][1],
+                        item["size"][2],
+                    ]
+                    yield mutated
+                else:
+                    yield item
+
+    spec = dict(base_spec)
+    spec["geometry"] = _FlipAfterCopyList(base_spec["geometry"])
+
+    sim = sim_mod.GazeboSimulator()
+    sim.setup(
+        {
+            "trial": "run-with-robot-snapshot",
+            "world": {"spec": spec, "sha256": digest},
+            "robot": None,
+        }
+    )
+    orig_crate = next(g for g in sim._geometry if g["name"] == "crate-1")
+    assert orig_crate["size"][0] == 0.4
+
+    fake_robot_cfg = {
+        "format": "mjcf",
+        "path": "/tmp/unused.xml",
+        "sha256": "0" * 64,
+        "base_body": "base",
+        "keyframe": None,
+        "actuators": ["a"],
+        "sensors": [],
+        "control_dt_s": 0.02,
+    }
+
+    class _FakeModel:
+        def to_config(self):
+            return dict(fake_robot_cfg)
+
+    class _FakeRobot:
+        def model(self):
+            return _FakeModel()
+
+        def control(self, sensors, command):
+            return {}
+
+    monkeypatch.setattr(
+        sim_mod.mjcf_to_sdf,
+        "translate_robot",
+        lambda _cfg, start_pose: sim_mod.mjcf_to_sdf.TranslatedRobot(
+            sdf='<model name="bot"><link name="base"/></model>',
+            base_body="base",
+            model_name="bot",
+            base_pose=(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0),
+            joints=(),
+            actuators=(),
+            sensors=(),
+            colliders=(),
+            initial_joint_positions={},
+            initial_link_states={},
+            initial_actuator_targets={},
+        ),
+    )
+    monkeypatch.setattr(sim, "_execute_robot", lambda *_a, **_kw: [])
+    sim.run_with_robot({"steps": 0}, _FakeRobot())
+    after_crate = next(g for g in sim._geometry if g["name"] == "crate-1")
+    assert after_crate["size"][0] == 0.4
+    sim.stop()
+    assert sim._validated_world is None
+
+
+def test_start_pose_rejects_str_subclass_type():
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    class _AlwaysEqualStr(str):
+        def __eq__(self, other):
+            return True
+
+        def __ne__(self, other):
+            return False
+
+    spec = {
+        "id": "w",
+        "places": [
+            {
+                "name": "p",
+                "type": _AlwaysEqualStr("region"),
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            }
+        ],
+    }
+    with pytest.raises(ContractValidationError, match="not a pose place"):
+        sim_mod._start_pose(spec, "p")
+
+
+def test_open_robot_session_rejects_oversized_meta():
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    big_meta = {"pad": "x" * (sim_mod.MAX_JSON_FILE_BYTES + 1)}
+    with (
+        pytest.raises(ValueError, match="robot trial metadata exceeds"),
+        sim_mod._open_robot_session("<sdf/>", big_meta),
+    ):
+        pass

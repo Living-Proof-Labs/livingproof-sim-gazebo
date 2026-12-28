@@ -534,6 +534,8 @@ def _open_robot_session(
     sdf: str, meta: dict[str, Any]
 ) -> Iterator[_RobotWorkerSession]:
     encoded_meta = json.dumps(meta, allow_nan=False)
+    if len(encoded_meta.encode("utf-8")) > MAX_JSON_FILE_BYTES:
+        raise ValueError(f"robot trial metadata exceeds {MAX_JSON_FILE_BYTES} bytes.")
     tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     stderr_file = None
     try:
@@ -632,6 +634,7 @@ class GazeboSimulator:
     def __init__(self) -> None:
         self._ready = False
         self._world: tuple[dict[str, Any], str, str, str] | None = None
+        self._validated_world: tuple[dict[str, Any], dict[str, Any], str] | None = None
         self._extension: dict[str, Any] | None = None
         self._sdf: str | None = None
         self._geometry: list[dict[str, Any]] = []
@@ -670,14 +673,19 @@ class GazeboSimulator:
         world_req: tuple[dict[str, Any], str, str, str],
         robot_model: dict[str, Any] | None,
         start: str | None,
+        *,
+        validated: tuple[dict[str, Any], dict[str, Any], str] | None = None,
     ) -> None:
-        spec, world_id, world_version, digest = world_req
-        extension = realization.accept(
-            spec, sha256=digest, world_id=world_id, content_version=world_version
-        )
-        clean_spec, clean_extension = realization._validate_and_snapshot(
-            spec, extension
-        )
+        if validated is not None:
+            clean_spec, clean_extension, digest = validated
+        else:
+            spec, world_id, world_version, digest = world_req
+            extension = realization.accept(
+                spec, sha256=digest, world_id=world_id, content_version=world_version
+            )
+            clean_spec, clean_extension = realization._validate_and_snapshot(
+                spec, extension
+            )
         start_pose = _start_pose(clean_spec, start)
         timestep = float(clean_extension["physics"]["max_step_size"])
         gravity = tuple(float(v) for v in clean_extension["physics"]["gravity"])
@@ -735,6 +743,7 @@ class GazeboSimulator:
             )
 
         self._world = world_req
+        self._validated_world = (clean_spec, clean_extension, digest)
         self._extension = clean_extension
         self._sdf = sdf
         self._geometry = copy.deepcopy(clean_spec["geometry"])
@@ -807,7 +816,12 @@ class GazeboSimulator:
             own = _copy_robot_model(described)
             if own != self._robot_model:
                 assert self._world is not None
-                self._install(self._world, own, self._start_name)
+                self._install(
+                    self._world,
+                    own,
+                    self._start_name,
+                    validated=self._validated_world,
+                )
         return self._execute_robot(
             steps, copy.deepcopy(dict(command)), robot, dict(trial)
         )
@@ -975,6 +989,7 @@ class GazeboSimulator:
         """Release the translated world. A second call does nothing."""
         self._ready = False
         self._world = None
+        self._validated_world = None
         self._extension = None
         self._sdf = None
         self._geometry = []
@@ -1035,7 +1050,7 @@ def _start_pose(
         if not isinstance(place, dict):
             continue
         if type(place.get("name")) is str and place.get("name") == start:
-            if place.get("type") != "pose":
+            if type(place.get("type")) is not str or place.get("type") != "pose":
                 raise ContractValidationError(
                     f"world place {realization._safe_repr(start)} is not a pose place.",
                     key="start",
