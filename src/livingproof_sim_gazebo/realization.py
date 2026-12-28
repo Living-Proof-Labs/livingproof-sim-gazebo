@@ -24,7 +24,7 @@ import sys
 import tempfile
 import uuid
 from collections import UserString
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
@@ -1005,21 +1005,24 @@ def _list_snapshot(
             return None
         if n < min_len:
             return None
-        return value
-    if exact_len is not None:
-        if len(value) != exact_len:
+        return list(value)
+    try:
+        if exact_len is not None:
+            if len(value) != exact_len:
+                return None
+            items = list(itertools.islice(value, exact_len + 1))
+            if len(items) != exact_len or len(value) != exact_len:
+                return None
+            return items
+        n = len(value)
+        if n < min_len or n > sys.maxsize - 1:
             return None
-        items = list(itertools.islice(value, exact_len + 1))
-        if len(items) != exact_len or len(value) != exact_len:
+        items = list(itertools.islice(value, n + 1))
+        if len(items) != n or len(value) != n:
             return None
         return items
-    n = len(value)
-    if n < min_len:
+    except OverflowError:
         return None
-    items = list(itertools.islice(value, n + 1))
-    if len(items) != n or len(value) != n:
-        return None
-    return items
 
 
 def _snapshot_vec3(
@@ -2257,9 +2260,10 @@ def _at_or_above_wall_limit(value: float | Fraction, wall_height: float) -> bool
 
 
 def _validate_world_04_geometry(
-    geometry: dict, wall_height: float
+    geometry: dict, wall_height: float, *, name: str | None = None
 ) -> tuple[dict | None, str | None]:
-    name = geometry.get("name")
+    if name is None:
+        name = geometry.get("name")
     if type(name) is not str or not name:
         return None, "geometry name must be a non-empty string"
     role = geometry.get("role")
@@ -2645,18 +2649,19 @@ def _validate_places(
             }
             if allow_z:
                 assert wall_height is not None
-                if "z" in place:
+                try:
                     z_val = place["z"]
+                except KeyError:
+                    problem = _place_z_problem(0.0, f"place {name!r}", wall_height)
+                    if problem:
+                        return None, problem
+                else:
                     if not _finite_number(z_val):
                         return None, f"place {name!r} z {_safe_repr(z_val)}"
                     problem = _place_z_problem(z_val, f"place {name!r}", wall_height)
                     if problem:
                         return None, problem
                     clean_place["z"] = z_val
-                else:
-                    problem = _place_z_problem(0.0, f"place {name!r}", wall_height)
-                    if problem:
-                        return None, problem
             clean_places.append(clean_place)
         elif kind == "pose":
             pos, problem = _snapshot_vec3(
@@ -2785,17 +2790,24 @@ def _world_04_places_problem(
     )
 
 
-def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
+def _validate_geometry_name(
+    geometry: dict, seen_names: set[str]
+) -> tuple[str | None, str | None]:
     name = geometry.get("name")
     if type(name) is not str or not name:
-        return "geometry name must be a non-empty string"
+        return None, "geometry name must be a non-empty string"
     if _INVALID_XML_10_RE.search(name):
-        return f"geometry name {name!r} contains invalid XML characters"
+        return None, f"geometry name {name!r} contains invalid XML characters"
     if name in RESERVED_MODEL_NAMES:
-        return f"geometry name {name!r} is reserved for Gazebo models"
+        return None, f"geometry name {name!r} is reserved for Gazebo models"
     if name in seen_names:
-        return f"geometry name {name!r} is duplicated"
-    return None
+        return None, f"geometry name {name!r} is duplicated"
+    return name, None
+
+
+def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
+    _, problem = _validate_geometry_name(geometry, seen_names)
+    return problem
 
 
 def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
@@ -2853,10 +2865,10 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
         for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
-            problem = _geometry_name_problem(geometry, seen_names)
+            geom_name, problem = _validate_geometry_name(geometry, seen_names)
             if problem:
                 raise Unsupported(fid, ver, problem)
-            geom_name = geometry["name"]
+            assert geom_name is not None
             if geom_name in compiled_names:
                 raise Unsupported(
                     fid,
@@ -2864,7 +2876,9 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
                     f"geometry name {geom_name!r} collides with a stepped-ramp expanded name",
                 )
             seen_names.add(geom_name)
-            clean_geom, problem = _validate_world_04_geometry(geometry, wall_height)
+            clean_geom, problem = _validate_world_04_geometry(
+                geometry, wall_height, name=geom_name
+            )
             if problem:
                 raise Unsupported(fid, ver, problem)
             assert clean_geom is not None
@@ -2905,10 +2919,10 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
         for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
-            problem = _geometry_name_problem(geometry, seen_names)
+            geom_name, problem = _validate_geometry_name(geometry, seen_names)
             if problem:
                 raise Unsupported(fid, ver, problem)
-            geom_name = geometry["name"]
+            assert geom_name is not None
             seen_names.add(geom_name)
             geom_type = geometry.get("type")
             if type(geom_type) is not str or geom_type != "box":
@@ -3006,8 +3020,10 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
             )
         clean_values: dict = {}
         for key in sorted(EXTENSION_KEYS[section]):
-            if key in values:
+            try:
                 clean_values[key] = values[key]
+            except KeyError:
+                pass
         for key in REQUIRED[section]:
             if key not in clean_values:
                 raise Unsupported(fid, ver, f"extension field {section}.{key} missing")
@@ -3671,9 +3687,9 @@ def boxes_reached(
         raise TypeError("skip must be a collection of box names, not a string or bytes")
     if isinstance(samples, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError(
-            "samples must be a collection of sample dicts, not a string or bytes"
+            "samples must be a collection of sample dicts, not a string, bytes, or range"
         )
-    skip_items = skip if isinstance(skip, Collection) else tuple(skip)
+    skip_items = skip if type(skip) in (list, tuple, set, frozenset) else tuple(skip)
     sample_items = samples if type(samples) in (list, tuple) else tuple(samples)
     radius_f = _safe_float(radius) if _number(radius) else None
     tol_f = _safe_float(tol) if _number(tol) else None
