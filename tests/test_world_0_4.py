@@ -22880,7 +22880,7 @@ def test_pitched_ramp_rounded_corner_snap_and_wall_alpha():
                 pts.append([cx + along, cy, z])
             else:
                 pts.append([cx, cy + along, z])
-        return pts[0], pts[1]
+        return min(pts, key=lambda p: p[2]), max(pts, key=lambda p: p[2])
 
     fixtures = Path(__file__).parent / "fixtures" / "worlds-0.4"
     for rel_path in (
@@ -22906,6 +22906,49 @@ def test_pitched_ramp_rounded_corner_snap_and_wall_alpha():
             else:
                 assert radius - 1e-9 <= sd <= radius + dz + 1e-9, (rel_path, dz, start)
             assert realization._surface_normal_at(pt, [ramp], radius) != (0.0, 0.0, 1.0)
+
+    # Negative-pitch axis="y" ramp exercises the fourth orientation of vertical_snap_dz.
+    neg_y = {
+        "name": "neg-y-ramp",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.6, 1.0, 0.08],
+        "axis": "y",
+        "pitch_deg": -7.125016348901798,
+    }
+    neg_y_prim = realization.geometry_primitives([neg_y])[0]
+    neg_y_low, neg_y_high = _low_high_top_corners(neg_y)
+    neg_y_low_pt = [neg_y_low[0], neg_y_low[1], neg_y_low[2] - 0.0005]
+    neg_y_high_pt = [neg_y_high[0], neg_y_high[1], neg_y_high[2] + 0.0005]
+    neg_y_low_start = realization.probe_start(
+        {
+            "geometry": [neg_y],
+            "places": [{"name": "p", "type": "pose", "position": neg_y_low_pt}],
+        },
+        ext,
+        start="p",
+    )
+    assert realization.point_box_signed_distance(
+        tuple(neg_y_low_start), neg_y_prim
+    ) == pytest.approx(radius, abs=1e-9)
+    neg_y_high_start = realization.probe_start(
+        {
+            "geometry": [neg_y],
+            "places": [{"name": "p", "type": "pose", "position": neg_y_high_pt}],
+        },
+        ext,
+        start="p",
+    )
+    neg_y_high_sd = realization.point_box_signed_distance(
+        tuple(neg_y_high_start), neg_y_prim
+    )
+    assert radius - 1e-9 <= neg_y_high_sd <= radius + 0.0005 + 1e-9
+    assert realization._surface_normal_at(neg_y_high_pt, [neg_y], radius) != (
+        0.0,
+        0.0,
+        1.0,
+    )
 
     # Steep 45-degree ramp: even a 10 um downward rounding at the low corner must snap.
     steep = {
@@ -22943,13 +22986,17 @@ def test_pitched_ramp_rounded_corner_snap_and_wall_alpha():
     high_sd = realization.point_box_signed_distance(tuple(high_start), steep_prim)
     assert radius - 1e-9 <= high_sd <= radius + 5e-4 + 1e-9
 
-    # Genuine overhang outside the top face (not a rounding shift) stays +z.
-    overhang = [low_45[0] - 0.002, low_45[1], low_45[2]]
-    assert realization._surface_normal_at(overhang, [steep], radius) == (
-        0.0,
-        0.0,
-        1.0,
-    )
+    # Genuine overhangs (both outside and inside the 1 mm band) stay +z.
+    for overhang in (
+        [low_45[0] - 0.002, low_45[1], low_45[2]],
+        [low_45[0] - 0.0005, low_45[1], low_45[2] - 0.0005],
+        [low_45[0] - 0.0002, low_45[1], low_45[2]],
+    ):
+        assert realization._surface_normal_at(overhang, [steep], radius) == (
+            0.0,
+            0.0,
+            1.0,
+        )
 
     # Wall visual colour is translucent (alpha=0.45) for MuJoCo screencast parity,
     # and hallway-open 0.1.0 / 0.2.0 remain byte-identical.

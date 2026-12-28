@@ -3810,8 +3810,12 @@ def _surface_pose_and_normal_at(
     Preserves the priority rules of ``_surface_normal_at`` and projects ``point``
     onto the supporting top plane when it lies strictly below that face within
     the 1 mm surface tolerance band (so ``probe_start`` does not penetrate the
-    surface). Tied pitched-ramp seams are not projected along either ramp normal
-    to avoid pushing into the opposing slope.
+    surface). For pitched ramps whose perpendicular local-face check misses, a
+    vertical top-plane projection within 1 mm is also checked so rounded poses
+    near the low or high top corner stay matched (downward-rounded poses snap
+    vertically; upward-rounded poses stay unprojected). Tied pitched-ramp seams
+    are not projected along either ramp normal to avoid pushing into the
+    opposing slope.
     """
     base = [float(point[0]), float(point[1]), float(point[2])]
     candidates: list[

@@ -166,7 +166,7 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   - Gazebo emits the `<!-- livingproof:world ... -->` provenance comment only
     for `livingproof-world/0.4` (and omits `"sha256"` on direct `to_sdf()` calls
     with `sha256=None`), whereas `livingproof-sim-mujoco` requires `sha256` and
-    writes `<custom><text name="livingproof:world" .../>` across all supported
+    writes `<custom><text name="livingproof:world" .../></custom>` across all supported
     formats (`0.1`–`0.4`).
   - `region` visual slabs are opaque (`alpha=1`) in Gazebo versus translucent
     (`alpha=0.25`) in `livingproof-sim-mujoco`.
@@ -335,7 +335,8 @@ overhangs outside `abs(rel[0]) <= hx + 1e-6` or `abs(rel[1]) <= hy + 1e-6`
 (in the ramp's local box frame, where `local_size` swaps `length` and `width`
 for `axis: "y"`, except when vertical projection onto the top plane within the
 `1e-3` m tolerance band lands inside that face so rounded poses near a pitched
-ramp's low or high top corner still project onto the ramp), and
+ramp's low or high top corner stay matched — snapping downward-rounded low
+corners vertically while leaving upward-rounded high corners unprojected), and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops
