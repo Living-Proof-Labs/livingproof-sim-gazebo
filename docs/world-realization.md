@@ -126,36 +126,45 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   simultaneously, Gazebo reports a single entry under the ramp's declared
   `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
   emits one entry per touching step).
-- Additional validator differences from `livingproof-sim-mujoco`:
-  `livingproof-world/0.2` (including `hallway-corner` `0.1.0`) is not
-  supported in Gazebo, and `hallway-corner` `0.2.0` (`livingproof-world/0.3`)
-  is refused as `unregistered` because no `*.gazebo.json` realization ships
-  for it; custom `*.gazebo.json` files may vary `physics.max_step_size`,
-  `physics.gravity`, `probe.radius`, `probe.density`, `probe.mu`,
-  `probe.effort_limit`, and `probe.max_speed` as long as they are valid finite
-  values (while `DEFAULT_REALIZATION_SETTINGS` matches MuJoCo's canonical
-  defaults except Gazebo-native `max_step_size: 0.001` s vs MuJoCo's `0.002` s
-  and opaque walls), whereas `livingproof-sim-mujoco` pins `option.gravity`,
-  `option.timestep`, `probe.radius`, `probe.density`, `probe.friction[0]`, and
-  `probe.max_speed`; Gazebo enforces `IDENTITY_TOKEN` and rejects duplicate
-  realization files, `traversals` on `0.1`/`0.2`, unknown `dimensions` keys
-  and invalid optional `clear_width`, `wall_thickness`, or `floor_thickness`
-  (whereas `livingproof-sim-mujoco` validates only `dimensions.wall_height` and
-  accepts `traversals` on `0.1`/`0.2`), checks omitted `region` `z` (`0.0`)
-  against `wall_height - 1e-9` (whereas `livingproof-sim-mujoco` checks `z`
-  only when present on the place), enforces `MAX_RAMP_STEPS` (`1024`),
-  `RESERVED_MODEL_NAMES`, stepped-ramp float-integrity checks, and box/corner
-  overflow guards, rejects `place` names that collide with geometry names on
-  `0.1`, `0.3`, and `0.4`, XML 1.0 invalid characters in identities or names,
-  non-finite `region` span or centre, empty or duplicate `boundaries` edge
-  names, non-exact primitive subclasses (such as `str` or `int` subclasses),
-  and malformed `traversals` place types on `0.3` as well as `0.4`; evaluates
-  `wall_height - 1e-9` using exact `Fraction` arithmetic for integer
-  boundaries and an error-bounded float64 fast path with exact `Fraction`
-  fallback for floats rather than unguarded IEEE-754 float64 subtraction;
-  raises `SpecError` rather than `ValueError` for invalid `sha256` types; and
-  raises `SpecMismatch` rather than `Mismatch` when caller-supplied and spec
-  identities disagree.
+- Additional validator and default differences from `livingproof-sim-mujoco`:
+  - `livingproof-world/0.2` (including `hallway-corner` `0.1.0`) is rejected
+    unconditionally as an unsupported format, and `hallway-corner` `0.2.0`
+    (`livingproof-world/0.3`) is refused as `unregistered` because no
+    `*.gazebo.json` realization ships for it.
+  - Custom `*.gazebo.json` files may vary `physics.max_step_size`,
+    `physics.gravity`, `probe.radius`, `probe.density`, `probe.mu`,
+    `probe.effort_limit`, and `probe.max_speed` within the bounds listed under
+    [Gazebo-only settings](#gazebo-only-settings), whereas
+    `livingproof-sim-mujoco` pins `option.gravity`, `option.timestep`,
+    `probe.radius`, `probe.density`, `probe.friction[0]`, and
+    `probe.max_speed`. In `DEFAULT_REALIZATION_SETTINGS`, shared physical
+    parameters match MuJoCo's canonical defaults aside from Gazebo-native
+    `max_step_size: 0.001` s vs MuJoCo's `0.002` s, while engine-specific keys
+    and `ROLE_COLOURS` differ (every role except `floor` differs in RGB, and
+    `wall` alpha is `1` vs `0.45`).
+  - On the built-in `livingproof-world/0.4` `default_realization()` fallback
+    path, Gazebo enforces `IDENTITY_TOKEN`; Gazebo also rejects duplicate
+    realization files, `traversals` on `0.1` (whereas `livingproof-sim-mujoco`
+    accepts `traversals` on `0.1` and `0.2`), unknown `0.4` `dimensions` keys
+    and invalid optional `clear_width`, `wall_thickness`, or `floor_thickness`
+    (whereas `livingproof-sim-mujoco` validates only `dimensions.wall_height`
+    on `0.4`), and omitted `region` `z` (`0.0`) at or above
+    `wall_height - 1e-9` (whereas `livingproof-sim-mujoco` checks `z` only when
+    present on the place).
+  - Gazebo enforces `MAX_RAMP_STEPS` (`1024`), `RESERVED_MODEL_NAMES`,
+    stepped-ramp float-integrity checks, box/corner overflow guards, `place`
+    names that collide with geometry names on `0.1`, `0.3`, and `0.4`, XML 1.0
+    invalid characters in world `id`, `content_version`, geometry `name`, and
+    place `name`, non-finite `region` span or centre, empty or duplicate
+    `boundaries` edge names, non-exact primitive subclasses (such as `str` or
+    `int` subclasses), and malformed `traversals` place types on `0.3` as well
+    as `0.4`.
+  - Gazebo evaluates `wall_height - 1e-9` using exact `Fraction` arithmetic
+    for integer boundaries and an error-bounded float64 fast path with exact
+    `Fraction` fallback for floats rather than unguarded IEEE-754 float64
+    subtraction; raises `SpecError` rather than `ValueError` for invalid
+    `sha256` types or malformed hex strings; and raises `SpecMismatch` rather
+    than `Mismatch` when caller-supplied and spec identities disagree.
 
 ## Refusal before Gazebo starts
 

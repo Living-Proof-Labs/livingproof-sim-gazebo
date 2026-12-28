@@ -21885,19 +21885,44 @@ def test_exact_int_wall_height_and_negative_zero_surface_fields() -> None:
     bad_doc["dimensions"]["wall_height"] = 2**53
     with pytest.raises(
         realization.Unsupported,
-        match=rf"must be below wall_height {2**53}\b",
+        match=rf"must be below wall_height {2**53}$",
     ):
         realization.supported(bad_doc, ext)
 
-    bad_place_doc = copy.deepcopy(doc)
-    bad_place_doc["places"].append(
-        {"name": "high-reg", "type": "region", "x": [0, 1], "y": [0, 1], "z": wh}
-    )
-    with pytest.raises(
-        realization.Unsupported,
-        match=rf"must be below wall_height {wh}\b",
-    ):
-        realization.supported(bad_place_doc, ext)
+    bad_places = [
+        {"name": "high-reg", "type": "region", "x": [0, 1], "y": [0, 1], "z": wh},
+        {
+            "name": "high-pose",
+            "type": "pose",
+            "position": [0.0, 0.0, wh],
+            "yaw_deg": 0.0,
+        },
+        {
+            "name": "high-seg-pt",
+            "type": "segment",
+            "points": [[0.0, 0.0, wh], [0.0, 1.0, 0.0]],
+            "reference": [0.0, 0.0, 0.0],
+        },
+        {
+            "name": "high-seg-ref",
+            "type": "segment",
+            "points": [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "reference": [0.0, 0.0, wh],
+        },
+        {
+            "name": "high-poly",
+            "type": "polyline",
+            "points": [[0.0, 0.0, 0.0], [1.0, 0.0, wh]],
+        },
+    ]
+    for bad_place in bad_places:
+        bad_place_doc = copy.deepcopy(doc)
+        bad_place_doc["places"].append(bad_place)
+        with pytest.raises(
+            realization.Unsupported,
+            match=rf"z {wh} must be below wall_height {wh}$",
+        ):
+            realization.supported(bad_place_doc, ext)
 
     ext_neg_zero = copy.deepcopy(ext)
     ext_neg_zero["surface"]["min_depth"] = -0.0
