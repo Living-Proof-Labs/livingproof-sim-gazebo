@@ -119,16 +119,22 @@ def capture(output: Path, deadline: float) -> str:
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"
     if not (deadline > time.monotonic()):
         raise TimeoutError("Gazebo camera did not produce a frame before the deadline")
-    tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-render-")
+    try:
+        tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-render-")
+    except OSError as exc:
+        raise OSError(f"cannot prepare temporary render directory: {exc}") from exc
     try:
         root = Path(tmp_dir.name)
         frames = root / "frames"
-        frames.mkdir()
-        world = root / "render.sdf"
-        world.write_text(
-            template.replace("__FRAME_DIRECTORY__", escape(str(frames))),
-            encoding="utf-8",
-        )
+        try:
+            frames.mkdir()
+            world = root / "render.sdf"
+            world.write_text(
+                template.replace("__FRAME_DIRECTORY__", escape(str(frames))),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            raise OSError(f"cannot prepare temporary render directory: {exc}") from exc
         env = {
             **os.environ,
             "LIBGL_ALWAYS_SOFTWARE": "1",
@@ -244,7 +250,7 @@ def capture(output: Path, deadline: float) -> str:
                         tail = read_tail_text(root / "server.log").strip()
                         if tail and "before the deadline" in str(exc):
                             return TimeoutError(
-                                "Gazebo camera did not produce a frame before the deadline. "
+                                "Gazebo camera did not produce a frame before the deadline.\n"
                                 f"Gazebo log:\n{tail}"
                             )
                         return exc
@@ -272,11 +278,11 @@ def capture(output: Path, deadline: float) -> str:
                             log.flush()
                             tail = read_tail_text(root / "server.log").strip()
                             cleaning_up = True
-                            detail = f": {tail}" if tail else "."
+                            detail = f"\nGazebo log:\n{tail}" if tail else ""
                             raise RuntimeError(
-                                f"Gazebo stopped before producing a camera image{detail} "
+                                "Gazebo stopped before producing a camera image. "
                                 "Check OGRE2/EGL libraries (LIBGL_ALWAYS_SOFTWARE=1) or omit "
-                                "--render-output for physics-only runs."
+                                f"--render-output for physics-only runs.{detail}"
                             )
                         if processes[1].poll() is not None:
                             topic_restarts += 1
@@ -284,11 +290,11 @@ def capture(output: Path, deadline: float) -> str:
                                 log.flush()
                                 tail = read_tail_text(root / "server.log").strip()
                                 cleaning_up = True
-                                detail = f": {tail}" if tail else "."
+                                detail = f"\nGazebo log:\n{tail}" if tail else ""
                                 raise RuntimeError(
-                                    f"Gazebo camera topic subscriber stopped repeatedly{detail} "
+                                    "Gazebo camera topic subscriber stopped repeatedly. "
                                     "Check Gazebo Transport (GZ_IP/GZ_PARTITION) and OGRE2/EGL "
-                                    "rendering, or omit --render-output for physics-only runs."
+                                    f"rendering, or omit --render-output for physics-only runs.{detail}"
                                 )
                             _spawn_tracked(subscribe, replace_index=1)
                             _sleep_until(min(0.1 * topic_restarts, 0.5), deadline)
@@ -299,7 +305,7 @@ def capture(output: Path, deadline: float) -> str:
                     cleaning_up = True
                     msg = "Gazebo camera did not produce a frame before the deadline"
                     if tail:
-                        msg += f". Gazebo log:\n{tail}"
+                        msg += f".\nGazebo log:\n{tail}"
                     raise TimeoutError(msg)
                 finally:
                     cleaning_up = True

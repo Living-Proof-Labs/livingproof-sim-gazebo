@@ -744,7 +744,7 @@ class GazeboSimulator:
 
         self._world = world_req
         self._validated_world = (clean_spec, clean_extension, digest)
-        self._extension = clean_extension
+        self._extension = copy.deepcopy(clean_extension)
         self._sdf = sdf
         self._geometry = copy.deepcopy(clean_spec["geometry"])
         self._gravity = (gravity[0], gravity[1], gravity[2])
