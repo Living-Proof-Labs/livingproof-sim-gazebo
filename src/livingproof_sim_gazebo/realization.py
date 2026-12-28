@@ -2162,8 +2162,8 @@ def _fmt_bound(value: float | Fraction) -> str:
 
 def _at_or_above_wall_limit(value: float | Fraction, wall_height: float) -> bool:
     """Return True iff ``value >= wall_height - _BOUND_EPS`` without float64 rounding loss."""
-    if isinstance(value, Fraction):
-        return value >= Fraction(wall_height) - Fraction(_BOUND_EPS)
+    if isinstance(value, Fraction) or type(value) is int or type(wall_height) is int:
+        return Fraction(value) >= Fraction(wall_height) - Fraction(_BOUND_EPS)
     wall_limit = wall_height - _BOUND_EPS
     err = abs(_two_sum_err(wall_height, -_BOUND_EPS))
     diff = value - wall_limit
@@ -2417,7 +2417,7 @@ def _interval_problem(value, label: str) -> str | None:
 
 
 def _place_z_problem(value: float, label: str, wall_height: float) -> str | None:
-    if value < 0.0:
+    if value < 0:
         return f"{label} z must be >= 0"
     if _at_or_above_wall_limit(value, wall_height):
         return f"{label} z {value!r} must be below wall_height {wall_height!r}"
@@ -2471,9 +2471,7 @@ def _places_problem(
                     z_val = place["z"]
                     if not _finite_number(z_val):
                         return f"place {name!r} z {_safe_repr(z_val)}"
-                    problem = _place_z_problem(
-                        float(z_val), f"place {name!r}", wall_height
-                    )
+                    problem = _place_z_problem(z_val, f"place {name!r}", wall_height)
                     if problem:
                         return problem
                 else:
@@ -2487,7 +2485,7 @@ def _places_problem(
             if allow_z:
                 assert wall_height is not None
                 problem = _place_z_problem(
-                    float(place["position"][2]), f"place {name!r} position", wall_height
+                    place["position"][2], f"place {name!r} position", wall_height
                 )
                 if problem:
                     return problem
@@ -2504,7 +2502,7 @@ def _places_problem(
                 if allow_z:
                     assert wall_height is not None
                     problem = _place_z_problem(
-                        float(pt[2]), f"place {name!r} points[{idx}]", wall_height
+                        pt[2], f"place {name!r} points[{idx}]", wall_height
                     )
                     if problem:
                         return problem
@@ -2514,7 +2512,7 @@ def _places_problem(
             if allow_z:
                 assert wall_height is not None
                 problem = _place_z_problem(
-                    float(place["reference"][2]),
+                    place["reference"][2],
                     f"place {name!r} reference",
                     wall_height,
                 )
@@ -2531,7 +2529,7 @@ def _places_problem(
                 if allow_z:
                     assert wall_height is not None
                     problem = _place_z_problem(
-                        float(pt[2]), f"place {name!r} points[{idx}]", wall_height
+                        pt[2], f"place {name!r} points[{idx}]", wall_height
                     )
                     if problem:
                         return problem
@@ -2639,7 +2637,7 @@ def supported(world: dict, extension: dict) -> None:
                     f"geometry name {geom_name!r} collides with a stepped-ramp expanded name",
                 )
             seen_names.add(geom_name)
-            problem = _world_04_geometry_problem(geometry, float(wall_height))
+            problem = _world_04_geometry_problem(geometry, wall_height)
             if problem:
                 raise Unsupported(fid, ver, problem)
             if is_stepped_ramp(geometry):
@@ -2659,7 +2657,7 @@ def supported(world: dict, extension: dict) -> None:
         # as Gazebo model/link names and neither livingproof-worlds nor MuJoCo
         # reserves them against places.
         problem = _world_04_places_problem(
-            world.get("places"), float(wall_height), reserved_names=seen_names
+            world.get("places"), wall_height, reserved_names=seen_names
         )
         if problem:
             raise Unsupported(fid, ver, problem)
@@ -2955,13 +2953,25 @@ def to_sdf(
         _require_sha256(sha256)
     supported(world, extension)
     physics, surface_values = extension["physics"], extension["surface"]
+    min_depth = (
+        0.0
+        if type(surface_values["min_depth"]) is float
+        and surface_values["min_depth"] == 0.0
+        else surface_values["min_depth"]
+    )
+    soft_cfm = (
+        0.0
+        if type(surface_values["soft_cfm"]) is float
+        and surface_values["soft_cfm"] == 0.0
+        else surface_values["soft_cfm"]
+    )
     surface = (
         f"<surface><friction><ode><mu>{surface_values['mu']}</mu>"
         f"<mu2>{surface_values['mu2']}</mu2></ode></friction>"
         f"<contact><ode><kp>{surface_values['kp']}</kp><kd>{surface_values['kd']}</kd>"
         f"<max_vel>{surface_values['max_vel']}</max_vel>"
-        f"<min_depth>{surface_values['min_depth']}</min_depth>"
-        f"<soft_cfm>{surface_values['soft_cfm']}</soft_cfm></ode>"
+        f"<min_depth>{min_depth}</min_depth>"
+        f"<soft_cfm>{soft_cfm}</soft_cfm></ode>"
         "</contact></surface>"
     )
     out = [

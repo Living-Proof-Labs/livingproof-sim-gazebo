@@ -3996,3 +3996,30 @@ def test_trial_worker_rejects_unicode_line_separators(monkeypatch):
         lambda *_a, **_kw: _Proc(f"note\r\n{valid}\r\n  \t \r\n"),
     )
     assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
+
+
+def test_contacts_sorts_by_geom_pair_then_depth():
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    # Two distinct box entries sharing the same name let us exercise the depth tie-breaker directly.
+    geoms = [
+        {
+            "name": "wall-a",
+            "role": "wall",
+            "type": "box",
+            "centre": [0.0, 0.0, 0.02],
+            "size": [1.0, 1.0, 1.0],
+        },
+        {
+            "name": "wall-a",
+            "role": "wall",
+            "type": "box",
+            "centre": [0.0, 0.0, 0.0],
+            "size": [1.0, 1.0, 1.0],
+        },
+    ]
+    contacts = sim_mod._contacts([0.0, 0.0, 0.55], 0.1, geoms)
+    assert contacts == [
+        {"geom_a": "probe", "geom_b": "wall-a", "depth": pytest.approx(0.05)},
+        {"geom_a": "probe", "geom_b": "wall-a", "depth": pytest.approx(0.07)},
+    ]

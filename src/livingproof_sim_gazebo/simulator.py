@@ -1382,7 +1382,7 @@ def _contacts(
             found.append(
                 {"geom_a": geom_a, "geom_b": geom_b, "depth": max(0.0, best_depth)}
             )
-    found.sort(key=lambda item: (item["geom_a"], item["geom_b"]))
+    found.sort(key=lambda item: (item["geom_a"], item["geom_b"], item["depth"]))
     return found
 
 
