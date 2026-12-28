@@ -317,6 +317,11 @@ def reset_main(path, scenario):
                     f"expected iteration {prev_iter + 1} in {phase} phase, "
                     f"got {_safe_repr(iteration)}"
                 )
+        elif phase == "before":
+            if iteration != 1:
+                raise RuntimeError(
+                    f"expected iteration 1 in before phase, got {_safe_repr(iteration)}"
+                )
         elif phase == "drive":
             before_last = state["before_prev_iter"]
             if before_last is not None and iteration not in (1, before_last + 1):

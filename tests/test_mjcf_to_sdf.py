@@ -7733,6 +7733,13 @@ def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch)
         with pytest.raises(ValueError, match="cannot contain text"):
             mjcf_to_sdf._expand_includes(bad_ws, tmp_path)
 
+    # ASCII XML whitespace inside <include> remains allowed (reaches filesystem lookup).
+    ok_ws = ET.fromstring(
+        '<mujoco><include file="missing.xml"> \t\r\n</include></mujoco>'
+    )
+    with pytest.raises(AssertionError, match="filesystem access must not happen"):
+        mjcf_to_sdf._expand_includes(ok_ws, tmp_path)
+
     missing_file = ET.fromstring('<mujoco><include file=""/></mujoco>')
     with pytest.raises(ValueError, match="missing file attribute"):
         mjcf_to_sdf._expand_includes(missing_file, tmp_path)

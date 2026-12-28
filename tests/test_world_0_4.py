@@ -19118,6 +19118,11 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
         "warn\u2028Valid\u2028tail\n",
         "warn\x85Valid\x85tail\n",
         "warn\u2029Valid\u2029tail\n",
+        "\u2028Valid\u2028",
+        "foo\n\u2028Valid\u2028\nbar",
+        "\rValid\r",
+        "foo\rValid\rbar",
+        "foo\nValid\r\r\nbar",
     ):
         monkeypatch.setattr(
             realization.subprocess,
@@ -19127,14 +19132,15 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
             ),
         )
         assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "FAIL"
-    monkeypatch.setattr(
-        realization.subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            [], 0, stdout="Valid.\n", stderr=""
-        ),
-    )
-    assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "PASS"
+    for good_out in ("Valid.\n", "Valid.\r\n"):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _out=good_out, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_out, stderr=""
+            ),
+        )
+        assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "PASS"
 
     # 6. realization._worker wraps _world_worker with linux_pdeathsig_command on Linux.
     seen_cmds = []
@@ -20459,6 +20465,8 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
         for bad_read_seq, match in (
             ([10, 3], "expected iteration 1, got 10"),
             ([True], "expected iteration 1, got True"),
+            ([1, 1, 2, 3, 4], "expected iteration 2, got 1"),
+            ([(0, True)] * 5, "expected 5 readback steps, got 0"),
             ([1, 2, 3, 4], "expected 5 readback steps, got 4"),
             ([1, 2, 3, 4, 5, 6], "expected 5 readback steps, got 6"),
         ):
@@ -20816,6 +20824,8 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
         for bad_before, match in (
             ([1, 2, 3, 4], "expected 5 world readback steps, got 4"),
             ([], "expected 5 world readback steps, got 0"),
+            ([(0, True)] * 5, "expected 5 world readback steps, got 0"),
+            ([2, 3, 4, 5, 6], "expected iteration 1 in before phase, got 2"),
             ([1, 2, 3, 4, 5, 6], "expected 5 world readback steps, got 6"),
         ):
             callbacks.clear()
@@ -20848,20 +20858,21 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
             with pytest.raises(RuntimeError, match=match):
                 worker.reset_main(sdf_path, scenario)
 
-        # Missing pose on a later drive tick fails instead of returning stale driven_x.
-        callbacks.clear()
-        server_plan.update(
-            {
-                "before_iters": [1, 2, 3, 4, 5],
-                "drive_iters": [1, 2],
-                "drive_poses": [(1.05, 0.0, 0.1), None],
-                "drive_pose_idx": 0,
-            }
-        )
-        with pytest.raises(
-            RuntimeError, match="probe pose unavailable during reset drive"
-        ):
-            worker.reset_main(sdf_path, scenario)
+        # Missing pose on first or later drive tick fails instead of returning stale driven_x.
+        for bad_poses in ([None, (1.05, 0.0, 0.1)], [(1.05, 0.0, 0.1), None]):
+            callbacks.clear()
+            server_plan.update(
+                {
+                    "before_iters": [1, 2, 3, 4, 5],
+                    "drive_iters": [1, 2],
+                    "drive_poses": bad_poses,
+                    "drive_pose_idx": 0,
+                }
+            )
+            with pytest.raises(
+                RuntimeError, match="probe pose unavailable during reset drive"
+            ):
+                worker.reset_main(sdf_path, scenario)
 
         # Non-monotonic / non-int / invalid cross-phase iterations fail clearly.
         for phase_key, bad_iters, match in (
