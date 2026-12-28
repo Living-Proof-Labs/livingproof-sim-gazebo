@@ -127,10 +127,12 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
   emits one entry per touching step).
 - Additional validator and default differences from `livingproof-sim-mujoco`:
-  - `livingproof-world/0.2` (including `hallway-corner` `0.1.0`) is rejected
-    unconditionally as an unsupported format, and `hallway-corner` `0.2.0`
-    (`livingproof-world/0.3`) is refused as `unregistered` because no
-    `*.gazebo.json` realization ships for it.
+  - `livingproof-world/0.2` is rejected as an unsupported format by
+    `supported()` / `to_sdf()` (or by `translate()` when paired with a custom
+    `*.gazebo.json` realization). Because no `*.gazebo.json` realization ships
+    for `hallway-corner` `0.1.0` (`livingproof-world/0.2`) or `hallway-corner`
+    `0.2.0` (`livingproof-world/0.3`), `accept()`, `translate()`, and
+    `GazeboSimulator.setup()` refuse both earlier as `unregistered`.
   - Custom `*.gazebo.json` files may vary `physics.max_step_size`,
     `physics.gravity`, `probe.radius`, `probe.density`, `probe.mu`,
     `probe.effort_limit`, and `probe.max_speed` within the bounds listed under

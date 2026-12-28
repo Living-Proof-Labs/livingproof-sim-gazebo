@@ -7820,3 +7820,302 @@ def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch)
     )
     with pytest.raises(ValueError, match="cannot use fromto"):
         _translate_xml(tmp_path, bad_wb_site)
+
+
+def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
+    """Match verbatim whitespace-padded geom names and reject coerced worker types."""
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker
+
+    # 1. Verbatim whitespace-padded geom name matches its <pair> entry.
+    padded_xml = (
+        '<mujoco><worldbody><geom name="floor" type="plane" size="1 1 0.1"/>'
+        '<body name="base"><freejoint/>'
+        '<geom name=" foot " type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></worldbody>"
+        '<contact><pair geom1=" foot " geom2="floor" friction="0.6 0.5"/></contact></mujoco>'
+    )
+    tr_padded = _translate_xml(tmp_path, padded_xml)
+    assert [c["name"] for c in tr_padded.colliders] == [" foot "]
+    assert "<mu>0.6</mu>" in tr_padded.sdf
+    assert "<mu2>0.5</mu2>" in tr_padded.sdf
+
+    # 2. When both " foot " and "foot" exist, geom1=" foot " selects " foot " verbatim.
+    both_xml = (
+        '<mujoco><worldbody><geom name="floor" type="plane" size="1 1 0.1"/>'
+        '<body name="base"><freejoint/>'
+        '<geom name="foot" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        '<geom name=" foot " type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></worldbody>"
+        '<contact><pair geom1=" foot " geom2="floor" friction="0.6 0.6"/></contact></mujoco>'
+    )
+    tr_both = _translate_xml(tmp_path, both_xml)
+    assert [c["name"] for c in tr_both.colliders] == [" foot "]
+
+    # 2b. Whitespace-only verbatim geom name and partial all_geom_names unioning.
+    import xml.etree.ElementTree as ET
+
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    ws_only_root = ET.fromstring(
+        '<mujoco><contact><pair geom1="  " geom2="floor" friction="0.7"/></contact></mujoco>'
+    )
+    assert set(
+        mjcf_to_sdf._collect_external_pair_overrides(
+            ws_only_root, {}, {"  "}, frozenset(), {"floor", "  "}
+        )
+    ) == {"  "}
+
+    partial_root = ET.fromstring(
+        '<mujoco><contact><pair geom1=" foot " geom2="floor" friction="0.7"/></contact></mujoco>'
+    )
+    assert set(
+        mjcf_to_sdf._collect_external_pair_overrides(
+            partial_root, {}, {"foot", " foot "}, frozenset(), {"floor"}
+        )
+    ) == {" foot "}
+
+    # 3. Non-bool ctrllimited/forcelimited (including oversized ints) fail with TypeError.
+    with pytest.raises(TypeError, match="ctrllimited must be a bool"):
+        _robot_worker.compute_actuator_force(
+            {
+                "name": "a",
+                "kind": "motor",
+                "gear": 1.0,
+                "ctrllimited": "false",
+                "ctrlrange": [-1.0, 1.0],
+                "forcelimited": False,
+            },
+            5.0,
+            0.0,
+            0.0,
+        )
+    with pytest.raises(TypeError, match="ctrllimited must be a bool"):
+        _robot_worker.compute_actuator_force(
+            {
+                "name": "a",
+                "kind": "motor",
+                "gear": 1.0,
+                "ctrllimited": 10**5000,
+                "ctrlrange": [-1.0, 1.0],
+                "forcelimited": False,
+            },
+            5.0,
+            0.0,
+            0.0,
+        )
+    with pytest.raises(TypeError, match="forcelimited must be a bool"):
+        _robot_worker.compute_actuator_force(
+            {
+                "name": "a",
+                "kind": "motor",
+                "gear": 1.0,
+                "ctrllimited": False,
+                "forcelimited": 1,
+                "forcerange": [-1.0, 1.0],
+            },
+            5.0,
+            0.0,
+            0.0,
+        )
+
+    # 4. step_control_period rejects bool/float/negative iterations and step_updates,
+    # leaving state['targets'] and state['target_updates'] untouched on bad prior iterations.
+    class _FakeServer:
+        def __init__(self, st: dict[str, object]) -> None:
+            self._st = st
+
+        def run(self, paused: bool, steps: int, blocking: bool) -> bool:
+            del paused, blocking
+            self._st["step_updates"] = int(self._st["step_updates"]) + steps  # type: ignore[arg-type]
+            self._st["iterations"] = int(self._st["iterations"]) + steps  # type: ignore[arg-type]
+            return True
+
+    for bad in (True, 1.9, -1):
+        st: dict[str, object] = {
+            "iterations": bad,
+            "step_updates": 0,
+            "target_updates": 7,
+            "error": None,
+            "error_category": None,
+            "snapshot": None,
+            "has_targets": False,
+            "targets": {"j": 0.0},
+        }
+        with pytest.raises(RuntimeError, match="invalid prior iteration count"):
+            _robot_worker.step_control_period(_FakeServer(st), st, 1, {"j": 1.0})
+        assert st["target_updates"] == 7
+        assert st["targets"] == {"j": 0.0}
+
+    class _BadUpdateServer:
+        def __init__(self, st: dict[str, object], bad_updates: object) -> None:
+            self._st = st
+            self._bad_updates = bad_updates
+
+        def run(self, paused: bool, steps: int, blocking: bool) -> bool:
+            del paused, blocking
+            self._st["step_updates"] = self._bad_updates
+            self._st["iterations"] = int(self._st["iterations"]) + steps  # type: ignore[arg-type]
+            return True
+
+    for bad in (True, 1.9, -1):
+        st = {
+            "iterations": 0,
+            "step_updates": 0,
+            "target_updates": None,
+            "error": None,
+            "error_category": None,
+            "snapshot": None,
+            "has_targets": False,
+            "targets": {},
+        }
+        with pytest.raises(RuntimeError, match="invalid step update count"):
+            _robot_worker.step_control_period(_BadUpdateServer(st, bad), st, 1, {})
+
+    class _BadEndIterServer:
+        def __init__(self, st: dict[str, object], bad_iters: object) -> None:
+            self._st = st
+            self._bad_iters = bad_iters
+
+        def run(self, paused: bool, steps: int, blocking: bool) -> bool:
+            del paused, blocking
+            self._st["step_updates"] = steps
+            self._st["iterations"] = self._bad_iters
+            return True
+
+    for bad in (True, 1.9, -1):
+        st = {
+            "iterations": 0,
+            "step_updates": 0,
+            "target_updates": None,
+            "error": None,
+            "error_category": None,
+            "snapshot": None,
+            "has_targets": False,
+            "targets": {},
+        }
+        with pytest.raises(RuntimeError, match="invalid iteration count"):
+            _robot_worker.step_control_period(_BadEndIterServer(st, bad), st, 1, {})
+
+    # 5. make_post_update records error on bool/float/negative step_updates, target_updates, and iterations.
+    for key, expected_label in (
+        ("step_updates", "step update count"),
+        ("target_updates", "target update count"),
+        ("iterations", "prior iteration count"),
+    ):
+        for bad in (True, 1.9, -1):
+            st = {
+                "links": {},
+                "joints": {},
+                "iterations": 0,
+                "step_updates": 0,
+                "target_updates": 1,
+                "error": None,
+                "error_category": None,
+                "snapshot": None,
+            }
+            st[key] = bad
+            post = _robot_worker.make_post_update(
+                resolve_entities=lambda _ecm: None,
+                state=st,
+                base_body="base",
+                joints_meta=[],
+                sensors_meta=[],
+                colliders_meta=[],
+                geometry=[],
+                gravity=(0.0, 0.0, -9.81),
+                initial_joint_positions={},
+            )
+            post(SimpleNamespace(paused=False, iterations=1), None)
+            assert st["error"] is not None
+            assert f"invalid {expected_label}" in str(st["error"])
+            assert st["snapshot"] is None
+
+    # 6. compute_collider_contacts skips int/float subclass, UserString, and short-sequence params.
+    from collections import UserString
+    from collections.abc import Sequence
+
+    class _FloatSub(float):
+        pass
+
+    class _SneakyUserString(UserString):
+        def __iter__(self):
+            return iter((0.2, 0.2, 0.2))
+
+    class _ShortSeq(Sequence):
+        def __len__(self) -> int:
+            return 3
+
+        def __getitem__(self, idx: int) -> float:
+            raise IndexError(idx)
+
+        def __iter__(self):
+            return iter((0.2, 0.2))
+
+    geom = [
+        {
+            "name": "b1",
+            "type": "box",
+            "role": "floor",
+            "centre": [0.0, 0.0, -0.05],
+            "size": [4.0, 4.0, 0.1],
+        }
+    ]
+    links = {
+        "b": {
+            "pos": [0.0, 0.0, 0.05],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+    sub_colliders = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": _FloatSub(0.1)},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "cap_r",
+            "link": "b",
+            "shape": "capsule",
+            "params": {"radius": _FloatSub(0.1), "length": 0.2},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "cyl_l",
+            "link": "b",
+            "shape": "cylinder",
+            "params": {"radius": 0.1, "length": _FloatSub(0.2)},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "bx",
+            "link": "b",
+            "shape": "box",
+            "params": {"size": [_FloatSub(0.2), 0.2, 0.2]},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "bx_us",
+            "link": "b",
+            "shape": "box",
+            "params": {"size": _SneakyUserString("abc")},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "bx_short",
+            "link": "b",
+            "shape": "box",
+            "params": {"size": _ShortSeq()},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+    ]
+    assert _robot_worker.compute_collider_contacts(sub_colliders, links, geom) == []

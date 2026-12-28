@@ -1100,7 +1100,7 @@ def _pitched_ramp_corners_exact(
     centre: tuple[float, float, float],
 ) -> list[tuple[Fraction, Fraction, Fraction]] | None:
     """Exact rational world-frame corners of a pitched ramp box, or None if non-finite."""
-    if not all(math.isfinite(v) for v in (*local_size, *quat, *centre)):
+    if not all(_finite_number(v) for v in (*local_size, *quat, *centre)):
         return None
     q_f = (
         Fraction(quat[0]),
@@ -2129,6 +2129,10 @@ def _box_bounds_problem(centre, size, label: str) -> str | None:
 def _span_exact_if_needed(
     centre: float, size: float
 ) -> tuple[float | Fraction, float | Fraction]:
+    if type(centre) is int or type(size) is int:
+        cf = Fraction(centre)
+        hf = Fraction(size) / 2
+        return cf - hf, cf + hf
     half = 0.5 * size
     if 2.0 * half == size:
         lo = centre - half
@@ -2204,7 +2208,7 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             return problem
         if role in RAISED_ROLES:
             bottom, top = _span_exact_if_needed(
-                float(geometry["centre"][2]), float(geometry["size"][2])
+                geometry["centre"][2], geometry["size"][2]
             )
             off_floor = (
                 abs(bottom) > Fraction(_EPS)
@@ -2244,12 +2248,18 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or abs(float(pitch_deg)) > 45.0
         ):
             return f"geometry {name!r} pitch_deg {_safe_repr(pitch_deg)}"
-        local_size, _, quat = pitched_ramp_box(geometry)
+        _, _, quat = pitched_ramp_box(geometry)
+        size_in = geometry["size"]
+        local_size_exact: list[float] = (
+            [size_in[0], size_in[1], size_in[2]]
+            if axis == "x"
+            else [size_in[1], size_in[0], size_in[2]]
+        )
         centre_in = geometry["centre"]
         corners_exact = _pitched_ramp_corners_exact(
-            local_size,
+            local_size_exact,
             quat,
-            (float(centre_in[0]), float(centre_in[1]), float(centre_in[2])),
+            (centre_in[0], centre_in[1], centre_in[2]),
         )
         if corners_exact is None or not all(
             math.isfinite(_fraction_to_float(coord))
@@ -2307,11 +2317,9 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         tol = 1e-6 * run
         z_tol = 1e-6 * rise
         decl_lo, decl_hi = _span_exact_if_needed(
-            float(origin[axis_idx]), float(geometry["size"][axis_idx])
+            origin[axis_idx], geometry["size"][axis_idx]
         )
-        decl_base, decl_top = _span_exact_if_needed(
-            float(origin[2]), float(geometry["size"][2])
-        )
+        decl_base, decl_top = _span_exact_if_needed(origin[2], geometry["size"][2])
         prev_centre: float | None = None
         prev_z_centre: float | None = None
         prev_z_hi: float | Fraction | None = None
