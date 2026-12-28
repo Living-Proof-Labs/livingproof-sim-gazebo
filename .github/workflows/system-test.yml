@@ -123,7 +123,7 @@ jobs:
 
       - name: Run verify-action with the gazebo simulator and robot
         id: verify
-        uses: Living-Proof-Labs/verify-action@f7ab0a322c551b42d33952e5ad4336cc18d83bd2 # v2.0.20
+        uses: Living-Proof-Labs/verify-action@7353aeecd71fec5d260ee995fa3bc8daec9875ae # v2.0.21
         with:
           commit: ${{ github.event.pull_request.head.sha || github.sha }}
           config: system-test/config.json
