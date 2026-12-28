@@ -3175,17 +3175,19 @@ def sdf_check(path: Path) -> dict:
         errors="replace",
         timeout=60,
     )
+    all_lines = split_ascii_lines(done.stdout) + split_ascii_lines(done.stderr)
+    stripped_lines = [line.strip(" \t") for line in all_lines]
+    has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
+    has_error = any(
+        line in ("Invalid", "Invalid.")
+        or line.startswith(("Error:", "Error [", "Error "))
+        for line in stripped_lines
+    )
     raw_text = done.stdout + done.stderr
     text = raw_text.strip(" \t\r\n")
     return {
         "status": (
-            "PASS"
-            if done.returncode == 0
-            and any(
-                line.strip(" \t") in ("Valid", "Valid.")
-                for line in split_ascii_lines(raw_text)
-            )
-            else "FAIL"
+            "PASS" if done.returncode == 0 and has_valid and not has_error else "FAIL"
         ),
         "method": "gz sdf -k",
         "output": text[-500:],
