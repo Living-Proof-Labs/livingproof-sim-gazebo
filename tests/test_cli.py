@@ -3756,6 +3756,22 @@ def test_render_capture_appends_server_log_on_timeout_and_strips_empty_log(
     assert "camera image. Check OGRE2/EGL" in crash_msg
     assert "physics-only runs.\nGazebo log:\n[Err] EGL init failed" in crash_msg
 
+    sub_calls = []
+
+    def _popen_sub_exit(_cmd, **kwargs):
+        sub_calls.append(kwargs["stdout"])
+        if len(sub_calls) == 1:
+            return _LogProc(None, "[Err] transport down", kwargs["stdout"])
+        return _LogProc(1)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _popen_sub_exit)
+    monkeypatch.setattr(render.time, "monotonic", lambda: 0.0)
+    with pytest.raises(RuntimeError) as sub_info:
+        render.capture(tmp_path / "out.png", 5.0)
+    sub_msg = str(sub_info.value)
+    assert "subscriber stopped repeatedly. Check Gazebo Transport" in sub_msg
+    assert "physics-only runs.\nGazebo log:\n[Err] transport down" in sub_msg
+
     def _popen_empty_exit(_cmd, **_kwargs):
         return _LogProc(1)
 
@@ -3890,6 +3906,31 @@ def test_cli_render_timeout_and_pre_capture_hints(tmp_path, monkeypatch, capsys)
         "before the deadline. Try --timeout 120.\nGazebo log:\n[Wrn] EGL unavailable"
         in timeout_err
     )
+
+    def _timeout_empty(_out, _deadline):
+        raise TimeoutError(
+            "Gazebo camera did not produce a frame before the deadline.\nGazebo log:\n"
+        )
+
+    monkeypatch.setattr(render, "capture", _timeout_empty)
+    assert cli.main() == 124
+    empty_timeout_err = capsys.readouterr().err
+    assert "before the deadline. Try --timeout 120." in empty_timeout_err
+    assert "Gazebo log:" not in empty_timeout_err
+
+    def _crash_with_log(_out, _deadline):
+        raise RuntimeError(
+            "Gazebo stopped before producing a camera image. "
+            "Check OGRE2/EGL libraries (LIBGL_ALWAYS_SOFTWARE=1) or omit "
+            "--render-output for physics-only runs.\n"
+            "Gazebo log:\n[Err] EGL init failed"
+        )
+
+    monkeypatch.setattr(render, "capture", _crash_with_log)
+    assert cli.main() == 2
+    crash_err = capsys.readouterr().err
+    assert "physics-only runs.\nGazebo log:\n[Err] EGL init failed\n" in crash_err
+    assert "EGL init failed." not in crash_err
 
     def _missing_sdf(_out, _deadline):
         raise FileNotFoundError(2, "No such file or directory", ".../models/render.sdf")

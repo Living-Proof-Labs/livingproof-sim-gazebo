@@ -3877,8 +3877,8 @@ def _surface_pose_and_normal_at(
     past the high top corner still falls inside the local face within the
     perpendicular ``1e-3`` m band, that sloped-face snap takes precedence over
     the end-cap branch. Otherwise, poses over a pitched ramp's exposed high end
-    cap (at or past the high top corner within
-    ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m, on or above the ramp's
+    cap (at or past the high top corner, from ``-1e-12`` m for float rounding
+    up to ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m, on or above the ramp's
     bottom face ``rel[2] >= -hz - 1e-6``, and within ``1e-3 + 1e-12`` m of the
     high top edge height, matching ``livingproof-worlds``) snap straight up to
     that edge height with ``+z`` normal when below the edge; poses strictly
@@ -3954,7 +3954,7 @@ def _surface_pose_and_normal_at(
                     along = base[axis_idx] - float(centre[axis_idx])
                     gap = (along - high_top_along) * sign
                     if (
-                        0.0 <= gap <= thickness * abs(sin_t) + _EPS + 1e-12
+                        -1e-12 <= gap <= thickness * abs(sin_t) + _EPS + 1e-12
                         and rel[2] >= -hz - _EPS
                     ):
                         high_z = (

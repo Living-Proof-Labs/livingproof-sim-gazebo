@@ -518,6 +518,13 @@ def main():
         )
         return 124
 
+    def _split_gazebo_log(text: str) -> tuple[str, str]:
+        head, log_sep, log_tail = text.partition("Gazebo log:\n")
+        head = head.rstrip()
+        sep = "" if head.endswith(".") else "."
+        detail = f"\nGazebo log:\n{log_tail}" if log_sep and log_tail.strip() else ""
+        return f"{head}{sep}", detail
+
     def _format_worker_failure(rc: int, stderr_text: str) -> str:
         detail = f": {stderr_text}" if stderr_text else "."
         if rc < 0:
@@ -602,24 +609,20 @@ def main():
             return 128 + exc.number
         except TimeoutError as exc:
             next_timeout = max(120, math.ceil(args.timeout) * 2)
-            head, log_sep, log_tail = str(exc).partition("Gazebo log:\n")
-            head = head.rstrip()
-            sep = "" if head.endswith(".") else "."
-            detail = f"\nGazebo log:\n{log_tail}" if log_sep else ""
+            head_with_sep, detail = _split_gazebo_log(str(exc))
             print(
-                f"Headless camera capture timed out: {head}{sep} "
+                f"Headless camera capture timed out: {head_with_sep} "
                 f"Try --timeout {next_timeout}.{detail}",
                 file=sys.stderr,
             )
             return 124
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
-            exc_text = str(exc)
-            sep = "" if exc_text.endswith(".") else "."
-            if "--render-output" in exc_text:
+            head_with_sep, detail = _split_gazebo_log(str(exc))
+            if "--render-output" in head_with_sep:
                 hint = ""
-            elif "models/render.sdf" in exc_text:
+            elif "models/render.sdf" in head_with_sep:
                 hint = " Check the installed package files (models/render.sdf), then retry."
-            elif "temporary render directory" in exc_text:
+            elif "temporary render directory" in head_with_sep:
                 hint = " Check TMPDIR permissions and free space, then retry."
             else:
                 hint = (
@@ -627,7 +630,7 @@ def main():
                     "or omit --render-output for physics-only runs."
                 )
             print(
-                f"Headless camera capture failed: {exc_text}{sep}{hint}",
+                f"Headless camera capture failed: {head_with_sep}{hint}{detail}",
                 file=sys.stderr,
             )
             return 2

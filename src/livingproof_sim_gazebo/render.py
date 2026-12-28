@@ -115,7 +115,12 @@ def _try_read_complete_frame(
 
 
 def capture(output: Path, deadline: float) -> str:
-    template = (Path(__file__).parent / "models/render.sdf").read_text(encoding="utf-8")
+    try:
+        template = (Path(__file__).parent / "models/render.sdf").read_text(
+            encoding="utf-8"
+        )
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"cannot read models/render.sdf: {exc}") from exc
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"
     if not (deadline > time.monotonic()):
         raise TimeoutError("Gazebo camera did not produce a frame before the deadline")
@@ -199,12 +204,15 @@ def capture(output: Path, deadline: float) -> str:
                     previous_handler = prev_handler
                     signal.signal(number, interrupt)
                     previous[number] = previous_handler
-            with (
-                (root / "server.log").open(
+            try:
+                log = (root / "server.log").open(
                     "w+", encoding="utf-8", errors="replace"
-                ) as log,
-                open(os.devnull, "w", encoding="utf-8") as null,
-            ):
+                )
+            except OSError as exc:
+                raise OSError(
+                    f"cannot prepare temporary render directory: {exc}"
+                ) from exc
+            with log, open(os.devnull, "w", encoding="utf-8") as null:
                 try:
                     _spawn_tracked(
                         lambda newly_blocked: subprocess.Popen(
