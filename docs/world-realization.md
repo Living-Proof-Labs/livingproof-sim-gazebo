@@ -269,7 +269,7 @@ setup and stepping in Gazebo, and loads released `0.4` snapshots from
 worlds (including elevated `spawn-top` starts and a stepped-ramp fixture) in
 Gazebo, plus a generic future `livingproof-world/0.4` identity containing `.`
 and `+` through `gz sdf -k`, stepping, and a synthetic `gz.transport13`
-`/world/<world_name>/set_pose` advertise/request check on an isolated
+`/world/<world_name>/set_pose` topic advertise/subscribe check on an isolated
 `GZ_IP`/`GZ_PARTITION`. Each `PROVENANCE.json` (at a fixture
 directory root or inside a world-version subdirectory) names the
 `livingproof-worlds` tag and commit the specs were copied from. The package does

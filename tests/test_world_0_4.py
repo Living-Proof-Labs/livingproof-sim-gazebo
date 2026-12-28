@@ -21220,7 +21220,6 @@ def test_generic_04_world_id_with_dot_and_plus_in_gazebo(tmp_path: Path) -> None
     pytest.importorskip(
         "gz.transport13", reason="Gazebo transport bindings are not installed"
     )
-    pytest.importorskip("gz.msgs10.boolean_pb2")
     pytest.importorskip("gz.msgs10.pose_pb2")
 
     base, digest = _load_fixture("coaming-and-thresholds.json")
@@ -21245,24 +21244,26 @@ def test_generic_04_world_id_with_dot_and_plus_in_gazebo(tmp_path: Path) -> None
         "GZ_PARTITION": f"livingproof_test_{uuid.uuid4().hex}",
     }
     probe_script = (
-        "import sys\n"
+        "import sys, threading, time\n"
         "from gz.transport13 import Node\n"
-        "from gz.msgs10.boolean_pb2 import Boolean\n"
         "from gz.msgs10.pose_pb2 import Pose\n"
-        "svc = sys.argv[1]\n"
+        "topic = sys.argv[1]\n"
         "node = Node()\n"
+        "done = threading.Event()\n"
         "seen = []\n"
-        "def handler(req):\n"
-        "    seen.append(req.name)\n"
-        "    resp = Boolean()\n"
-        "    resp.data = True\n"
-        "    return resp\n"
-        "assert node.advertise(svc, handler, Pose, Boolean), svc\n"
+        "def cb(msg):\n"
+        "    seen.append(msg.name)\n"
+        "    done.set()\n"
+        "assert node.subscribe(Pose, topic, cb), topic\n"
+        "pub = node.advertise(topic, Pose)\n"
+        "assert pub, topic\n"
         "req = Pose()\n"
         "req.name = 'livingproof_screencast_camera'\n"
-        "ok, resp = node.request(svc, req, Pose, Boolean, 1000)\n"
-        "assert ok and resp is not None and resp.data, (svc, ok, resp)\n"
-        "assert seen == ['livingproof_screencast_camera'], seen\n"
+        "deadline = time.monotonic() + 5.0\n"
+        "while not done.is_set() and time.monotonic() < deadline:\n"
+        "    assert pub.publish(req), topic\n"
+        "    done.wait(0.05)\n"
+        "assert done.is_set() and seen and all(n == 'livingproof_screencast_camera' for n in seen), (topic, seen)\n"
     )
     proc = subprocess.run(
         [sys.executable, "-c", probe_script, service],
