@@ -3593,3 +3593,29 @@ def test_cli_timeout_stderr_worker_hints_and_punctuation(tmp_path, monkeypatch, 
     err = capsys.readouterr().err
     assert f"disk full. Note: render output {render_png} was already written." in err
     assert ".." not in err
+
+
+def test_version_skips_output_path_validation(monkeypatch, capsys):
+    from livingproof_sim_gazebo import cli
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--version",
+            "--output",
+            "/dev/null/no-output.json",
+            "--render-output",
+            "/dev/null/no-output.json",
+        ],
+    )
+    monkeypatch.setattr(
+        cli,
+        "identity",
+        lambda _timeout: {"package": "0.0.0", "engine": "Gazebo Sim, version 8.9.0"},
+    )
+    assert cli.main() == 0
+    out, err = capsys.readouterr()
+    assert err == ""
+    assert json.loads(out)["engine"] == "Gazebo Sim, version 8.9.0"

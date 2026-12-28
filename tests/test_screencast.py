@@ -7528,3 +7528,37 @@ def test_encoder_encode_guards_huge_ints_and_subclasses():
             enc.encode(b"", bad)
         assert "4300 digits" not in str(exc.value)
         assert enc._close_failed is True
+
+
+def test_read_saved_frame_requires_encoder_and_diagnostics_caps_globs_separately(
+    tmp_path, monkeypatch
+):
+    import sys
+
+    import pytest
+
+    from livingproof_sim_gazebo import screencast
+
+    monkeypatch.setitem(sys.modules, "av", None)
+    with pytest.raises(RuntimeError, match="livingproof-sim-gazebo\\[media\\]"):
+        screencast.read_saved_frame(tmp_path / "missing.png")
+
+    home = tmp_path / "home"
+    render_dir = home / ".gz" / "rendering"
+    render_dir.mkdir(parents=True)
+    for idx in range(4):
+        (render_dir / f"render-{idx}.log").write_text(
+            f"WARN render line {idx}\n", encoding="utf-8"
+        )
+    for idx in range(4):
+        (home / ".gz" / f"gz-{idx}.log").write_text(
+            f"ERR gz line {idx}\n", encoding="utf-8"
+        )
+    monkeypatch.setenv("HOME", str(home))
+    diag = screencast.diagnostics(None)
+    assert "render-0.log" in diag
+    assert "render-2.log" in diag
+    assert "render-3.log" not in diag
+    assert "gz-0.log" in diag
+    assert "gz-2.log" in diag
+    assert "gz-3.log" not in diag
