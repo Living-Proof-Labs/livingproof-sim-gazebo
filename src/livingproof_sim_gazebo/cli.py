@@ -198,6 +198,7 @@ def main():
     def _probe_identity(timeout: float) -> tuple[dict[str, str] | None, int]:
         terminated = False
         prev_sigterm = None
+        installed = False
 
         def _handle_sigterm(number, _frame):
             nonlocal terminated
@@ -205,37 +206,39 @@ def main():
             raise KeyboardInterrupt(number)
 
         try:
-            with mask_stop_signals():
-                current = signal.getsignal(signal.SIGTERM)
-                if current is not signal.SIG_IGN:
-                    prev_sigterm = current
-                    signal.signal(signal.SIGTERM, _handle_sigterm)
-            return identity(min(10, timeout)), 0
+            try:
+                with mask_stop_signals():
+                    current = signal.getsignal(signal.SIGTERM)
+                    if current is not signal.SIG_IGN and current is not None:
+                        prev_sigterm = current
+                        signal.signal(signal.SIGTERM, _handle_sigterm)
+                        installed = True
+                return identity(min(10, timeout)), 0
+            except subprocess.TimeoutExpired:
+                if timeout >= 10:
+                    print(
+                        "Deadline expired while checking Gazebo (10s check limit). "
+                        "Check why 'gz sim --version' hung and retry.",
+                        file=sys.stderr,
+                    )
+                else:
+                    next_timeout = max(120, math.ceil(timeout) * 2)
+                    print(
+                        f"Deadline expired while checking Gazebo (timeout {timeout:g}s); "
+                        f"try --timeout {next_timeout}.",
+                        file=sys.stderr,
+                    )
+                return None, 124
+            except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
+                print(
+                    f"Gazebo Harmonic is unavailable: {exc}. Install Gazebo Sim 8 and retry.",
+                    file=sys.stderr,
+                )
+                return None, 2
         except KeyboardInterrupt:
             return None, 143 if terminated else 130
-        except subprocess.TimeoutExpired:
-            if timeout >= 10:
-                print(
-                    "Deadline expired while checking Gazebo (10s check limit). "
-                    "Check why 'gz sim --version' hung and retry.",
-                    file=sys.stderr,
-                )
-            else:
-                next_timeout = max(120, math.ceil(timeout) * 2)
-                print(
-                    f"Deadline expired while checking Gazebo (timeout {timeout:g}s); "
-                    f"try --timeout {next_timeout}.",
-                    file=sys.stderr,
-                )
-            return None, 124
-        except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
-            print(
-                f"Gazebo Harmonic is unavailable: {exc}. Install Gazebo Sim 8 and retry.",
-                file=sys.stderr,
-            )
-            return None, 2
         finally:
-            if prev_sigterm is not None:
+            if installed:
                 with mask_stop_signals():
                     signal.signal(signal.SIGTERM, prev_sigterm)
 
@@ -609,10 +612,16 @@ def main():
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             exc_text = str(exc)
             sep = "" if exc_text.endswith(".") else "."
+            hint = (
+                ""
+                if "--render-output" in exc_text
+                else (
+                    " Check OGRE2/EGL libraries and --render-output permissions, "
+                    "or omit --render-output for physics-only runs."
+                )
+            )
             print(
-                f"Headless camera capture failed: {exc_text}{sep} "
-                "Check OGRE2/EGL libraries and --render-output permissions, or omit "
-                "--render-output for physics-only runs.",
+                f"Headless camera capture failed: {exc_text}{sep}{hint}",
                 file=sys.stderr,
             )
             return 2

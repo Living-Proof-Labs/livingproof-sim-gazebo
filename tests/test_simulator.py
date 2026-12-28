@@ -1365,7 +1365,7 @@ def test_validate_time_span_rejects_overflow_and_uint64_in_all_modes(monkeypatch
     sim._timestep = 0.001
     monkeypatch.setattr(sim_mod, "_check_robots_own_model", lambda _m: None)
 
-    def _fake_install(_world, _own, _start):
+    def _fake_install(_world, _own, _start, *, validated=None):
         sim._period_steps = 1
         sim._timestep = 1e300
 
@@ -4173,7 +4173,7 @@ def test_run_with_robot_reuses_validated_world_snapshot(monkeypatch):
 
     from livingproof_sim_gazebo import simulator as sim_mod
 
-    spec_path = Path("tests/fixtures/worlds-0.4/obstacles.json")
+    spec_path = Path(__file__).parent / "fixtures" / "worlds-0.4" / "obstacles.json"
     raw = spec_path.read_bytes()
     base_spec = json.loads(raw.decode("utf-8"))
     digest = hashlib.sha256(raw).hexdigest()
@@ -4213,9 +4213,14 @@ def test_run_with_robot_reuses_validated_world_snapshot(monkeypatch):
     assert orig_crate["size"][0] == 0.4
 
     fake_robot_cfg = {
-        "mjcf_path": "/tmp/unused.xml",
-        "control_dt_s": 0.02,
+        "format": "mjcf",
+        "path": "/tmp/unused.xml",
+        "sha256": "0" * 64,
         "base_body": "base",
+        "keyframe": None,
+        "actuators": ["a"],
+        "sensors": [],
+        "control_dt_s": 0.02,
     }
 
     class _FakeModel:

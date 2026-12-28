@@ -160,9 +160,11 @@ def add_camera(
     """
     marker = '    <plugin filename="gz-sim-contact-system"'
     missing = [
-        item
-        for item in (marker.strip(), "</world>")
-        if (marker if item != "</world>" else "</world>") not in sdf
+        f"{label} (indentation mismatch)"
+        if label != "</world>" and label in sdf
+        else label
+        for label, needle in ((marker.strip(), marker), ("</world>", "</world>"))
+        if needle not in sdf
     ]
     if missing:
         raise RuntimeError(

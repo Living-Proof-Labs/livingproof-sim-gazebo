@@ -3621,7 +3621,7 @@ def test_version_skips_output_path_validation(monkeypatch, capsys):
     assert json.loads(out)["engine"] == "Gazebo Sim, version 8.9.0"
 
 
-def test_tempdir_and_spawn_errors_give_specific_hints(monkeypatch, capsys):
+def test_tempdir_error_gives_specific_hint(monkeypatch, capsys):
     from livingproof_sim_gazebo import cli
 
     monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
@@ -3636,7 +3636,10 @@ def test_tempdir_and_spawn_errors_give_specific_hints(monkeypatch, capsys):
     assert "TMPDIR" in err
     assert "Install Gazebo Harmonic" not in err
 
-    monkeypatch.undo()
+
+def test_spawn_error_gives_specific_hint(monkeypatch, capsys):
+    from livingproof_sim_gazebo import cli
+
     monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
     monkeypatch.setattr(cli, "identity", lambda _t: {"package": "0.0.0"})
 
@@ -3674,7 +3677,10 @@ def test_stopped_and_bad_output_skip_unused_stderr_tail_read(monkeypatch, capsys
         def wait(self, timeout=None):
             return self.returncode
 
-    monkeypatch.setattr(cli, "signal_process_group", lambda *_a, **_kw: None)
+    def _mark_killed(proc, *_a, **_kw):
+        proc.returncode = -15
+
+    monkeypatch.setattr(cli, "signal_process_group", _mark_killed)
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc(-15))
 
     def _raise_sigint(*_a, **_kw):
@@ -3684,13 +3690,15 @@ def test_stopped_and_bad_output_skip_unused_stderr_tail_read(monkeypatch, capsys
     assert cli.main() == 130
     assert reads == []
 
-    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc(None))
+    killed_proc = _Proc(None)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: killed_proc)
 
     def _raise_limit(*_a, **_kw):
         raise cli.WorkerStdoutLimitError("too big")
 
     monkeypatch.setattr(cli, "read_bounded_worker_stdout", _raise_limit)
     assert cli.main() == 2
+    assert killed_proc.returncode == -15
     assert reads == []
     assert "Re-run with fewer --steps" in capsys.readouterr().err
 

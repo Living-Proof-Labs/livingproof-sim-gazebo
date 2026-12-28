@@ -238,19 +238,23 @@ def capture(output: Path, deadline: float) -> str:
 
                     _spawn_tracked(subscribe)
                     topic_restarts = 0
+
+                    def _augment_frame_timeout(exc: TimeoutError) -> TimeoutError:
+                        log.flush()
+                        tail = read_tail_text(root / "server.log").strip()
+                        if tail and "before the deadline" in str(exc):
+                            return TimeoutError(
+                                "Gazebo camera did not produce a frame before the deadline. "
+                                f"Gazebo log:\n{tail}"
+                            )
+                        return exc
+
                     while deadline > time.monotonic():
                         try:
                             digest = _try_read_complete_frame(frames, output, deadline)
-                        except TimeoutError:
-                            log.flush()
-                            tail = read_tail_text(root / "server.log").strip()
+                        except TimeoutError as exc:
                             cleaning_up = True
-                            if tail:
-                                raise TimeoutError(
-                                    "Gazebo camera did not produce a frame before the deadline. "
-                                    f"Gazebo log:\n{tail}"
-                                ) from None
-                            raise
+                            raise _augment_frame_timeout(exc) from None
                         if digest is not None:
                             cleaning_up = True
                             return digest
@@ -259,16 +263,9 @@ def capture(output: Path, deadline: float) -> str:
                                 digest = _try_read_complete_frame(
                                     frames, output, deadline, allow_wait=False
                                 )
-                            except TimeoutError:
-                                log.flush()
-                                tail = read_tail_text(root / "server.log").strip()
+                            except TimeoutError as exc:
                                 cleaning_up = True
-                                if tail:
-                                    raise TimeoutError(
-                                        "Gazebo camera did not produce a frame before the deadline. "
-                                        f"Gazebo log:\n{tail}"
-                                    ) from None
-                                raise
+                                raise _augment_frame_timeout(exc) from None
                             if digest is not None:
                                 cleaning_up = True
                                 return digest

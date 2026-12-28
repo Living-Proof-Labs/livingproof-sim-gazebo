@@ -23455,11 +23455,12 @@ def test_exposed_high_end_cap_above_does_not_suppress_second_ramp():
 def test_exposed_high_end_cap_outer_boundary_rounding_and_tiny_pitch_tolerance():
     radius = 0.1
     ext = {"probe": {"radius": radius}}
+    fixtures_root = Path(__file__).parent / "fixtures" / "worlds-0.4" / "released"
     for rel_path in (
-        "tests/fixtures/worlds-0.4/released/ramp-ada/0.1.0/world.json",
-        "tests/fixtures/worlds-0.4/released/ramp-industrial/0.1.0/world.json",
+        fixtures_root / "ramp-ada" / "0.1.0" / "world.json",
+        fixtures_root / "ramp-industrial" / "0.1.0" / "world.json",
     ):
-        world = json.loads(Path(rel_path).read_text(encoding="utf-8"))
+        world = json.loads(rel_path.read_text(encoding="utf-8"))
         ramp = next(g for g in world["geometry"] if realization.is_pitched_ramp(g))
         axis_idx = realization._axis_index(ramp)
         length, _width, thickness = (float(v) for v in ramp["size"])
@@ -23528,7 +23529,7 @@ def test_robot_worker_main_validates_argv_meta_regular_file_and_geometry(
     link_meta = tmp_path / "link.json"
     link_meta.symlink_to(real_meta)
     monkeypatch.setattr(sys, "argv", ["_robot_worker", str(sdf), str(link_meta)])
-    with pytest.raises((OSError, ValueError), match="symlink|regular"):
+    with pytest.raises((OSError, ValueError), match="symbolic links|symlink|regular"):
         rw.main()
 
     for bad_meta, match in (
