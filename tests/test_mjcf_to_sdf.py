@@ -8226,6 +8226,42 @@ def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path)
         ),
         (
             (
+                '<mujoco><default><general timeconst="0.2"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><position name="p" joint="j" kp="10"/></actuator></mujoco>'
+            ),
+            "timeconst",
+        ),
+        (
+            (
+                '<mujoco><default><general dynprm="0.2 0 0"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><velocity name="v" joint="j" kv="5"/></actuator></mujoco>'
+            ),
+            "dynprm",
+        ),
+        (
+            (
+                "<mujoco>"
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j" timeconst="0.2"/></actuator></mujoco>'
+            ),
+            "timeconst",
+        ),
+        (
+            (
+                "<mujoco>"
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j" dynprm="0.2 0 0"/></actuator></mujoco>'
+            ),
+            "dynprm",
+        ),
+        (
+            (
                 '<mujoco><default><position biastype="muscle"/>'
                 '<general biastype="none"/></default>'
                 '<worldbody><body name="base"><freejoint/><body name="c">'
@@ -8248,8 +8284,33 @@ def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path)
             _translate_xml(
                 tmp_path,
                 bad_default_xml,
-                actuators=["v" if 'name="v"' in bad_default_xml else "p"],
+                actuators=[
+                    "m"
+                    if 'name="m"' in bad_default_xml
+                    else ("v" if 'name="v"' in bad_default_xml else "p")
+                ],
             )
+
+    xml_motor_general_dyn = """
+    <mujoco>
+      <default>
+        <general dyntype="filter" timeconst="0.2" dynprm="0.2 0 0"/>
+      </default>
+      <worldbody>
+        <body name="base">
+          <freejoint/>
+          <body name="c">
+            <joint name="j" type="hinge" axis="0 1 0"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="m" joint="j"/>
+      </actuator>
+    </mujoco>
+    """
+    tr_motor_dyn = _translate_xml(tmp_path, xml_motor_general_dyn, actuators=["m"])
+    assert [a["name"] for a in tr_motor_dyn.actuators] == ["m"]
 
     xml_dup_sensor = """
     <mujoco>

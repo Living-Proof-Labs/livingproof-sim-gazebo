@@ -187,6 +187,38 @@ def parser():
 
 def main():
     args = parser().parse_args()
+
+    def _probe_identity(timeout: float) -> tuple[dict[str, str] | None, int]:
+        try:
+            return identity(min(10, timeout)), 0
+        except subprocess.TimeoutExpired:
+            if timeout >= 10:
+                print(
+                    "Deadline expired while checking Gazebo (10s check limit). "
+                    "Check why 'gz sim --version' hung and retry.",
+                    file=sys.stderr,
+                )
+            else:
+                next_timeout = max(120, math.ceil(timeout) * 2)
+                print(
+                    f"Deadline expired while checking Gazebo (timeout {timeout:g}s); "
+                    f"try --timeout {next_timeout}.",
+                    file=sys.stderr,
+                )
+            return None, 124
+        except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
+            print(
+                f"Gazebo Harmonic is unavailable: {exc}. Install Gazebo Sim 8 and retry.",
+                file=sys.stderr,
+            )
+            return None, 2
+
+    if args.version:
+        metadata, rc = _probe_identity(args.timeout)
+        if rc != 0:
+            return rc
+        print(json.dumps(metadata))
+        return 0
     if args.output and args.render_output:
         try:
             collision = args.output.resolve() == args.render_output.resolve()
@@ -252,32 +284,9 @@ def main():
             print(error, file=sys.stderr)
             return 2
     started = time.monotonic()
-    try:
-        metadata = identity(min(10, args.timeout))
-    except subprocess.TimeoutExpired:
-        if args.timeout >= 10:
-            print(
-                "Deadline expired while checking Gazebo (10s check limit). "
-                "Check why 'gz sim --version' hung and retry.",
-                file=sys.stderr,
-            )
-        else:
-            next_timeout = max(120, math.ceil(args.timeout) * 2)
-            print(
-                f"Deadline expired while checking Gazebo (timeout {args.timeout:g}s); "
-                f"try --timeout {next_timeout}.",
-                file=sys.stderr,
-            )
-        return 124
-    except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
-        print(
-            f"Gazebo Harmonic is unavailable: {exc}. Install Gazebo Sim 8 and retry.",
-            file=sys.stderr,
-        )
-        return 2
-    if args.version:
-        print(json.dumps(metadata))
-        return 0
+    metadata, rc = _probe_identity(args.timeout)
+    if rc != 0:
+        return rc
     world = Path(__file__).parent / "models/falling.sdf"
     remaining = args.timeout - (time.monotonic() - started)
     if remaining <= 0:

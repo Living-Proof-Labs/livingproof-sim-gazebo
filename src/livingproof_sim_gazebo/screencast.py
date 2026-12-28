@@ -6,9 +6,11 @@ The trial world then gets a camera sensor rendered by OGRE2 (software rendering 
 fine, no GPU needed) and the robot worker moves that camera to follow the robot's
 base, reads the camera images over Gazebo Transport and encodes them.
 
-Frames are stamped with simulation time, so the video plays at simulation speed
-whatever the control period. The parameters match the MuJoCo screencast and the
-livingproof-reporter video contract: 640x480, 25 fps, VP9, yuv420p, `video/webm`.
+Frames are stamped with the triggering control-step simulation time (`time_s`,
+rather than the camera header stamp; Transport misses reuse the newest saved PNG),
+so the video tracks simulation speed whatever the control period. The parameters
+match the MuJoCo screencast and the livingproof-reporter video contract: 640x480,
+25 fps, VP9, yuv420p, `video/webm`.
 
 Encoding needs PyAV, which is in the optional `media` extra
 (`livingproof-sim-gazebo[media]`) and ships in the livingproof image. It is imported
@@ -1029,7 +1031,7 @@ def saved_frames(directory: Path) -> list[Path]:
 
 def read_saved_frame(path: Path) -> bytes | None:
     """RGB bytes of a saved camera PNG, or None if it is incomplete."""
-    import av
+    av = require_encoder()
 
     try:
         raw_png = read_regular_file_bytes(
@@ -1142,9 +1144,9 @@ def diagnostics(
         parts.append(f"saved_frames={names[:8]} count={len(names)}")
     logs: list[Path] = []
     if home:
-        logs.extend(sorted(Path(home).glob(".gz/rendering/*.log")))
-        logs.extend(sorted(Path(home).glob(".gz/*.log")))
-    for log in logs[:3]:
+        logs.extend(sorted(Path(home).glob(".gz/rendering/*.log"))[:3])
+        logs.extend(sorted(Path(home).glob(".gz/*.log"))[:3])
+    for log in logs:
         text = read_tail_text(log, max_bytes=65536, limit=65536)
         if not text:
             continue

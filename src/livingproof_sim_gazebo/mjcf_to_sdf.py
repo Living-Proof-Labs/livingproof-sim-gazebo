@@ -893,7 +893,7 @@ def _actuator_attrs(
     def _merge_default_actuator(tag: str, entry_attrs: dict[str, str]) -> None:
         if tag == "general" and is_shortcut:
             overridden = (
-                ("biastype", "gaintype", "dyntype")
+                ("biastype", "gaintype", "dyntype", "timeconst", "dynprm")
                 if element.tag == "motor"
                 else ("biastype", "gaintype")
             )
