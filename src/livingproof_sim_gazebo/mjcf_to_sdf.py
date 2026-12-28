@@ -1671,11 +1671,17 @@ def translate_robot(
 ) -> TranslatedRobot:
     """Validate and translate robot_model (MJCF) into SDF 1.9 XML + metadata."""
     fmt = robot_model.get("format")
-    if fmt != "mjcf":
+    if type(fmt) is not str or fmt != "mjcf":
         raise ContractValidationError(
             f"Gazebo supports only 'mjcf' robot models, got {fmt!r}.", key="robot_model"
         )
-    model_path = Path(robot_model["path"])
+    raw_path = robot_model["path"]
+    if type(raw_path) is not str:
+        raise ContractValidationError(
+            f"robot model path must be a plain string, got {type(raw_path).__name__}.",
+            key="robot_model",
+        )
+    model_path = Path(raw_path)
     try:
         raw_model = read_regular_file_bytes(
             model_path, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=True
@@ -1688,11 +1694,17 @@ def translate_robot(
         raise ContractValidationError(
             f"cannot read robot model file {model_path}: {exc}", key="robot_model"
         ) from None
+    expected_sha = robot_model["sha256"]
+    if type(expected_sha) is not str:
+        raise ContractValidationError(
+            f"robot model sha256 must be a plain string, got {type(expected_sha).__name__}.",
+            key="robot_model",
+        )
     actual_sha = hashlib.sha256(raw_model).hexdigest()
-    if actual_sha != robot_model["sha256"]:
+    if actual_sha != expected_sha:
         raise ContractValidationError(
             f"robot model sha256 mismatch for {model_path}: expected "
-            f"{robot_model['sha256']}, got {actual_sha}.",
+            f"{expected_sha}, got {actual_sha}.",
             key="robot_model",
         )
 
@@ -1885,6 +1897,11 @@ def translate_robot(
                     all_world_body_names.add(bname)
 
     base_name = robot_model["base_body"]
+    if type(base_name) is not str:
+        raise ContractValidationError(
+            f"robot model base_body must be a plain string, got {type(base_name).__name__}.",
+            key="robot_model",
+        )
     base_el, base_inherited_class, base_ancestors = _find_body_with_ancestors(
         root, base_name, model_path
     )
@@ -2038,14 +2055,21 @@ def translate_robot(
                 )
             actuator_elements.append(act_el)
 
+    requested_act_names: list[str] = []
     requested_act_set: set[str] = set()
     for aname in robot_model["actuators"]:
+        if type(aname) is not str:
+            raise ContractValidationError(
+                f"robot model actuator name must be a plain string, got {type(aname).__name__}.",
+                key="robot_model",
+            )
         if aname in requested_act_set:
             raise ContractValidationError(
                 f"duplicate actuator {aname!r} in robot_model.",
                 key="robot_model",
             )
         requested_act_set.add(aname)
+        requested_act_names.append(aname)
     supported_actuator_kinds = ("motor", "position", "velocity")
     seen_mjcf_actuator_names: set[str] = set()
     joint_effort_by_joint: dict[str, float] = {}
@@ -2753,7 +2777,7 @@ def translate_robot(
         }
 
     requested_actuators: list[dict[str, Any]] = []
-    for aname in robot_model["actuators"]:
+    for aname in requested_act_names:
         if aname not in actuators_by_name:
             raise ContractValidationError(
                 f"actuator {aname!r} not found in MJCF {model_path}.", key="robot_model"
@@ -2773,14 +2797,21 @@ def translate_robot(
         "local_quat": [1.0, 0.0, 0.0, 0.0],
     }
 
+    requested_sensor_names: list[str] = []
     requested_sensor_set: set[str] = set()
     for sname in robot_model["sensors"]:
+        if type(sname) is not str:
+            raise ContractValidationError(
+                f"robot model sensor name must be a plain string, got {type(sname).__name__}.",
+                key="robot_model",
+            )
         if sname in requested_sensor_set:
             raise ContractValidationError(
                 f"duplicate sensor {sname!r} in robot_model.",
                 key="robot_model",
             )
         requested_sensor_set.add(sname)
+        requested_sensor_names.append(sname)
     seen_sensor_names: set[str] = set()
     sensors_by_name: dict[str, dict[str, Any]] = {}
     for sensor_block in root.findall("sensor"):
@@ -2903,7 +2934,7 @@ def translate_robot(
                     sensors_by_name[sname] = rf_entry
 
     requested_sensors: list[dict[str, Any]] = []
-    for sname in robot_model["sensors"]:
+    for sname in requested_sensor_names:
         if sname not in sensors_by_name:
             raise ContractValidationError(
                 f"sensor {sname!r} not found or unsupported in MJCF {model_path}.",
@@ -2979,6 +3010,11 @@ def translate_robot(
 
     keyframe_name = robot_model.get("keyframe")
     if keyframe_name is not None:
+        if type(keyframe_name) is not str:
+            raise ContractValidationError(
+                f"robot model keyframe must be a plain string, got {type(keyframe_name).__name__}.",
+                key="robot_model",
+            )
         key_el = None
         seen_keyframe_names: set[str] = set()
         for kf_block in root.findall("keyframe"):

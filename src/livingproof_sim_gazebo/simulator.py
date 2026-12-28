@@ -835,7 +835,7 @@ class GazeboSimulator:
             described_snapshot = _snapshot_mappings(described)
             _check_robots_own_model(described_snapshot)
             own = _copy_robot_model(described_snapshot)
-            if own != self._robot_model:
+            if not _strict_equal(own, self._robot_model):
                 assert self._world is not None
                 self._install(
                     self._world,
@@ -972,12 +972,17 @@ class GazeboSimulator:
                             if not Decimal.is_finite(v):
                                 v = Decimal("NaN")
                             else:
+                                is_neg = Decimal.is_signed(v)
                                 try:
-                                    v = float(v)
-                                except OverflowError:
-                                    v = Decimal("1E+400")
+                                    f_val = float(v)
                                 except ValueError:
                                     v = Decimal("NaN")
+                                else:
+                                    v = (
+                                        f_val
+                                        if math.isfinite(f_val)
+                                        else Decimal("-1E+400" if is_neg else "1E+400")
+                                    )
                         elif (
                             isinstance(v, numbers.Real)
                             and not isinstance(v, bool)
@@ -1070,6 +1075,8 @@ def _snapshot_mappings(value: Any) -> Any:
             stack_pos[obj_id] = depth
             try:
                 for k, v in raw.items():
+                    if isinstance(k, str) and type(k) is not str:
+                        raise ValueError("mapping keys must be plain strings")
                     snap_k = _walk(k, depth + 1) if isinstance(k, tuple) else k
                     out[snap_k] = _walk(v, depth + 1)
             finally:
@@ -1141,6 +1148,45 @@ def _snapshot_mappings(value: Any) -> Any:
         return _walk(value, 0)
     except RecursionError as exc:
         raise ValueError("container nesting depth exceeded") from exc
+
+
+def _strict_equal(left: Any, right: Any) -> bool:
+    """Compare JSON-like structures with exact types so subclasses cannot spoof equality."""
+    if type(left) is not type(right):
+        return False
+    t = type(left)
+    if t is dict:
+        if len(left) != len(right):
+            return False
+        for k, v in dict.items(left):
+            if k not in right:
+                return False
+            if not _strict_equal(v, dict.__getitem__(right, k)):
+                return False
+        return True
+    if t is list:
+        return len(left) == len(right) and all(
+            _strict_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if t is tuple:
+        return len(left) == len(right) and all(
+            _strict_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if t is bool:
+        return left is right
+    if t is int:
+        return int.__eq__(left, right)
+    if t is float:
+        return float.__eq__(left, right)
+    if t is str:
+        return str.__eq__(left, right)
+    if t is Decimal:
+        if not Decimal.is_finite(left) or not Decimal.is_finite(right):
+            return False
+        return Decimal.__eq__(left, right)
+    if isinstance(left, (str, int, float, Decimal)):
+        return False
+    return bool(left == right)
 
 
 def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:

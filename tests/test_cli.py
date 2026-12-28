@@ -4341,3 +4341,53 @@ def test_read_tail_text_utf8_split_probe_double_signal_and_render_exit_stack(
     with pytest.raises(KeyboardInterrupt, match="null open interrupted"):
         render.capture(tmp_path / "out.png", float("inf"))
     assert close_masks == [1]
+
+
+def test_render_output_path_substrings_do_not_misroute_hints(
+    tmp_path, monkeypatch, capsys
+):
+    from livingproof_sim_gazebo import cli, render
+
+    class _Proc:
+        stdout = None
+        stderr = None
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    payload = json.dumps({"steps": [{"step": 0, "time_s": 0.0, "z": 1.0}]})
+    monkeypatch.setattr(cli, "identity", lambda _t: {"package": "0.0.0"})
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc())
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: payload)
+    monkeypatch.setattr(cli, "_validate_evidence", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        render,
+        "capture",
+        lambda out, _deadline: (_ for _ in ()).throw(
+            PermissionError(13, "Permission denied", str(out))
+        ),
+    )
+    for filename in (
+        "models/render.sdf.png",
+        "my--render-output.png",
+        "temporary render directory.png",
+        "null device.png",
+        "models/render.sdf",
+    ):
+        target = tmp_path / filename
+        target.parent.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(
+            cli.sys,
+            "argv",
+            ["livingproof-sim-gazebo", "--steps", "1", "--render-output", str(target)],
+        )
+        assert cli.main() == 2
+        err = capsys.readouterr().err
+        assert "Check OGRE2/EGL libraries and --render-output permissions" in err
+        assert "Check the installed package files" not in err
+        assert "TMPDIR permissions" not in err
+        assert "system null device" not in err

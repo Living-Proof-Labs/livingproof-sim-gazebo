@@ -5000,3 +5000,140 @@ def test_target_normalization_snapshot_hardening_steps_and_timeout(
         match=rf"timed out after {sim_mod.STEP_TIMEOUT_S:.0f}s \(category=worker_timeout\)",
     ):
         sess.step({})
+
+
+def test_snapshot_rejects_str_subclass_keys_strict_equal_and_decimal_overflow(
+    monkeypatch,
+):
+    from decimal import Decimal
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    class _FlipStrKey(str):
+        def __new__(cls, v):
+            obj = super().__new__(cls, v)
+            obj.calls = 0
+            return obj
+
+        def __hash__(self):
+            return super().__hash__()
+
+        def __eq__(self, other):
+            self.calls += 1
+            return super().__eq__(other) if self.calls <= 1 else False
+
+    with pytest.raises(ValueError, match="plain strings"):
+        sim_mod._snapshot_mappings({"name": "t", _FlipStrKey("steps"): 5})
+
+    class _BypassSha(str):
+        def __eq__(self, _other):
+            return True
+
+        def __ne__(self, _other):
+            return False
+
+    class _IntSub(int):
+        def __eq__(self, _other):
+            return True
+
+    assert not sim_mod._strict_equal(
+        {"sha256": _BypassSha("0" * 64)}, {"sha256": "f" * 64}
+    )
+    assert not sim_mod._strict_equal({"n": _IntSub(1)}, {"n": 1})
+    assert not sim_mod._strict_equal({"flag": True}, {"flag": 1})
+    assert not sim_mod._strict_equal({"d": Decimal("sNaN")}, {"d": Decimal("sNaN")})
+    assert sim_mod._strict_equal(
+        {
+            "sha256": "a" * 64,
+            "actuators": ["j1"],
+            "k": (1, 2),
+            "flag": True,
+            "dt": 0.02,
+            "d": Decimal("1.5"),
+        },
+        {
+            "sha256": "a" * 64,
+            "actuators": ["j1"],
+            "k": (1, 2),
+            "flag": True,
+            "dt": 0.02,
+            "d": Decimal("1.5"),
+        },
+    )
+
+    class _SubDec(Decimal):
+        pass
+
+    seen_targets = []
+
+    def _capture_validate(targets, _model):
+        seen_targets.append(dict(targets))
+        raise ContractValidationError("stop", key="targets")
+
+    monkeypatch.setattr(sim_mod, "validate_targets", _capture_validate)
+    sim = sim_mod.GazeboSimulator()
+    sim._ready = True
+    sim._robot_model = {"actuators": ["hip"]}
+    sim._period_steps = 1
+    sim._timestep = 0.002
+    sim._translated = type(
+        "_T",
+        (),
+        {
+            "model_name": "bot",
+            "base_body": "base",
+            "joints": ["hip"],
+            "actuators": [],
+            "sensors": [],
+            "colliders": [],
+            "initial_joint_positions": {},
+            "initial_actuator_targets": {},
+            "initial_link_states": {},
+            "initial_base_pose": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        },
+    )()
+    sim._sdf = "<sdf/>"
+    sim._world = {"id": "w"}
+    sim._media_dir = None
+
+    class _FakeSession:
+        returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def read_observation(self):
+            return {
+                "base_pose": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                "joints": {},
+                "sensors": {},
+                "contacts": [],
+            }
+
+        def step(self, _targets):
+            raise AssertionError("should not step")
+
+    monkeypatch.setattr(
+        sim_mod, "_open_robot_session", lambda *_a, **_kw: _FakeSession()
+    )
+    monkeypatch.setattr(sim_mod, "validate_values", lambda _v: None)
+
+    for raw_dec, expected in (
+        (_SubDec("1E+400"), Decimal("1E+400")),
+        (_SubDec("-1E+400"), Decimal("-1E+400")),
+    ):
+        robot = type(
+            "_R",
+            (),
+            {
+                "model": lambda self: None,
+                "control": lambda self, _s, _c, d=raw_dec: {"hip": d},
+            },
+        )()
+        with pytest.raises(ContractValidationError, match="stop"):
+            sim._execute_robot(1, {}, robot)
+        assert type(seen_targets[-1]["hip"]) is Decimal
+        assert seen_targets[-1]["hip"] == expected

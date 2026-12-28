@@ -18,7 +18,7 @@ bounded navigation exception to dependency pinning.
 ## Build
 
 Run `task setup` on a Docker host or in the prepared development container.
-Save [`brand.css` from the pinned Docs Theme release](https://github.com/Living-Proof-Labs/living-proof-labs.github.io/blob/v2.9.0/brand/docs/brand.css)
+Save [`brand.css` from the pinned Docs Theme release](https://github.com/Living-Proof-Labs/living-proof-labs.github.io/blob/v2.9.7/brand/docs/brand.css)
 as `artifacts/docs-brand.css`, then run `task docs`. CI stages the same stylesheet automatically.
 
 The `tooling` development environment uses the digest-pinned multi-arch `ghcr.io/living-proof-labs/livingproof-gazebo` image so `tools/install-gazebo-apt.sh` skips `snapshot.ubuntu.com` downloads when the image marker matches `tools/ubuntu-snapshot.pin` and the architecture and `gz.math7`/`gz.sim8` import cleanly, and falls back to installing the locked Ubuntu packages from that dated snapshot on any marker mismatch or missing binding (without `--allow-downgrades`). Refresh `docker/gazebo/` in `Living-Proof-Labs/livingproof` after a snapshot bump to restore the zero-download fast path. That pin, `compose.yaml` (`packaging`), and the lock headers must agree on `DEVELOPMENT_IMAGE`. A scheduled workflow may propose a bump as a draft pull request; it is the second writer for snapshot IDs and never writes to `main`. `task docs:reference` refreshes the actual command and Task references;
@@ -51,7 +51,7 @@ and builds the latest published release manual as the root site, and overlays op
 request previews at `pr/<number>/`, matching pull request scenario reports at
 `pr/<number>/scenarios/` (only when that pull request also has an active `pr/<number>/`
 preview for the same head commit), and default-branch scenario reports at `scenarios/`
-via `publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.9.0`).
+via `publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.9.7`).
 `release.yml` uses the same overlay configuration so subsequent release deploys re-apply
 the latest unexpired default-branch `scenarios.yml` artifact (and open pull request
 previews and scenario overlays). Within a single commit SHA and branch, `scenarios.yml`

@@ -8509,3 +8509,65 @@ def test_robot_worker_safe_exact_vec_and_actuatorfrcrange_hardening():
                     }
                 ],
             )
+
+
+def test_translate_robot_rejects_str_subclasses_for_robot_model_fields(tmp_path):
+    class _BypassSha(str):
+        def __eq__(self, _other):
+            return True
+
+        def __ne__(self, _other):
+            return False
+
+    xml = tmp_path / "bot.xml"
+    xml.write_text(
+        """
+        <mujoco model="bot">
+          <worldbody>
+            <body name="base" pos="0 0 0.5">
+              <freejoint/>
+              <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+              <geom type="sphere" size="0.1"/>
+              <body name="leg" pos="0 0 -0.1">
+                <joint name="j" type="hinge" axis="0 1 0" range="-1 1"/>
+                <inertial pos="0 0 0" mass="0.5" diaginertia="0.05 0.05 0.05"/>
+                <geom type="sphere" size="0.05"/>
+              </body>
+            </body>
+          </worldbody>
+          <actuator>
+            <motor name="a" joint="j" ctrlrange="-1 1"/>
+          </actuator>
+          <sensor>
+            <jointpos name="s" joint="j"/>
+          </sensor>
+          <keyframe>
+            <key name="home" qpos="0 0 0.5 1 0 0 0 0" ctrl="0"/>
+          </keyframe>
+        </mujoco>
+        """,
+        encoding="utf-8",
+    )
+    sha = hashlib.sha256(xml.read_bytes()).hexdigest()
+    base_model = {
+        "format": "mjcf",
+        "path": str(xml),
+        "sha256": sha,
+        "base_body": "base",
+        "keyframe": "home",
+        "actuators": ["a"],
+        "sensors": ["s"],
+        "control_dt_s": 0.02,
+    }
+    cases = [
+        {**base_model, "format": _BypassSha("mock")},
+        {**base_model, "path": _BypassSha(str(xml))},
+        {**base_model, "sha256": _BypassSha("0" * 64)},
+        {**base_model, "base_body": _BypassSha("base")},
+        {**base_model, "actuators": [_BypassSha("a")]},
+        {**base_model, "sensors": [_BypassSha("s")]},
+        {**base_model, "keyframe": _BypassSha("home")},
+    ]
+    for model in cases:
+        with pytest.raises(ContractValidationError):
+            translate_robot(model)

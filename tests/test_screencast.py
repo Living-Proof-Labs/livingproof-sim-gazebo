@@ -7790,3 +7790,206 @@ def test_encoder_and_recorder_init_mask_stop_signals_during_open_and_cleanup(
             sdf, {"media_dir": str(tmp_path), "file_name": "x.webm", "period_s": -1.0}
         )
     assert rec_events == [("abort", 1)]
+
+
+def test_encoder_cleanup_and_robot_finish_teardown_mask_stop_signals(
+    tmp_path, monkeypatch
+):
+    import contextlib
+    import os
+    import signal
+    import stat
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    depth = [0]
+
+    @contextlib.contextmanager
+    def _track_mask():
+        depth[0] += 1
+        try:
+            yield
+        finally:
+            depth[0] -= 1
+
+    monkeypatch.setattr(screencast, "mask_stop_signals", _track_mask)
+
+    # 1. Encoder.__init__ second try block aborts under mask_stop_signals().
+    class _FailStreamContainer:
+        def add_stream(self, *_a, **_kw):
+            raise RuntimeError("boom")
+
+        def close(self):
+            pass
+
+    abort_depths = []
+    orig_abort = screencast.Encoder.abort
+
+    def _spy_abort(self):
+        abort_depths.append(depth[0])
+        return orig_abort(self)
+
+    fake_av = types.SimpleNamespace(open=lambda *_a, **_kw: _FailStreamContainer())
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    monkeypatch.setattr(screencast.Encoder, "abort", _spy_abort)
+    with pytest.raises(RuntimeError, match="cannot start the trial screencast: boom"):
+        screencast.Encoder(tmp_path, "clip.webm")
+    assert abort_depths == [1]
+    assert not any(p.name.endswith(".partial") for p in tmp_path.iterdir())
+    monkeypatch.setattr(screencast.Encoder, "abort", orig_abort)
+
+    # 2. Encoder.__init__ unlinks only matching regular inode if os.fstat raises after mkstemp.
+    for use_dir_fd in (True, False):
+        sub = tmp_path / ("dirfd" if use_dir_fd else "nodirfd")
+        sub.mkdir()
+        monkeypatch.setattr(screencast, "_SUPPORTS_DIR_FD", use_dir_fd)
+        real_fstat = os.fstat
+        fstat_calls = [0]
+        fstat_depths = []
+        unlink_calls = []
+        real_unlink = os.unlink
+
+        def _fail_first_partial_fstat(
+            fd, _rf=real_fstat, _fc=fstat_calls, _fd=fstat_depths
+        ):
+            st = _rf(fd)
+            if stat.S_ISREG(st.st_mode):
+                _fd.append(depth[0])
+                _fc[0] += 1
+                if _fc[0] == 1:
+                    raise OSError("partial fstat failed")
+            return st
+
+        def _spy_unlink(path, *args, _ru=real_unlink, _uc=unlink_calls, **kwargs):
+            _uc.append((path, kwargs.get("dir_fd")))
+            return _ru(path, *args, **kwargs)
+
+        monkeypatch.setattr(screencast.os, "fstat", _fail_first_partial_fstat)
+        monkeypatch.setattr(screencast.os, "unlink", _spy_unlink)
+        with pytest.raises(OSError, match="partial fstat failed"):
+            screencast.Encoder(sub, "clip.webm")
+        assert fstat_depths[0] >= 1
+        assert len(unlink_calls) == 1
+        assert not any(p.name.endswith(".partial") for p in sub.iterdir())
+        monkeypatch.setattr(screencast.os, "fstat", real_fstat)
+        monkeypatch.setattr(screencast.os, "unlink", real_unlink)
+
+    # 3. Encoder.finish() error/finally cleanup and Encoder.abort() mask signals.
+    enc_dir = tmp_path / "finish_abort"
+    enc_dir.mkdir()
+    monkeypatch.setattr(screencast, "_SUPPORTS_DIR_FD", False)
+    enc = screencast.Encoder.__new__(screencast.Encoder)
+    enc._directory = enc_dir
+    enc.name = "clip.webm"
+    enc.frames = 0
+    enc._last_pts = -1
+    enc._dir_fd = None
+    enc._dir_stat = None
+    enc._dir_lstat = None
+    enc._promoted_path = None
+    enc._promoted_stat = None
+    enc._close_failed = False
+    p = enc_dir / ".lp-sc-test.partial"
+    p.write_bytes(b"data")
+    st = os.lstat(p)
+    enc._partial = p
+    enc._partial_name = p.name
+    enc._partial_stat = (st.st_dev, st.st_ino)
+    enc._owns_partial = True
+    enc._partial_fh = p.open("r+b")
+    enc._stream = None
+    enc._container = types.SimpleNamespace(
+        encode=lambda _f=None: [],
+        close=lambda: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    unlink_depths = []
+    orig_unlink_owned = enc._unlink_owned_partial
+
+    def _spy_unlink_owned():
+        unlink_depths.append(depth[0])
+        return orig_unlink_owned()
+
+    enc._unlink_owned_partial = _spy_unlink_owned
+    with pytest.raises(KeyboardInterrupt):
+        enc.finish()
+    assert unlink_depths and all(d >= 1 for d in unlink_depths)
+
+    p2 = enc_dir / ".lp-sc-abort.partial"
+    p2.write_bytes(b"data")
+    st2 = os.lstat(p2)
+    enc._partial = p2
+    enc._partial_name = p2.name
+    enc._partial_stat = (st2.st_dev, st2.st_ino)
+    enc._owns_partial = True
+    enc._partial_fh = p2.open("r+b")
+    enc._close_failed = False
+    enc._container = types.SimpleNamespace(close=lambda: None)
+    unlink_depths.clear()
+    enc.abort()
+    assert unlink_depths and all(d >= 1 for d in unlink_depths)
+
+    # 4. ScreencastRecorder.finish() calls _run_teardown() while still inside mask_stop_signals()
+    #    so a SIGTERM arriving during write_atomic_bytes cannot abort a committed trial.
+    rec_dir = tmp_path / "rec"
+    rec_dir.mkdir()
+    result_path = rec_dir / "media.json"
+    rec = rw.ScreencastRecorder.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._paused_server_started = False
+    rec._sc = screencast
+    rec._result_path = result_path
+    rec._encoder = types.SimpleNamespace(
+        name="clip.webm",
+        frames=1,
+        _directory=rec_dir,
+        _promoted_path=rec_dir / "clip.webm",
+        _promoted_stat=(1, 2),
+        _dir_stat=None,
+        _dir_lstat=None,
+        finish=lambda: {
+            "role": "video",
+            "path": "clip.webm",
+            "media_type": screencast.MEDIA_TYPE,
+            "codec": screencast.CODEC,
+            "sha256": "a" * 64,
+            "bytes": 1,
+            "width": screencast.WIDTH,
+            "height": screencast.HEIGHT,
+            "frames": 1,
+            "duration_s": 0.04,
+        },
+        abort=lambda: None,
+    )
+    (rec_dir / "clip.webm").write_bytes(b"v")
+    rec._feed = types.SimpleNamespace(
+        latest=lambda: (0.0, object()), close=lambda: None
+    )
+    rec._mover = None
+    rec._stop_topic_echo = lambda: None
+    rec._capture = lambda *_a: None
+    rec._pending_snapshot = None
+    rec._echo_proc = None
+    rec._last_time_s = 0.0
+    events = []
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    rec._on_teardown = lambda: (
+        events.append(("teardown", depth[0])),
+        signal.signal(signal.SIGTERM, signal.SIG_IGN),
+    )
+    monkeypatch.setattr(rw, "mask_stop_signals", _track_mask)
+    monkeypatch.setattr(
+        rw,
+        "write_atomic_bytes",
+        lambda path, payload: (
+            events.append(("write", depth[0])),
+            path.write_bytes(payload),
+        ),
+    )
+    try:
+        assert rec.finish() is False
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+    assert events == [("write", 1), ("teardown", 1)]
+    assert result_path.exists()
