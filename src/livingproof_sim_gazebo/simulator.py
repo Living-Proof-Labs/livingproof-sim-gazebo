@@ -984,6 +984,31 @@ class GazeboSimulator:
                                         else Decimal("-1E+400" if is_neg else "1E+400")
                                     )
                         elif (
+                            isinstance(v, int)
+                            and not isinstance(v, bool)
+                            and type(v) is not int
+                        ):
+                            raw_int = int.__index__(v)
+                            try:
+                                v = float(raw_int)
+                            except OverflowError:
+                                v = -(10**400) if raw_int < 0 else 10**400
+                        elif isinstance(v, float) and type(v) is not float:
+                            v = float.__float__(v)
+                        elif isinstance(v, Fraction) and type(v) is not Fraction:
+                            try:
+                                num = int.__index__(
+                                    Fraction._numerator.__get__(v, Fraction)
+                                )
+                                den = int.__index__(
+                                    Fraction._denominator.__get__(v, Fraction)
+                                )
+                                v = float(Fraction(num, den))
+                            except OverflowError:
+                                v = -(10**400) if (num < 0) != (den < 0) else 10**400
+                            except (TypeError, ValueError, ZeroDivisionError):
+                                v = Decimal("NaN")
+                        elif (
                             isinstance(v, numbers.Real)
                             and not isinstance(v, bool)
                             and type(v) not in (int, float)
@@ -992,6 +1017,8 @@ class GazeboSimulator:
                                 v = float(v)
                             except OverflowError:
                                 v = 10**400
+                            except ValueError:
+                                v = Decimal("NaN")
                         targets_raw[k] = v
                     validate_targets(targets_raw, self._robot_model)
                     targets = {k: float(v) for k, v in targets_raw.items()}
@@ -1078,6 +1105,19 @@ def _snapshot_mappings(value: Any) -> Any:
                     if isinstance(k, str) and type(k) is not str:
                         raise ValueError("mapping keys must be plain strings")
                     snap_k = _walk(k, depth + 1) if isinstance(k, tuple) else k
+                    if isinstance(snap_k, tuple):
+                        key_stack = [snap_k]
+                        while key_stack:
+                            cur = key_stack.pop()
+                            for elem in cur:
+                                if isinstance(elem, str) and type(elem) is not str:
+                                    raise ValueError(
+                                        "mapping keys must be plain strings"
+                                    )
+                                if isinstance(elem, tuple):
+                                    key_stack.append(elem)
+                    if snap_k in out:
+                        raise ValueError("mapping keys collide after snapshotting")
                     out[snap_k] = _walk(v, depth + 1)
             finally:
                 stack_pos.pop(obj_id, None)
@@ -1457,8 +1497,10 @@ def _validate_media_reference(
     # Reads raw dict storage (or keys()+__iter__ when both are overridden); runtime
     # _read_media_result() always supplies an exact dict via _strict_json_loads().
     snapshot = dict(reference)
-    if set(snapshot) != _MEDIA_REF_KEYS or not all(
-        type(key) is str for key in snapshot
+    if (
+        set(snapshot) != _MEDIA_REF_KEYS
+        or set(dict.keys(reference)) != _MEDIA_REF_KEYS
+        or not all(type(key) is str for key in snapshot)
     ):
         return False
     role = snapshot["role"]

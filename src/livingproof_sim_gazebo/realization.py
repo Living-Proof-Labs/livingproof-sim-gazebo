@@ -324,6 +324,24 @@ def _require_sha256(digest: str) -> None:
         )
 
 
+_MISSING = object()
+
+
+def _raw_get(mapping: dict, key: str, default=None):
+    """Read ``key`` from raw ``dict`` storage, bypassing subclass ``.get()`` overrides."""
+    return dict.get(mapping, key, default)
+
+
+def _optional_value(mapping: dict, key: str):
+    """Read an optional key, falling back to raw ``dict`` storage if a subclass hides it."""
+    try:
+        return mapping[key]
+    except KeyError:
+        if type(mapping) is not dict and dict.__contains__(mapping, key):
+            return dict.__getitem__(mapping, key)
+        return _MISSING
+
+
 def _require_document(document) -> dict:
     if not isinstance(document, dict):
         raise SpecError(
@@ -332,9 +350,9 @@ def _require_document(document) -> dict:
             "world id and content version."
         )
     return {
-        "id": document.get("id"),
-        "version": document.get("content_version"),
-        "format": document.get("format"),
+        "id": _raw_get(document, "id"),
+        "version": _raw_get(document, "content_version"),
+        "format": _raw_get(document, "format"),
     }
 
 
@@ -2287,13 +2305,13 @@ def _validate_world_04_geometry(
     geometry: dict, wall_height: float, *, name: str | None = None
 ) -> tuple[dict | None, str | None]:
     if name is None:
-        name = geometry.get("name")
+        name = _raw_get(geometry, "name")
     if type(name) is not str or not name:
         return None, "geometry name must be a non-empty string"
-    role = geometry.get("role")
+    role = _raw_get(geometry, "role")
     if type(role) is not str or role not in WORLD_04_ROLES:
         return None, f"geometry {name!r} role {_safe_repr(role)}"
-    gtype = geometry.get("type")
+    gtype = _raw_get(geometry, "type")
     if role in BASE_ROLES or role in RAISED_ROLES:
         if type(gtype) is not str or gtype != "box":
             return None, f"geometry {name!r} type {_safe_repr(gtype)}"
@@ -2301,13 +2319,13 @@ def _validate_world_04_geometry(
         if unknown is not None:
             return None, f"geometry {name!r} field {_safe_repr(unknown)}"
         centre, problem = _snapshot_vec3(
-            geometry.get("centre"), f"geometry {name!r} centre"
+            _raw_get(geometry, "centre"), f"geometry {name!r} centre"
         )
         if problem:
             return None, problem
         assert centre is not None
         size, problem = _snapshot_vec3(
-            geometry.get("size"), f"geometry {name!r} size", positive=True
+            _raw_get(geometry, "size"), f"geometry {name!r} size", positive=True
         )
         if problem:
             return None, problem
@@ -2354,21 +2372,21 @@ def _validate_world_04_geometry(
         if unknown is not None:
             return None, f"geometry {name!r} field {_safe_repr(unknown)}"
         centre, problem = _snapshot_vec3(
-            geometry.get("centre"), f"geometry {name!r} centre"
+            _raw_get(geometry, "centre"), f"geometry {name!r} centre"
         )
         if problem:
             return None, problem
         assert centre is not None
         size, problem = _snapshot_vec3(
-            geometry.get("size"), f"geometry {name!r} size", positive=True
+            _raw_get(geometry, "size"), f"geometry {name!r} size", positive=True
         )
         if problem:
             return None, problem
         assert size is not None
-        axis = geometry.get("axis")
+        axis = _raw_get(geometry, "axis")
         if type(axis) is not str or axis not in ("x", "y"):
             return None, f"geometry {name!r} axis {_safe_repr(axis)}"
-        pitch_deg = geometry.get("pitch_deg")
+        pitch_deg = _raw_get(geometry, "pitch_deg")
         if (
             not _finite_number(pitch_deg)
             or abs(float(pitch_deg)) <= _BOUND_EPS
@@ -2431,13 +2449,13 @@ def _validate_world_04_geometry(
         if unknown is not None:
             return None, f"geometry {name!r} field {_safe_repr(unknown)}"
         centre, problem = _snapshot_vec3(
-            geometry.get("centre"), f"geometry {name!r} centre"
+            _raw_get(geometry, "centre"), f"geometry {name!r} centre"
         )
         if problem:
             return None, problem
         assert centre is not None
         size, problem = _snapshot_vec3(
-            geometry.get("size"), f"geometry {name!r} size", positive=True
+            _raw_get(geometry, "size"), f"geometry {name!r} size", positive=True
         )
         if problem:
             return None, problem
@@ -2445,10 +2463,10 @@ def _validate_world_04_geometry(
         problem = _box_bounds_problem(centre, size, f"geometry {name!r}")
         if problem:
             return None, problem
-        axis = geometry.get("axis")
+        axis = _raw_get(geometry, "axis")
         if type(axis) is not str or axis not in ("x", "y"):
             return None, f"geometry {name!r} axis {_safe_repr(axis)}"
-        steps = geometry.get("steps")
+        steps = _raw_get(geometry, "steps")
         if (
             type(steps) is not int
             or not _finite_number(steps)
@@ -2456,7 +2474,7 @@ def _validate_world_04_geometry(
             or steps > MAX_RAMP_STEPS
         ):
             return None, f"geometry {name!r} steps {_safe_repr(steps)}"
-        uphill = geometry.get("uphill")
+        uphill = _raw_get(geometry, "uphill")
         if type(uphill) is not str or uphill not in ("+", "-"):
             return None, f"geometry {name!r} uphill {_safe_repr(uphill)}"
         clean_geom = {
@@ -2648,7 +2666,7 @@ def _validate_places(
     for place in places_items:
         if not isinstance(place, dict):
             return None, "place item must be an object"
-        name = place.get("name")
+        name = _raw_get(place, "name")
         if type(name) is not str or not name:
             return None, "place name must be a non-empty string"
         if _INVALID_XML_10_RE.search(name):
@@ -2658,7 +2676,7 @@ def _validate_places(
         if reserved_names is not None and name in reserved_names:
             return None, f"place name {name!r} collides with a geometry name"
         seen_names.add(name)
-        kind = place.get("type")
+        kind = _raw_get(place, "type")
         if type(kind) is not str or kind not in key_map:
             return None, f"place {name!r} type {_safe_repr(kind)}"
         allowed = key_map[kind]
@@ -2666,11 +2684,15 @@ def _validate_places(
         if unknown is not None:
             return None, f"place {name!r} field {_safe_repr(unknown)}"
         if kind == "region":
-            x_vals, problem = _snapshot_interval(place.get("x"), f"place {name!r} x")
+            x_vals, problem = _snapshot_interval(
+                _raw_get(place, "x"), f"place {name!r} x"
+            )
             if problem:
                 return None, problem
             assert x_vals is not None
-            y_vals, problem = _snapshot_interval(place.get("y"), f"place {name!r} y")
+            y_vals, problem = _snapshot_interval(
+                _raw_get(place, "y"), f"place {name!r} y"
+            )
             if problem:
                 return None, problem
             assert y_vals is not None
@@ -2682,9 +2704,8 @@ def _validate_places(
             }
             if allow_z:
                 assert wall_height is not None
-                try:
-                    z_val = place["z"]
-                except KeyError:
+                z_val = _optional_value(place, "z")
+                if z_val is _MISSING:
                     problem = _place_z_problem(0.0, f"place {name!r}", wall_height)
                     if problem:
                         return None, problem
@@ -2698,7 +2719,7 @@ def _validate_places(
             clean_places.append(clean_place)
         elif kind == "pose":
             pos, problem = _snapshot_vec3(
-                place.get("position"), f"place {name!r} position"
+                _raw_get(place, "position"), f"place {name!r} position"
             )
             if problem:
                 return None, problem
@@ -2710,7 +2731,7 @@ def _validate_places(
                 )
                 if problem:
                     return None, problem
-            yaw_deg = place.get("yaw_deg")
+            yaw_deg = _raw_get(place, "yaw_deg")
             if not _finite_number(yaw_deg):
                 return None, f"place {name!r} yaw_deg {_safe_repr(yaw_deg)}"
             clean_places.append(
@@ -2722,7 +2743,7 @@ def _validate_places(
                 }
             )
         elif kind == "segment":
-            pts = _list_snapshot(place.get("points"), exact_len=2)
+            pts = _list_snapshot(_raw_get(place, "points"), exact_len=2)
             if pts is None:
                 return None, f"place {name!r} points must have 2 points"
             clean_pts: list[list] = []
@@ -2740,7 +2761,7 @@ def _validate_places(
                         return None, problem
                 clean_pts.append(pt_vals)
             ref, problem = _snapshot_vec3(
-                place.get("reference"), f"place {name!r} reference"
+                _raw_get(place, "reference"), f"place {name!r} reference"
             )
             if problem:
                 return None, problem
@@ -2763,7 +2784,7 @@ def _validate_places(
                 }
             )
         elif kind == "polyline":
-            pts = _list_snapshot(place.get("points"), min_len=2)
+            pts = _list_snapshot(_raw_get(place, "points"), min_len=2)
             if pts is None:
                 return None, f"place {name!r} points must have at least 2 points"
             clean_pts = []
@@ -2826,7 +2847,7 @@ def _world_04_places_problem(
 def _validate_geometry_name(
     geometry: dict, seen_names: set[str]
 ) -> tuple[str | None, str | None]:
-    name = geometry.get("name")
+    name = _raw_get(geometry, "name")
     if type(name) is not str or not name:
         return None, "geometry name must be a non-empty string"
     if _INVALID_XML_10_RE.search(name):
@@ -2864,38 +2885,33 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
         raise Unsupported(
             fid, ver, f"world content_version {ver!r} contains invalid XML characters"
         )
-    world_format = world.get("format")
+    world_format = _raw_get(world, "format")
     if type(world_format) is not str or world_format not in SUPPORTED_FORMATS:
         raise Unsupported(fid, ver, f"world format {_safe_repr(world_format)}")
     unknown = _first_unknown_key(world, WORLD_KEYS)
     if unknown is not None:
         raise Unsupported(fid, ver, f"top-level field {_safe_repr(unknown)}")
-    try:
-        boundaries = world["boundaries"]
-    except KeyError:
-        pass
-    else:
+    boundaries = _optional_value(world, "boundaries")
+    if boundaries is not _MISSING:
         problem = _boundaries_problem(boundaries)
         if problem:
             raise Unsupported(fid, ver, problem)
-    if _same_value(world_format, SUPPORTED_FORMAT):
-        try:
-            world["traversals"]
-        except KeyError:
-            pass
-        else:
-            raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
-    units = world.get("units")
+    if (
+        _same_value(world_format, SUPPORTED_FORMAT)
+        and _optional_value(world, "traversals") is not _MISSING
+    ):
+        raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
+    units = _raw_get(world, "units")
     if not _same_value(units, "m"):
         raise Unsupported(fid, ver, f"units {_safe_repr(units)}")
     clean_geometries: list[dict] = []
     if world_format == FORMAT_04:
-        dimensions = world.get("dimensions")
+        dimensions = _raw_get(world, "dimensions")
         if isinstance(dimensions, dict):
             unknown = _first_unknown_key(dimensions, WORLD_04_DIMENSIONS_KEYS)
             if unknown is not None:
                 raise Unsupported(fid, ver, f"dimensions field {_safe_repr(unknown)}")
-            wall_height = dimensions.get("wall_height")
+            wall_height = _raw_get(dimensions, "wall_height")
         else:
             wall_height = None
         if not _finite_number(wall_height) or float(wall_height) <= 0.0:
@@ -2904,15 +2920,14 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
             )
         if isinstance(dimensions, dict):
             for dim_key in ("clear_width", "wall_thickness", "floor_thickness"):
-                try:
-                    dim_val = dimensions[dim_key]
-                except KeyError:
+                dim_val = _optional_value(dimensions, dim_key)
+                if dim_val is _MISSING:
                     continue
                 if not _finite_number(dim_val) or float(dim_val) <= 0.0:
                     raise Unsupported(
                         fid, ver, f"dimensions.{dim_key} {_safe_repr(dim_val)}"
                     )
-        geometries = _list_snapshot(world.get("geometry"), min_len=1)
+        geometries = _list_snapshot(_raw_get(world, "geometry"), min_len=1)
         if geometries is None:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
         seen_names: set[str] = set()
@@ -2955,7 +2970,7 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
         # as Gazebo model/link names and neither livingproof-worlds nor MuJoCo
         # reserves them against places.
         clean_places, problem = _validate_places(
-            world.get("places"),
+            _raw_get(world, "places"),
             allow_z=True,
             wall_height=wall_height,
             reserved_names=seen_names,
@@ -2967,7 +2982,7 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
         if problem:
             raise Unsupported(fid, ver, problem)
     else:
-        geometries = _list_snapshot(world.get("geometry"), min_len=1)
+        geometries = _list_snapshot(_raw_get(world, "geometry"), min_len=1)
         if geometries is None:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
         seen_names = set()
@@ -2979,14 +2994,14 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
                 raise Unsupported(fid, ver, problem)
             assert geom_name is not None
             seen_names.add(geom_name)
-            geom_type = geometry.get("type")
+            geom_type = _raw_get(geometry, "type")
             if type(geom_type) is not str or geom_type != "box":
                 raise Unsupported(
                     fid,
                     ver,
                     f"geometry {geom_name!r} type {_safe_repr(geom_type)}",
                 )
-            geom_role = geometry.get("role")
+            geom_role = _raw_get(geometry, "role")
             if type(geom_role) is not str or geom_role not in BASE_ROLES:
                 raise Unsupported(
                     fid,
@@ -2999,13 +3014,15 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
                     fid, ver, f"geometry {geom_name!r} field {_safe_repr(unknown)}"
                 )
             centre, problem = _snapshot_vec3(
-                geometry.get("centre"), f"geometry {geom_name!r} centre"
+                _raw_get(geometry, "centre"), f"geometry {geom_name!r} centre"
             )
             if problem:
                 raise Unsupported(fid, ver, problem)
             assert centre is not None
             size, problem = _snapshot_vec3(
-                geometry.get("size"), f"geometry {geom_name!r} size", positive=True
+                _raw_get(geometry, "size"),
+                f"geometry {geom_name!r} size",
+                positive=True,
             )
             if problem:
                 raise Unsupported(fid, ver, problem)
@@ -3023,7 +3040,7 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
                 }
             )
         clean_places, problem = _validate_places(
-            world.get("places"), allow_z=False, reserved_names=seen_names
+            _raw_get(world, "places"), allow_z=False, reserved_names=seen_names
         )
         if problem:
             raise Unsupported(fid, ver, problem)
@@ -3037,25 +3054,17 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
     unknown = _first_unknown_key(extension, EXTENSION_KEYS[""] | {"_path"})
     if unknown is not None:
         raise Unsupported(fid, ver, f"extension field {_safe_repr(unknown)}")
-    try:
-        note = extension["note"]
-    except KeyError:
-        pass
-    else:
-        if type(note) is not str:
-            raise Unsupported(fid, ver, f"extension note {_safe_repr(note)}")
-    try:
-        ext_path = extension["_path"]
-    except KeyError:
-        pass
-    else:
-        if type(ext_path) is not str:
-            raise Unsupported(fid, ver, f"extension _path {_safe_repr(ext_path)}")
+    note = _optional_value(extension, "note")
+    if note is not _MISSING and type(note) is not str:
+        raise Unsupported(fid, ver, f"extension note {_safe_repr(note)}")
+    ext_path = _optional_value(extension, "_path")
+    if ext_path is not _MISSING and type(ext_path) is not str:
+        raise Unsupported(fid, ver, f"extension _path {_safe_repr(ext_path)}")
     if not _same_identity(
         (
-            extension.get("world_id"),
-            extension.get("world_version"),
-            extension.get("world_format"),
+            _raw_get(extension, "world_id"),
+            _raw_get(extension, "world_version"),
+            _raw_get(extension, "world_format"),
         ),
         (fid, ver, world_format),
     ):
@@ -3075,7 +3084,7 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
         )
     clean_extension: dict = {}
     for section in ("physics", "surface", "probe"):
-        values = extension.get(section)
+        values = _raw_get(extension, section)
         if not isinstance(values, dict):
             raise Unsupported(fid, ver, f"extension section {section!r} missing")
         unknown = _first_unknown_key(values, EXTENSION_KEYS[section])
@@ -3165,8 +3174,8 @@ def _boundaries_problem(value) -> str | None:
     unknown = _first_unknown_key(value, {"vertices", "edges"})
     if unknown is not None:
         return f"boundaries has an unknown field {_safe_repr(unknown)}"
-    vertices = _list_snapshot(value.get("vertices"))
-    edges = _list_snapshot(value.get("edges"))
+    vertices = _list_snapshot(_raw_get(value, "vertices"))
+    edges = _list_snapshot(_raw_get(value, "edges"))
     if vertices is None or edges is None:
         return "boundaries vertices and edges must be lists"
     if len(vertices) < 3:
@@ -3209,13 +3218,13 @@ def _boundaries_problem(value) -> str | None:
 
 def _traversals_problem(world: dict, *, places_items: list | None = None) -> str | None:
     """Why ``traversals`` is malformed or references unknown places, or None."""
-    traversals = _list_snapshot(world.get("traversals"), min_len=1)
+    traversals = _list_snapshot(_raw_get(world, "traversals"), min_len=1)
     if traversals is None:
         return "traversals must be a non-empty list"
     raw_places = (
         places_items
         if places_items is not None
-        else _list_snapshot(world.get("places", []))
+        else _list_snapshot(_raw_get(world, "places", []))
     )
     if raw_places is None:
         return "places must be a list"
@@ -3802,8 +3811,9 @@ def boxes_reached(
     ``compute_collider_contacts()`` use exact oriented boxes). Uses the signed sum ``radius + tol`` as the effective reach
     threshold (returning ``[]`` when ``radius + tol < 0``). Validates exact
     numeric inputs and falls back to exact rational arithmetic near the
-    tolerance boundary, for exact integers above ``2**53``, on subnormals, or on
-    overflow. Callers evaluating ``livingproof-world/0.4`` specs should pass
+    tolerance boundary, for exact integers above ``2**53`` that fit in
+    ``float``, on subnormals, or when subtraction overflows (exact integer
+    inputs overflowing ``float`` are ignored). Callers evaluating ``livingproof-world/0.4`` specs should pass
     ``skip`` derived from ``role == "floor"`` geometry names (for example,
     ``{g["name"] for g in world["geometry"] if g["role"] == "floor"}``) rather
     than relying on the legacy ``("floor",)`` default.

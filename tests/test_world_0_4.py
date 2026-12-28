@@ -23926,7 +23926,7 @@ def test_units_single_read_iter_bypass_and_symmetric_end_cap_upper_bound():
         "world_format": "livingproof-world/0.4",
     }
 
-    # 1. world.get("units") is read once so the error names the rejected value.
+    # 1. Raw dict storage is authoritative: lying .get() cannot spoof or hide units.
     class _FlipGetDict(dict):
         def __init__(self, data, flips):
             super().__init__(data)
@@ -23938,8 +23938,10 @@ def test_units_single_read_iter_bypass_and_symmetric_end_cap_upper_bound():
             return super().get(key, default)
 
     bad_units = _FlipGetDict(base_world, {"units": ["ft", "m"]})
+    realization.supported(bad_units, ext)
+    lie_units = _FlipGetDict({**base_world, "units": "ft"}, {"units": ["m", "m"]})
     with pytest.raises(realization.Unsupported, match="units 'ft'"):
-        realization.supported(bad_units, ext)
+        realization.supported(lie_units, ext)
 
     # 2. Duplicate/hidden __iter__/__len__ keys cannot bypass _boundaries_problem or _traversals_problem.
     class _DupIterDict(dict):
@@ -24154,3 +24156,148 @@ def test_first_unknown_key_checks_raw_dict_keys_and_direct_split_reads():
     )
     assert flip_c_pos == expected_pos
     assert flip_c_norm == expected_norm
+
+
+def test_dict_subclass_raw_reads():
+    class _HideGetItem(dict):
+        def __init__(self, data, hidden):
+            super().__init__(data)
+            self._hidden = set(hidden)
+
+        def __getitem__(self, key):
+            if key in self._hidden:
+                raise KeyError(key)
+            return super().__getitem__(key)
+
+    class _LieGet(dict):
+        def __init__(self, data, fake):
+            super().__init__(data)
+            self._fake = dict(fake)
+
+        def get(self, key, default=None):
+            return self._fake[key] if key in self._fake else super().get(key, default)
+
+    w04 = {
+        "id": "test-world",
+        "content_version": "0.1.0",
+        "format": "livingproof-world/0.4",
+        "units": "m",
+        "dimensions": {"wall_height": 2.0},
+        "geometry": [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [4.0, 4.0, 0.1],
+            }
+        ],
+        "places": [
+            {
+                "name": "s1",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "g1",
+                "type": "region",
+                "x": [0.5, 1.0],
+                "y": [-0.5, 0.5],
+            },
+            {
+                "name": "seg1",
+                "type": "segment",
+                "points": [[0.0, -0.5, 0.0], [0.0, 0.5, 0.0]],
+                "reference": [1.0, 0.0, 0.0],
+            },
+            {
+                "name": "seg2",
+                "type": "segment",
+                "points": [[1.0, -0.5, 0.0], [1.0, 0.5, 0.0]],
+                "reference": [0.0, 0.0, 0.0],
+            },
+            {
+                "name": "poly1",
+                "type": "polyline",
+                "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            },
+        ],
+        "traversals": [
+            {
+                "name": "t1",
+                "from": "seg1",
+                "start": "s1",
+                "route": "poly1",
+                "finish": "seg2",
+            }
+        ],
+    }
+    ext = {
+        **copy.deepcopy(realization.DEFAULT_REALIZATION_SETTINGS),
+        "world_id": "test-world",
+        "world_version": "0.1.0",
+        "world_format": "livingproof-world/0.4",
+    }
+
+    # HideGetItem cannot hide invalid optional fields from validation.
+    with pytest.raises(realization.Unsupported, match="boundaries"):
+        realization.supported(
+            _HideGetItem({**w04, "boundaries": "INVALID"}, {"boundaries"}), ext
+        )
+    w04_bad_dim = copy.deepcopy(w04)
+    w04_bad_dim["dimensions"] = _HideGetItem(
+        {"wall_height": 2.0, "clear_width": -1.0}, {"clear_width"}
+    )
+    with pytest.raises(realization.Unsupported, match="dimensions.clear_width"):
+        realization.supported(w04_bad_dim, ext)
+    w04_bad_z = copy.deepcopy(w04)
+    w04_bad_z["places"][1] = _HideGetItem({**w04["places"][1], "z": -999.0}, {"z"})
+    with pytest.raises(realization.Unsupported, match="z"):
+        realization.supported(w04_bad_z, ext)
+    w01 = {
+        "id": "test-world",
+        "content_version": "0.1.0",
+        "format": "livingproof-world/0.1",
+        "units": "m",
+        "geometry": w04["geometry"],
+        "places": [w04["places"][0]],
+        "traversals": "BAD",
+    }
+    ext01 = {**ext, "world_format": "livingproof-world/0.1"}
+    with pytest.raises(realization.Unsupported, match="traversals"):
+        realization.supported(_HideGetItem(w01, {"traversals"}), ext01)
+    with pytest.raises(realization.Unsupported, match="extension note"):
+        realization.supported(w04, _HideGetItem({**ext, "note": 12345}, {"note"}))
+    with pytest.raises(realization.Unsupported, match="extension _path"):
+        realization.supported(w04, _HideGetItem({**ext, "_path": 99999}, {"_path"}))
+
+    # LieGet cannot spoof units, format, or extension identity across supported/accept/translate.
+    with pytest.raises(realization.Unsupported, match="units 'ft'"):
+        realization.supported(_LieGet({**w04, "units": "ft"}, {"units": "m"}), ext)
+    with pytest.raises(realization.Unsupported, match="extension written for another"):
+        realization.supported(
+            w04,
+            _LieGet(
+                {**ext, "world_id": "other", "world_version": "9.9.9"},
+                {"world_id": "test-world", "world_version": "0.1.0"},
+            ),
+        )
+    spoof_fmt = _LieGet(
+        {**w04, "format": "livingproof-world/0.1"},
+        {"format": "livingproof-world/0.4"},
+    )
+    with pytest.raises(realization.SpecMismatch):
+        realization.accept(
+            spoof_fmt,
+            sha256="0" * 64,
+            world_id="test-world",
+            content_version="0.1.0",
+        )
+    with pytest.raises(realization.SpecMismatch):
+        realization.translate(
+            spoof_fmt,
+            sha256="0" * 64,
+            world_id="test-world",
+            content_version="0.1.0",
+        )

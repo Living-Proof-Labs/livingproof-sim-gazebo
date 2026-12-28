@@ -127,7 +127,7 @@ def media_dir(raw: Any) -> Path | None:
         raw_path = os.fspath(raw)
     except TypeError as exc:
         raise ValueError("setup config 'media_dir' must be a directory path.") from exc
-    if not isinstance(raw_path, str) or not raw_path:
+    if type(raw_path) is not str or not raw_path:
         raise ValueError("setup config 'media_dir' must be a directory path.")
     if "\x00" in raw_path:
         raise ValueError("setup config 'media_dir' must not contain NUL bytes.")
@@ -274,7 +274,7 @@ def _dir_name_max(dir_fd: int | None) -> int | None:
 
 def _validate_output_name(name: str, *, max_bytes: int | None = None) -> str:
     if (
-        not isinstance(name, str)
+        type(name) is not str
         or not name
         or name in (".", "..")
         or "\x00" in name

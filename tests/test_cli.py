@@ -4364,6 +4364,7 @@ def test_render_output_path_substrings_do_not_misroute_hints(
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc())
     monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: payload)
     monkeypatch.setattr(cli, "_validate_evidence", lambda *_a, **_kw: True)
+    orig_capture = render.capture
     monkeypatch.setattr(
         render,
         "capture",
@@ -4432,3 +4433,43 @@ def test_render_output_path_substrings_do_not_misroute_hints(
     assert cli.main() == 2
     bytes_err = capsys.readouterr().err
     assert "Check the installed package files (models/render.sdf)" in bytes_err
+
+    # Ancestor directory named models/render.sdf on --render-output gets permissions hint.
+    ancestor_target = tmp_path / "models" / "render.sdf" / "frame.png"
+    monkeypatch.setattr(
+        render,
+        "capture",
+        lambda _out, _deadline: (_ for _ in ()).throw(
+            PermissionError(13, "Permission denied", str(ancestor_target.parent))
+        ),
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--render-output",
+            str(ancestor_target),
+        ],
+    )
+    assert cli.main() == 2
+    anc_err = capsys.readouterr().err
+    assert "Check OGRE2/EGL libraries and --render-output permissions" in anc_err
+    assert "Check the installed package files (models/render.sdf)" not in anc_err
+
+    # render.capture() wraps OSError reading models/render.sdf with the package-file prefix.
+    monkeypatch.setattr(render, "capture", orig_capture)
+    orig_read_text = render.Path.read_text
+
+    def _boom_read(self, *args, **kwargs):
+        if self.name == "render.sdf":
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_read_text(self, *args, **kwargs)
+
+    import pytest
+
+    monkeypatch.setattr(render.Path, "read_text", _boom_read)
+    with pytest.raises(OSError, match=r"^\[Errno 13\] cannot read models/render\.sdf:"):
+        render.capture(tmp_path / "out.png", 1e18)

@@ -4839,15 +4839,17 @@ class ScreencastRecorder:
 
         world = ET.parse(sdf_path).getroot().find("world")
         world_name = world.get("name", "default") if world is not None else "default"
-        self._encoder = screencast.Encoder(
-            Path(config["media_dir"]), config["file_name"]
-        )
+        self._encoder = None
         self._feed = None
         self._mover = None
         self._topic_echo = None
         self._paused_server_started = False
         self._last_time_s = 0.0
         try:
+            with mask_stop_signals():
+                self._encoder = screencast.Encoder(
+                    Path(config["media_dir"]), config["file_name"]
+                )
             self._feed = screencast.CameraFeed()
             self._mover = screencast.CameraMover(world_name)
             frames_dir = config.get("frames_dir")
@@ -4891,8 +4893,9 @@ class ScreencastRecorder:
                 if self._feed is not None and hasattr(self._feed, "close"):
                     with suppress(BaseException):
                         self._feed.close()
-                with suppress(BaseException):
-                    self._encoder.abort()
+                if self._encoder is not None:
+                    with suppress(BaseException):
+                        self._encoder.abort()
             raise
 
     @property
@@ -4956,20 +4959,21 @@ class ScreencastRecorder:
                     signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
 
         try:
-            pid = getattr(proc, "pid", None)
-            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-                with suppress(OSError):
-                    is_group_leader = os.getpgid(pid) == pid
-            if is_group_leader:
-                try:
-                    os.killpg(pid, signal.SIGTERM)
-                except OSError as exc:
-                    if exc.errno != errno.ESRCH:
-                        with suppress(OSError):
-                            proc.terminate()
-            else:
-                with suppress(OSError):
-                    proc.terminate()
+            with mask_stop_signals():
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                    with suppress(OSError):
+                        is_group_leader = os.getpgid(pid) == pid
+                if is_group_leader:
+                    try:
+                        os.killpg(pid, signal.SIGTERM)
+                    except OSError as exc:
+                        if exc.errno != errno.ESRCH:
+                            with suppress(OSError):
+                                proc.terminate()
+                else:
+                    with suppress(OSError):
+                        proc.terminate()
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             _kill_and_wait()
@@ -5245,7 +5249,7 @@ class ScreencastRecorder:
                         category="worker_error:TypeError",
                     )
                 ref_path = reference.get("path")
-                if not isinstance(ref_path, str):
+                if type(ref_path) is not str:
                     raise _CategorizedWorkerError(
                         "screencast media metadata path must be a string",
                         category="worker_error:ValueError",
@@ -5368,17 +5372,27 @@ class ScreencastRecorder:
                 try:
                     self._stop_topic_echo()
                 finally:
+                    close_exc: BaseException | None = None
                     try:
                         mover = getattr(self, "_mover", None)
                         self._mover = None
                         if mover is not None and hasattr(mover, "close"):
-                            with suppress(BaseException):
-                                mover.close()
+                            with suppress(Exception):
+                                try:
+                                    mover.close()
+                                except (KeyboardInterrupt, SystemExit) as exc:
+                                    close_exc = exc
                     finally:
                         feed = getattr(self, "_feed", None)
                         if feed is not None and hasattr(feed, "close"):
-                            with suppress(BaseException):
-                                feed.close()
+                            with suppress(Exception):
+                                try:
+                                    feed.close()
+                                except (KeyboardInterrupt, SystemExit) as exc:
+                                    if close_exc is None:
+                                        close_exc = exc
+                    if close_exc is not None and sys.exc_info()[0] is None:
+                        raise close_exc
 
     def abort(self) -> None:
         if self._done:

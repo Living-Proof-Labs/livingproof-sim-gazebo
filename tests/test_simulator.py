@@ -4944,8 +4944,13 @@ def test_target_normalization_snapshot_hardening_steps_and_timeout(
 
     flip_float_robot = _FakeRobot(minimal_robot_model)
     flip_float_robot.control = lambda _s, _c: {valid_act: _FlipFloat(1.0)}
+    sim.run_with_robot({"name": "t", "steps": 1}, flip_float_robot)
+    assert sessions[-1].step_calls == [{valid_act: 1.0}]
+
+    bad_float_robot = _FakeRobot(minimal_robot_model)
+    bad_float_robot.control = lambda _s, _c: {valid_act: _FlipFloat("nan")}
     with pytest.raises(ContractValidationError):
-        sim.run_with_robot({"name": "t", "steps": 1}, flip_float_robot)
+        sim.run_with_robot({"name": "t", "steps": 1}, bad_float_robot)
 
     class _SubDec(Decimal):
         pass
@@ -4959,8 +4964,13 @@ def test_target_normalization_snapshot_hardening_steps_and_timeout(
         def __float__(self):
             raise OverflowError("too large")
 
+    ovf_ok_robot = _FakeRobot(minimal_robot_model)
+    ovf_ok_robot.control = lambda _s, _c: {valid_act: _OverflowReal(1)}
+    sim.run_with_robot({"name": "t", "steps": 1}, ovf_ok_robot)
+    assert sessions[-1].step_calls == [{valid_act: 1.0}]
+
     ovf_robot = _FakeRobot(minimal_robot_model)
-    ovf_robot.control = lambda _s, _c: {valid_act: _OverflowReal(1)}
+    ovf_robot.control = lambda _s, _c: {valid_act: _OverflowReal(10**400)}
     with pytest.raises(ContractValidationError, match="too large for a float"):
         sim.run_with_robot({"name": "t", "steps": 1}, ovf_robot)
 
@@ -5153,3 +5163,251 @@ def test_snapshot_rejects_str_subclass_keys_strict_equal_and_decimal_overflow(
             sim._execute_robot(1, {}, robot)
         assert type(seen_targets[-1]["hip"]) is Decimal
         assert seen_targets[-1]["hip"] == expected
+
+
+def test_numeric_subclass_targets_tuple_keys_and_media_raw_keys(
+    world_0_2, minimal_robot_model, monkeypatch
+):
+    import math
+    from decimal import Decimal
+    from fractions import Fraction
+
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo import screencast
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    # 1. int, float, and Fraction subclasses cannot bypass validate_targets() via __float__/properties.
+    class _EvilFloat(float):
+        def __float__(self):
+            return 0.0
+
+    class _EvilInt(int):
+        def __float__(self):
+            return 0.0
+
+    class _EvilFrac(Fraction):
+        @property
+        def numerator(self):
+            return 0
+
+        @property
+        def denominator(self):
+            return 1
+
+        def __float__(self):
+            return 0.0
+
+    seen_targets: list[dict] = []
+
+    class _FakeSession:
+        returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return None
+
+        def read_observation(self):
+            return {
+                "base_pose": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                "joints": {},
+                "sensors": {},
+                "contacts": [],
+            }
+
+        def step(self, _targets):
+            raise AssertionError("should not step")
+
+    def _capture_validate(targets, _model):
+        seen_targets.append(dict(targets))
+        raise ContractValidationError("stop", key="targets")
+
+    sim = sim_mod.GazeboSimulator()
+    sim._ready = True
+    sim._robot_model = {"actuators": ["hip"]}
+    sim._period_steps = 1
+    sim._timestep = 0.002
+    sim._translated = type(
+        "_T",
+        (),
+        {
+            "model_name": "bot",
+            "base_body": "base",
+            "joints": ["hip"],
+            "actuators": [],
+            "sensors": [],
+            "colliders": [],
+            "initial_joint_positions": {},
+            "initial_actuator_targets": {},
+            "initial_link_states": {},
+            "initial_base_pose": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+        },
+    )()
+    sim._sdf = "<sdf/>"
+    sim._world = {"id": "w"}
+    sim._media_dir = None
+    monkeypatch.setattr(
+        sim_mod, "_open_robot_session", lambda *_a, **_kw: _FakeSession()
+    )
+    monkeypatch.setattr(sim_mod, "validate_targets", _capture_validate)
+    monkeypatch.setattr(sim_mod, "validate_values", lambda _v: None)
+
+    for bad_val, check in (
+        (_EvilFloat("nan"), lambda x: type(x) is float and math.isnan(x)),
+        (_EvilInt(10**400), lambda x: x == 10**400),
+        (_EvilInt(-(10**400)), lambda x: x == -(10**400)),
+        (_EvilFrac(10**400, 1), lambda x: x == 10**400),
+        (_EvilFrac(-(10**400), 1), lambda x: x == -(10**400)),
+    ):
+        seen_targets.clear()
+        robot = type(
+            "_R",
+            (),
+            {
+                "model": lambda self: None,
+                "control": lambda self, _s, _c, v=bad_val: {"hip": v},
+            },
+        )()
+        with pytest.raises(ContractValidationError, match="stop"):
+            sim._execute_robot(1, {}, robot)
+        assert seen_targets and check(seen_targets[0]["hip"]), (bad_val, seen_targets)
+
+    # Generic numbers.Real subclass raising ValueError turns into NaN (ContractValidationError).
+    import numbers
+
+    class _BadReal(numbers.Real):
+        def __float__(self):
+            raise ValueError("bad")
+
+        def __abs__(self):
+            return self
+
+        def __add__(self, _o):
+            return self
+
+        def __ceil__(self):
+            return 0
+
+        def __eq__(self, _o):
+            return False
+
+        def __floor__(self):
+            return 0
+
+        def __floordiv__(self, _o):
+            return 0
+
+        def __le__(self, _o):
+            return False
+
+        def __lt__(self, _o):
+            return False
+
+        def __mod__(self, _o):
+            return 0
+
+        def __mul__(self, _o):
+            return self
+
+        def __neg__(self):
+            return self
+
+        def __pos__(self):
+            return self
+
+        def __pow__(self, _o):
+            return self
+
+        def __radd__(self, _o):
+            return self
+
+        def __rfloordiv__(self, _o):
+            return 0
+
+        def __rmod__(self, _o):
+            return 0
+
+        def __rmul__(self, _o):
+            return self
+
+        def __round__(self, _n=None):
+            return 0
+
+        def __rpow__(self, _o):
+            return self
+
+        def __rtruediv__(self, _o):
+            return 0.0
+
+        def __truediv__(self, _o):
+            return 0.0
+
+        def __trunc__(self):
+            return 0
+
+    seen_targets.clear()
+    robot_vr = type(
+        "_R",
+        (),
+        {
+            "model": lambda self: None,
+            "control": lambda self, _s, _c: {"hip": _BadReal()},
+        },
+    )()
+    with pytest.raises(ContractValidationError, match="stop"):
+        sim._execute_robot(1, {}, robot_vr)
+    assert type(seen_targets[0]["hip"]) is Decimal and seen_targets[0]["hip"].is_nan()
+
+    # 2. _snapshot_mappings() rejects unhashable, colliding, and nested str-subclass tuple keys.
+    class _FakeTupleKey(tuple):
+        def __hash__(self):
+            return 42
+
+    class _StrSub(str):
+        pass
+
+    with pytest.raises(TypeError, match="unhashable"):
+        sim_mod._snapshot_mappings({_FakeTupleKey([[1, 2]]): "v"})
+
+    class _DistinctTuple(tuple):
+        def __eq__(self, other):
+            return self is other
+
+        def __hash__(self):
+            return id(self)
+
+    with pytest.raises(ValueError, match="collide"):
+        sim_mod._snapshot_mappings(
+            {_DistinctTuple(("a",)): 1, _DistinctTuple(("a",)): 2}
+        )
+
+    with pytest.raises(ValueError, match="plain strings"):
+        sim_mod._snapshot_mappings({(_StrSub("a"),): 1})
+
+    # 3. _validate_media_reference() rejects extra hidden raw keys.
+    valid_ref = {
+        "role": "video",
+        "path": "media/clip.webm",
+        "media_type": screencast.MEDIA_TYPE,
+        "codec": screencast.CODEC,
+        "sha256": "a" * 64,
+        "bytes": 128,
+        "width": screencast.WIDTH,
+        "height": screencast.HEIGHT,
+        "frames": 2,
+        "duration_s": 0.08,
+    }
+
+    class _ExtraRawKeyMediaDict(dict):
+        def keys(self):
+            return [k for k in dict.__iter__(self) if k != "extra"]
+
+        def __iter__(self):
+            return (k for k in dict.__iter__(self) if k != "extra")
+
+    assert not sim_mod._validate_media_reference(
+        _ExtraRawKeyMediaDict({**valid_ref, "extra": 1}),
+        expected_path="media/clip.webm",
+    )

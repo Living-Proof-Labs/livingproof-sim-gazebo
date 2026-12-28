@@ -687,6 +687,14 @@ def main():
                 else None
             )
             render_output_norm = _norm_path(args.render_output)
+            is_render_output_ancestor = (
+                exc_filename_norm is not None
+                and render_output_norm.startswith(
+                    exc_filename_norm
+                    if exc_filename_norm.endswith("/")
+                    else f"{exc_filename_norm}/"
+                )
+            )
             if (
                 "omit --render-output for physics-only runs." in head_with_sep
                 and head_with_sep.startswith(
@@ -705,6 +713,7 @@ def main():
                     or exc_filename.endswith("/models/render.sdf")
                 )
                 and exc_filename_norm != render_output_norm
+                and not is_render_output_ancestor
             ):
                 hint = " Check the installed package files (models/render.sdf), then retry."
             elif head_with_sep.startswith("cannot prepare temporary render directory:"):

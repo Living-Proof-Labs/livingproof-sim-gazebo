@@ -8586,3 +8586,38 @@ def test_translate_robot_rejects_str_subclasses_for_robot_model_fields(tmp_path)
     for model, pattern in cases:
         with pytest.raises(ContractValidationError, match=pattern):
             translate_robot(model)
+
+
+def test_diaginertia_sorts_principal_axes_matching_fullinertia(tmp_path):
+    xml_tmpl = (
+        '<mujoco><compiler angle="degree"/><worldbody>'
+        '<body name="base"><freejoint/>'
+        '<inertial pos="0 0 0" mass="1" {inertia}/>'
+        "</body></worldbody>"
+        '<sensor><framequat name="bq" objtype="body" objname="base"/></sensor>'
+        "</mujoco>"
+    )
+    tr_diag = _translate_xml(
+        tmp_path,
+        xml_tmpl.format(inertia='diaginertia="0.1 0.2 0.3"'),
+        sensors=["bq"],
+    )
+    tr_full = _translate_xml(
+        tmp_path,
+        xml_tmpl.format(inertia='fullinertia="0.1 0.2 0.3 0 0 0"'),
+        sensors=["bq"],
+    )
+    assert tr_diag.sensors[0]["local_quat"] == pytest.approx(
+        tr_full.sensors[0]["local_quat"]
+    )
+    # Non-identity inertial orientation composes with the descending principal-axes rotation.
+    tr_rot = _translate_xml(
+        tmp_path,
+        xml_tmpl.format(inertia='euler="0 0 90" diaginertia="0.1 0.2 0.3"'),
+        sensors=["bq"],
+    )
+    from livingproof_sim_gazebo.mjcf_to_sdf import quat_mul, quat_normalize
+
+    rz90 = (math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5))
+    expected = quat_normalize(quat_mul(rz90, tuple(tr_full.sensors[0]["local_quat"])))
+    assert tr_rot.sensors[0]["local_quat"] == pytest.approx(list(expected))
