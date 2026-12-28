@@ -4598,7 +4598,9 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
             robot,
         )
     assert len(validated_cmds) == 1
-    assert type(validated_cmds[0]) is dict and validated_cmds[0] == {"extra": "smuggled"}
+    assert type(validated_cmds[0]) is dict and validated_cmds[0] == {
+        "extra": "smuggled"
+    }
     assert seen_commands == [{"extra": "smuggled"}]
     seen_commands.clear()
     flip_cmd = _FlipMapping(
