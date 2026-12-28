@@ -16830,8 +16830,8 @@ def test_world_worker_transport_isolation_and_run_guards(
             if isinstance(ret, list):
                 ret = ret[min(self.calls - 1, len(ret) - 1)]
             if server_cfg["swallow"]:
-                callbacks["pre"](_Info(3), None)
-                callbacks["post"](_Info(3), None)
+                callbacks["pre"](_Info(2 + self.calls), None)
+                callbacks["post"](_Info(2 + self.calls), None)
             elif ret is not False:
                 for i in range(1, _steps + 1):
                     callbacks["pre"](_Info(i - 1), None)
@@ -20691,17 +20691,19 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
             return name
 
     class _Info:
-        def __init__(self, iterations):
+        def __init__(self, iterations, paused=False):
             self.iterations = iterations
+            self.paused = paused
 
     class _Server:
         def run(self, _blocking, steps, _paused):
             key = "before_iters" if steps == 5 else "drive_iters"
-            for it in server_plan[key]:
+            for entry in server_plan[key]:
+                it, paused = entry if isinstance(entry, tuple) else (entry, False)
                 if "pre" in callbacks:
-                    callbacks["pre"](_Info(it), None)
+                    callbacks["pre"](_Info(it, paused=paused), None)
                 if "post" in callbacks:
-                    callbacks["post"](_Info(it), None)
+                    callbacks["post"](_Info(it, paused=paused), None)
             return True
 
     class _Fixture:
@@ -20773,22 +20775,57 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
         worker.reset_main(sdf_path, scenario)
         assert json.loads(capsys.readouterr().out)["moved_x"] == pytest.approx(0.25)
 
-        # Partial drive returning True with fewer than drive_steps ticks fails.
-        callbacks.clear()
-        server_plan.update({"before_iters": [1, 2, 3, 4, 5], "drive_iters": [1]})
-        with pytest.raises(RuntimeError, match="expected 2 reset drive steps, got 1"):
-            worker.reset_main(sdf_path, scenario)
+        # Partial, empty, paused-only, and overrun drives fail when returning True.
+        for bad_drive, match in (
+            ([1], "expected 2 reset drive steps, got 1"),
+            ([], "expected 2 reset drive steps, got 0"),
+            ([(0, True), (0, True)], "expected 2 reset drive steps, got 0"),
+            ([1, 2, 3], "expected 2 reset drive steps, got 3"),
+        ):
+            callbacks.clear()
+            server_plan.update(
+                {"before_iters": [1, 2, 3, 4, 5], "drive_iters": bad_drive}
+            )
+            with pytest.raises(RuntimeError, match=match):
+                worker.reset_main(sdf_path, scenario)
 
-        # Non-monotonic / non-int iterations fail in both before and drive phases.
+        # Non-monotonic / non-int / invalid cross-phase iterations fail clearly.
         for phase_key, bad_iters, match in (
-            ("before_iters", [0, 1, 2, 3, 4], "positive integer iteration"),
-            ("before_iters", [1, 1, 2, 3, 4], "expected iteration 2, got 1"),
-            ("before_iters", [1, 3, 4, 5, 6], "expected iteration 2, got 3"),
-            ("before_iters", [True, 2, 3, 4, 5], "positive integer iteration"),
-            ("drive_iters", [0, 1], "positive integer iteration"),
-            ("drive_iters", [1, 1], "expected iteration 2, got 1"),
-            ("drive_iters", [1, 3], "expected iteration 2, got 3"),
-            ("drive_iters", [True, 2], "positive integer iteration"),
+            (
+                "before_iters",
+                [0, 1, 2, 3, 4],
+                "positive integer iteration in before phase",
+            ),
+            (
+                "before_iters",
+                [1, 1, 2, 3, 4],
+                "expected iteration 2 in before phase, got 1",
+            ),
+            (
+                "before_iters",
+                [1, 3, 4, 5, 6],
+                "expected iteration 2 in before phase, got 3",
+            ),
+            (
+                "before_iters",
+                [True, 2, 3, 4, 5],
+                "positive integer iteration in before phase",
+            ),
+            (
+                "before_iters",
+                [1.0, 2, 3, 4, 5],
+                "positive integer iteration in before phase",
+            ),
+            ("drive_iters", [0, 1], "positive integer iteration in drive phase"),
+            ("drive_iters", [1, 1], "expected iteration 2 in drive phase, got 1"),
+            ("drive_iters", [1, 3], "expected iteration 2 in drive phase, got 3"),
+            ("drive_iters", [True, 2], "positive integer iteration in drive phase"),
+            ("drive_iters", [3, 4], "expected iteration 1 or 6 in drive phase, got 3"),
+            (
+                "drive_iters",
+                [100, 101],
+                "expected iteration 1 or 6 in drive phase, got 100",
+            ),
         ):
             callbacks.clear()
             server_plan.update({"before_iters": [1, 2, 3, 4, 5], "drive_iters": [1, 2]})
@@ -20818,11 +20855,29 @@ def test_world_worker_ascii_lines_and_observe_payload_validation(monkeypatch) ->
             return self._stdout, ""
 
     valid = json.dumps({"before": {}, "moved_x": 0.0})
-    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+    for sep in (
+        "\u2028",
+        "\u2029",
+        "\x85",
+        "\x0b",
+        "\x0c",
+        "\x1c",
+        "\x1d",
+        "\x1e",
+        "\r",
+    ):
         monkeypatch.setattr(
             realization.subprocess,
             "Popen",
             lambda *_a, _s=sep, **_kw: _FakeProc(f"garbage{_s}{valid}\n"),
+        )
+        with pytest.raises(RuntimeError, match="category=world_worker_invalid_json"):
+            realization._worker("<sdf/>", {"models": [], "markers": []})
+    for trailing in ("\x0b", "\x0c"):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "Popen",
+            lambda *_a, _s=trailing, **_kw: _FakeProc(f"{valid}\n{_s}"),
         )
         with pytest.raises(RuntimeError, match="category=world_worker_invalid_json"):
             realization._worker("<sdf/>", {"models": [], "markers": []})
@@ -20845,28 +20900,34 @@ def test_world_worker_ascii_lines_and_observe_payload_validation(monkeypatch) ->
         world_id=document["id"],
         content_version=document["content_version"],
     )
-    for bad_pair in (
-        ({}, {"before": {}, "moved_x": 0.0}),
-        ({"before": [], "moved_x": 0.0}, {"before": {}, "moved_x": 0.0}),
-        ({"before": {}}, {"before": {}, "moved_x": 0.0}),
-        ({"before": {}, "moved_x": True}, {"before": {}, "moved_x": 0.0}),
-        ({"before": {}, "moved_x": math.nan}, {"before": {}, "moved_x": 0.0}),
-        ({"before": {}, "moved_x": math.inf}, {"before": {}, "moved_x": 0.0}),
-        ({"before": {}, "moved_x": "0.1"}, {"before": {}, "moved_x": 0.0}),
-        ({"before": {}, "moved_x": 0.1}, {}),
-        ({"before": {}, "moved_x": 0.1}, {"before": "bad"}),
-        ("not-a-dict", {"before": {}, "moved_x": 0.0}),
-        ({"before": {}, "moved_x": 0.1}, None),
+    for bad_pair, expected_calls in (
+        (({}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": [], "moved_x": 0.0}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": True}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": math.nan}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": math.inf}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": "0.1"}, {"before": {}, "moved_x": 0.0}), 1),
+        (("not-a-dict", {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": 0.1}, {}), 2),
+        (({"before": {}, "moved_x": 0.1}, {"before": "bad"}), 2),
+        (({"before": {}, "moved_x": 0.1}, None), 2),
     ):
         replies = list(bad_pair)
-        monkeypatch.setattr(
-            realization, "_worker", lambda *_a, _r=replies, **_kw: _r.pop(0)
-        )
+        calls = 0
+
+        def _fake_worker(*_a, _r=replies, **_kw):
+            nonlocal calls
+            calls += 1
+            return _r.pop(0)
+
+        monkeypatch.setattr(realization, "_worker", _fake_worker)
         with pytest.raises(
             RuntimeError,
             match="invalid observe payload.*category=world_worker_invalid_json",
         ):
             realization.observe("<sdf/>", document, ext)
+        assert calls == expected_calls
 
     ok_replies = [
         {"before": {"boxes": {"floor": {}}}, "moved_x": 0.25},
@@ -20901,8 +20962,27 @@ def test_released_04_ramp_and_stairs_observe_in_gazebo(rel_path: str) -> None:
     assert set(observed) == {"before", "after", "moved_x"}
     assert math.isfinite(observed["moved_x"])
     assert observed["moved_x"] > 0.0
-    assert observed["before"]["gravity"] == pytest.approx(ext["physics"]["gravity"])
-    assert observed["after"]["gravity"] == pytest.approx(ext["physics"]["gravity"])
+    tol = document["tolerances"]["distance_m"]
+    angle = document["tolerances"]["angle_deg"]
+    before, after = observed["before"], observed["after"]
+    assert before["gravity"] == pytest.approx(ext["physics"]["gravity"])
+    assert after["gravity"] == pytest.approx(ext["physics"]["gravity"])
     expected_names = {item["name"] for item in document["geometry"]}
-    assert set(observed["before"]["boxes"]) == expected_names
-    assert set(observed["after"]["boxes"]) == expected_names
+    assert set(before["boxes"]) == expected_names
+    assert set(after["boxes"]) == expected_names
+    for name in expected_names:
+        assert after["boxes"][name]["min"] == pytest.approx(
+            before["boxes"][name]["min"], abs=tol
+        )
+        assert after["boxes"][name]["max"] == pytest.approx(
+            before["boxes"][name]["max"], abs=tol
+        )
+    assert set(before["places"]) == set(after["places"])
+    for marker, xyz, yaw in realization.place_points(document):
+        assert before["places"][marker]["xyz"] == pytest.approx(xyz, abs=tol)
+        assert after["places"][marker]["xyz"] == pytest.approx(xyz, abs=tol)
+        if yaw is not None:
+            assert after["places"][marker]["yaw_deg"] == pytest.approx(
+                before["places"][marker]["yaw_deg"], abs=angle
+            )
+    assert after["probe"] == pytest.approx(start, abs=tol)

@@ -3647,7 +3647,6 @@ def observe(sdf: str, world: dict, extension: dict) -> dict:
         "dt": step,
     }
     driven = _worker(sdf, scenario)
-    reloaded = _worker(sdf, {**scenario, "reset": {"speed": 0.0, "seconds": 0.0}})
     if (
         not isinstance(driven, dict)
         or not isinstance(driven.get("before"), dict)
@@ -3657,6 +3656,7 @@ def observe(sdf: str, world: dict, extension: dict) -> dict:
             "Gazebo world worker returned invalid observe payload "
             "(category=world_worker_invalid_json)"
         )
+    reloaded = _worker(sdf, {**scenario, "reset": {"speed": 0.0, "seconds": 0.0}})
     if not isinstance(reloaded, dict) or not isinstance(reloaded.get("before"), dict):
         raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
             "Gazebo world worker returned invalid observe payload "

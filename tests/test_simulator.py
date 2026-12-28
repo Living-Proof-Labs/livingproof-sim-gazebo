@@ -3957,11 +3957,29 @@ def test_trial_worker_rejects_unicode_line_separators(monkeypatch):
     monkeypatch.setattr(
         sim_mod, "_transport_env", lambda _prefix: {"GZ_IP": "127.0.0.1"}
     )
-    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+    for sep in (
+        "\u2028",
+        "\u2029",
+        "\x85",
+        "\x0b",
+        "\x0c",
+        "\x1c",
+        "\x1d",
+        "\x1e",
+        "\r",
+    ):
         monkeypatch.setattr(
             subprocess,
             "Popen",
             lambda *_a, _s=sep, **_kw: _Proc(f"garbage{_s}{valid}\n"),
+        )
+        with pytest.raises(RuntimeError, match="category=trial_worker_invalid_json"):
+            sim_mod._worker("<sdf/>", 1, 1)
+    for trailing in ("\x0b", "\x0c"):
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *_a, _s=trailing, **_kw: _Proc(f"{valid}\n{_s}"),
         )
         with pytest.raises(RuntimeError, match="category=trial_worker_invalid_json"):
             sim_mod._worker("<sdf/>", 1, 1)
