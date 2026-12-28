@@ -1364,11 +1364,14 @@ def _safe_vec(
 
     When ``exact=True``, each element must also be an exact ``int`` or ``float``.
     """
-    if (
-        not isinstance(value, Sequence)
-        or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
-        or len(value) != length
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, UserString, bytes, bytearray, memoryview, range)
     ):
+        return None
+    try:
+        if len(value) != length:
+            return None
+    except OverflowError:
         return None
     out: list[float] = []
     for v in value:
@@ -1389,11 +1392,14 @@ def _safe_raw_and_float_vec(
     value: object, length: int
 ) -> tuple[tuple[int | float, ...], tuple[float, ...]] | None:
     """Return exact raw ``int``/``float`` values and finite float values in one pass."""
-    if (
-        not isinstance(value, Sequence)
-        or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
-        or len(value) != length
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, UserString, bytes, bytearray, memoryview, range)
     ):
+        return None
+    try:
+        if len(value) != length:
+            return None
+    except OverflowError:
         return None
     raw_out: list[int | float] = []
     float_out: list[float] = []
@@ -2576,6 +2582,8 @@ def _snapshot_interval(value, label: str) -> tuple[list | None, str | None]:
         return None, f"{label} must be a list of 2 finite numbers"
     lo, hi = float(items[0]), float(items[1])
     if lo >= hi:
+        if items[0] < items[1]:
+            return None, f"{label} collapses in floating point"
         return None, f"{label} must be strictly increasing"
     if not (math.isfinite(hi - lo) and math.isfinite(lo + hi)):
         return None, f"{label} must have finite span and centre"
@@ -3241,6 +3249,28 @@ def to_sdf(
     if sha256 is not None:
         _require_sha256(sha256)
     clean_world, clean_extension = _validate_and_snapshot(world, extension)
+    return _to_sdf_validated(
+        clean_world,
+        clean_extension,
+        probe=probe,
+        cameras=cameras,
+        robot_sdf=robot_sdf,
+        sha256=sha256,
+    )
+
+
+def _to_sdf_validated(
+    clean_world: dict,
+    clean_extension: dict,
+    probe: list[float] | None = None,
+    cameras: str = "",
+    robot_sdf: str = "",
+    *,
+    sha256: str | None = None,
+) -> str:
+    """Translate an already validated/snapshotted world and extension to SDF 1.9."""
+    if sha256 is not None:
+        _require_sha256(sha256)
     physics, surface_values = clean_extension["physics"], clean_extension["surface"]
     min_depth = _no_neg_zero(surface_values["min_depth"])
     soft_cfm = _no_neg_zero(surface_values["soft_cfm"])
@@ -3690,8 +3720,12 @@ def boxes_reached(
         raise TypeError(
             "samples must be a collection of sample dicts, not a string, bytes, or range"
         )
-    skip_items = skip if type(skip) in (list, tuple, set, frozenset) else tuple(skip)
-    sample_items = samples if type(samples) in (list, tuple) else tuple(samples)
+    skip_items = (
+        skip if type(skip) in (list, tuple, set, frozenset) else tuple(x for x in skip)
+    )
+    sample_items = (
+        samples if type(samples) in (list, tuple) else tuple(x for x in samples)
+    )
     radius_f = _safe_float(radius) if _number(radius) else None
     tol_f = _safe_float(tol) if _number(tol) else None
     if radius_f is None or tol_f is None:
@@ -3841,7 +3875,7 @@ def _surface_pose_and_normal_at(
                 up_local = _quat_rotate(_quat_conj(quat), (0.0, 0.0, 1.0))
                 if up_local[2] > _EPS:
                     dz_to_top = (hz - rel[2]) / up_local[2]
-                    if abs(dz_to_top) <= 1e-3:
+                    if abs(dz_to_top) <= 1e-3 + 1e-12:
                         proj_x = rel[0] + dz_to_top * up_local[0]
                         proj_y = rel[1] + dz_to_top * up_local[1]
                         if abs(proj_x) <= hx + _EPS and abs(proj_y) <= hy + _EPS:

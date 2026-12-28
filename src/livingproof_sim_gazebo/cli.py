@@ -341,6 +341,8 @@ def main():
                 stderr_file.close()
 
     old = {}
+    bad_output_exc: WorkerStdoutLimitError | UnicodeError | None = None
+    pre_kill_rc: int | None = None
     try:
         with mask_stop_signals():
             for number in (signal.SIGINT, signal.SIGTERM):
@@ -416,11 +418,17 @@ def main():
         cleaning_up = True
         _ignore_signals()
         if process is not None:
+            if isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
+                pre_kill_rc = getattr(process, "returncode", None)
+                if pre_kill_rc is None and callable(getattr(process, "poll", None)):
+                    with suppress(OSError, ValueError):
+                        pre_kill_rc = process.poll()
             stdout_stream = getattr(process, "stdout", None)
             if stdout_stream is not None and not getattr(stdout_stream, "closed", True):
                 with suppress(OSError):
                     stdout_stream.close()
-            signal_process_group(process, signal.SIGTERM, fallback_kill=True)
+            if pre_kill_rc is None:
+                signal_process_group(process, signal.SIGTERM, fallback_kill=True)
             try:
                 process.wait(timeout=2)
             except (subprocess.TimeoutExpired, OSError, ValueError):
@@ -437,19 +445,15 @@ def main():
             )
             return 124
         if isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
-            print(
-                f"Gazebo returned invalid evidence (worker output unreadable or exceeded limit: {exc}). "
-                "Re-run with fewer --steps and retry.",
-                file=sys.stderr,
-            )
-            return 2
-        raise
+            bad_output_exc = exc
+        else:
+            raise
     finally:
         cleaning_up = True
         try:
             _ignore_signals()
             _close_streams()
-            if process is not None and process.returncode:
+            if process is not None and (process.returncode or pre_kill_rc):
                 stderr_tail = (
                     read_tail_text(stderr_path, max_bytes=2000, limit=2000).strip()
                     if stderr_path is not None
@@ -464,6 +468,19 @@ def main():
             with mask_stop_signals():
                 for number, handler in old.items():
                     signal.signal(number, handler)
+    if bad_output_exc is not None:
+        if pre_kill_rc:
+            print(
+                f"Gazebo worker failed (exit {pre_kill_rc}): {stderr_tail}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Gazebo returned invalid evidence (worker output unreadable or exceeded limit: {bad_output_exc}). "
+                "Re-run with fewer --steps and retry.",
+                file=sys.stderr,
+            )
+        return 2
     if process.returncode:
         print(
             f"Gazebo worker failed (exit {process.returncode}): {stderr_tail}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
@@ -501,6 +518,7 @@ def main():
         )
         return 2
     evidence.update(metadata)
+    render_note = ""
     if args.render_output:
         from .render import RenderInterrupted, capture
 
@@ -514,6 +532,7 @@ def main():
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             print(f"Headless camera capture failed: {exc}", file=sys.stderr)
             return 2
+        render_note = f" Note: render output {args.render_output} was already written."
         try:
             evidence["render_output"] = str(args.render_output)
             evidence["render_sha256"] = render_sha256
@@ -521,7 +540,10 @@ def main():
                 (Path(__file__).parent / "models/render.sdf").read_bytes()
             ).hexdigest()
         except OSError as exc:
-            print(f"Headless camera capture failed: {exc}", file=sys.stderr)
+            print(
+                f"Headless camera capture failed: {exc}.{render_note}",
+                file=sys.stderr,
+            )
             return 2
         evidence["renderer"] = "OGRE2 with EGL; LIBGL_ALWAYS_SOFTWARE=1"
         evidence["render_run"] = "separate finite camera simulation"
@@ -539,7 +561,7 @@ def main():
     except (ValueError, RecursionError) as exc:
         print(
             f"Gazebo returned invalid evidence (could not serialize evidence JSON: {exc}). "
-            "Re-run with fewer --steps and retry.",
+            f"Re-run with fewer --steps and retry.{render_note}",
             file=sys.stderr,
         )
         return 2
@@ -593,14 +615,17 @@ def main():
             next_timeout = max(120, math.ceil(args.timeout) * 2)
             print(
                 f"Gazebo exceeded {args.timeout:g}s while writing evidence to {args.output}. "
-                f"Try --timeout {next_timeout}.",
+                f"Try --timeout {next_timeout}.{render_note}",
                 file=sys.stderr,
             )
             return 124
         except OSError as exc:
             cleaning_up_write = True
             _ignore_write_signals()
-            print(f"Cannot write evidence to {args.output}: {exc}", file=sys.stderr)
+            print(
+                f"Cannot write evidence to {args.output}: {exc}.{render_note}",
+                file=sys.stderr,
+            )
             return 2
         finally:
             cleaning_up_write = True

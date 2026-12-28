@@ -23015,3 +23015,129 @@ def test_pitched_ramp_rounded_corner_snap_and_wall_alpha():
         assert "<ambient>0.45 0.50 0.58 0.45</ambient>" in sdf
         sdfs.append(sdf)
     assert sdfs[0] == sdfs[1]
+
+
+def test_huge_len_subclasses_do_not_raise_overflow_error():
+    class _HugeLenList(list):
+        def __len__(self):
+            return 10**400
+
+    class _HugeLenSet(set):
+        def __len__(self):
+            return 10**400
+
+    bad_vec = _HugeLenList([0.0, 0.0, 0.0])
+    bad_samples = _HugeLenList([{"x": 0.0, "y": 0.0, "z": 0.0}])
+    bad_skip = _HugeLenSet(["floor"])
+    box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
+
+    assert realization._safe_vec(bad_vec, 3) is None
+    assert realization._safe_raw_and_float_vec(bad_vec, 3) is None
+    assert math.isnan(realization.point_box_signed_distance(bad_vec, box))
+    assert math.isnan(realization.segment_box_distance(bad_vec, [0.0, 0.0, 0.0], box))
+    assert realization.ray_box_distance(bad_vec, [1.0, 0.0, 0.0], box) is None
+
+    assert (
+        realization.boxes_reached(
+            [{"x": 0.0, "y": 0.0, "z": 0.0}],
+            {"b": {"min": bad_vec, "max": [1.0, 1.0, 1.0]}},
+            0.1,
+            0.0,
+        )
+        == []
+    )
+    assert realization.boxes_reached(
+        bad_samples,
+        {"b": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}},
+        0.1,
+        0.0,
+    ) == ["b"]
+    assert (
+        realization.boxes_reached(
+            [{"x": 0.0, "y": 0.0, "z": 0.0}],
+            {"floor": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]}},
+            0.1,
+            0.0,
+            skip=bad_skip,
+        )
+        == []
+    )
+
+    world_path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "worlds-0.4"
+        / "released"
+        / "ramp-ada"
+        / "0.1.0"
+        / "world.json"
+    )
+    raw = world_path.read_bytes()
+    doc = json.loads(raw)
+    ext = realization.accept(
+        doc,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        world_id=doc["id"],
+        content_version=doc["content_version"],
+    )
+    with pytest.raises(ValueError, match="probe must be a sequence"):
+        realization.to_sdf(doc, ext, probe=bad_vec)
+
+
+def test_pitched_ramp_exact_1mm_corner_boundary_and_interval_collapse():
+    ext = {"probe": {"radius": 0.1}}
+    radius = 0.1
+
+    def _low_high_top_corners(ramp: dict) -> tuple[list[float], list[float]]:
+        length, _width, thickness = ramp["size"]
+        cx, cy, cz = ramp["centre"]
+        theta = math.radians(ramp["pitch_deg"])
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        pts = []
+        for u in (-0.5 * length, 0.5 * length):
+            along = u * cos_t - 0.5 * thickness * sin_t
+            z = cz + u * sin_t + 0.5 * thickness * cos_t
+            if ramp["axis"] == "x":
+                pts.append([cx + along, cy, z])
+            else:
+                pts.append([cx, cy + along, z])
+        return min(pts, key=lambda p: p[2]), max(pts, key=lambda p: p[2])
+
+    fixtures = Path(__file__).parent / "fixtures" / "worlds-0.4"
+    for rel_path in (
+        "released/ramp-ada/0.1.0/world.json",
+        "released/ramp-industrial/0.1.0/world.json",
+        "pitched-ramp.json",
+        "ramp-decline.json",
+    ):
+        doc = json.loads((fixtures / rel_path).read_text(encoding="utf-8"))
+        ramp = next(g for g in doc["geometry"] if realization.is_pitched_ramp(g))
+        prim = realization.geometry_primitives([ramp])[0]
+        low_corner, high_corner = _low_high_top_corners(ramp)
+        for corner, dz in ((low_corner, -1e-3), (high_corner, 1e-3)):
+            pt = [corner[0], corner[1], corner[2] + dz]
+            world = {
+                "geometry": [ramp],
+                "places": [{"name": "p", "type": "pose", "position": pt}],
+            }
+            start = realization.probe_start(world, ext, start="p")
+            sd = realization.point_box_signed_distance(tuple(start), prim)
+            if dz < 0.0:
+                assert sd == pytest.approx(radius, abs=1e-9), (rel_path, dz, start)
+            else:
+                assert radius - 1e-9 <= sd <= radius + dz + 1e-9, (rel_path, dz, start)
+            assert realization._surface_normal_at(pt, [ramp], radius) != (0.0, 0.0, 1.0)
+        for corner, dz in ((low_corner, -1.001e-3), (high_corner, 1.001e-3)):
+            pt = [corner[0], corner[1], corner[2] + dz]
+            assert realization._surface_normal_at(pt, [ramp], radius) == (
+                0.0,
+                0.0,
+                1.0,
+            )
+
+    vals, problem = realization._snapshot_interval([2**53, 2**53 + 1], "region 'r' x")
+    assert vals is None
+    assert problem == "region 'r' x collapses in floating point"
+    vals_eq, problem_eq = realization._snapshot_interval([1.0, 1.0], "region 'r' x")
+    assert vals_eq is None
+    assert problem_eq == "region 'r' x must be strictly increasing"

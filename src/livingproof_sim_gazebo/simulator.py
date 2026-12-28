@@ -675,15 +675,17 @@ class GazeboSimulator:
         extension = realization.accept(
             spec, sha256=digest, world_id=world_id, content_version=world_version
         )
-        realization.supported(spec, extension)
-        start_pose = _start_pose(spec, start)
-        timestep = float(extension["physics"]["max_step_size"])
-        gravity = tuple(float(v) for v in extension["physics"]["gravity"])
+        clean_spec, clean_extension = realization._validate_and_snapshot(
+            spec, extension
+        )
+        start_pose = _start_pose(clean_spec, start)
+        timestep = float(clean_extension["physics"]["max_step_size"])
+        gravity = tuple(float(v) for v in clean_extension["physics"]["gravity"])
         if robot_model is not None:
             translated = mjcf_to_sdf.translate_robot(robot_model, start_pose=start_pose)
             world_geom_names = {
                 name
-                for item in spec["geometry"]
+                for item in clean_spec["geometry"]
                 for name in (
                     (
                         item["name"],
@@ -713,9 +715,9 @@ class GazeboSimulator:
                 )
             control_dt_s = float(raw_control_dt_s)
             period_steps = _period_steps(control_dt_s, timestep)
-            sdf = realization.to_sdf(
-                spec,
-                extension,
+            sdf = realization._to_sdf_validated(
+                clean_spec,
+                clean_extension,
                 probe=None,
                 robot_sdf=translated.sdf,
                 sha256=digest,
@@ -725,15 +727,19 @@ class GazeboSimulator:
             translated = None
             control_dt_s = DEFAULT_CONTROL_DT_S
             period_steps = _period_steps(control_dt_s, timestep)
-            probe_start = realization.probe_start(spec, extension, start=start)
-            sdf = realization.to_sdf(spec, extension, probe=probe_start, sha256=digest)
+            probe_start = realization.probe_start(
+                clean_spec, clean_extension, start=start
+            )
+            sdf = realization._to_sdf_validated(
+                clean_spec, clean_extension, probe=probe_start, sha256=digest
+            )
 
         self._world = world_req
         self._extension = extension
         self._sdf = sdf
-        self._geometry = copy.deepcopy(spec["geometry"])
+        self._geometry = copy.deepcopy(clean_spec["geometry"])
         self._gravity = (gravity[0], gravity[1], gravity[2])
-        self._radius = float(extension["probe"]["radius"])
+        self._radius = float(clean_extension["probe"]["radius"])
         self._start_probe = probe_start
         self._start_name = start
         self._robot_model = robot_model

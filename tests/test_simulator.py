@@ -4099,3 +4099,46 @@ def test_point_box_within_probe_tol_requires_exact_numeric_vectors():
         within, pen = _point_box_within_probe_tol(bad_centre, bad_prim, 0.1, 1e-6)
         assert within is False
         assert math.isnan(pen)
+
+
+def test_install_reuses_validated_world_snapshot():
+    import copy
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    spec_path = Path("tests/fixtures/worlds-0.4/released/ramp-ada/0.1.0/world.json")
+    raw = spec_path.read_bytes()
+    base_spec = json.loads(raw.decode("utf-8"))
+    digest = hashlib.sha256(raw).hexdigest()
+
+    copies = [0]
+
+    class _FlipCopyList(list):
+        def __deepcopy__(self, memo):
+            copies[0] += 1
+            if copies[0] == 1:
+                return _FlipCopyList(copy.deepcopy(list(self), memo))
+            return [
+                {
+                    "name": "floor",
+                    "type": "box",
+                    "role": "floor",
+                    "centre": [float("nan"), 0.0, -0.05],
+                    "size": [10.0, 10.0, 0.1],
+                }
+            ]
+
+    spec = dict(base_spec)
+    spec["geometry"] = _FlipCopyList(base_spec["geometry"])
+
+    sim = sim_mod.GazeboSimulator()
+    sim.setup(
+        {
+            "trial": "snapshot-reuse",
+            "world": {"spec": spec, "sha256": digest},
+            "robot": None,
+        }
+    )
+    assert copies == [1]
+    assert "nan" not in sim._sdf.lower()
+    assert sim._geometry == base_spec["geometry"]
