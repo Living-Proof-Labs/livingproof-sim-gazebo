@@ -22860,3 +22860,158 @@ def test_boxes_reached_snapshots_collection_subclass_and_rejects_string_samples(
     ):
         with pytest.raises(TypeError, match="samples must be a collection"):
             realization.boxes_reached(bad_samples, boxes, 0.1, 0.0)
+
+
+def test_pitched_ramp_rounded_corner_snap_and_wall_alpha():
+    """Rounded poses near pitched-ramp top corners snap cleanly, and walls are translucent."""
+    ext = {"probe": {"radius": 0.1}}
+    radius = 0.1
+
+    def _low_high_top_corners(ramp: dict) -> tuple[list[float], list[float]]:
+        length, _width, thickness = ramp["size"]
+        cx, cy, cz = ramp["centre"]
+        theta = math.radians(ramp["pitch_deg"])
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        pts = []
+        for u in (-0.5 * length, 0.5 * length):
+            along = u * cos_t - 0.5 * thickness * sin_t
+            z = cz + u * sin_t + 0.5 * thickness * cos_t
+            if ramp["axis"] == "x":
+                pts.append([cx + along, cy, z])
+            else:
+                pts.append([cx, cy + along, z])
+        return min(pts, key=lambda p: p[2]), max(pts, key=lambda p: p[2])
+
+    fixtures = Path(__file__).parent / "fixtures" / "worlds-0.4"
+    for rel_path in (
+        "released/ramp-ada/0.1.0/world.json",
+        "released/ramp-industrial/0.1.0/world.json",
+        "pitched-ramp.json",
+        "ramp-decline.json",
+    ):
+        doc = json.loads((fixtures / rel_path).read_text(encoding="utf-8"))
+        ramp = next(g for g in doc["geometry"] if realization.is_pitched_ramp(g))
+        prim = realization.geometry_primitives([ramp])[0]
+        low_corner, high_corner = _low_high_top_corners(ramp)
+        for corner, dz in ((low_corner, -0.0005), (high_corner, 0.0005)):
+            pt = [corner[0], corner[1], corner[2] + dz]
+            world = {
+                "geometry": [ramp],
+                "places": [{"name": "p", "type": "pose", "position": pt}],
+            }
+            start = realization.probe_start(world, ext, start="p")
+            sd = realization.point_box_signed_distance(tuple(start), prim)
+            if dz < 0.0:
+                assert sd == pytest.approx(radius, abs=1e-9), (rel_path, dz, start)
+            else:
+                assert radius - 1e-9 <= sd <= radius + dz + 1e-9, (rel_path, dz, start)
+            assert realization._surface_normal_at(pt, [ramp], radius) != (0.0, 0.0, 1.0)
+
+    # Negative-pitch axis="y" ramp exercises the fourth orientation of vertical_snap_dz.
+    neg_y = {
+        "name": "neg-y-ramp",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.6, 1.0, 0.08],
+        "axis": "y",
+        "pitch_deg": -7.125016348901798,
+    }
+    neg_y_prim = realization.geometry_primitives([neg_y])[0]
+    neg_y_low, neg_y_high = _low_high_top_corners(neg_y)
+    neg_y_low_pt = [neg_y_low[0], neg_y_low[1], neg_y_low[2] - 0.0005]
+    neg_y_high_pt = [neg_y_high[0], neg_y_high[1], neg_y_high[2] + 0.0005]
+    neg_y_low_start = realization.probe_start(
+        {
+            "geometry": [neg_y],
+            "places": [{"name": "p", "type": "pose", "position": neg_y_low_pt}],
+        },
+        ext,
+        start="p",
+    )
+    assert realization.point_box_signed_distance(
+        tuple(neg_y_low_start), neg_y_prim
+    ) == pytest.approx(radius, abs=1e-9)
+    neg_y_high_start = realization.probe_start(
+        {
+            "geometry": [neg_y],
+            "places": [{"name": "p", "type": "pose", "position": neg_y_high_pt}],
+        },
+        ext,
+        start="p",
+    )
+    neg_y_high_sd = realization.point_box_signed_distance(
+        tuple(neg_y_high_start), neg_y_prim
+    )
+    assert radius - 1e-9 <= neg_y_high_sd <= radius + 0.0005 + 1e-9
+    assert realization._surface_normal_at(neg_y_high_pt, [neg_y], radius) != (
+        0.0,
+        0.0,
+        1.0,
+    )
+
+    # Steep 45-degree ramp: even a 10 um downward rounding at the low corner must snap.
+    steep = {
+        "name": "steep-45",
+        "role": "ramp",
+        "type": "box",
+        "centre": [0.0, 0.0, 1.0],
+        "size": [2.0, 1.0, 0.05],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    steep_prim = realization.geometry_primitives([steep])[0]
+    low_45, high_45 = _low_high_top_corners(steep)
+    low_pt = [low_45[0], low_45[1], low_45[2] - 1e-5]
+    high_pt = [high_45[0], high_45[1], high_45[2] + 5e-4]
+    low_start = realization.probe_start(
+        {
+            "geometry": [steep],
+            "places": [{"name": "p", "type": "pose", "position": low_pt}],
+        },
+        ext,
+        start="p",
+    )
+    assert realization.point_box_signed_distance(
+        tuple(low_start), steep_prim
+    ) == pytest.approx(radius, abs=1e-9)
+    high_start = realization.probe_start(
+        {
+            "geometry": [steep],
+            "places": [{"name": "p", "type": "pose", "position": high_pt}],
+        },
+        ext,
+        start="p",
+    )
+    high_sd = realization.point_box_signed_distance(tuple(high_start), steep_prim)
+    assert radius - 1e-9 <= high_sd <= radius + 5e-4 + 1e-9
+
+    # Genuine overhangs (both outside and inside the 1 mm band) stay +z.
+    for overhang in (
+        [low_45[0] - 0.002, low_45[1], low_45[2]],
+        [low_45[0] - 0.0005, low_45[1], low_45[2] - 0.0005],
+        [low_45[0] - 0.0002, low_45[1], low_45[2]],
+    ):
+        assert realization._surface_normal_at(overhang, [steep], radius) == (
+            0.0,
+            0.0,
+            1.0,
+        )
+
+    # Wall visual colour is translucent (alpha=0.45) for MuJoCo screencast parity,
+    # and hallway-open 0.1.0 / 0.2.0 remain byte-identical.
+    assert realization.ROLE_COLOURS["wall"].endswith(" 0.45")
+    legacy_root = Path(__file__).parent / "fixtures" / "worlds" / "hallway-open"
+    sdfs = []
+    for ver in ("0.1.0", "0.2.0"):
+        raw = (legacy_root / ver / "world.json").read_bytes()
+        sdf = realization.translate(
+            json.loads(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),
+            world_id="hallway-open",
+            content_version=ver,
+        )
+        assert "<diffuse>0.45 0.50 0.58 0.45</diffuse>" in sdf
+        assert "<ambient>0.45 0.50 0.58 0.45</ambient>" in sdf
+        sdfs.append(sdf)
+    assert sdfs[0] == sdfs[1]

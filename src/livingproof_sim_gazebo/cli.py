@@ -439,7 +439,7 @@ def main():
         if isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
             print(
                 f"Gazebo returned invalid evidence (worker output unreadable or exceeded limit: {exc}). "
-                "Re-run with fewer --steps or inspect Gazebo worker logs.",
+                "Re-run with fewer --steps and retry.",
                 file=sys.stderr,
             )
             return 2
@@ -483,7 +483,7 @@ def main():
     except ValueError as exc:
         print(
             f"Gazebo returned invalid evidence (malformed JSON from worker: {exc}). "
-            "Inspect the Gazebo worker stderr output and retry.",
+            "Check that Gazebo Sim 8 and its Python bindings produce clean JSON output, then retry.",
             file=sys.stderr,
         )
         return 2
@@ -495,7 +495,8 @@ def main():
     if not _validate_evidence(evidence, args.steps, expected_world_sha256):
         print(
             "Gazebo returned invalid evidence (failed schema, step count, timestep/time, "
-            "trajectory, or world digest validation). Inspect the worker output and retry.",
+            "trajectory, or world digest validation). Check that Gazebo Sim 8 and the bundled "
+            "world model match this package version, then retry.",
             file=sys.stderr,
         )
         return 2
@@ -538,7 +539,7 @@ def main():
     except (ValueError, RecursionError) as exc:
         print(
             f"Gazebo returned invalid evidence (could not serialize evidence JSON: {exc}). "
-            "Re-run with fewer --steps or inspect the worker output.",
+            "Re-run with fewer --steps and retry.",
             file=sys.stderr,
         )
         return 2
