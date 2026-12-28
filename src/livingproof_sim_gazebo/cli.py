@@ -28,6 +28,9 @@ from livingproof_sim_gazebo._worker_errors import (
     strict_json_loads,
     write_atomic_bytes,
 )
+from livingproof_sim_gazebo._worker_errors import (
+    split_ascii_lines as _split_ascii_lines,
+)
 
 MAX_WORKER_STDOUT_BYTES = 16 * 1024 * 1024
 _EVIDENCE_KEYS = frozenset(
@@ -89,16 +92,6 @@ def _validate_evidence(
         if not _is_real_number(sample["z_m"]):
             return False
     return True
-
-
-def _split_ascii_lines(text: str) -> list[str]:
-    """Split text strictly on LF (stripping trailing CR), avoiding Unicode line separators."""
-    if not text:
-        return []
-    parts = text.split("\n")
-    if parts and parts[-1] == "":
-        parts.pop()
-    return [part.removesuffix("\r") for part in parts]
 
 
 def identity(timeout=10):

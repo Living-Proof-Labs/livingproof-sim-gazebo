@@ -259,7 +259,13 @@ def reset_main(path, scenario):
     drive_steps = _step_count(drive["seconds"], scenario["dt"], "reset drive")
     drive_speed = _finite_float(drive["speed"], "reset drive speed")
     fixture = TestFixture(str(path))
-    state = {"phase": "before", "enabled": False, "error": None}
+    state = {
+        "phase": "before",
+        "enabled": False,
+        "error": None,
+        "before_prev_iter": None,
+        "drive_prev_iter": None,
+    }
 
     def pre(info, ecm):
         if state["error"] is not None or getattr(info, "paused", False):
@@ -295,17 +301,28 @@ def reset_main(path, scenario):
             if state["error"] is None:
                 state["error"] = exc
 
+    def _check_phase_iteration(phase_key: str, iteration) -> None:
+        if type(iteration) is not int or iteration < 1:
+            raise RuntimeError(f"expected positive integer iteration, got {iteration}")
+        prev_iter = state[phase_key]
+        if prev_iter is not None and iteration != prev_iter + 1:
+            raise RuntimeError(f"expected iteration {prev_iter + 1}, got {iteration}")
+        state[phase_key] = iteration
+
     def post(info, ecm):
         if state["error"] is not None or getattr(info, "paused", False):
             return
         try:
             world = World(_require_entity(world_entity(ecm), "world", "world"))
             phase = state["phase"]
-            if phase == "before" and info.iterations >= 3:
-                read = read_back(world, ecm, names, markers)
-                if read is not None:
-                    state[phase] = read  # retain latest complete pre-drive read
+            if phase == "before":
+                _check_phase_iteration("before_prev_iter", info.iterations)
+                if info.iterations >= 3:
+                    read = read_back(world, ecm, names, markers)
+                    if read is not None:
+                        state[phase] = read  # retain latest complete pre-drive read
             elif phase == "drive":
+                _check_phase_iteration("drive_prev_iter", info.iterations)
                 probe_ent = _require_entity(
                     world.model_by_name(ecm, "probe"), "model", "probe"
                 )
@@ -354,6 +371,11 @@ def reset_main(path, scenario):
         if ran is False:
             raise RuntimeError(
                 "Gazebo server.run() returned False before completing reset drive"
+            )
+        if state["drive_left"] != 0:
+            raise RuntimeError(
+                f"expected {drive_steps} reset drive steps, "
+                f"got {drive_steps - state['drive_left']}"
             )
         if "driven_x" not in state:
             raise RuntimeError("probe pose unavailable during reset drive")

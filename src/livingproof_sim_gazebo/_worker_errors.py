@@ -868,3 +868,13 @@ def read_bounded_worker_stdout(
             if slice_timeout == remaining or time.monotonic() >= deadline:
                 raise subprocess.TimeoutExpired(proc_args, timeout_s) from None
     return bytes(buf)
+
+
+def split_ascii_lines(text: str) -> list[str]:
+    """Split text strictly on LF (stripping trailing CR), avoiding Unicode line separators."""
+    if not text:
+        return []
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [part.removesuffix("\r") for part in parts]

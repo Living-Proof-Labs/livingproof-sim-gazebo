@@ -3937,3 +3937,38 @@ def test_open_robot_session_interrupted_abort_and_trial_worker_per_period(
             pkg._trial_worker = prev_attr
         elif hasattr(pkg, "_trial_worker"):
             delattr(pkg, "_trial_worker")
+
+
+def test_trial_worker_rejects_unicode_line_separators(monkeypatch):
+    """simulator._worker() splits stdout strictly on ASCII LF/CRLF."""
+    import livingproof_sim_gazebo.simulator as sim_mod
+
+    class _Proc:
+        def __init__(self, stdout: str):
+            self.returncode = 0
+            self.stdout = None
+            self.stderr = None
+            self._stdout = stdout
+
+        def communicate(self, timeout=None):
+            return self._stdout, ""
+
+    valid = json.dumps({"samples": [[0.0, 0.0, 0.5]]})
+    monkeypatch.setattr(
+        sim_mod, "_transport_env", lambda _prefix: {"GZ_IP": "127.0.0.1"}
+    )
+    for sep in ("\u2028", "\u2029", "\x85", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e"):
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            lambda *_a, _s=sep, **_kw: _Proc(f"garbage{_s}{valid}\n"),
+        )
+        with pytest.raises(RuntimeError, match="category=trial_worker_invalid_json"):
+            sim_mod._worker("<sdf/>", 1, 1)
+
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda *_a, **_kw: _Proc(f"note\r\n{valid}\r\n  \t \r\n"),
+    )
+    assert sim_mod._worker("<sdf/>", 1, 1) == [[0.0, 0.0, 0.5]]
