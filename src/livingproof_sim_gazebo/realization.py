@@ -24,7 +24,7 @@ import sys
 import tempfile
 import uuid
 from collections import UserString
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
@@ -1005,28 +1005,40 @@ def _list_snapshot(
             return None
         if n < min_len:
             return None
-        return value
-    if exact_len is not None:
-        items = list(itertools.islice(value, exact_len + 1))
-        if len(items) != exact_len or len(value) != exact_len:
+        return list(value)
+    try:
+        if exact_len is not None:
+            if len(value) != exact_len:
+                return None
+            items = list(itertools.islice(value, exact_len + 1))
+            if len(items) != exact_len or len(value) != exact_len:
+                return None
+            return items
+        n = len(value)
+        if n < min_len or n > sys.maxsize - 1:
+            return None
+        items = list(itertools.islice(value, n + 1))
+        if len(items) != n or len(value) != n:
             return None
         return items
-    n = len(value)
-    if n < min_len:
+    except OverflowError:
         return None
-    items = list(itertools.islice(value, n + 1))
-    if len(items) != n:
-        return None
-    return items
+
+
+def _snapshot_vec3(
+    value, label: str, *, positive: bool = False
+) -> tuple[list | None, str | None]:
+    items = _list_snapshot(value, exact_len=3)
+    if items is None or not all(_finite_number(item) for item in items):
+        return None, f"{label} must be a list of 3 finite numbers"
+    if positive and any(item <= 0 for item in items):
+        return None, f"{label} values must be positive"
+    return items, None
 
 
 def _vec3_problem(value, label: str, *, positive: bool = False) -> str | None:
-    items = _list_snapshot(value, exact_len=3)
-    if items is None or not all(_finite_number(item) for item in items):
-        return f"{label} must be a list of 3 finite numbers"
-    if positive and any(item <= 0 for item in items):
-        return f"{label} values must be positive"
-    return None
+    _, problem = _snapshot_vec3(value, label, positive=positive)
+    return problem
 
 
 def is_pitched_ramp(geometry: dict) -> bool:
@@ -2247,35 +2259,40 @@ def _at_or_above_wall_limit(value: float | Fraction, wall_height: float) -> bool
     return Fraction(value) >= Fraction(wall_height) - Fraction(_BOUND_EPS)
 
 
-def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None:
-    name = geometry.get("name")
+def _validate_world_04_geometry(
+    geometry: dict, wall_height: float, *, name: str | None = None
+) -> tuple[dict | None, str | None]:
+    if name is None:
+        name = geometry.get("name")
     if type(name) is not str or not name:
-        return "geometry name must be a non-empty string"
+        return None, "geometry name must be a non-empty string"
     role = geometry.get("role")
     if type(role) is not str or role not in WORLD_04_ROLES:
-        return f"geometry {name!r} role {_safe_repr(role)}"
+        return None, f"geometry {name!r} role {_safe_repr(role)}"
     gtype = geometry.get("type")
     if role in BASE_ROLES or role in RAISED_ROLES:
         if type(gtype) is not str or gtype != "box":
-            return f"geometry {name!r} type {_safe_repr(gtype)}"
+            return None, f"geometry {name!r} type {_safe_repr(gtype)}"
         unknown = _first_unknown_key(geometry, GEOMETRY_KEYS)
         if unknown is not None:
-            return f"geometry {name!r} field {_safe_repr(unknown)}"
-        problem = (
-            _vec3_problem(geometry.get("centre"), f"geometry {name!r} centre")
-            or _vec3_problem(
-                geometry.get("size"), f"geometry {name!r} size", positive=True
-            )
-            or _box_bounds_problem(
-                geometry["centre"], geometry["size"], f"geometry {name!r}"
-            )
+            return None, f"geometry {name!r} field {_safe_repr(unknown)}"
+        centre, problem = _snapshot_vec3(
+            geometry.get("centre"), f"geometry {name!r} centre"
         )
         if problem:
-            return problem
+            return None, problem
+        assert centre is not None
+        size, problem = _snapshot_vec3(
+            geometry.get("size"), f"geometry {name!r} size", positive=True
+        )
+        if problem:
+            return None, problem
+        assert size is not None
+        problem = _box_bounds_problem(centre, size, f"geometry {name!r}")
+        if problem:
+            return None, problem
         if role in RAISED_ROLES:
-            bottom, top = _span_exact_if_needed(
-                geometry["centre"][2], geometry["size"][2]
-            )
+            bottom, top = _span_exact_if_needed(centre[2], size[2])
             off_floor = (
                 abs(bottom) > Fraction(_EPS)
                 if isinstance(bottom, Fraction)
@@ -2283,88 +2300,123 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             )
             if off_floor:
                 return (
-                    f"geometry {name!r} ({role}) must stand on the floor "
-                    f"(bottom at z = 0, got {_fmt_bound(bottom)})"
+                    None,
+                    (
+                        f"geometry {name!r} ({role}) must stand on the floor "
+                        f"(bottom at z = 0, got {_fmt_bound(bottom)})"
+                    ),
                 )
             if _at_or_above_wall_limit(top, wall_height):
                 return (
-                    f"geometry {name!r} ({role}) top z = {_fmt_bound(top)} must be below "
-                    f"wall_height {wall_height!r}"
+                    None,
+                    (
+                        f"geometry {name!r} ({role}) top z = {_fmt_bound(top)} must be below "
+                        f"wall_height {wall_height!r}"
+                    ),
                 )
-        return None
+        return (
+            {
+                "name": name,
+                "type": "box",
+                "role": role,
+                "centre": centre,
+                "size": size,
+            },
+            None,
+        )
     # role == "ramp"
     if type(gtype) is str and gtype == "box":
         unknown = _first_unknown_key(geometry, PITCHED_RAMP_KEYS)
         if unknown is not None:
-            return f"geometry {name!r} field {_safe_repr(unknown)}"
-        problem = _vec3_problem(
+            return None, f"geometry {name!r} field {_safe_repr(unknown)}"
+        centre, problem = _snapshot_vec3(
             geometry.get("centre"), f"geometry {name!r} centre"
-        ) or _vec3_problem(
+        )
+        if problem:
+            return None, problem
+        assert centre is not None
+        size, problem = _snapshot_vec3(
             geometry.get("size"), f"geometry {name!r} size", positive=True
         )
         if problem:
-            return problem
+            return None, problem
+        assert size is not None
         axis = geometry.get("axis")
         if type(axis) is not str or axis not in ("x", "y"):
-            return f"geometry {name!r} axis {_safe_repr(axis)}"
+            return None, f"geometry {name!r} axis {_safe_repr(axis)}"
         pitch_deg = geometry.get("pitch_deg")
         if (
             not _finite_number(pitch_deg)
             or abs(float(pitch_deg)) <= _BOUND_EPS
             or abs(float(pitch_deg)) > 45.0
         ):
-            return f"geometry {name!r} pitch_deg {_safe_repr(pitch_deg)}"
-        _, _, quat = pitched_ramp_box(geometry)
-        size_in = geometry["size"]
+            return None, f"geometry {name!r} pitch_deg {_safe_repr(pitch_deg)}"
+        clean_geom = {
+            "name": name,
+            "type": "box",
+            "role": role,
+            "centre": centre,
+            "size": size,
+            "axis": axis,
+            "pitch_deg": pitch_deg,
+        }
+        _, _, quat = pitched_ramp_box(clean_geom)
         local_size_exact: list[float] = (
-            [size_in[0], size_in[1], size_in[2]]
-            if axis == "x"
-            else [size_in[1], size_in[0], size_in[2]]
+            [size[0], size[1], size[2]] if axis == "x" else [size[1], size[0], size[2]]
         )
-        centre_in = geometry["centre"]
         corners_exact = _pitched_ramp_corners_exact(
             local_size_exact,
             quat,
-            (centre_in[0], centre_in[1], centre_in[2]),
+            (centre[0], centre[1], centre[2]),
         )
         if corners_exact is None or not all(
             math.isfinite(_fraction_to_float(coord))
             for corner in corners_exact
             for coord in corner
         ):
-            return f"geometry {name!r} (ramp) corners overflow finite floats"
+            return None, f"geometry {name!r} (ramp) corners overflow finite floats"
         zs = [corner[2] for corner in corners_exact]
         min_z = min(zs)
         max_z = max(zs)
         if min_z < -Fraction(_EPS):
             return (
-                f"geometry {name!r} (ramp) extends below floor "
-                f"(min z = {_fmt_bound(min_z)})"
+                None,
+                (
+                    f"geometry {name!r} (ramp) extends below floor "
+                    f"(min z = {_fmt_bound(min_z)})"
+                ),
             )
         if _at_or_above_wall_limit(max_z, wall_height):
             return (
-                f"geometry {name!r} (ramp) top z = {_fmt_bound(max_z)} must be below "
-                f"wall_height {wall_height!r}"
+                None,
+                (
+                    f"geometry {name!r} (ramp) top z = {_fmt_bound(max_z)} must be below "
+                    f"wall_height {wall_height!r}"
+                ),
             )
-        return None
+        return clean_geom, None
     if type(gtype) is str and gtype == "steps":
         unknown = _first_unknown_key(geometry, STEPPED_RAMP_KEYS)
         if unknown is not None:
-            return f"geometry {name!r} field {_safe_repr(unknown)}"
-        problem = (
-            _vec3_problem(geometry.get("centre"), f"geometry {name!r} centre")
-            or _vec3_problem(
-                geometry.get("size"), f"geometry {name!r} size", positive=True
-            )
-            or _box_bounds_problem(
-                geometry["centre"], geometry["size"], f"geometry {name!r}"
-            )
+            return None, f"geometry {name!r} field {_safe_repr(unknown)}"
+        centre, problem = _snapshot_vec3(
+            geometry.get("centre"), f"geometry {name!r} centre"
         )
         if problem:
-            return problem
+            return None, problem
+        assert centre is not None
+        size, problem = _snapshot_vec3(
+            geometry.get("size"), f"geometry {name!r} size", positive=True
+        )
+        if problem:
+            return None, problem
+        assert size is not None
+        problem = _box_bounds_problem(centre, size, f"geometry {name!r}")
+        if problem:
+            return None, problem
         axis = geometry.get("axis")
         if type(axis) is not str or axis not in ("x", "y"):
-            return f"geometry {name!r} axis {_safe_repr(axis)}"
+            return None, f"geometry {name!r} axis {_safe_repr(axis)}"
         steps = geometry.get("steps")
         if (
             type(steps) is not int
@@ -2372,20 +2424,28 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or steps < 2
             or steps > MAX_RAMP_STEPS
         ):
-            return f"geometry {name!r} steps {_safe_repr(steps)}"
+            return None, f"geometry {name!r} steps {_safe_repr(steps)}"
         uphill = geometry.get("uphill")
         if type(uphill) is not str or uphill not in ("+", "-"):
-            return f"geometry {name!r} uphill {_safe_repr(uphill)}"
-        origin = geometry["centre"]
-        axis_idx = _axis_index(geometry)
-        run = float(geometry["size"][axis_idx]) / int(geometry["steps"])
-        rise = float(geometry["size"][2]) / int(geometry["steps"])
+            return None, f"geometry {name!r} uphill {_safe_repr(uphill)}"
+        clean_geom = {
+            "name": name,
+            "type": "steps",
+            "role": role,
+            "centre": centre,
+            "size": size,
+            "axis": axis,
+            "steps": steps,
+            "uphill": uphill,
+        }
+        origin = centre
+        axis_idx = _axis_index(clean_geom)
+        run = float(size[axis_idx]) / int(steps)
+        rise = float(size[2]) / int(steps)
         tol = 1e-6 * run
         z_tol = 1e-6 * rise
-        decl_lo, decl_hi = _span_exact_if_needed(
-            origin[axis_idx], geometry["size"][axis_idx]
-        )
-        decl_base, decl_top = _span_exact_if_needed(origin[2], geometry["size"][2])
+        decl_lo, decl_hi = _span_exact_if_needed(origin[axis_idx], size[axis_idx])
+        decl_base, decl_top = _span_exact_if_needed(origin[2], size[2])
         prev_centre: float | None = None
         prev_z_centre: float | None = None
         prev_z_hi: float | Fraction | None = None
@@ -2397,16 +2457,25 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 float | Fraction,
             ]
         ] = []
-        for step in stepped_ramp_steps(geometry):
+        for step in stepped_ramp_steps(clean_geom):
             offsets = (step["centre"][i] - float(origin[i]) for i in range(3))
             if not all(
                 math.isfinite(val) for val in (*step["centre"], *step["size"], *offsets)
             ) or not all(val > 0.0 for val in step["size"]):
-                return f"geometry {name!r} (ramp) steps overflow or underflow floats"
+                return (
+                    None,
+                    f"geometry {name!r} (ramp) steps overflow or underflow floats",
+                )
             if prev_centre is not None and step["centre"][axis_idx] == prev_centre:
-                return f"geometry {name!r} (ramp) steps collapse in floating point"
+                return (
+                    None,
+                    f"geometry {name!r} (ramp) steps collapse in floating point",
+                )
             if prev_z_centre is not None and step["centre"][2] == prev_z_centre:
-                return f"geometry {name!r} (ramp) steps collapse in floating point"
+                return (
+                    None,
+                    f"geometry {name!r} (ramp) steps collapse in floating point",
+                )
             lo, hi = _span_exact_if_needed(
                 step["centre"][axis_idx], step["size"][axis_idx]
             )
@@ -2417,9 +2486,15 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
                 else math.isfinite(val)
                 for val in (lo, hi, z_lo, z_hi)
             ):
-                return f"geometry {name!r} (ramp) steps overflow or underflow floats"
+                return (
+                    None,
+                    f"geometry {name!r} (ramp) steps overflow or underflow floats",
+                )
             if prev_z_hi is not None and z_hi <= prev_z_hi:
-                return f"geometry {name!r} (ramp) steps collapse in floating point"
+                return (
+                    None,
+                    f"geometry {name!r} (ramp) steps collapse in floating point",
+                )
             prev_centre = step["centre"][axis_idx]
             prev_z_centre = step["centre"][2]
             prev_z_hi = z_hi
@@ -2433,14 +2508,20 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
         max_z_hi: float | Fraction = -math.inf
         for lo, hi, z_lo, z_hi in spans:
             if prev_hi is not None and prev_lo is not None:
-                if geometry["uphill"] == "+":
+                if uphill == "+":
                     gap_exceeded = _abs_diff_gt(lo, prev_hi, tol)
                 else:
                     gap_exceeded = _abs_diff_gt(hi, prev_lo, tol)
                 if gap_exceeded:
-                    return f"geometry {name!r} (ramp) steps overlap or separate in floating point"
+                    return (
+                        None,
+                        f"geometry {name!r} (ramp) steps overlap or separate in floating point",
+                    )
             if _abs_diff_gt(z_lo, decl_base, z_tol):
-                return f"geometry {name!r} (ramp) steps deviate from declared bounds in floating point"
+                return (
+                    None,
+                    f"geometry {name!r} (ramp) steps deviate from declared bounds in floating point",
+                )
             prev_lo = lo
             prev_hi = hi
             min_lo = min(min_lo, lo)
@@ -2453,7 +2534,10 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             or _abs_diff_gt(max_hi, decl_hi, tol)
             or _abs_diff_gt(max_z_hi, decl_top, z_tol)
         ):
-            return f"geometry {name!r} (ramp) steps deviate from declared bounds in floating point"
+            return (
+                None,
+                f"geometry {name!r} (ramp) steps deviate from declared bounds in floating point",
+            )
         for bottom in (decl_base, min_z_lo, max_z_lo):
             off_floor = (
                 abs(bottom) > Fraction(_EPS)
@@ -2462,29 +2546,45 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
             )
             if off_floor:
                 return (
-                    f"geometry {name!r} (ramp) must stand on the floor "
-                    f"(bottom at z = 0, got {_fmt_bound(bottom)})"
+                    None,
+                    (
+                        f"geometry {name!r} (ramp) must stand on the floor "
+                        f"(bottom at z = 0, got {_fmt_bound(bottom)})"
+                    ),
                 )
         top = max(decl_top, max_z_hi)
         if _at_or_above_wall_limit(top, wall_height):
             return (
-                f"geometry {name!r} (ramp) top z = {_fmt_bound(top)} must be below "
-                f"wall_height {wall_height!r}"
+                None,
+                (
+                    f"geometry {name!r} (ramp) top z = {_fmt_bound(top)} must be below "
+                    f"wall_height {wall_height!r}"
+                ),
             )
-        return None
-    return f"geometry {name!r} type {_safe_repr(gtype)}"
+        return clean_geom, None
+    return None, f"geometry {name!r} type {_safe_repr(gtype)}"
+
+
+def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None:
+    _, problem = _validate_world_04_geometry(geometry, wall_height)
+    return problem
+
+
+def _snapshot_interval(value, label: str) -> tuple[list | None, str | None]:
+    items = _list_snapshot(value, exact_len=2)
+    if items is None or not all(_finite_number(item) for item in items):
+        return None, f"{label} must be a list of 2 finite numbers"
+    lo, hi = float(items[0]), float(items[1])
+    if lo >= hi:
+        return None, f"{label} must be strictly increasing"
+    if not (math.isfinite(hi - lo) and math.isfinite(lo + hi)):
+        return None, f"{label} must have finite span and centre"
+    return items, None
 
 
 def _interval_problem(value, label: str) -> str | None:
-    items = _list_snapshot(value, exact_len=2)
-    if items is None or not all(_finite_number(item) for item in items):
-        return f"{label} must be a list of 2 finite numbers"
-    lo, hi = float(items[0]), float(items[1])
-    if lo >= hi:
-        return f"{label} must be strictly increasing"
-    if not (math.isfinite(hi - lo) and math.isfinite(lo + hi)):
-        return f"{label} must have finite span and centre"
-    return None
+    _, problem = _snapshot_interval(value, label)
+    return problem
 
 
 def _place_z_problem(value: float, label: str, wall_height: float) -> str | None:
@@ -2495,6 +2595,174 @@ def _place_z_problem(value: float, label: str, wall_height: float) -> str | None
     return None
 
 
+def _validate_places(
+    places,
+    *,
+    allow_z: bool = False,
+    wall_height: float | None = None,
+    reserved_names: set[str] | None = None,
+) -> tuple[list | None, str | None]:
+    places_items = _list_snapshot(places)
+    if places_items is None:
+        return None, "places must be a list"
+    if not places_items:
+        return None, "places must be a non-empty list"
+    if allow_z and wall_height is None:
+        raise ValueError("wall_height is required when allow_z is True")
+    key_map = WORLD_04_PLACE_KEYS if allow_z else PLACE_KEYS
+    seen_names: set[str] = set()
+    clean_places: list[dict] = []
+    for place in places_items:
+        if not isinstance(place, dict):
+            return None, "place item must be an object"
+        name = place.get("name")
+        if type(name) is not str or not name:
+            return None, "place name must be a non-empty string"
+        if _INVALID_XML_10_RE.search(name):
+            return None, f"place name {name!r} contains invalid XML characters"
+        if name in seen_names:
+            return None, f"place name {name!r} is duplicated"
+        if reserved_names is not None and name in reserved_names:
+            return None, f"place name {name!r} collides with a geometry name"
+        seen_names.add(name)
+        kind = place.get("type")
+        if type(kind) is not str or kind not in key_map:
+            return None, f"place {name!r} type {_safe_repr(kind)}"
+        allowed = key_map[kind]
+        unknown = _first_unknown_key(place, allowed)
+        if unknown is not None:
+            return None, f"place {name!r} field {_safe_repr(unknown)}"
+        if kind == "region":
+            x_vals, problem = _snapshot_interval(place.get("x"), f"place {name!r} x")
+            if problem:
+                return None, problem
+            assert x_vals is not None
+            y_vals, problem = _snapshot_interval(place.get("y"), f"place {name!r} y")
+            if problem:
+                return None, problem
+            assert y_vals is not None
+            clean_place: dict = {
+                "name": name,
+                "type": kind,
+                "x": x_vals,
+                "y": y_vals,
+            }
+            if allow_z:
+                assert wall_height is not None
+                try:
+                    z_val = place["z"]
+                except KeyError:
+                    problem = _place_z_problem(0.0, f"place {name!r}", wall_height)
+                    if problem:
+                        return None, problem
+                else:
+                    if not _finite_number(z_val):
+                        return None, f"place {name!r} z {_safe_repr(z_val)}"
+                    problem = _place_z_problem(z_val, f"place {name!r}", wall_height)
+                    if problem:
+                        return None, problem
+                    clean_place["z"] = z_val
+            clean_places.append(clean_place)
+        elif kind == "pose":
+            pos, problem = _snapshot_vec3(
+                place.get("position"), f"place {name!r} position"
+            )
+            if problem:
+                return None, problem
+            assert pos is not None
+            if allow_z:
+                assert wall_height is not None
+                problem = _place_z_problem(
+                    pos[2], f"place {name!r} position", wall_height
+                )
+                if problem:
+                    return None, problem
+            yaw_deg = place.get("yaw_deg")
+            if not _finite_number(yaw_deg):
+                return None, f"place {name!r} yaw_deg {_safe_repr(yaw_deg)}"
+            clean_places.append(
+                {
+                    "name": name,
+                    "type": kind,
+                    "position": pos,
+                    "yaw_deg": yaw_deg,
+                }
+            )
+        elif kind == "segment":
+            pts = _list_snapshot(place.get("points"), exact_len=2)
+            if pts is None:
+                return None, f"place {name!r} points must have 2 points"
+            clean_pts: list[list] = []
+            for idx, pt in enumerate(pts):
+                pt_vals, problem = _snapshot_vec3(pt, f"place {name!r} points[{idx}]")
+                if problem:
+                    return None, problem
+                assert pt_vals is not None
+                if allow_z:
+                    assert wall_height is not None
+                    problem = _place_z_problem(
+                        pt_vals[2], f"place {name!r} points[{idx}]", wall_height
+                    )
+                    if problem:
+                        return None, problem
+                clean_pts.append(pt_vals)
+            ref, problem = _snapshot_vec3(
+                place.get("reference"), f"place {name!r} reference"
+            )
+            if problem:
+                return None, problem
+            assert ref is not None
+            if allow_z:
+                assert wall_height is not None
+                problem = _place_z_problem(
+                    ref[2],
+                    f"place {name!r} reference",
+                    wall_height,
+                )
+                if problem:
+                    return None, problem
+            clean_places.append(
+                {
+                    "name": name,
+                    "type": kind,
+                    "points": clean_pts,
+                    "reference": ref,
+                }
+            )
+        elif kind == "polyline":
+            pts = _list_snapshot(place.get("points"), min_len=2)
+            if pts is None:
+                return None, f"place {name!r} points must have at least 2 points"
+            clean_pts = []
+            for idx, pt in enumerate(pts):
+                pt_vals, problem = _snapshot_vec3(pt, f"place {name!r} points[{idx}]")
+                if problem:
+                    return None, problem
+                assert pt_vals is not None
+                if allow_z:
+                    assert wall_height is not None
+                    problem = _place_z_problem(
+                        pt_vals[2], f"place {name!r} points[{idx}]", wall_height
+                    )
+                    if problem:
+                        return None, problem
+                clean_pts.append(pt_vals)
+            clean_places.append({"name": name, "type": kind, "points": clean_pts})
+    seen_links: set[str] = set()
+    for marker, _, _ in place_points({"places": clean_places}):
+        lname = link_name(marker)
+        if lname in seen_links:
+            return None, f"place link name {lname!r} is duplicated"
+        seen_links.add(lname)
+    for place in clean_places:
+        if place["type"] == "region":
+            lname = f"region-visual--{place['name']}"
+            if lname in seen_links:
+                return None, f"place link name {lname!r} is duplicated"
+            seen_links.add(lname)
+    return clean_places, None
+
+
 def _places_problem(
     places,
     *,
@@ -2502,122 +2770,13 @@ def _places_problem(
     wall_height: float | None = None,
     reserved_names: set[str] | None = None,
 ) -> str | None:
-    places_items = _list_snapshot(places)
-    if places_items is None:
-        return "places must be a list"
-    if not places_items:
-        return "places must be a non-empty list"
-    if allow_z and wall_height is None:
-        raise ValueError("wall_height is required when allow_z is True")
-    key_map = WORLD_04_PLACE_KEYS if allow_z else PLACE_KEYS
-    seen_names: set[str] = set()
-    for place in places_items:
-        if not isinstance(place, dict):
-            return "place item must be an object"
-        name = place.get("name")
-        if type(name) is not str or not name:
-            return "place name must be a non-empty string"
-        if _INVALID_XML_10_RE.search(name):
-            return f"place name {name!r} contains invalid XML characters"
-        if name in seen_names:
-            return f"place name {name!r} is duplicated"
-        if reserved_names is not None and name in reserved_names:
-            return f"place name {name!r} collides with a geometry name"
-        seen_names.add(name)
-        kind = place.get("type")
-        if type(kind) is not str or kind not in key_map:
-            return f"place {name!r} type {_safe_repr(kind)}"
-        allowed = key_map[kind]
-        unknown = _first_unknown_key(place, allowed)
-        if unknown is not None:
-            return f"place {name!r} field {_safe_repr(unknown)}"
-        if kind == "region":
-            problem = _interval_problem(
-                place.get("x"), f"place {name!r} x"
-            ) or _interval_problem(place.get("y"), f"place {name!r} y")
-            if problem:
-                return problem
-            if allow_z:
-                assert wall_height is not None
-                if "z" in place:
-                    z_val = place["z"]
-                    if not _finite_number(z_val):
-                        return f"place {name!r} z {_safe_repr(z_val)}"
-                    problem = _place_z_problem(z_val, f"place {name!r}", wall_height)
-                    if problem:
-                        return problem
-                else:
-                    problem = _place_z_problem(0.0, f"place {name!r}", wall_height)
-                    if problem:
-                        return problem
-        elif kind == "pose":
-            problem = _vec3_problem(place.get("position"), f"place {name!r} position")
-            if problem:
-                return problem
-            if allow_z:
-                assert wall_height is not None
-                problem = _place_z_problem(
-                    place["position"][2], f"place {name!r} position", wall_height
-                )
-                if problem:
-                    return problem
-            if not _finite_number(place.get("yaw_deg")):
-                return f"place {name!r} yaw_deg {_safe_repr(place.get('yaw_deg'))}"
-        elif kind == "segment":
-            pts = _list_snapshot(place.get("points"), exact_len=2)
-            if pts is None:
-                return f"place {name!r} points must have 2 points"
-            for idx, pt in enumerate(pts):
-                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
-                if problem:
-                    return problem
-                if allow_z:
-                    assert wall_height is not None
-                    problem = _place_z_problem(
-                        pt[2], f"place {name!r} points[{idx}]", wall_height
-                    )
-                    if problem:
-                        return problem
-            problem = _vec3_problem(place.get("reference"), f"place {name!r} reference")
-            if problem:
-                return problem
-            if allow_z:
-                assert wall_height is not None
-                problem = _place_z_problem(
-                    place["reference"][2],
-                    f"place {name!r} reference",
-                    wall_height,
-                )
-                if problem:
-                    return problem
-        elif kind == "polyline":
-            pts = _list_snapshot(place.get("points"), min_len=2)
-            if pts is None:
-                return f"place {name!r} points must have at least 2 points"
-            for idx, pt in enumerate(pts):
-                problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
-                if problem:
-                    return problem
-                if allow_z:
-                    assert wall_height is not None
-                    problem = _place_z_problem(
-                        pt[2], f"place {name!r} points[{idx}]", wall_height
-                    )
-                    if problem:
-                        return problem
-    seen_links: set[str] = set()
-    for marker, _, _ in place_points({"places": places_items}):
-        lname = link_name(marker)
-        if lname in seen_links:
-            return f"place link name {lname!r} is duplicated"
-        seen_links.add(lname)
-    for place in places_items:
-        if place["type"] == "region":
-            lname = f"region-visual--{place['name']}"
-            if lname in seen_links:
-                return f"place link name {lname!r} is duplicated"
-            seen_links.add(lname)
-    return None
+    _, problem = _validate_places(
+        places,
+        allow_z=allow_z,
+        wall_height=wall_height,
+        reserved_names=reserved_names,
+    )
+    return problem
 
 
 def _world_04_places_problem(
@@ -2631,21 +2790,28 @@ def _world_04_places_problem(
     )
 
 
-def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
+def _validate_geometry_name(
+    geometry: dict, seen_names: set[str]
+) -> tuple[str | None, str | None]:
     name = geometry.get("name")
     if type(name) is not str or not name:
-        return "geometry name must be a non-empty string"
+        return None, "geometry name must be a non-empty string"
     if _INVALID_XML_10_RE.search(name):
-        return f"geometry name {name!r} contains invalid XML characters"
+        return None, f"geometry name {name!r} contains invalid XML characters"
     if name in RESERVED_MODEL_NAMES:
-        return f"geometry name {name!r} is reserved for Gazebo models"
+        return None, f"geometry name {name!r} is reserved for Gazebo models"
     if name in seen_names:
-        return f"geometry name {name!r} is duplicated"
-    return None
+        return None, f"geometry name {name!r} is duplicated"
+    return name, None
 
 
-def supported(world: dict, extension: dict) -> None:
-    """Raise Unsupported for the first declared feature that cannot be mapped."""
+def _geometry_name_problem(geometry: dict, seen_names: set[str]) -> str | None:
+    _, problem = _validate_geometry_name(geometry, seen_names)
+    return problem
+
+
+def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
+    """Validate world/extension and return clean plain copies consumed by to_sdf()."""
     if not isinstance(world, dict):
         raise Unsupported("?", "?", "world must be an object")
     fid, ver = world.get("id", "?"), world.get("content_version", "?")
@@ -2669,6 +2835,7 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
     if not _same_value(world.get("units"), "m"):
         raise Unsupported(fid, ver, f"units {_safe_repr(world.get('units'))}")
+    clean_geometries: list[dict] = []
     if world_format == FORMAT_04:
         dimensions = world.get("dimensions")
         if isinstance(dimensions, dict):
@@ -2698,10 +2865,10 @@ def supported(world: dict, extension: dict) -> None:
         for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
-            problem = _geometry_name_problem(geometry, seen_names)
+            geom_name, problem = _validate_geometry_name(geometry, seen_names)
             if problem:
                 raise Unsupported(fid, ver, problem)
-            geom_name = geometry["name"]
+            assert geom_name is not None
             if geom_name in compiled_names:
                 raise Unsupported(
                     fid,
@@ -2709,11 +2876,14 @@ def supported(world: dict, extension: dict) -> None:
                     f"geometry name {geom_name!r} collides with a stepped-ramp expanded name",
                 )
             seen_names.add(geom_name)
-            problem = _world_04_geometry_problem(geometry, wall_height)
+            clean_geom, problem = _validate_world_04_geometry(
+                geometry, wall_height, name=geom_name
+            )
             if problem:
                 raise Unsupported(fid, ver, problem)
-            if is_stepped_ramp(geometry):
-                for step in stepped_ramp_steps(geometry):
+            assert clean_geom is not None
+            if is_stepped_ramp(clean_geom):
+                for step in stepped_ramp_steps(clean_geom):
                     step_name = step["name"]
                     if step_name in seen_names or step_name in compiled_names:
                         raise Unsupported(
@@ -2725,15 +2895,20 @@ def supported(world: dict, extension: dict) -> None:
                     compiled_names.add(step_name)
             else:
                 compiled_names.add(geom_name)
+            clean_geometries.append(clean_geom)
         # Stepped-ramp expanded names are excluded because they are not emitted
         # as Gazebo model/link names and neither livingproof-worlds nor MuJoCo
         # reserves them against places.
-        problem = _world_04_places_problem(
-            world.get("places"), wall_height, reserved_names=seen_names
+        clean_places, problem = _validate_places(
+            world.get("places"),
+            allow_z=True,
+            wall_height=wall_height,
+            reserved_names=seen_names,
         )
         if problem:
             raise Unsupported(fid, ver, problem)
-        problem = _traversals_problem(world)
+        assert clean_places is not None
+        problem = _traversals_problem(world, places_items=clean_places)
         if problem:
             raise Unsupported(fid, ver, problem)
     else:
@@ -2744,10 +2919,10 @@ def supported(world: dict, extension: dict) -> None:
         for geometry in geometries:
             if not isinstance(geometry, dict):
                 raise Unsupported(fid, ver, "geometry item must be an object")
-            problem = _geometry_name_problem(geometry, seen_names)
+            geom_name, problem = _validate_geometry_name(geometry, seen_names)
             if problem:
                 raise Unsupported(fid, ver, problem)
-            geom_name = geometry["name"]
+            assert geom_name is not None
             seen_names.add(geom_name)
             geom_type = geometry.get("type")
             if type(geom_type) is not str or geom_type != "box":
@@ -2768,24 +2943,38 @@ def supported(world: dict, extension: dict) -> None:
                 raise Unsupported(
                     fid, ver, f"geometry {geom_name!r} field {_safe_repr(unknown)}"
                 )
-            problem = (
-                _vec3_problem(geometry.get("centre"), f"geometry {geom_name!r} centre")
-                or _vec3_problem(
-                    geometry.get("size"), f"geometry {geom_name!r} size", positive=True
-                )
-                or _box_bounds_problem(
-                    geometry["centre"], geometry["size"], f"geometry {geom_name!r}"
-                )
+            centre, problem = _snapshot_vec3(
+                geometry.get("centre"), f"geometry {geom_name!r} centre"
             )
             if problem:
                 raise Unsupported(fid, ver, problem)
-        problem = _places_problem(
+            assert centre is not None
+            size, problem = _snapshot_vec3(
+                geometry.get("size"), f"geometry {geom_name!r} size", positive=True
+            )
+            if problem:
+                raise Unsupported(fid, ver, problem)
+            assert size is not None
+            problem = _box_bounds_problem(centre, size, f"geometry {geom_name!r}")
+            if problem:
+                raise Unsupported(fid, ver, problem)
+            clean_geometries.append(
+                {
+                    "name": geom_name,
+                    "type": "box",
+                    "role": geom_role,
+                    "centre": centre,
+                    "size": size,
+                }
+            )
+        clean_places, problem = _validate_places(
             world.get("places"), allow_z=False, reserved_names=seen_names
         )
         if problem:
             raise Unsupported(fid, ver, problem)
+        assert clean_places is not None
         if world_format == "livingproof-world/0.3":
-            problem = _traversals_problem(world)
+            problem = _traversals_problem(world, places_items=clean_places)
             if problem:
                 raise Unsupported(fid, ver, problem)
     if not isinstance(extension, dict):
@@ -2803,7 +2992,7 @@ def supported(world: dict, extension: dict) -> None:
             extension.get("world_version"),
             extension.get("world_format"),
         ),
-        (fid, ver, world.get("format")),
+        (fid, ver, world_format),
     ):
         raise Unsupported(
             fid, ver, "extension written for another world, version, or format"
@@ -2819,6 +3008,7 @@ def supported(world: dict, extension: dict) -> None:
         raise Unsupported(
             fid, ver, "world id and content_version must be non-empty strings"
         )
+    clean_extension: dict = {}
     for section in ("physics", "surface", "probe"):
         values = extension.get(section)
         if not isinstance(values, dict):
@@ -2828,41 +3018,51 @@ def supported(world: dict, extension: dict) -> None:
             raise Unsupported(
                 fid, ver, f"extension field {section}.{_safe_repr(unknown)}"
             )
+        clean_values: dict = {}
+        for key in sorted(EXTENSION_KEYS[section]):
+            try:
+                clean_values[key] = values[key]
+            except KeyError:
+                pass
         for key in REQUIRED[section]:
-            if key not in values:
+            if key not in clean_values:
                 raise Unsupported(fid, ver, f"extension field {section}.{key} missing")
-        for key in sorted(values):
+        for key in sorted(clean_values):
             if (section, key) in ZERO_ONLY and (
-                not _finite_number(values[key]) or values[key] != 0
+                not _finite_number(clean_values[key]) or clean_values[key] != 0
             ):
                 raise Unsupported(
                     fid,
                     ver,
-                    f"extension {section}.{key} = {_safe_repr(values[key])} would move the "
+                    f"extension {section}.{key} = {_safe_repr(clean_values[key])} would move the "
                     "collision boundary (must be 0)",
                 )
-    step = extension["physics"].get("max_step_size")
+        clean_extension[section] = clean_values
+    step = clean_extension["physics"].get("max_step_size")
     if not _finite_number(step) or step <= 0:
         raise Unsupported(
             fid, ver, f"extension physics.max_step_size {_safe_repr(step)}"
         )
-    gravity = extension["physics"].get("gravity")
+    gravity = clean_extension["physics"].get("gravity")
     gravity_items = _list_snapshot(gravity, exact_len=3)
     if gravity_items is None or not all(_finite_number(v) for v in gravity_items):
         raise Unsupported(fid, ver, f"extension physics.gravity {_safe_repr(gravity)}")
-    engine = extension["physics"].get("engine")
+    clean_extension["physics"]["gravity"] = gravity_items
+    engine = clean_extension["physics"].get("engine")
     if type(engine) is not str or engine not in ENGINES:
         raise Unsupported(fid, ver, f"physics engine {_safe_repr(engine)}")
     for key in ("mu", "mu2", "kp", "kd", "max_vel"):
-        value = extension["surface"].get(key)
+        value = clean_extension["surface"].get(key)
         if not _finite_number(value) or value < 0:
             raise Unsupported(fid, ver, f"extension surface.{key} {_safe_repr(value)}")
     for key in ("radius", "density"):
-        value = extension["probe"].get(key)
+        value = clean_extension["probe"].get(key)
         if not _finite_number(value) or value <= 0:
             raise Unsupported(fid, ver, f"extension probe.{key} {_safe_repr(value)}")
     if (
-        _probe_mass_inertia(extension["probe"]["radius"], extension["probe"]["density"])
+        _probe_mass_inertia(
+            clean_extension["probe"]["radius"], clean_extension["probe"]["density"]
+        )
         is None
     ):
         raise Unsupported(
@@ -2871,13 +3071,26 @@ def supported(world: dict, extension: dict) -> None:
             "extension probe.radius and probe.density must produce finite positive "
             "mass and inertia",
         )
-    drive = extension["probe"].get("drive")
+    drive = clean_extension["probe"].get("drive")
     if type(drive) is not str or not drive:
         raise Unsupported(fid, ver, f"extension probe.drive {_safe_repr(drive)}")
     for key in ("mu", "effort_limit", "max_speed"):
-        value = extension["probe"].get(key)
+        value = clean_extension["probe"].get(key)
         if not _finite_number(value) or value < 0:
             raise Unsupported(fid, ver, f"extension probe.{key} {_safe_repr(value)}")
+    clean_world = {
+        "id": fid,
+        "content_version": ver,
+        "format": world_format,
+        "geometry": clean_geometries,
+        "places": clean_places,
+    }
+    return clean_world, clean_extension
+
+
+def supported(world: dict, extension: dict) -> None:
+    """Raise Unsupported for the first declared feature that cannot be mapped."""
+    _validate_and_snapshot(world, extension)
 
 
 def _boundaries_problem(value) -> str | None:
@@ -2917,12 +3130,16 @@ def _boundaries_problem(value) -> str | None:
     return None
 
 
-def _traversals_problem(world: dict) -> str | None:
+def _traversals_problem(world: dict, *, places_items: list | None = None) -> str | None:
     """Why ``traversals`` is malformed or references unknown places, or None."""
     traversals = _list_snapshot(world.get("traversals"), min_len=1)
     if traversals is None:
         return "traversals must be a non-empty list"
-    raw_places = _list_snapshot(world.get("places", []))
+    raw_places = (
+        places_items
+        if places_items is not None
+        else _list_snapshot(world.get("places", []))
+    )
     if raw_places is None:
         return "places must be a list"
     places = {
@@ -3023,8 +3240,8 @@ def to_sdf(
     """Translate a world spec to SDF 1.9. Geometry is copied verbatim."""
     if sha256 is not None:
         _require_sha256(sha256)
-    supported(world, extension)
-    physics, surface_values = extension["physics"], extension["surface"]
+    clean_world, clean_extension = _validate_and_snapshot(world, extension)
+    physics, surface_values = clean_extension["physics"], clean_extension["surface"]
     min_depth = _no_neg_zero(surface_values["min_depth"])
     soft_cfm = _no_neg_zero(surface_values["soft_cfm"])
     mu = _no_neg_zero(surface_values["mu"])
@@ -3044,13 +3261,13 @@ def to_sdf(
     out = [
         '<?xml version="1.0" ?>',
         '<sdf version="1.9">',
-        f"  <world name={quoteattr(world['id'])}>",
+        f"  <world name={quoteattr(clean_world['id'])}>",
     ]
-    if world["format"] == FORMAT_04:
+    if clean_world["format"] == FORMAT_04:
         provenance = {
-            "world_id": world["id"],
-            "world_version": world["content_version"],
-            "world_format": world["format"],
+            "world_id": clean_world["id"],
+            "world_version": clean_world["content_version"],
+            "world_format": clean_world["format"],
         }
         if sha256 is not None:
             provenance["sha256"] = sha256
@@ -3091,7 +3308,7 @@ def to_sdf(
             "<direction>-0.3 0.2 -1</direction><diffuse>0.9 0.9 0.9 1</diffuse></light>"
         ),
     ]
-    for geometry in world["geometry"]:
+    for geometry in clean_world["geometry"]:
         colour = ROLE_COLOURS[geometry["role"]]
         if is_pitched_ramp(geometry):
             local_size, rpy, _ = pitched_ramp_box(geometry)
@@ -3137,7 +3354,7 @@ def to_sdf(
                 "</link></model>"
             )
     out.append('    <model name="places"><static>true</static>')
-    for marker, xyz, yaw in place_points(world):
+    for marker, xyz, yaw in place_points(clean_world):
         size = "0.24 0.06 0.01" if yaw is not None else "0.04 0.04 0.01"
         rgba = "0.1 0.3 0.9 1" if yaw is not None else "1 0.5 0 1"
         out.append(
@@ -3147,7 +3364,7 @@ def to_sdf(
             f"<material><diffuse>{rgba}</diffuse><ambient>{rgba}</ambient></material>"
             "</visual></link>"
         )
-    for region in world["places"]:
+    for region in clean_world["places"]:
         if region["type"] != "region":
             continue
         centre = [
@@ -3170,7 +3387,7 @@ def to_sdf(
             raise ValueError(
                 f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
             )
-        probe_values = extension["probe"]
+        probe_values = clean_extension["probe"]
         radius = probe_values["radius"]
         probe_inertia = _probe_mass_inertia(radius, probe_values["density"])
         assert probe_inertia is not None
@@ -3468,8 +3685,12 @@ def boxes_reached(
     """
     if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError("skip must be a collection of box names, not a string or bytes")
-    skip_items = skip if isinstance(skip, Collection) else tuple(skip)
-    sample_items = samples if isinstance(samples, Collection) else tuple(samples)
+    if isinstance(samples, (str, UserString, bytes, bytearray, memoryview, range)):
+        raise TypeError(
+            "samples must be a collection of sample dicts, not a string, bytes, or range"
+        )
+    skip_items = skip if type(skip) in (list, tuple, set, frozenset) else tuple(skip)
+    sample_items = samples if type(samples) in (list, tuple) else tuple(samples)
     radius_f = _safe_float(radius) if _number(radius) else None
     tol_f = _safe_float(tol) if _number(tol) else None
     if radius_f is None or tol_f is None:

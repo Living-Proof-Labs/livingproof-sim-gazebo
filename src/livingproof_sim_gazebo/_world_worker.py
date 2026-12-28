@@ -490,7 +490,7 @@ def _load_scenario(raw: str) -> dict:
             )
         if "name" in run and type(run["name"]) is not str:
             raise SystemExit("expected scenario.run.name to be a string")
-    if "reset" in scenario:
+    if "reset" in scenario and scenario["reset"] is not None:
         reset = scenario["reset"]
         if not isinstance(reset, dict):
             raise SystemExit("expected scenario.reset to be an object")
@@ -522,7 +522,7 @@ def main():
         raise ValueError(
             f"probe run stride {_safe_repr(stride)} must be a positive integer."
         )
-    if "reset" in scenario:
+    if "reset" in scenario and scenario["reset"] is not None:
         return reset_main(path, scenario)
     names = scenario["models"]
     run = scenario.get("run")
