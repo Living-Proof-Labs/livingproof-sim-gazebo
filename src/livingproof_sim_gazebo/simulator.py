@@ -809,7 +809,7 @@ class GazeboSimulator:
         command = {} if raw_command is None else raw_command
         if not isinstance(command, Mapping):
             raise TypeError("trial 'command' must be a mapping.")
-        command_copy = copy.deepcopy(dict(command))
+        command_copy = copy.deepcopy(command)
         if not self._setup_has_robot_model:
             try:
                 described = robot.model().to_config()
@@ -1006,39 +1006,60 @@ class GazeboSimulator:
         self._media_dir = None
 
 
-def _snapshot_mappings(value: Any, _memo: dict[int, Any] | None = None) -> Any:
-    """Recursively snapshot Mapping, list, and exact tuple containers."""
+def _snapshot_mappings(
+    value: Any,
+    _memo: dict[int, Any] | None = None,
+    _keepalive: list[Any] | None = None,
+    _active_tuples: set[int] | None = None,
+) -> Any:
+    """Recursively snapshot Mapping, list, and tuple containers into plain objects."""
     if isinstance(value, Mapping):
         memo = {} if _memo is None else _memo
+        keepalive = [] if _keepalive is None else _keepalive
+        active_tuples = set() if _active_tuples is None else _active_tuples
         obj_id = id(value)
         if obj_id in memo:
             return memo[obj_id]
+        keepalive.append(value)
         raw = dict(value)
         out: dict[Any, Any] = {}
         memo[obj_id] = out
         for k, v in raw.items():
-            out[k] = _snapshot_mappings(v, memo)
+            out[k] = _snapshot_mappings(v, memo, keepalive, active_tuples)
         return out
     if isinstance(value, list):
         memo = {} if _memo is None else _memo
+        keepalive = [] if _keepalive is None else _keepalive
+        active_tuples = set() if _active_tuples is None else _active_tuples
         obj_id = id(value)
         if obj_id in memo:
             return memo[obj_id]
-        items = list(value)
+        keepalive.append(value)
+        items = list(list.__iter__(value))
         out_list: list[Any] = []
         memo[obj_id] = out_list
-        out_list.extend(_snapshot_mappings(item, memo) for item in items)
+        out_list.extend(
+            _snapshot_mappings(item, memo, keepalive, active_tuples) for item in items
+        )
         return out_list
-    if type(value) is tuple:
+    if isinstance(value, tuple):
         memo = {} if _memo is None else _memo
+        keepalive = [] if _keepalive is None else _keepalive
+        active_tuples = set() if _active_tuples is None else _active_tuples
         obj_id = id(value)
         if obj_id in memo:
             return memo[obj_id]
-        memo[obj_id] = value
+        if obj_id in active_tuples:
+            raise ValueError("cyclic container cannot be snapshotted")
+        keepalive.append(value)
+        active_tuples.add(obj_id)
         try:
-            snap = tuple(_snapshot_mappings(item, memo) for item in value)
+            snap = tuple(
+                _snapshot_mappings(item, memo, keepalive, active_tuples)
+                for item in tuple.__iter__(value)
+            )
         finally:
-            memo.pop(obj_id, None)
+            active_tuples.discard(obj_id)
         memo[obj_id] = snap
         return snap
     return value
@@ -1267,6 +1288,8 @@ def _validate_media_reference(
     """Return True only when reference matches screencast.Encoder.finish() output."""
     if not isinstance(reference, dict):
         return False
+    # Reads raw dict storage (or keys()+__iter__ when both are overridden); runtime
+    # _read_media_result() always supplies an exact dict via _strict_json_loads().
     snapshot = dict(reference)
     if set(snapshot) != _MEDIA_REF_KEYS or not all(
         type(key) is str for key in snapshot

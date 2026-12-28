@@ -4535,6 +4535,8 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
             }
         )
 
+    # _HidingKeysDict overrides both keys() and __iter__, so dict() drops 'extra'
+    # completely instead of smuggling it into self._robot_model.
     hidden_keys_model = _HidingKeysDict(
         {**copy.deepcopy(minimal_robot_model), "extra": "bad"}
     )
@@ -4567,6 +4569,9 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
     )
     assert type(sim._robot_model) is dict
     assert "extra" not in sim._robot_model
+    assert flip_model._reads == 1
+    assert flip_world._reads == 1
+    assert sim._world[3] == world_0_2["sha256"]
 
     seen_commands = []
     robot = _FakeRobot(minimal_robot_model)
@@ -4585,17 +4590,19 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
         {"velocity_command": [9.9, 0.0, 0.0], "extra": "smuggled"},
     )
     sim.run_with_robot({"name": "flip-cmd", "steps": 1, "command": flip_cmd}, robot)
+    assert flip_cmd._reads == 1
     assert seen_commands == [{"velocity_command": [0.2, 0.0, 0.0]}]
 
     # _FlipMapping returned by robot.model().to_config() is also snapshotted once.
     sim.setup({"trial": "no-rm", "world": copy.deepcopy(world_0_2), "robot": None})
+    flip_desc_mapping = _FlipMapping(
+        copy.deepcopy(minimal_robot_model),
+        {**copy.deepcopy(minimal_robot_model), "extra": "smuggled"},
+    )
 
     class _FlipModelDesc:
         def to_config(self):
-            return _FlipMapping(
-                copy.deepcopy(minimal_robot_model),
-                {**copy.deepcopy(minimal_robot_model), "extra": "smuggled"},
-            )
+            return flip_desc_mapping
 
     class _FlipDescRobot(_FakeRobot):
         def model(self):
@@ -4604,18 +4611,20 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
     desc_robot = _FlipDescRobot(minimal_robot_model)
     desc_robot.control = lambda _s, _c: {}
     sim.run_with_robot({"name": "flip-desc", "steps": 1}, desc_robot)
+    assert flip_desc_mapping._reads == 1
     assert type(sim._robot_model) is dict
     assert "extra" not in sim._robot_model
     sim.stop()
 
-    # Cyclic dict, list, and tuple-in-list terminate cleanly without RecursionError.
+    # Cyclic dict and list become plain cyclic containers; cyclic tuple is rejected.
     cyc_dict = _HidingDict()
     cyc_dict["self"] = cyc_dict
     snap_dict = sim_mod._snapshot_mappings(cyc_dict)
     assert type(snap_dict) is dict and snap_dict["self"] is snap_dict
 
     class _ListSub(list):
-        pass
+        def __iter__(self):
+            return iter(())
 
     cyc_list = _ListSub()
     cyc_list.append(cyc_list)
@@ -4625,8 +4634,37 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
     cyc_tuple_holder = []
     cyc_tuple = (cyc_tuple_holder,)
     cyc_tuple_holder.append(cyc_tuple)
-    snap_tuple = sim_mod._snapshot_mappings(cyc_tuple)
-    assert type(snap_tuple) is tuple and type(snap_tuple[0]) is list
+    with pytest.raises(ValueError, match="cyclic container"):
+        sim_mod._snapshot_mappings(cyc_tuple)
+
+    # Tuple subclasses are converted to plain tuples and nested mappings snapshotted.
+    class _EvilTuple(tuple):
+        def __iter__(self):
+            return iter(())
+
+    evil_tuple = _EvilTuple([_HidingDict({"a": 1, "extra": 2})])
+    snap_evil_tuple = sim_mod._snapshot_mappings(evil_tuple)
+    assert type(snap_evil_tuple) is tuple
+    assert len(snap_evil_tuple) == 1
+    assert type(snap_evil_tuple[0]) is dict
+    assert snap_evil_tuple[0] == {"a": 1, "extra": 2}
+
+    # Ephemeral nested Mappings do not suffer id() reuse across sibling keys.
+    class _EphemeralMapping(Mapping):
+        def __init__(self, keys):
+            self._keys = list(keys)
+
+        def __iter__(self):
+            return iter(self._keys)
+
+        def __len__(self):
+            return len(self._keys)
+
+        def __getitem__(self, key):
+            return {"tag": key}
+
+    eph_snap = sim_mod._snapshot_mappings(_EphemeralMapping(["a", "b", "c", "d", "e"]))
+    assert eph_snap == {k: {"tag": k} for k in ("a", "b", "c", "d", "e")}
 
     # _start_pose single-reads 'name' and 'type'.
     class _AlwaysEqualStr(str):
@@ -4656,7 +4694,7 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
                     "position": [0.0, 0.0, 0.0],
                     "yaw_deg": 0.0,
                 },
-                {"type": ["pose", _AlwaysEqualStr("region")]},
+                {"type": ["pose", "region"]},
             )
         ],
     }
@@ -4732,6 +4770,9 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
     )
 
     class _LyingKeysMediaDict(dict):
+        def __iter__(self):
+            return (k for k in dict.__iter__(self) if k != "role")
+
         def keys(self):
             return [k for k in dict.__iter__(self) if k != "role"]
 

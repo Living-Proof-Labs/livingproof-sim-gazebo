@@ -239,14 +239,21 @@ def main():
                     raw_bytes = bytes(stderr_raw)
                     tail_bytes = raw_bytes[-512:]
                     if len(raw_bytes) > 512:
-                        skip = 0
-                        while (
-                            skip < 3
-                            and skip < len(tail_bytes)
-                            and 0x80 <= tail_bytes[skip] < 0xC0
-                        ):
-                            skip += 1
-                        tail_bytes = tail_bytes[skip:]
+                        start = len(raw_bytes) - 512
+                        for back in range(1, min(3, start) + 1):
+                            for rem in range(1, min(4 - back, len(tail_bytes)) + 1):
+                                try:
+                                    decoded = raw_bytes[
+                                        start - back : start + rem
+                                    ].decode("utf-8")
+                                except UnicodeDecodeError:
+                                    continue
+                                if len(decoded) == 1:
+                                    tail_bytes = tail_bytes[rem:]
+                                    break
+                            else:
+                                continue
+                            break
                     stderr_tail = tail_bytes.decode("utf-8", errors="replace").strip()
                 elif isinstance(stderr_raw, str):
                     stderr_tail = stderr_raw[-512:].strip()

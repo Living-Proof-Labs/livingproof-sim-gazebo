@@ -4010,8 +4010,14 @@ def test_cli_render_timeout_and_pre_capture_hints(tmp_path, monkeypatch, capsys)
     assert "OGRE2/EGL" not in log_err
     monkeypatch.setattr(render.Path, "open", orig_path_open)
 
-    # OSError opening os.devnull gives the null-device hint instead of OGRE2/EGL.
+    # OSError opening os.devnull gives the null-device hint and closes server.log.
+    opened_logs = []
+
     def _bad_devnull(self, *args, **kwargs):
+        if self.name == "server.log":
+            fh = orig_path_open(self, *args, **kwargs)
+            opened_logs.append(fh)
+            return fh
         if str(self) == render.os.devnull:
             raise PermissionError(13, "Permission denied", str(self))
         return orig_path_open(self, *args, **kwargs)
@@ -4021,6 +4027,7 @@ def test_cli_render_timeout_and_pre_capture_hints(tmp_path, monkeypatch, capsys)
     null_err = capsys.readouterr().err
     assert "system null device" in null_err
     assert "OGRE2/EGL" not in null_err
+    assert len(opened_logs) == 1 and opened_logs[0].closed
 
 
 def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
@@ -4107,6 +4114,33 @@ def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
     assert cli.main() == 2
     invalid_utf8_err = capsys.readouterr().err
     assert "bad" in invalid_utf8_err
+
+    # Leading continuation bytes <=512 bytes and orphan bytes >512 bytes keep U+FFFD.
+    for raw_invalid in (
+        b"\x80\x81 bad",
+        b"z" * 20 + b"\x80" + b"y" * 511,
+        b"z" * 20 + b"ab" + b"y" * 511,
+    ):
+        monkeypatch.setattr(
+            cli.subprocess,
+            "run",
+            lambda *_a, s=raw_invalid, **_kw: (_ for _ in ()).throw(
+                subprocess.CalledProcessError(
+                    1, ["gz", "sim", "--version"], output=b"", stderr=s
+                )
+            ),
+        )
+        assert cli.main() == 2
+        out_err = capsys.readouterr().err
+        if raw_invalid.endswith(b"bad"):
+            assert "\ufffd" in out_err
+            assert "bad" in out_err
+        elif b"\x80" in raw_invalid:
+            assert "\ufffd" in out_err
+            assert "y" * 511 in out_err
+        else:
+            # ASCII 'ab' before cut must NOT trigger continuation skipping of 'b'.
+            assert "b" + "y" * 511 in out_err
 
     # Slicing >512 bytes across a valid UTF-8 sequence must not emit a leading U+FFFD.
     split_utf8_stderr = b"z" * 20 + "é".encode() + b"y" * 511

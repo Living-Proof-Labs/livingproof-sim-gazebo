@@ -218,11 +218,11 @@ def capture(output: Path, deadline: float) -> str:
                     "w", encoding="utf-8"
                 )
             except OSError as exc:
-                with suppress(OSError):
+                with mask_stop_signals(), suppress(OSError):
                     log.close()
                 raise OSError(f"cannot open null device: {exc}") from exc
             except BaseException:
-                with suppress(OSError):
+                with mask_stop_signals(), suppress(OSError):
                     log.close()
                 raise
             with log, null:
