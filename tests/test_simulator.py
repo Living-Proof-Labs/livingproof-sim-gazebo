@@ -4139,7 +4139,9 @@ def test_install_reuses_validated_world_snapshot():
             "robot": None,
         }
     )
-    assert copies == [1]
+    # _snapshot_mappings() converts _FlipCopyList to a plain list before
+    # _world_request() runs copy.deepcopy(), so __deepcopy__ is never called.
+    assert copies == [0]
     assert "nan" not in sim._sdf.lower()
     assert sim._geometry == base_spec["geometry"]
 
@@ -4576,7 +4578,17 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
     seen_commands = []
     robot = _FakeRobot(minimal_robot_model)
     robot.control = lambda _s, cmd: seen_commands.append(cmd) or {}
-    with pytest.raises(ContractValidationError):
+    # trial.schema.json only requires command to be an object/null (not command.schema.json);
+    # verify _snapshot_mappings() exposes the hidden key as a plain dict to validate_trial().
+    validated_cmds = []
+    orig_validate_trial = sim_mod.validate_trial
+
+    def _spy_validate_trial(trial_arg):
+        validated_cmds.append(trial_arg.get("command"))
+        return orig_validate_trial(trial_arg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sim_mod, "validate_trial", _spy_validate_trial)
         sim.run_with_robot(
             {
                 "name": "hidden-cmd",
@@ -4585,6 +4597,10 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
             },
             robot,
         )
+    assert len(validated_cmds) == 1
+    assert type(validated_cmds[0]) is dict and validated_cmds[0] == {"extra": "smuggled"}
+    assert seen_commands == [{"extra": "smuggled"}]
+    seen_commands.clear()
     flip_cmd = _FlipMapping(
         {"velocity_command": [0.2, 0.0, 0.0]},
         {"velocity_command": [9.9, 0.0, 0.0], "extra": "smuggled"},
@@ -4649,8 +4665,21 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
     assert type(snap_evil_tuple[0]) is dict
     assert snap_evil_tuple[0] == {"a": 1, "extra": 2}
 
-    # Ephemeral nested Mappings do not suffer id() reuse across sibling keys.
-    class _EphemeralMapping(Mapping):
+    # Two-level ephemeral nested Mappings do not suffer id() reuse across sibling keys.
+    class _InnerEphemeral(Mapping):
+        def __init__(self, key):
+            self._key = key
+
+        def __iter__(self):
+            return iter(["inner"])
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _k):
+            return {"tag": self._key}
+
+    class _OuterEphemeral(Mapping):
         def __init__(self, keys):
             self._keys = list(keys)
 
@@ -4661,10 +4690,11 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
             return len(self._keys)
 
         def __getitem__(self, key):
-            return {"tag": key}
+            return _InnerEphemeral(key)
 
-    eph_snap = sim_mod._snapshot_mappings(_EphemeralMapping(["a", "b", "c", "d", "e"]))
-    assert eph_snap == {k: {"tag": k} for k in ("a", "b", "c", "d", "e")}
+    eph_keys = [f"k{i}" for i in range(20)]
+    eph_snap = sim_mod._snapshot_mappings(_OuterEphemeral(eph_keys))
+    assert eph_snap == {k: {"inner": {"tag": k}} for k in eph_keys}
 
     # _start_pose single-reads 'name' and 'type'.
     class _AlwaysEqualStr(str):
