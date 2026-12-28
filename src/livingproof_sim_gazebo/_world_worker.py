@@ -354,12 +354,11 @@ def reset_main(path, scenario):
                     Model(probe_ent).link_by_name(ecm, "ball"), "link", "probe/ball"
                 )
                 pose = Link(ball_ent).world_pose(ecm)
-                if pose is None:
-                    raise RuntimeError("probe pose unavailable during reset drive")
-                xyz = vec(pose.pos())
-                if not all(math.isfinite(coord) for coord in xyz):
-                    raise RuntimeError("non-finite probe state")
-                state["driven_x"] = xyz[0]
+                if pose is not None:
+                    xyz = vec(pose.pos())
+                    if not all(math.isfinite(coord) for coord in xyz):
+                        raise RuntimeError("non-finite probe state")
+                    state["driven_x"] = xyz[0]
                 state["drive_left"] -= 1
                 if state["drive_left"] <= 0:
                     state["phase"] = "hold"

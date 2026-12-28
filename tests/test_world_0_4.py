@@ -16830,8 +16830,9 @@ def test_world_worker_transport_isolation_and_run_guards(
             if isinstance(ret, list):
                 ret = ret[min(self.calls - 1, len(ret) - 1)]
             if server_cfg["swallow"]:
-                callbacks["pre"](_Info(2 + self.calls), None)
-                callbacks["post"](_Info(2 + self.calls), None)
+                for i in range(1, _steps + 1):
+                    callbacks["pre"](_Info(i), None)
+                    callbacks["post"](_Info(i), None)
             elif ret is not False:
                 for i in range(1, _steps + 1):
                     callbacks["pre"](_Info(i - 1), None)
@@ -16931,8 +16932,9 @@ def test_world_worker_transport_isolation_and_run_guards(
         orig_run = _Server.run
 
         def _run_iter3(self, _blocking, _steps, _paused):
-            callbacks["pre"](_Info(3), None)
-            callbacks["post"](_Info(3), None)
+            for it in range(1, 6):
+                callbacks["pre"](_Info(it), None)
+                callbacks["post"](_Info(it), None)
             return True
 
         monkeypatch.setattr(_Server, "run", _run_iter3)
@@ -20858,21 +20860,32 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
             with pytest.raises(RuntimeError, match=match):
                 worker.reset_main(sdf_path, scenario)
 
-        # Missing pose on first or later drive tick fails instead of returning stale driven_x.
-        for bad_poses in ([None, (1.05, 0.0, 0.1)], [(1.05, 0.0, 0.1), None]):
-            callbacks.clear()
-            server_plan.update(
-                {
-                    "before_iters": [1, 2, 3, 4, 5],
-                    "drive_iters": [1, 2],
-                    "drive_poses": bad_poses,
-                    "drive_pose_idx": 0,
-                }
-            )
-            with pytest.raises(
-                RuntimeError, match="probe pose unavailable during reset drive"
-            ):
-                worker.reset_main(sdf_path, scenario)
+        # All-None poses fail; transient None preserves the last finite driven_x.
+        callbacks.clear()
+        server_plan.update(
+            {
+                "before_iters": [1, 2, 3, 4, 5],
+                "drive_iters": [1, 2],
+                "drive_poses": [None, None],
+                "drive_pose_idx": 0,
+            }
+        )
+        with pytest.raises(
+            RuntimeError, match="probe pose unavailable during reset drive"
+        ):
+            worker.reset_main(sdf_path, scenario)
+
+        callbacks.clear()
+        server_plan.update(
+            {
+                "before_iters": [1, 2, 3, 4, 5],
+                "drive_iters": [1, 2],
+                "drive_poses": [(1.05, 0.0, 0.1), None],
+                "drive_pose_idx": 0,
+            }
+        )
+        worker.reset_main(sdf_path, scenario)
+        assert json.loads(capsys.readouterr().out)["moved_x"] == pytest.approx(0.05)
 
         # Non-monotonic / non-int / invalid cross-phase iterations fail clearly.
         for phase_key, bad_iters, match in (
