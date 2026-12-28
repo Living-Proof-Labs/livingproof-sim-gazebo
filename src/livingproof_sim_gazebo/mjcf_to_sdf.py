@@ -494,9 +494,25 @@ def _expand_includes(
         while i < len(cur_el):
             child = cur_el[i]
             if child.tag == "include":
+                extra_attrs = sorted(set(child.attrib) - {"file"})
+                if extra_attrs:
+                    raise ValueError(
+                        f"<include> element has unsupported attribute(s): {', '.join(extra_attrs)}."
+                    )
+                if len(child) > 0:
+                    raise ValueError("<include> element cannot have child elements.")
                 rel = child.get("file")
                 if not rel:
                     raise ValueError("<include> element missing file attribute.")
+                if cur_depth + 1 > _MAX_INCLUDE_DEPTH:
+                    raise ValueError(
+                        f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
+                    )
+                if _state["files"] + 1 > _MAX_INCLUDE_FILES:
+                    raise ValueError(
+                        f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
+                    )
+                _state["files"] += 1
                 rel_path = Path(rel)
                 raw_inc = rel_path if rel_path.is_absolute() else cur_base / rel_path
                 if _SUPPORTS_INCLUDE_DIR_FD:
@@ -524,15 +540,6 @@ def _expand_includes(
                             )
                         if inc_path in cur_active:
                             raise ValueError(f"MJCF include cycle detected: {rel!r}")
-                        if cur_depth + 1 > _MAX_INCLUDE_DEPTH:
-                            raise ValueError(
-                                f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
-                            )
-                        _state["files"] += 1
-                        if _state["files"] > _MAX_INCLUDE_FILES:
-                            raise ValueError(
-                                f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
-                            )
                         fh = os.fdopen(inc_fd, "rb")
                         owned = False
                         with fh:
@@ -589,15 +596,6 @@ def _expand_includes(
                     inc_path = raw_inc.resolve()
                     if inc_path in cur_active:
                         raise ValueError(f"MJCF include cycle detected: {rel!r}")
-                    if cur_depth + 1 > _MAX_INCLUDE_DEPTH:
-                        raise ValueError(
-                            f"MJCF include nesting exceeds limit ({_MAX_INCLUDE_DEPTH}): {rel!r}"
-                        )
-                    _state["files"] += 1
-                    if _state["files"] > _MAX_INCLUDE_FILES:
-                        raise ValueError(
-                            f"MJCF include count exceeds limit ({_MAX_INCLUDE_FILES}): {rel!r}"
-                        )
                     inc_bytes = read_regular_file_bytes(
                         raw_inc, max_bytes=MAX_JSON_FILE_BYTES, follow_symlinks=False
                     )
@@ -1400,6 +1398,63 @@ def _geom_spec(
     return collidable, collision_xml, meta
 
 
+def _parse_site_frame_spec(
+    site_el: ET.Element,
+    sname: str,
+    link: str | None,
+    defaults: dict[str, dict[str, dict[str, str]]],
+    active_class: str,
+    angle_deg: bool,
+    eulerseq: str,
+) -> dict[str, Any]:
+    """Parse an MJCF <site> element into a sensor frame specification."""
+    s_attrs = _merged_attrs(site_el, "site", defaults, active_class)
+    use_site_fromto = "fromto" in s_attrs
+    if use_site_fromto:
+        site_type = s_attrs.get("type")
+        if site_type is not None and site_type not in (
+            "capsule",
+            "cylinder",
+            "box",
+            "ellipsoid",
+        ):
+            if "fromto" in site_el.attrib:
+                raise ValueError(
+                    f"MJCF site {sname!r} with type {site_type!r} cannot use fromto."
+                )
+            s_attrs = _merged_attrs(
+                site_el, _SITE_NO_FROMTO_TAG, defaults, active_class
+            )
+            use_site_fromto = False
+    if use_site_fromto:
+        site_type = s_attrs.get("type") or "capsule"
+        s_pos_t, s_quat, s_length = _fromto_pose(
+            s_attrs["fromto"], f"MJCF {site_type} site {sname!r}"
+        )
+        if not math.isfinite(s_length) or s_length <= 0.0:
+            raise ValueError(
+                f"MJCF {site_type} site {sname!r} requires finite positive "
+                f"fromto length, got {s_length!r}."
+            )
+        s_pos = list(s_pos_t)
+    else:
+        s_pos = _floats(s_attrs.get("pos"), 3) if "pos" in s_attrs else [0.0, 0.0, 0.0]
+        if not all(math.isfinite(v) for v in s_pos):
+            raise ValueError(
+                f"MJCF site {sname!r} requires finite pos, got {tuple(s_pos)!r}."
+            )
+        s_quat = _quat_from_attrs(s_attrs, angle_deg, eulerseq)
+        if not all(math.isfinite(v) for v in s_quat):
+            raise ValueError(
+                f"MJCF site {sname!r} requires finite orientation, got {s_quat!r}."
+            )
+    return {
+        "link": link,
+        "local_pos": s_pos,
+        "local_quat": list(s_quat),
+    }
+
+
 def _pair_friction_mu(
     attrs: dict[str, str], geom_name: str
 ) -> tuple[float, float] | None:
@@ -1888,6 +1943,10 @@ def translate_robot(
                             key="robot_model",
                         )
                     seen_world_site_names.add(s_name)
+                    seen_site_names.add(s_name)
+                    sites_by_name[s_name] = _parse_site_frame_spec(
+                        s_el, s_name, None, defaults, "", angle_deg, eulerseq
+                    )
             for top_body in worldbody.findall("body"):
                 _collect_robot_geom_names(top_body)
     used_joint_names: set[str] = set(seen_world_joint_names)
@@ -2131,55 +2190,9 @@ def translate_robot(
                     key="robot_model",
                 )
             seen_site_names.add(sname)
-            s_attrs = _merged_attrs(site_el, "site", defaults, active_class)
-            use_site_fromto = "fromto" in s_attrs
-            if use_site_fromto:
-                site_type = s_attrs.get("type")
-                if site_type is not None and site_type not in (
-                    "capsule",
-                    "cylinder",
-                    "box",
-                    "ellipsoid",
-                ):
-                    if "fromto" in site_el.attrib:
-                        raise ValueError(
-                            f"MJCF site {sname!r} with type {site_type!r} cannot use fromto."
-                        )
-                    s_attrs = _merged_attrs(
-                        site_el, _SITE_NO_FROMTO_TAG, defaults, active_class
-                    )
-                    use_site_fromto = False
-            if use_site_fromto:
-                site_type = s_attrs.get("type") or "capsule"
-                s_pos_t, s_quat, s_length = _fromto_pose(
-                    s_attrs["fromto"], f"MJCF {site_type} site {sname!r}"
-                )
-                if not math.isfinite(s_length) or s_length <= 0.0:
-                    raise ValueError(
-                        f"MJCF {site_type} site {sname!r} requires finite positive "
-                        f"fromto length, got {s_length!r}."
-                    )
-                s_pos = list(s_pos_t)
-            else:
-                s_pos = (
-                    _floats(s_attrs.get("pos"), 3)
-                    if "pos" in s_attrs
-                    else [0.0, 0.0, 0.0]
-                )
-                if not all(math.isfinite(v) for v in s_pos):
-                    raise ValueError(
-                        f"MJCF site {sname!r} requires finite pos, got {tuple(s_pos)!r}."
-                    )
-                s_quat = _quat_from_attrs(s_attrs, angle_deg, eulerseq)
-                if not all(math.isfinite(v) for v in s_quat):
-                    raise ValueError(
-                        f"MJCF site {sname!r} requires finite orientation, got {s_quat!r}."
-                    )
-            sites_by_name[sname] = {
-                "link": name,
-                "local_pos": s_pos,
-                "local_quat": list(s_quat),
-            }
+            sites_by_name[sname] = _parse_site_frame_spec(
+                site_el, sname, name, defaults, active_class, angle_deg, eulerseq
+            )
 
         collision_parts: list[str] = []
         visual_parts: list[str] = []

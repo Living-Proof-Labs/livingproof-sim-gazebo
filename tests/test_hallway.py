@@ -343,6 +343,35 @@ def test_worker_records_every_second_step(document, extension):
     assert all(abs(b - a - 0.002) < 1e-9 for a, b in itertools.pairwise(times))
 
 
+def test_worker_drives_from_first_step_with_zero_settle(document, extension):
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    start = realization.probe_start(document, extension)
+    sdf = realization.to_sdf(document, extension, probe=start)
+    out = realization._worker(
+        sdf,
+        {
+            "run": {
+                "name": "floor",
+                "settle": 0.0,
+                "seconds": 0.002,
+                "axis": "x",
+                "speed": 0.25,
+            },
+            "dt": 0.001,
+            "stride": 1,
+            "models": [geometry["name"] for geometry in document["geometry"]],
+            "markers": [marker for marker, _, _ in realization.place_points(document)],
+        },
+    )
+    assert out["steps"] == 2
+    assert len(out["samples"]) == 2
+    assert out["samples"][0]["t"] == pytest.approx(0.001)
+    assert out["samples"][1]["t"] == pytest.approx(0.002)
+    assert out["samples"][0]["vx"] > 0.0
+    assert out["samples"][0]["x"] > start[0]
+    assert out["samples"][1]["x"] > out["samples"][0]["x"]
+
+
 WALLS = {
     "floor": {"min": [-3.0, -1.0, -0.1], "max": [3.0, 1.0, 0.0]},
     "wall-left": {"min": [-3.0, 0.5, 0.0], "max": [3.0, 0.6, 1.0]},
