@@ -17964,6 +17964,38 @@ def test_world_worker_rejects_reset_and_run_and_rounds_settle_steps(monkeypatch)
             '"reset": {"seconds": 0.1, "speed": 0.25}, "run": null}'
         )
         assert parsed["run"] is None
+        parsed_reset_null = worker._load_scenario(
+            '{"models": [], "markers": [], "dt": 0.001, '
+            '"reset": null, "run": {"settle": 0.0}}'
+        )
+        assert parsed_reset_null["reset"] is None
+        parsed_reset_only_null = worker._load_scenario(
+            '{"models": [], "markers": [], "reset": null}'
+        )
+        assert parsed_reset_only_null["reset"] is None
+        called_reset = []
+        monkeypatch.setattr(
+            worker, "reset_main", lambda *args: called_reset.append(args)
+        )
+        monkeypatch.setattr(
+            worker,
+            "TestFixture",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                RuntimeError("reached TestFixture")
+            ),
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                "unused.sdf",
+                '{"models": [], "markers": [], "reset": null}',
+            ],
+        )
+        with pytest.raises(RuntimeError, match="reached TestFixture"):
+            worker.main()
+        assert called_reset == []
         assert worker._step_count(0.29, 0.001, label="settle") == 290
         assert worker._step_count(0.3, 0.001, label="settle") == 300
         assert worker._step_count(0.003, 0.001, label="settle") == 3
@@ -22404,3 +22436,222 @@ def test_to_sdf_normalizes_negative_zero_fields():
         realization._pose_rpy([-0.0, -0.0, -0.0], (-0.0, -0.0, -0.0))
         == "0.0 0.0 0.0 0.0 0.0 0.0"
     )
+
+
+def test_to_sdf_reuses_validated_snapshots_against_flipping_subclasses():
+    class _FlipIterList(list):
+        def __init__(self, first, second):
+            super().__init__(first)
+            self._calls = 0
+            self._first = first
+            self._second = second
+
+        def __iter__(self):
+            self._calls += 1
+            return iter(self._first if self._calls == 1 else self._second)
+
+    class _FlipGetItemList(list):
+        def __init__(self, first, second, *, flip_after=2):
+            super().__init__(first)
+            self._reads = 0
+            self._first = first
+            self._second = second
+            self._flip_after = flip_after
+
+        def __getitem__(self, index):
+            self._reads += 1
+            src = self._first if self._reads <= self._flip_after else self._second
+            return src[index]
+
+    class _FlipDict(dict):
+        def __init__(self, data, flips):
+            super().__init__(data)
+            self._flips = flips
+            self._counts: dict[str, int] = {}
+
+        def __getitem__(self, key):
+            count = self._counts.get(key, 0)
+            self._counts[key] = count + 1
+            if key in self._flips and count >= 1:
+                return self._flips[key]
+            return super().__getitem__(key)
+
+    base_doc, base_ext = _load_roles_04()
+
+    # 1. Flipping geometry[0]["size"] does not leak nan/inf/-10 into SDF.
+    doc_size = copy.deepcopy(base_doc)
+    orig_size = list(doc_size["geometry"][0]["size"])
+    doc_size["geometry"][0]["size"] = _FlipIterList(
+        orig_size, [-10.0, float("nan"), float("inf")]
+    )
+    sdf_size = realization.to_sdf(doc_size, copy.deepcopy(base_ext), sha256="0" * 64)
+    assert "nan" not in sdf_size and "inf" not in sdf_size and "-10.0" not in sdf_size
+    assert f"<size>{' '.join(str(v) for v in orig_size)}</size>" in sdf_size
+
+    # 2. Flipping extension["physics"]["gravity"] does not leak nan/inf into SDF.
+    ext_grav = copy.deepcopy(base_ext)
+    ext_grav["physics"]["gravity"] = _FlipIterList(
+        [0.0, 0.0, -9.81], [float("nan"), float("inf"), -0.0]
+    )
+    sdf_grav = realization.to_sdf(copy.deepcopy(base_doc), ext_grav, sha256="0" * 64)
+    assert "<gravity>0.0 0.0 -9.81</gravity>" in sdf_grav
+
+    # 3. Flipping world["geometry"] cannot swap in an unsupported mesh entry.
+    doc_geoms = copy.deepcopy(base_doc)
+    orig_geoms = list(doc_geoms["geometry"])
+    doc_geoms["geometry"] = _FlipIterList(
+        orig_geoms,
+        [
+            {
+                "name": "bad-mesh",
+                "type": "mesh",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [10.0, 2.0, 0.1],
+            }
+        ],
+    )
+    sdf_geoms = realization.to_sdf(doc_geoms, copy.deepcopy(base_ext), sha256="0" * 64)
+    assert 'name="bad-mesh"' not in sdf_geoms
+
+    # 4. Flipping world["places"] cannot leak nan/inf into emitted place links.
+    doc_places = copy.deepcopy(base_doc)
+    orig_places = list(doc_places["places"])
+    doc_places["places"] = _FlipIterList(
+        orig_places,
+        [
+            {
+                "name": "bad",
+                "type": "pose",
+                "position": [float("nan"), float("inf"), -99.0],
+                "yaw_deg": float("nan"),
+            }
+        ],
+    )
+    sdf_places = realization.to_sdf(
+        doc_places, copy.deepcopy(base_ext), sha256="0" * 64
+    )
+    assert 'name="bad"' not in sdf_places
+    assert "nan" not in sdf_places and "inf" not in sdf_places
+
+    # 5. Flipping pose["position"] cannot leak nan/inf/-99 into emitted pose links.
+    doc_pos = copy.deepcopy(base_doc)
+    pose_place = next(p for p in doc_pos["places"] if p["type"] == "pose")
+    orig_pos = list(pose_place["position"])
+    pose_place["position"] = _FlipIterList(
+        orig_pos, [float("nan"), float("inf"), -99.0]
+    )
+    sdf_pos = realization.to_sdf(doc_pos, copy.deepcopy(base_ext), sha256="0" * 64)
+    assert "nan" not in sdf_pos and "inf" not in sdf_pos and "-99.0" not in sdf_pos
+
+    # 6. Flipping region["x"] cannot emit a negative region visual width.
+    doc_reg = copy.deepcopy(base_doc)
+    reg = next((p for p in doc_reg["places"] if p["type"] == "region"), None)
+    if reg is None:
+        reg = {"name": "flip-reg", "type": "region", "x": [0.0, 1.0], "y": [0.0, 1.0]}
+        doc_reg["places"].append(reg)
+    orig_x = list(reg["x"])
+    orig_y = list(reg["y"])
+    reg["x"] = _FlipIterList(orig_x, [10.0, -5.0])
+    reg["y"] = _FlipGetItemList(orig_y, [10.0, -5.0], flip_after=0)
+    sdf_reg = realization.to_sdf(doc_reg, copy.deepcopy(base_ext), sha256="0" * 64)
+    assert "-15.0" not in sdf_reg
+    assert f"region-visual--{reg['name']}" in sdf_reg
+
+    # 7. Flipping surface dict subclass cannot leak negative mu into SDF.
+    ext_surf = copy.deepcopy(base_ext)
+    orig_mu = ext_surf["surface"]["mu"]
+    ext_surf["surface"] = _FlipDict(ext_surf["surface"], {"mu": -5.0})
+    sdf_surf = realization.to_sdf(copy.deepcopy(base_doc), ext_surf, sha256="0" * 64)
+    assert f"<mu>{orig_mu}</mu>" in sdf_surf
+    assert "<mu>-5.0</mu>" not in sdf_surf
+
+
+def test_to_sdf_legacy_01_reuses_validated_geometry_snapshot():
+    class _FlipIterList(list):
+        def __init__(self, first, second):
+            super().__init__(first)
+            self._calls = 0
+            self._first = first
+            self._second = second
+
+        def __iter__(self):
+            self._calls += 1
+            return iter(self._first if self._calls == 1 else self._second)
+
+    doc = json.loads(
+        (
+            Path(__file__).parent
+            / "fixtures"
+            / "worlds"
+            / "hallway-open"
+            / "0.1.0"
+            / "world.json"
+        ).read_text(encoding="utf-8")
+    )
+    ext = realization.accept(
+        doc,
+        sha256="0" * 64,
+        world_id=doc["id"],
+        content_version=doc["content_version"],
+    )
+    orig_size = list(doc["geometry"][0]["size"])
+    doc["geometry"][0]["size"] = _FlipIterList(
+        orig_size, [-10.0, float("nan"), float("inf")]
+    )
+    sdf = realization.to_sdf(doc, ext)
+    assert "nan" not in sdf and "inf" not in sdf and "-10.0" not in sdf
+    assert f"<size>{' '.join(str(v) for v in orig_size)}</size>" in sdf
+
+
+def test_list_snapshot_rejects_inconsistent_len_across_calls():
+    class _FlipLenList(list):
+        def __init__(self, items, lengths):
+            super().__init__(items)
+            self._lengths = list(lengths)
+            self._calls = 0
+
+        def __len__(self):
+            idx = min(self._calls, len(self._lengths) - 1)
+            self._calls += 1
+            return self._lengths[idx]
+
+    assert realization._list_snapshot(_FlipLenList([1, 2], [0, 2]), exact_len=2) is None
+    assert realization._list_snapshot(_FlipLenList([1, 2], [2, 5]), exact_len=2) is None
+    assert realization._list_snapshot(_FlipLenList([1, 2], [2, 0]), min_len=1) is None
+
+
+def test_boxes_reached_snapshots_collection_subclass_and_rejects_string_samples():
+    from collections import UserString
+
+    class _OneShotSamples(list):
+        def __init__(self, first, second):
+            super().__init__(first)
+            self._calls = 0
+            self._first = first
+            self._second = second
+
+        def __iter__(self):
+            self._calls += 1
+            return iter(self._first if self._calls == 1 else self._second)
+
+    boxes = {
+        "b1": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
+        "b2": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
+    }
+    samples = _OneShotSamples(
+        [{"x": 0.0, "y": 0.0, "z": 0.0}],
+        [{"x": 100.0, "y": 100.0, "z": 100.0}],
+    )
+    assert realization.boxes_reached(samples, boxes, 0.1, 0.0) == ["b1", "b2"]
+
+    for bad_samples in (
+        "abc",
+        UserString("abc"),
+        b"abc",
+        bytearray(b"abc"),
+        memoryview(b"abc"),
+        range(3),
+    ):
+        with pytest.raises(TypeError, match="samples must be a collection"):
+            realization.boxes_reached(bad_samples, boxes, 0.1, 0.0)
