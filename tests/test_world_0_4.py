@@ -22117,4 +22117,5 @@ def test_sdf_check_bare_cr_and_safe_vec_exact_numbers(tmp_path, monkeypatch):
 
     mut = _MutSeq()
     assert realization._safe_vec(mut, 3) == (1.0, 1.0, 1.0)
-    assert mut.calls == 3
+    # 3 values plus the idx=3 IndexError sentinel terminating Sequence.__iter__.
+    assert mut.calls == 4
