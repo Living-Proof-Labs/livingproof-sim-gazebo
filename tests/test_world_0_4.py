@@ -572,7 +572,7 @@ def test_0_4_mismatch_against_0_3_realization(tmp_path: Path):
         (
             "stairs-and-landing.json",
             lambda d: d["places"][-1].update(z=-0.1),
-            "z -0.1",
+            "z must be >= 0",
         ),
         (
             "stairs-and-landing.json",
@@ -10295,15 +10295,13 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
     ]
     json.dumps(diag_res, allow_nan=False)
 
-    # bool, non-finite, huge-int, zero, and negative radii handled cleanly.
+    # bool, non-finite, huge-int, and negative radii are rejected; zero radius is accepted.
     for bad_rad in (math.nan, math.inf, -math.inf, True, False, 10**400):
         assert _contacts([0.0, 0.0, 0.1], bad_rad, [floor_exact]) == []  # type: ignore[arg-type]
     assert _contacts([0.0, 0.0, 0.0], 0.0, [floor_exact]) == [
         {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
     ]
-    assert _contacts([0.0, 0.0, 0.0], -5e-7, [floor_exact]) == [
-        {"geom_a": "floor", "geom_b": "probe", "depth": 0.0}
-    ]
+    assert _contacts([0.0, 0.0, 0.0], -5e-7, [floor_exact]) == []
     assert _contacts([0.0, 0.0, 0.0], -2e-6, [floor_exact]) == []
 
     # Ordinary probe radius touching/penetrating floor stays on the float64 fast path.
@@ -21127,6 +21125,12 @@ def _assert_observe_matches_spec(
         assert after["boxes"][name]["max"] == pytest.approx(
             before["boxes"][name]["max"], abs=tol
         )
+        assert after["rotation_deg"][name] == pytest.approx(
+            before["rotation_deg"][name], abs=angle
+        )
+        _assert_quat_matches(
+            after["rotation_quat"][name], tuple(before["rotation_quat"][name])
+        )
     assert set(before["places"]) == set(after["places"])
     for marker, xyz, yaw in realization.place_points(document):
         assert before["places"][marker]["xyz"] == pytest.approx(xyz, abs=tol)
@@ -21169,7 +21173,7 @@ def _assert_observe_matches_spec(
 def test_released_04_ramp_and_stairs_observe_in_gazebo(
     rel_path: str, start_name: str | None
 ) -> None:
-    """Exercise realization.observe() and reset_main() across released Phase A & B worlds."""
+    """Exercise realization.observe() and reset_main() across released hallway, uneven-floor, ramp, and stairs worlds."""
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
     document, digest = _load_released_04(rel_path)
     ext = realization.accept(
@@ -21201,19 +21205,23 @@ def test_stepped_ramp_observe_in_gazebo() -> None:
 
 
 def test_generic_04_world_id_with_dot_and_plus_in_gazebo(tmp_path: Path) -> None:
-    """Verify generic 0.4 IDs containing '.' and '+' work in Gazebo and gz.transport13."""
+    """Verify generic 0.4 IDs with '.' and '+' pass SDF/stepping and synthetic gz.transport13 checks."""
+    import os
     import shutil
+    import subprocess
+    import sys
+    import uuid
 
     from livingproof_sim_gazebo.simulator import GazeboSimulator
 
     if shutil.which("gz") is None:
         pytest.skip("Gazebo CLI is not installed in this environment")
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
-    transport = pytest.importorskip(
+    pytest.importorskip(
         "gz.transport13", reason="Gazebo transport bindings are not installed"
     )
-    msgs_bool = pytest.importorskip("gz.msgs10.boolean_pb2")
-    msgs_pose = pytest.importorskip("gz.msgs10.pose_pb2")
+    pytest.importorskip("gz.msgs10.boolean_pb2")
+    pytest.importorskip("gz.msgs10.pose_pb2")
 
     base, digest = _load_fixture("coaming-and-thresholds.json")
     future = copy.deepcopy(base)
@@ -21231,23 +21239,40 @@ def test_generic_04_world_id_with_dot_and_plus_in_gazebo(tmp_path: Path) -> None
     assert checked["status"] == "PASS", checked
 
     service = f"/world/{future['id']}/set_pose"
-    node = transport.Node()
-    seen: list[str] = []
-
-    def _handler(req):
-        seen.append(req.name)
-        resp = msgs_bool.Boolean()
-        resp.data = True
-        return resp
-
-    assert node.advertise(service, _handler, msgs_pose.Pose, msgs_bool.Boolean), service
-    req = msgs_pose.Pose()
-    req.name = "livingproof_screencast_camera"
-    executed, response = node.request(
-        service, req, msgs_pose.Pose, msgs_bool.Boolean, 1000
+    env = {
+        **os.environ,
+        "GZ_IP": "127.0.0.1",
+        "GZ_PARTITION": f"livingproof_test_{uuid.uuid4().hex}",
+    }
+    probe_script = (
+        "import sys\n"
+        "from gz.transport13 import Node\n"
+        "from gz.msgs10.boolean_pb2 import Boolean\n"
+        "from gz.msgs10.pose_pb2 import Pose\n"
+        "svc = sys.argv[1]\n"
+        "node = Node()\n"
+        "seen = []\n"
+        "def handler(req):\n"
+        "    seen.append(req.name)\n"
+        "    resp = Boolean()\n"
+        "    resp.data = True\n"
+        "    return resp\n"
+        "assert node.advertise(svc, handler, Pose, Boolean), svc\n"
+        "req = Pose()\n"
+        "req.name = 'livingproof_screencast_camera'\n"
+        "ok, resp = node.request(svc, req, Pose, Boolean, 1000)\n"
+        "assert ok and resp is not None and resp.data, (svc, ok, resp)\n"
+        "assert seen == ['livingproof_screencast_camera'], seen\n"
     )
-    assert executed and response is not None and response.data, service
-    assert seen == ["livingproof_screencast_camera"]
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_script, service],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, (service, proc.stdout, proc.stderr)
 
     sim = GazeboSimulator()
     try:
@@ -21289,14 +21314,17 @@ def test_world_worker_masks_stop_signals_during_cleanup(
     class _FakeStream:
         closed = False
 
+        def __init__(self, label: str) -> None:
+            self._label = label
+
         def close(self) -> None:
-            events.append(("stream.close", depth))
+            events.append((f"{self._label}.close", depth))
             self.closed = True
 
     class _FakeProc:
         def __init__(self) -> None:
-            self.stdout = _FakeStream()
-            self.stderr = _FakeStream()
+            self.stdout = _FakeStream("stdout")
+            self.stderr = _FakeStream("stderr")
             self.returncode = 0
 
         def wait(self, timeout=None) -> int:
@@ -21327,8 +21355,8 @@ def test_world_worker_masks_stop_signals_during_cleanup(
         assert realization._worker("<sdf/>", {"dt": 0.001}) == {"before": {}}
 
     assert events == [
-        ("stream.close", 1),
-        ("stream.close", 1),
+        ("stdout.close", 1),
+        ("stderr.close", 1),
         ("tmp_dir.cleanup", 1),
     ]
 

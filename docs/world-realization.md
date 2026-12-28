@@ -124,12 +124,13 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
   emits one entry per touching step).
 - Additional validator differences from `livingproof-sim-mujoco`: Gazebo rejects
-  `place` names that collide with geometry names on `0.4`, XML 1.0 invalid
-  characters in identities or names, non-finite `region` span or centre, empty
-  or duplicate `boundaries` edge names, non-exact primitive subclasses (such as
-  `str` or `int` subclasses), and malformed `traversals` place types on `0.3` as
-  well as `0.4`; evaluates `wall_height - 1e-9` using exact rationals rather
-  than IEEE-754 float64 subtraction; and raises `SpecMismatch` rather than
+  `place` names that collide with geometry names on `0.1`, `0.3`, and `0.4`,
+  XML 1.0 invalid characters in identities or names, non-finite `region` span or
+  centre, empty or duplicate `boundaries` edge names, non-exact primitive
+  subclasses (such as `str` or `int` subclasses), and malformed `traversals`
+  place types on `0.3` as well as `0.4`; evaluates `wall_height - 1e-9` using
+  an error-bounded float64 fast path with exact `Fraction` fallback rather than
+  unguarded IEEE-754 float64 subtraction; and raises `SpecMismatch` rather than
   `Mismatch` when caller-supplied and spec identities disagree.
 
 ## Refusal before Gazebo starts
@@ -264,10 +265,12 @@ setup and stepping in Gazebo, and loads released `0.4` snapshots from
 `tests/fixtures/worlds-0.4/released/` to check `PROVENANCE.json` digests,
 `accept`/`translate`, `gz sdf -k`, probe setup and `steps=0` start pose,
 `steps=5` stepping with step-0 support contacts and height preservation, and
-`observe()` readback across Phase A and B worlds (including elevated
-`spawn-top` starts and a stepped-ramp fixture) in Gazebo, plus a generic
-future `livingproof-world/0.4` identity containing `.` and `+` through `gz sdf -k`,
-stepping, and `gz.transport13` `/world/<world_name>/set_pose` service handling. Each `PROVENANCE.json` (at a fixture
+`observe()` readback across released hallway, uneven-floor, ramp, and stairs
+worlds (including elevated `spawn-top` starts and a stepped-ramp fixture) in
+Gazebo, plus a generic future `livingproof-world/0.4` identity containing `.`
+and `+` through `gz sdf -k`, stepping, and a synthetic `gz.transport13`
+`/world/<world_name>/set_pose` advertise/request check on an isolated
+`GZ_IP`/`GZ_PARTITION`. Each `PROVENANCE.json` (at a fixture
 directory root or inside a world-version subdirectory) names the
 `livingproof-worlds` tag and commit the specs were copied from. The package does
 not import those fixtures.
