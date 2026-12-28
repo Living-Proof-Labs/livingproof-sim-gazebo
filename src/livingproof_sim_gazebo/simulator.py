@@ -1248,11 +1248,11 @@ def _point_box_within_probe_tol(
     centre: list[float], prim: dict[str, Any], radius: float, tol: float
 ) -> tuple[bool, float]:
     """Exact Fraction check for ``radius - signed_distance(centre, prim) >= -tol``."""
-    p_vals = realization._safe_vec(centre, 3)
-    c_vals = realization._safe_vec(prim["centre"], 3)
-    s_vals = realization._safe_vec(prim["size"], 3)
+    p_vals = realization._safe_vec(centre, 3, exact=True)
+    c_vals = realization._safe_vec(prim["centre"], 3, exact=True)
+    s_vals = realization._safe_vec(prim["size"], 3, exact=True)
     quat = prim.get("quat", realization._IDENTITY_QUAT)
-    q_vals = realization._safe_vec(quat, 4)
+    q_vals = realization._safe_vec(quat, 4, exact=True)
     radius_f = realization._safe_float(radius) if realization._number(radius) else None
     tol_f_val = realization._safe_float(tol) if realization._number(tol) else None
     if (

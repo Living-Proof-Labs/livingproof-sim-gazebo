@@ -22242,3 +22242,133 @@ def test_sdf_check_prefixes_probe_single_pass_and_boxes_reached_exact_ints(
     lying2 = _LyingSeq()
     assert realization._safe_raw_and_float_vec(lying2, 3) is None
     assert lying2.calls == 4
+
+
+def test_boxes_reached_single_pass_samples_generator():
+    boxes = {
+        "a": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
+        "b": {"min": [-1.0, -1.0, -1.0], "max": [1.0, 1.0, 1.0]},
+    }
+    gen_full = (s for s in [{"x": 0.0, "y": 0.0, "z": 0.0}])
+    assert realization.boxes_reached(gen_full, boxes, 0.1, 0.01) == ["a", "b"]
+
+    gen_partial = (
+        s for s in [{"x": 0.0, "y": 0.0, "z": 0.0}, {"x": 10.0, "y": 0.0, "z": 0.0}]
+    )
+    assert realization.boxes_reached(gen_partial, boxes, 0.1, 0.01) == ["a", "b"]
+
+
+def _load_roles_04() -> tuple[dict, dict]:
+    doc, sha = _load_fixture("coaming-and-thresholds.json")
+    ext = realization.accept(
+        doc,
+        sha256=sha,
+        world_id=doc["id"],
+        content_version=doc["content_version"],
+    )
+    return doc, ext
+
+
+def test_lying_len_list_subclasses_rejected_in_supported():
+    class _LyingList(list):
+        def __init__(self, items, fake_len):
+            super().__init__(items)
+            self._fake_len = fake_len
+
+        def __len__(self):
+            return self._fake_len
+
+    class _HonestList(list):
+        pass
+
+    base_doc, base_ext = _load_roles_04()
+    honest_doc = copy.deepcopy(base_doc)
+    honest_ext = copy.deepcopy(base_ext)
+    honest_ext["physics"]["gravity"] = _HonestList([0.0, 0.0, -9.81])
+    honest_doc["geometry"] = _HonestList(honest_doc["geometry"])
+    assert "<gravity>0.0 0.0 -9.81</gravity>" in realization.to_sdf(
+        honest_doc, honest_ext, sha256="0" * 64
+    )
+
+    for mutate_ext, mutate_doc in (
+        (
+            lambda e: e["physics"].__setitem__(
+                "gravity", _LyingList([0.0, 0.0, -9.81, 42.0], 3)
+            ),
+            lambda _d: None,
+        ),
+        (
+            lambda e: e["physics"].__setitem__("gravity", _LyingList([0.0, 0.0], 3)),
+            lambda _d: None,
+        ),
+        (
+            lambda _e: None,
+            lambda d: d["geometry"][0].__setitem__(
+                "centre", _LyingList([0.0, 0.0, -0.05, 99.0], 3)
+            ),
+        ),
+        (
+            lambda _e: None,
+            lambda d: d["geometry"][0].__setitem__("centre", _LyingList([0.0, 0.0], 3)),
+        ),
+        (lambda _e: None, lambda d: d.__setitem__("geometry", _LyingList([], 1))),
+        (lambda _e: None, lambda d: d.__setitem__("places", _LyingList([], 1))),
+        (lambda _e: None, lambda d: d.__setitem__("traversals", _LyingList([], 1))),
+    ):
+        doc = copy.deepcopy(base_doc)
+        ext = copy.deepcopy(base_ext)
+        mutate_ext(ext)
+        mutate_doc(doc)
+        with pytest.raises(realization.Unsupported):
+            realization.supported(doc, ext)
+
+    # Region interval lying list raises Unsupported rather than IndexError.
+    doc_reg = copy.deepcopy(base_doc)
+    for place in doc_reg["places"]:
+        if place.get("type") == "region":
+            place["x"] = _LyingList([0.0], 2)
+            break
+    else:
+        doc_reg["places"].append(
+            {
+                "name": "lying-reg",
+                "type": "region",
+                "x": _LyingList([0.0], 2),
+                "y": [0.0, 1.0],
+            }
+        )
+    with pytest.raises(realization.Unsupported):
+        realization.supported(doc_reg, copy.deepcopy(base_ext))
+
+    # Boundaries edges lying list raises Unsupported.
+    doc_bnd = copy.deepcopy(base_doc)
+    if "boundaries" in doc_bnd:
+        doc_bnd["boundaries"]["edges"] = _LyingList(
+            [], len(doc_bnd["boundaries"]["vertices"])
+        )
+        with pytest.raises(realization.Unsupported):
+            realization.supported(doc_bnd, copy.deepcopy(base_ext))
+
+
+def test_to_sdf_normalizes_negative_zero_fields():
+    import re
+
+    doc, ext = _load_roles_04()
+    ext = copy.deepcopy(ext)
+    ext["physics"]["gravity"] = [-0.0, -0.0, -9.81]
+    for key in ("mu", "mu2", "kp", "kd", "max_vel", "min_depth", "soft_cfm"):
+        ext["surface"][key] = -0.0
+    ext["probe"]["mu"] = -0.0
+    ext["probe"]["effort_limit"] = -0.0
+    ext["probe"]["max_speed"] = -0.0
+    doc = copy.deepcopy(doc)
+    doc["geometry"][0]["centre"] = [-0.0, -0.0, -0.05]
+    sdf = realization.to_sdf(doc, ext, sha256="0" * 64, probe=[-0.0, -0.0, -0.0])
+    assert "<gravity>0.0 0.0 -9.81</gravity>" in sdf
+    assert "<mu>0.0</mu><mu2>0.0</mu2>" in sdf
+    assert "<kp>0.0</kp><kd>0.0</kd><max_vel>0.0</max_vel>" in sdf
+    assert "<min_depth>0.0</min_depth><soft_cfm>0.0</soft_cfm>" in sdf
+    assert "<effort>0.0</effort><velocity>0.0</velocity>" in sdf
+    assert '<model name="probe"><pose>0.0 0.0 0.0 0 0 0</pose>' in sdf
+    assert "<pose>0.0 0.0 -0.05 0 0 0.0</pose>" in sdf
+    assert re.search(r"-0\.0(?![0-9])", sdf) is None

@@ -8290,3 +8290,89 @@ def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path)
             },
         ],
     ) == {"j_pos": 5.0}
+
+
+def test_robot_worker_safe_exact_vec_and_actuatorfrcrange_hardening():
+    from collections.abc import Sequence
+
+    from livingproof_sim_gazebo._robot_worker import (
+        _safe_exact_vec,
+        compute_joint_torques,
+    )
+
+    class _LyingSeq(Sequence):
+        def __init__(self, fake_len, values=None):
+            self.fake_len = fake_len
+            self.values = values
+            self.calls = 0
+
+        def __len__(self):
+            return self.fake_len
+
+        def __getitem__(self, idx):
+            self.calls += 1
+            if idx >= 100:
+                raise IndexError(idx)
+            if self.values is not None:
+                return self.values[idx]
+            return 1.0
+
+    class _MutatingRange(Sequence):
+        def __init__(self):
+            self.reads = 0
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, idx):
+            self.reads += 1
+            if idx >= 2:
+                raise IndexError(idx)
+            if self.reads <= 2:
+                return 1.0
+            return "3.0"
+
+    class _FloatSub(float):
+        pass
+
+    lying3 = _LyingSeq(3)
+    assert _safe_exact_vec(lying3, 3) is None
+    assert lying3.calls == 4
+
+    lying2 = _LyingSeq(2)
+    with pytest.raises(ValueError, match="finite ordered"):
+        compute_joint_torques(
+            [],
+            {},
+            {},
+            joints_meta=[
+                {"name": "j", "actuatorfrclimited": True, "actuatorfrcrange": lying2}
+            ],
+        )
+    assert lying2.calls == 3
+
+    mut = _MutatingRange()
+    assert compute_joint_torques(
+        [],
+        {},
+        {},
+        joints_meta=[
+            {"name": "j", "actuatorfrclimited": True, "actuatorfrcrange": mut}
+        ],
+    ) == {"j": 1.0}
+    assert mut.reads == 3
+
+    for bad_range in ([_FloatSub(1.0), 2.0], [-(10**5000), 10**5000]):
+        with pytest.raises(ValueError, match="finite ordered"):
+            compute_joint_torques(
+                [],
+                {},
+                {},
+                joints_meta=[
+                    {
+                        "name": "j",
+                        "actuatorfrclimited": True,
+                        "actuatorfrcrange": bad_range,
+                    }
+                ],
+            )

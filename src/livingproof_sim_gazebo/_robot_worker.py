@@ -16,7 +16,6 @@ import signal
 import sys
 import time
 import uuid
-from collections import UserString
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from fractions import Fraction
@@ -71,21 +70,7 @@ def _safe_exact_float(value: object) -> float | None:
 
 
 def _safe_exact_vec(value: object, length: int) -> tuple[float, ...] | None:
-    if (
-        not isinstance(value, Sequence)
-        or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
-        or len(value) != length
-    ):
-        return None
-    out: list[float] = []
-    for item in value:
-        fval = _safe_exact_float(item)
-        if fval is None:
-            return None
-        out.append(fval)
-    if len(out) != length:
-        return None
-    return tuple(out)
+    return _safe_vec(value, length, exact=True)
 
 
 def _cross(
@@ -244,32 +229,13 @@ def compute_joint_torques(
             if not flag:
                 continue
             raw_range = joint.get("actuatorfrcrange")
-            if (
-                isinstance(raw_range, (str, bytes, bytearray))
-                or not isinstance(raw_range, Sequence)
-                or len(raw_range) != 2
-                or any(
-                    isinstance(v, bool) or not isinstance(v, (int, float))
-                    for v in raw_range
-                )
-            ):
+            range_vals = _safe_exact_vec(raw_range, 2)
+            if range_vals is None or range_vals[0] > range_vals[1]:
                 raise ValueError(
                     f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
-                    f"got {raw_range!r}."
+                    f"got {_safe_repr(raw_range)}."
                 )
-            f_lo = _float_or_value_error(
-                raw_range[0],
-                f"Joint {jname!r} requires finite ordered actuatorfrcrange",
-            )
-            f_hi = _float_or_value_error(
-                raw_range[1],
-                f"Joint {jname!r} requires finite ordered actuatorfrcrange",
-            )
-            if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo <= f_hi):
-                raise ValueError(
-                    f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
-                    f"got {(f_lo, f_hi)!r}."
-                )
+            f_lo, f_hi = range_vals
             if jname not in tau_by_joint:
                 clamped = max(f_lo, min(f_hi, 0.0))
                 if clamped != 0.0:

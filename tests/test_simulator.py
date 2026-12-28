@@ -4070,3 +4070,32 @@ def test_check_robots_own_model_validates_before_deepcopy():
     with pytest.raises(ContractValidationError) as exc_info:
         _check_robots_own_model({"format": "mjcf", "extra": threading.Lock()})
     assert exc_info.value.key == "robot_model.extra"
+
+
+def test_point_box_within_probe_tol_requires_exact_numeric_vectors():
+    import math
+    from collections import UserString
+    from decimal import Decimal
+
+    from livingproof_sim_gazebo.simulator import _point_box_within_probe_tol
+
+    class _FloatSub(float):
+        pass
+
+    base_prim = {
+        "centre": [0.0, 0.0, 0.0],
+        "size": [1.0, 1.0, 1.0],
+        "quat": [1.0, 0.0, 0.0, 0.0],
+    }
+    for bad_centre, bad_prim in (
+        (["0.5", "0.0", "0.0"], base_prim),
+        ([UserString("0.5"), 0.0, 0.0], base_prim),
+        ([Decimal("0.5"), 0.0, 0.0], base_prim),
+        ([_FloatSub(0.5), 0.0, 0.0], base_prim),
+        ([0.5, 0.0, 0.0], {**base_prim, "centre": ["0.0", 0.0, 0.0]}),
+        ([0.5, 0.0, 0.0], {**base_prim, "size": ["1.0", 1.0, 1.0]}),
+        ([0.5, 0.0, 0.0], {**base_prim, "quat": [_FloatSub(1.0), 0.0, 0.0, 0.0]}),
+    ):
+        within, pen = _point_box_within_probe_tol(bad_centre, bad_prim, 0.1, 1e-6)
+        assert within is False
+        assert math.isnan(pen)
