@@ -15,6 +15,7 @@ import errno
 import io
 import json
 import math
+import numbers
 import os
 import selectors
 import signal
@@ -23,8 +24,10 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -445,6 +448,16 @@ class _RobotWorkerSession:
                 f"(category=worker_pipe_closed, rc={rc})"
             ) from None
         remaining = max(0.0, deadline - time.monotonic())
+        if remaining == 0.0:
+            try:
+                return self.read_observation(timeout_s=0.0)
+            except RuntimeError as exc:
+                if "timed out after 0s (category=worker_timeout)" in str(exc):
+                    raise RuntimeError(
+                        f"Gazebo robot worker timed out after {STEP_TIMEOUT_S:.0f}s "
+                        "(category=worker_timeout)"
+                    ) from None
+                raise
         return self.read_observation(timeout_s=remaining)
 
     def abort(self) -> None:
@@ -948,7 +961,33 @@ class GazeboSimulator:
                         raise TypeError(
                             "robot.control() must return a mapping of actuator targets."
                         )
-                    targets_raw = dict(returned)
+                    targets_raw: dict[str, Any] = {}
+                    for k, v in dict(returned).items():
+                        if type(k) is not str:
+                            raise ContractValidationError(
+                                f"actuator target name must be a plain string, got {type(k).__name__}",
+                                key=str.__str__(k) if isinstance(k, str) else None,
+                            )
+                        if isinstance(v, Decimal) and type(v) is not Decimal:
+                            if not Decimal.is_finite(v):
+                                v = Decimal("NaN")
+                            else:
+                                try:
+                                    v = float(v)
+                                except OverflowError:
+                                    v = Decimal("1E+400")
+                                except ValueError:
+                                    v = Decimal("NaN")
+                        elif (
+                            isinstance(v, numbers.Real)
+                            and not isinstance(v, bool)
+                            and type(v) not in (int, float)
+                        ):
+                            try:
+                                v = float(v)
+                            except OverflowError:
+                                v = 10**400
+                        targets_raw[k] = v
                     validate_targets(targets_raw, self._robot_model)
                     targets = {k: float(v) for k, v in targets_raw.items()}
                 values = session.step(targets)
@@ -1006,63 +1045,102 @@ class GazeboSimulator:
         self._media_dir = None
 
 
-def _snapshot_mappings(
-    value: Any,
-    _memo: dict[int, Any] | None = None,
-    _keepalive: list[Any] | None = None,
-    _active_tuples: set[int] | None = None,
-) -> Any:
-    """Recursively snapshot Mapping, list, and tuple containers into plain objects."""
-    if isinstance(value, Mapping):
-        memo = {} if _memo is None else _memo
-        keepalive = [] if _keepalive is None else _keepalive
-        active_tuples = set() if _active_tuples is None else _active_tuples
-        obj_id = id(value)
-        if obj_id in memo:
-            return memo[obj_id]
-        keepalive.append(value)
-        raw = dict(value)
-        out: dict[Any, Any] = {}
-        memo[obj_id] = out
-        for k, v in raw.items():
-            out[k] = _snapshot_mappings(v, memo, keepalive, active_tuples)
-        return out
-    if isinstance(value, list):
-        memo = {} if _memo is None else _memo
-        keepalive = [] if _keepalive is None else _keepalive
-        active_tuples = set() if _active_tuples is None else _active_tuples
-        obj_id = id(value)
-        if obj_id in memo:
-            return memo[obj_id]
-        keepalive.append(value)
-        items = list(list.__iter__(value))
-        out_list: list[Any] = []
-        memo[obj_id] = out_list
-        out_list.extend(
-            _snapshot_mappings(item, memo, keepalive, active_tuples) for item in items
-        )
-        return out_list
-    if isinstance(value, tuple):
-        memo = {} if _memo is None else _memo
-        keepalive = [] if _keepalive is None else _keepalive
-        active_tuples = set() if _active_tuples is None else _active_tuples
-        obj_id = id(value)
-        if obj_id in memo:
-            return memo[obj_id]
-        if obj_id in active_tuples:
-            raise ValueError("cyclic container cannot be snapshotted")
-        keepalive.append(value)
-        active_tuples.add(obj_id)
-        try:
-            snap = tuple(
-                _snapshot_mappings(item, memo, keepalive, active_tuples)
-                for item in tuple.__iter__(value)
-            )
-        finally:
-            active_tuples.discard(obj_id)
-        memo[obj_id] = snap
-        return snap
-    return value
+def _snapshot_mappings(value: Any) -> Any:
+    """Recursively snapshot container objects into plain objects."""
+    memo: dict[int, Any] = {}
+    keepalive: list[Any] = []
+    stack_pos: dict[int, int] = {}
+    active_tuple_positions: list[int] = []
+
+    def _walk(item: Any, depth: int) -> Any:
+        if isinstance(item, Mapping):
+            obj_id = id(item)
+            if obj_id in memo:
+                if (
+                    obj_id in stack_pos
+                    and active_tuple_positions
+                    and stack_pos[obj_id] <= active_tuple_positions[-1]
+                ):
+                    raise ValueError("cyclic container cannot be snapshotted")
+                return memo[obj_id]
+            keepalive.append(item)
+            raw = dict(item)
+            out: dict[Any, Any] = {}
+            memo[obj_id] = out
+            stack_pos[obj_id] = depth
+            try:
+                for k, v in raw.items():
+                    snap_k = _walk(k, depth + 1) if isinstance(k, tuple) else k
+                    out[snap_k] = _walk(v, depth + 1)
+            finally:
+                stack_pos.pop(obj_id, None)
+            return out
+        if isinstance(item, list):
+            obj_id = id(item)
+            if obj_id in memo:
+                if (
+                    obj_id in stack_pos
+                    and active_tuple_positions
+                    and stack_pos[obj_id] <= active_tuple_positions[-1]
+                ):
+                    raise ValueError("cyclic container cannot be snapshotted")
+                return memo[obj_id]
+            keepalive.append(item)
+            items = list(list.__iter__(item))
+            out_list: list[Any] = []
+            memo[obj_id] = out_list
+            stack_pos[obj_id] = depth
+            try:
+                out_list.extend(_walk(elem, depth + 1) for elem in items)
+            finally:
+                stack_pos.pop(obj_id, None)
+            return out_list
+        if isinstance(item, deque):
+            obj_id = id(item)
+            if obj_id in memo:
+                if (
+                    obj_id in stack_pos
+                    and active_tuple_positions
+                    and stack_pos[obj_id] <= active_tuple_positions[-1]
+                ):
+                    raise ValueError("cyclic container cannot be snapshotted")
+                return memo[obj_id]
+            keepalive.append(item)
+            items = list(deque.__iter__(item))
+            out_deque: deque[Any] = deque(maxlen=deque.maxlen.__get__(item))
+            memo[obj_id] = out_deque
+            stack_pos[obj_id] = depth
+            try:
+                out_deque.extend(_walk(elem, depth + 1) for elem in items)
+            finally:
+                stack_pos.pop(obj_id, None)
+            return out_deque
+        if isinstance(item, tuple):
+            obj_id = id(item)
+            if obj_id in memo:
+                return memo[obj_id]
+            if obj_id in stack_pos:
+                raise ValueError("cyclic container cannot be snapshotted")
+            keepalive.append(item)
+            stack_pos[obj_id] = depth
+            active_tuple_positions.append(depth)
+            try:
+                snap = tuple(_walk(elem, depth + 1) for elem in tuple.__iter__(item))
+            finally:
+                active_tuple_positions.pop()
+                stack_pos.pop(obj_id, None)
+            memo[obj_id] = snap
+            return snap
+        if isinstance(item, bytearray):
+            return bytearray(bytearray.__getitem__(item, slice(None)))
+        if isinstance(item, set):
+            return set.copy(item)
+        return item
+
+    try:
+        return _walk(value, 0)
+    except RecursionError as exc:
+        raise ValueError("container nesting depth exceeded") from exc
 
 
 def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:
@@ -1171,7 +1249,7 @@ def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
 
 
 def _validate_steps(steps: Any) -> int:
-    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+    if type(steps) is not int or steps < 0:
         raise ValueError("trial 'steps' must be a non-negative integer.")
     if steps > realization.MAX_UINT64:
         raise ValueError(

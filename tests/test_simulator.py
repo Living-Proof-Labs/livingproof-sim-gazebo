@@ -4811,3 +4811,192 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
     assert not sim_mod._validate_media_reference(
         _LyingKeysMediaDict(valid_ref), expected_path="media/clip.webm"
     )
+
+
+def test_target_normalization_snapshot_hardening_steps_and_timeout(
+    world_0_2, minimal_robot_model, monkeypatch
+):
+    from collections import deque
+    from decimal import Decimal
+
+    from livingproof_sim import ContractValidationError
+
+    import livingproof_sim_gazebo.simulator as sim_mod
+
+    # 1. _validate_steps rejects int subclasses.
+    class _FlipInt(int):
+        def __lt__(self, _other):
+            return False
+
+        def __gt__(self, _other):
+            return False
+
+    with pytest.raises(ValueError, match="non-negative integer"):
+        sim_mod._validate_steps(_FlipInt(-5))
+
+    # 2. _snapshot_mappings copies bytearray/set/deque, snapshots tuple dict keys,
+    #    rejects tuple cycles regardless of order, allows self-cycle outside tuple,
+    #    and converts RecursionError to ValueError.
+    orig_ba = bytearray(b"hi")
+    orig_set = {1, 2}
+    orig_dq = deque([orig_ba], maxlen=4)
+    snap = sim_mod._snapshot_mappings({"ba": orig_ba, "s": orig_set, "dq": orig_dq})
+    orig_ba.extend(b"!")
+    orig_set.add(3)
+    orig_dq.append(bytearray(b"x"))
+    assert snap["ba"] == bytearray(b"hi")
+    assert snap["s"] == {1, 2}
+    assert len(snap["dq"]) == 1 and snap["dq"][0] == bytearray(b"hi")
+    assert snap["dq"].maxlen == 4
+
+    class _HashableListTuple(tuple):
+        def __hash__(self):
+            return 1
+
+        def __eq__(self, other):
+            return self is other
+
+    bad_key = _HashableListTuple([[1, 2]])
+    with pytest.raises(TypeError, match="unhashable"):
+        sim_mod._snapshot_mappings({bad_key: "v"})
+
+    a: dict = {}
+    t = (a,)
+    a["t"] = t
+    with pytest.raises(ValueError, match="cyclic container"):
+        sim_mod._snapshot_mappings({"x": t, "y": a})
+    with pytest.raises(ValueError, match="cyclic container"):
+        sim_mod._snapshot_mappings({"y": a, "x": t})
+
+    self_cyc: dict = {}
+    self_cyc["self"] = self_cyc
+    ok_cyc = sim_mod._snapshot_mappings({"t": (self_cyc,), "a": self_cyc})
+    assert ok_cyc["t"][0] is ok_cyc["a"]
+    assert ok_cyc["a"]["self"] is ok_cyc["a"]
+
+    deep: dict = {}
+    cur = deep
+    for _ in range(1100):
+        nxt: dict = {}
+        cur["n"] = nxt
+        cur = nxt
+    with pytest.raises(ValueError, match="nesting depth exceeded"):
+        sim_mod._snapshot_mappings(deep)
+
+    # 3. _robot_loop rejects non-plain str target keys and coerces numeric subclasses once.
+    valid_act = minimal_robot_model["actuators"][0]
+    sessions: list = []
+
+    class _FakeSession:
+        def __init__(self, _sdf, _meta):
+            self.step_calls = []
+            self.returncode = 0
+            sessions.append(self)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read_observation(self):
+            return {
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.5],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def step(self, targets):
+            self.step_calls.append(dict(targets))
+            return self.read_observation()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session",
+        lambda sdf, meta: _FakeSession(sdf, meta),
+    )
+
+    sim = GazeboSimulator()
+    sim.setup({"trial": "norm", "world": copy.deepcopy(world_0_2), "robot": None})
+
+    class _StrSub(str):
+        pass
+
+    class _FlipFloat(float):
+        def __float__(self):
+            return float("nan")
+
+    class _FlipDecimal(Decimal):
+        def __new__(cls, val):
+            obj = super().__new__(cls, val)
+            obj._calls = 0
+            return obj
+
+        def __float__(self):
+            self._calls += 1
+            return 1.25 if self._calls == 1 else float("nan")
+
+    str_sub_robot = _FakeRobot(minimal_robot_model)
+    str_sub_robot.control = lambda _s, _c: {_StrSub(valid_act): 0.5}
+    with pytest.raises(ContractValidationError, match="plain string"):
+        sim.run_with_robot({"name": "t", "steps": 1}, str_sub_robot)
+
+    flip_float_robot = _FakeRobot(minimal_robot_model)
+    flip_float_robot.control = lambda _s, _c: {valid_act: _FlipFloat(1.0)}
+    with pytest.raises(ContractValidationError):
+        sim.run_with_robot({"name": "t", "steps": 1}, flip_float_robot)
+
+    class _SubDec(Decimal):
+        pass
+
+    snan_robot = _FakeRobot(minimal_robot_model)
+    snan_robot.control = lambda _s, _c: {valid_act: _SubDec("sNaN")}
+    with pytest.raises(ContractValidationError, match="finite number"):
+        sim.run_with_robot({"name": "t", "steps": 1}, snan_robot)
+
+    class _OverflowReal(int):
+        def __float__(self):
+            raise OverflowError("too large")
+
+    ovf_robot = _FakeRobot(minimal_robot_model)
+    ovf_robot.control = lambda _s, _c: {valid_act: _OverflowReal(1)}
+    with pytest.raises(ContractValidationError, match="too large for a float"):
+        sim.run_with_robot({"name": "t", "steps": 1}, ovf_robot)
+
+    flip_dec = _FlipDecimal("1.25")
+    flip_dec_robot = _FakeRobot(minimal_robot_model)
+    flip_dec_robot.control = lambda _s, _c: {valid_act: flip_dec}
+    sim.run_with_robot({"name": "t", "steps": 1}, flip_dec_robot)
+    assert sessions[-1].step_calls == [{valid_act: 1.25}]
+    assert flip_dec._calls == 1
+    sim.stop()
+
+    # 4. _RobotWorkerSession.step() reports STEP_TIMEOUT_S when deadline expires at write completion.
+    sess = object.__new__(sim_mod._RobotWorkerSession)
+    sess._proc = type("_P", (), {"stdin": type("_S", (), {"closed": False})()})()
+    sess._aborted = False
+    sess._killed = False
+    monkeypatch.setattr(sim_mod, "_write_stdin_line", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        sess,
+        "read_observation",
+        lambda timeout_s: (_ for _ in ()).throw(
+            RuntimeError(
+                f"Gazebo robot worker timed out after {timeout_s:g}s "
+                "(category=worker_timeout)"
+            )
+        ),
+    )
+    calls = [0]
+
+    def _fake_monotonic():
+        calls[0] += 1
+        return 10.0 if calls[0] == 1 else 10.0 + sim_mod.STEP_TIMEOUT_S + 1.0
+
+    monkeypatch.setattr(sim_mod.time, "monotonic", _fake_monotonic)
+    with pytest.raises(
+        RuntimeError,
+        match=rf"timed out after {sim_mod.STEP_TIMEOUT_S:.0f}s \(category=worker_timeout\)",
+    ):
+        sess.step({})

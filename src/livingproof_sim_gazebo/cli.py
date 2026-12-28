@@ -26,6 +26,7 @@ from livingproof_sim_gazebo._worker_errors import (
     read_tail_text,
     signal_process_group,
     strict_json_loads,
+    strip_split_utf8_prefix,
     write_atomic_bytes,
 )
 from livingproof_sim_gazebo._worker_errors import (
@@ -200,23 +201,42 @@ def main():
 
     def _probe_identity(timeout: float) -> tuple[dict[str, str] | None, int]:
         terminated = False
+        unwinding = False
         prev_sigterm = None
-        installed = False
+        prev_sigint = None
+        installed_sigterm = False
+        installed_sigint = False
 
         def _handle_sigterm(number, _frame):
-            nonlocal terminated
-            terminated = True
-            raise KeyboardInterrupt(number)
+            nonlocal terminated, unwinding
+            if not unwinding:
+                terminated = True
+                unwinding = True
+                raise KeyboardInterrupt(number)
+
+        def _handle_sigint(number, _frame):
+            nonlocal unwinding
+            if not unwinding:
+                unwinding = True
+                raise KeyboardInterrupt(number)
 
         try:
             try:
                 with mask_stop_signals():
-                    current = signal.getsignal(signal.SIGTERM)
-                    if current is not signal.SIG_IGN and current is not None:
-                        prev_sigterm = current
+                    current_term = signal.getsignal(signal.SIGTERM)
+                    if current_term is not signal.SIG_IGN and current_term is not None:
+                        prev_sigterm = current_term
                         signal.signal(signal.SIGTERM, _handle_sigterm)
-                        installed = True
-                return identity(min(10, timeout)), 0
+                        installed_sigterm = True
+                    current_int = signal.getsignal(signal.SIGINT)
+                    if current_int is not signal.SIG_IGN and current_int is not None:
+                        prev_sigint = current_int
+                        signal.signal(signal.SIGINT, _handle_sigint)
+                        installed_sigint = True
+                result = identity(min(10, timeout))
+                with mask_stop_signals():
+                    unwinding = True
+                return result, 0
             except subprocess.TimeoutExpired:
                 if timeout >= 10:
                     print(
@@ -240,20 +260,9 @@ def main():
                     tail_bytes = raw_bytes[-512:]
                     if len(raw_bytes) > 512:
                         start = len(raw_bytes) - 512
-                        for back in range(1, min(3, start) + 1):
-                            for rem in range(1, min(4 - back, len(tail_bytes)) + 1):
-                                try:
-                                    decoded = raw_bytes[
-                                        start - back : start + rem
-                                    ].decode("utf-8")
-                                except UnicodeDecodeError:
-                                    continue
-                                if len(decoded) == 1:
-                                    tail_bytes = tail_bytes[rem:]
-                                    break
-                            else:
-                                continue
-                            break
+                        tail_bytes = strip_split_utf8_prefix(
+                            raw_bytes[max(0, start - 3) : start], tail_bytes
+                        )
                     stderr_tail = tail_bytes.decode("utf-8", errors="replace").strip()
                 elif isinstance(stderr_raw, str):
                     stderr_tail = stderr_raw[-512:].strip()
@@ -274,11 +283,15 @@ def main():
                 )
                 return None, 2
         except KeyboardInterrupt:
+            unwinding = True
             return None, 143 if terminated else 130
         finally:
-            if installed:
-                with mask_stop_signals():
+            unwinding = True
+            with mask_stop_signals():
+                if installed_sigterm:
                     signal.signal(signal.SIGTERM, prev_sigterm)
+                if installed_sigint:
+                    signal.signal(signal.SIGINT, prev_sigint)
 
     if args.version:
         metadata, rc = _probe_identity(args.timeout)

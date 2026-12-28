@@ -4880,18 +4880,19 @@ class ScreencastRecorder:
                 finally:
                     self._spawn_unblock_signals = ()
         except BaseException:
-            if self._topic_echo is not None:
+            with mask_stop_signals():
+                if self._topic_echo is not None:
+                    with suppress(BaseException):
+                        self._stop_topic_echo()
+                if self._mover is not None and hasattr(self._mover, "close"):
+                    with suppress(BaseException):
+                        self._mover.close()
+                    self._mover = None
+                if self._feed is not None and hasattr(self._feed, "close"):
+                    with suppress(BaseException):
+                        self._feed.close()
                 with suppress(BaseException):
-                    self._stop_topic_echo()
-            if self._mover is not None and hasattr(self._mover, "close"):
-                with suppress(BaseException):
-                    self._mover.close()
-                self._mover = None
-            if self._feed is not None and hasattr(self._feed, "close"):
-                with suppress(BaseException):
-                    self._feed.close()
-            with suppress(BaseException):
-                self._encoder.abort()
+                    self._encoder.abort()
             raise
 
     @property

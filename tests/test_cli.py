@@ -4243,3 +4243,101 @@ def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
     )
     assert cli.main() == 0
     assert out_json.exists()
+
+
+def test_read_tail_text_utf8_split_probe_double_signal_and_render_exit_stack(
+    tmp_path, monkeypatch
+):
+    import signal
+    import sys
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli, render
+    from livingproof_sim_gazebo._worker_errors import read_tail_text
+
+    # 1. read_tail_text strips split UTF-8 continuation bytes when limit == max_bytes.
+    p1 = tmp_path / "tail1.log"
+    p1.write_bytes("é".encode() + b"a" * 1999)
+    t1 = read_tail_text(p1, max_bytes=2000, limit=2000)
+    assert not t1.startswith("\ufffd")
+    assert t1 == "a" * 1999
+
+    p2 = tmp_path / "tail2.log"
+    p2.write_bytes("é".encode() + b"b" * 65535)
+    t2 = read_tail_text(p2, max_bytes=65536, limit=65536)
+    assert not t2.startswith("\ufffd")
+    assert t2 == "b" * 65535
+
+    # 2. _probe_identity does not leak KeyboardInterrupt or overwrite rc=130
+    #    if SIGTERM arrives during finally/unwinding after SIGINT.
+    import contextlib
+
+    installed_handlers = {}
+    real_signal = signal.signal
+    real_cli_mask = cli.mask_stop_signals
+    mask_calls = [0]
+
+    def _capture_signal(sig, handler):
+        prev = real_signal(sig, handler)
+        if sig in (signal.SIGINT, signal.SIGTERM) and callable(handler):
+            installed_handlers[sig] = handler
+        return prev
+
+    @contextlib.contextmanager
+    def _sigterm_on_restore():
+        mask_calls[0] += 1
+        # Call #1 installs handlers; call #2 is the finally restore path.
+        if mask_calls[0] == 2 and signal.SIGTERM in installed_handlers:
+            installed_handlers[signal.SIGTERM](signal.SIGTERM, None)
+        with real_cli_mask() as newly:
+            yield newly
+
+    def _sigint_in_probe(_timeout):
+        installed_handlers[signal.SIGINT](signal.SIGINT, None)
+
+    monkeypatch.setattr(cli.signal, "signal", _capture_signal)
+    monkeypatch.setattr(cli, "mask_stop_signals", _sigterm_on_restore)
+    monkeypatch.setattr(cli, "identity", _sigint_in_probe)
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--version"])
+    assert cli.main() == 130
+    assert mask_calls[0] == 2
+
+    # 3. render.capture() closes server.log inside mask_stop_signals() and suppresses
+    #    OSError from log.close() if os.devnull open raises BaseException.
+    close_masks = []
+    render_mask_depth = [0]
+    real_render_mask = render.mask_stop_signals
+    real_path_open = render.Path.open
+
+    @contextlib.contextmanager
+    def _track_render_mask():
+        render_mask_depth[0] += 1
+        try:
+            with real_render_mask() as newly:
+                yield newly
+        finally:
+            render_mask_depth[0] -= 1
+
+    class _FailCloseLog:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def close(self):
+            close_masks.append(render_mask_depth[0])
+            self._inner.close()
+            raise OSError("close failed")
+
+    def _track_open(self_path, *args, **kwargs):
+        if str(self_path) == render.os.devnull:
+            raise KeyboardInterrupt("null open interrupted")
+        fh = real_path_open(self_path, *args, **kwargs)
+        if self_path.name == "server.log":
+            return _FailCloseLog(fh)
+        return fh
+
+    monkeypatch.setattr(render, "mask_stop_signals", _track_render_mask)
+    monkeypatch.setattr(render.Path, "open", _track_open)
+    with pytest.raises(KeyboardInterrupt, match="null open interrupted"):
+        render.capture(tmp_path / "out.png", float("inf"))
+    assert close_masks == [1]

@@ -343,7 +343,8 @@ a pose past the high top corner still falls inside the local face within the
 perpendicular `1e-3` m band, that sloped-face snap takes precedence over the
 end-cap branch — or when the pose lies over a pitched ramp's exposed high end
 cap (at or past the high top corner, from `-max(1e-12, 8 * sys.float_info.epsilon * max(1, |centre[axis]|, |base[axis]|, |high_top_along|))` m for float rounding up to
-`thickness * sin(|pitch_deg|) + 1e-6 + 1e-12` m, on or above the ramp's bottom
+`thickness * sin(|pitch_deg|) + 1e-6 + gap_tol` m (where `gap_tol` is that
+same rounded-coordinate tolerance), on or above the ramp's bottom
 face `rel.z >= -hz - 1e-6`, within `width / 2 + 1e-6` m
 across, and within `1e-3 + 1e-12` m of the high top edge height — snapping
 downward-rounded poses straight up to that edge height with `+z` normal, while
