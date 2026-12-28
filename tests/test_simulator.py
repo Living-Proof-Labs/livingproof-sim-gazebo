@@ -4111,14 +4111,12 @@ def test_install_reuses_validated_world_snapshot():
     base_spec = json.loads(raw.decode("utf-8"))
     digest = hashlib.sha256(raw).hexdigest()
 
-    class _FlipCopyList(list):
-        def __init__(self, items):
-            super().__init__(items)
-            self._copies = 0
+    copies = [0]
 
+    class _FlipCopyList(list):
         def __deepcopy__(self, memo):
-            self._copies += 1
-            if self._copies == 1:
+            copies[0] += 1
+            if copies[0] == 1:
                 return _FlipCopyList(copy.deepcopy(list(self), memo))
             return [
                 {
@@ -4141,5 +4139,6 @@ def test_install_reuses_validated_world_snapshot():
             "robot": None,
         }
     )
+    assert copies == [1]
     assert "nan" not in sim._sdf.lower()
     assert sim._geometry == base_spec["geometry"]

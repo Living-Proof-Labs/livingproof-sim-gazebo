@@ -418,14 +418,17 @@ def main():
         cleaning_up = True
         _ignore_signals()
         if process is not None:
-            pre_kill_rc = getattr(process, "returncode", None)
-            if pre_kill_rc is None and callable(getattr(process, "poll", None)):
-                pre_kill_rc = process.poll()
+            if isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
+                pre_kill_rc = getattr(process, "returncode", None)
+                if pre_kill_rc is None and callable(getattr(process, "poll", None)):
+                    with suppress(OSError, ValueError):
+                        pre_kill_rc = process.poll()
             stdout_stream = getattr(process, "stdout", None)
             if stdout_stream is not None and not getattr(stdout_stream, "closed", True):
                 with suppress(OSError):
                     stdout_stream.close()
-            signal_process_group(process, signal.SIGTERM, fallback_kill=True)
+            if pre_kill_rc is None:
+                signal_process_group(process, signal.SIGTERM, fallback_kill=True)
             try:
                 process.wait(timeout=2)
             except (subprocess.TimeoutExpired, OSError, ValueError):
@@ -450,7 +453,7 @@ def main():
         try:
             _ignore_signals()
             _close_streams()
-            if process is not None and process.returncode:
+            if process is not None and (process.returncode or pre_kill_rc):
                 stderr_tail = (
                     read_tail_text(stderr_path, max_bytes=2000, limit=2000).strip()
                     if stderr_path is not None
@@ -515,7 +518,7 @@ def main():
         )
         return 2
     evidence.update(metadata)
-    render_written = False
+    render_note = ""
     if args.render_output:
         from .render import RenderInterrupted, capture
 
@@ -529,7 +532,7 @@ def main():
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             print(f"Headless camera capture failed: {exc}", file=sys.stderr)
             return 2
-        render_written = True
+        render_note = f" Note: render output {args.render_output} was already written."
         try:
             evidence["render_output"] = str(args.render_output)
             evidence["render_sha256"] = render_sha256
@@ -538,19 +541,13 @@ def main():
             ).hexdigest()
         except OSError as exc:
             print(
-                f"Headless camera capture failed: {exc} "
-                f"Note: render output {args.render_output} was already written.",
+                f"Headless camera capture failed: {exc}.{render_note}",
                 file=sys.stderr,
             )
             return 2
         evidence["renderer"] = "OGRE2 with EGL; LIBGL_ALWAYS_SOFTWARE=1"
         evidence["render_run"] = "separate finite camera simulation"
 
-    render_note = (
-        f" Note: render output {args.render_output} was already written."
-        if render_written
-        else ""
-    )
     try:
         summary_json = json.dumps(
             {k: v for k, v in evidence.items() if k != "trajectory"},
@@ -626,7 +623,7 @@ def main():
             cleaning_up_write = True
             _ignore_write_signals()
             print(
-                f"Cannot write evidence to {args.output}: {exc}{render_note}",
+                f"Cannot write evidence to {args.output}: {exc}.{render_note}",
                 file=sys.stderr,
             )
             return 2
