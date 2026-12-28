@@ -22837,7 +22837,11 @@ def test_boxes_reached_snapshots_collection_subclass_and_rejects_string_samples(
             self._calls += 1
             return iter(self._first if self._calls == 1 else self._second)
 
-    # First iteration skips "b1"; if skip were re-iterated it would skip "b2".
+        def __contains__(self, item):
+            self._calls += 1
+            return item in (self._first if self._calls == 1 else self._second)
+
+    # First check skips "b1"; if skip were checked live via __contains__, "b2" would also skip.
     assert realization.boxes_reached(
         [{"x": 0.0, "y": 0.0, "z": 0.0}],
         boxes,
