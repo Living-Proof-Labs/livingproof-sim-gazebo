@@ -11450,7 +11450,7 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
             )
             return json.loads(capsys.readouterr().out)
 
-        with pytest.raises(RuntimeError, match="no bounding boxes"):
+        with pytest.raises(RuntimeError, match="loaded world readback failed"):
             _run_reset([None], [])
         with pytest.raises(RuntimeError, match="no probe pose"):
             _run_reset([{"boxes": {}}], [])
@@ -22126,6 +22126,9 @@ def test_sdf_check_prefixes_probe_single_pass_and_boxes_reached_exact_ints(
         ("Valid.\nInvalid\tbar\n", ""),
         ("Valid.\nError[Parser]: bad\n", ""),
         ("Valid.\nError(1): bad\n", ""),
+        ("Valid.\nError.\n", ""),
+        ("Valid.\nError. bad\n", ""),
+        ("Valid.\nInvalid. bad\n", ""),
         ("Valid.\n", "\x0cError: bad\n"),
         ("Valid.\n", "\x0bInvalid: bad\n"),
     ):
@@ -22219,3 +22222,23 @@ def test_sdf_check_prefixes_probe_single_pass_and_boxes_reached_exact_ints(
         )
         == []
     )
+
+    class _LyingSeq(Sequence):
+        def __init__(self):
+            self.calls = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            self.calls += 1
+            if idx >= 1000:
+                raise IndexError(idx)
+            return 1.0
+
+    lying1 = _LyingSeq()
+    assert realization._safe_vec(lying1, 3) is None
+    assert lying1.calls == 4
+    lying2 = _LyingSeq()
+    assert realization._safe_raw_and_float_vec(lying2, 3) is None
+    assert lying2.calls == 4

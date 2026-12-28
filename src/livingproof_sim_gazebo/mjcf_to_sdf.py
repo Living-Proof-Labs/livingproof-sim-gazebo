@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import itertools
 import math
 import os
 import re
@@ -3117,7 +3118,7 @@ def translate_robot(
                 "start_pose must be a 3- or 4-element sequence of finite numbers, "
                 f"got {_safe_repr(start_pose)}."
             )
-        start_items = tuple(start_pose)
+        start_items = tuple(itertools.islice(start_pose, 5))
         if len(start_items) not in (3, 4):
             raise ValueError(
                 "start_pose must be a 3- or 4-element sequence of finite numbers, "

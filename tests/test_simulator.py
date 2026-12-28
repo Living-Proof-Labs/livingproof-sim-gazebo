@@ -4029,7 +4029,6 @@ def test_start_pose_single_pass_exact_validation():
     from collections.abc import Sequence
 
     from livingproof_sim_gazebo import simulator as sim_mod
-    from livingproof_sim_gazebo.realization import ContractValidationError
 
     class _MutPos(Sequence):
         def __init__(self):

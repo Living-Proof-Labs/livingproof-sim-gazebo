@@ -1335,6 +1335,8 @@ def _safe_vec(
         return None
     out: list[float] = []
     for v in value:
+        if len(out) == length:
+            return None
         if exact and not _number(v):
             return None
         fval = _safe_float(v)
@@ -1359,6 +1361,8 @@ def _safe_raw_and_float_vec(
     raw_out: list[int | float] = []
     float_out: list[float] = []
     for v in value:
+        if len(raw_out) == length:
+            return None
         if not _number(v):
             return None
         fval = _safe_float(v)
@@ -3225,19 +3229,23 @@ def sdf_check(path: Path) -> dict:
     stripped_lines = [line.strip(" \t") for line in all_lines]
     has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
     has_error = any(
-        part in ("Invalid", "Invalid.", "Error")
+        part in ("Invalid", "Invalid.", "Error", "Error.")
         or part.startswith(
             (
                 "Error:",
                 "Error [",
                 "Error[",
                 "Error(",
+                "Error. ",
+                "Error.\t",
                 "Error ",
                 "Error\t",
                 "Invalid:",
                 "Invalid [",
                 "Invalid[",
                 "Invalid(",
+                "Invalid. ",
+                "Invalid.\t",
                 "Invalid ",
                 "Invalid\t",
             )

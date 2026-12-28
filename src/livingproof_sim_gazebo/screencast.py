@@ -20,6 +20,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import io
+import itertools
 import math
 import os
 import re
@@ -172,7 +173,7 @@ def add_camera(
             and len(start) == 3
         )
         if valid_start:
-            raw_start = tuple(start)
+            raw_start = tuple(itertools.islice(start, 4))
             valid_start = len(raw_start) == 3
             if valid_start:
                 for v in raw_start:

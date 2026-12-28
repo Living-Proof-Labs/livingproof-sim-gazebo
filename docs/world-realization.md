@@ -331,11 +331,12 @@ near `rel.z == 0` so thin-ramp undersides do not match) when the pose is closer
 to a pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m
 of a walkable flat top, placing the probe tangent to that ramp face — note that
 because walkable flat distance is vertical while pitched-ramp distance is
-perpendicular (`dz * cos(theta)`), a pose above a flat-to-ramp seam at height
-`dz > 1e-6 / (1 - cos(radians(pitch_deg)))` can choose the ramp normal, and
-whenever `dz < radius * (1 - cos(radians(pitch_deg)))`, lifting along that ramp
-normal can still penetrate an adjacent walkable flat surface (`floor`, `step`,
-or stepped ramp); and at a
+perpendicular (`dz * cos(theta)` with `theta = radians(pitch_deg)`), a pose
+above a flat-to-ramp seam at height `dz > 1e-6 / (1 - cos(theta))` (or in
+`1e-3 < dz <= 1e-3 / cos(theta)`, where the flat top exits the `1e-3` m band)
+can choose the ramp normal, and whenever `dz < radius * (1 - cos(theta))`,
+lifting along that ramp normal can still penetrate an adjacent walkable flat
+surface (`floor`, `step`, or stepped ramp); and at a
 ramp-to-ramp seam, choosing from `+z` and pitched ramps tying within `1e-6` m
 of the nearest face by greatest minimum signed clearance across all world
 geometry; poses authored strictly below a supporting walkable flat top (using
