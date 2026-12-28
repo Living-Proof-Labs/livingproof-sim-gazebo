@@ -5,7 +5,9 @@ arguments: the parsed world document, the SHA-256 of those bytes, the world id,
 and the content version. It does not open a world file from this package, and it
 does not download one.
 
-Gazebo-only settings live under `src/livingproof_sim_gazebo/realizations/`. Each
+Legacy and explicit override settings live under
+`src/livingproof_sim_gazebo/realizations/` (`livingproof-world/0.4` defaults
+live in `DEFAULT_REALIZATION_SETTINGS` in `realization.py`). Each
 `*.gazebo.json` file names the spec it builds with `world_id`, `world_version`,
 and `world_format`. Those three values are required and must be non-empty
 strings.
@@ -142,8 +144,8 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
     `probe.max_speed`. In `DEFAULT_REALIZATION_SETTINGS`, shared physical
     parameters match MuJoCo's canonical defaults aside from Gazebo-native
     `max_step_size: 0.001` s vs MuJoCo's `0.002` s, while engine-specific keys
-    and `ROLE_COLOURS` differ (every role except `floor` differs in RGB, and
-    `wall` alpha is `1` vs `0.45`).
+    and `ROLE_COLOURS` differ (every role except `floor` differs in RGB, while
+    `wall` alpha is `0.45` in both to keep the robot visible in screencasts).
   - On the built-in `livingproof-world/0.4` `default_realization()` fallback
     path, Gazebo enforces `IDENTITY_TOKEN`; Gazebo also rejects duplicate
     realization files, `traversals` on `0.1` (whereas `livingproof-sim-mujoco`
@@ -161,6 +163,17 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
     `boundaries` edge names, non-exact primitive subclasses (such as `str` or
     `int` subclasses), and malformed `traversals` place types on `0.3` as well
     as `0.4`.
+  - Gazebo emits the `<!-- livingproof:world ... -->` provenance comment only
+    for `livingproof-world/0.4` (and omits `"sha256"` on direct `to_sdf()` calls
+    with `sha256=None`), whereas `livingproof-sim-mujoco` requires `sha256` and
+    writes `<custom><text name="livingproof:world" .../>` across all supported
+    formats (`0.1`–`0.4`).
+  - `region` visual slabs are opaque (`alpha=1`) in Gazebo versus translucent
+    (`alpha=0.25`) in `livingproof-sim-mujoco`.
+  - Place `z` bounds require `0 <= z < wall_height - 1e-9` (matching
+    `livingproof-sim-mujoco`), stricter than `livingproof-worlds`, which allows
+    `z >= -1e-9` on non-`region` places and imposes no `wall_height` upper cap
+    on places.
   - Gazebo evaluates `wall_height - 1e-9` using exact `Fraction` arithmetic
     for integer boundaries and an error-bounded float64 fast path with exact
     `Fraction` fallback for floats rather than unguarded IEEE-754 float64
@@ -318,9 +331,11 @@ as `livingproof-world/0.1` has no `pose` place, when
 `start` is omitted), offset by one radius along the
 supporting surface normal (straight up on flat floors, steps, stepped ramps,
 points inside a walkable flat box within the `1e-3` m top band, pitched-ramp
-overhangs outside `abs(rel[0]) <= hx + 1e-6` and `abs(rel[1]) <= hy + 1e-6`
+overhangs outside `abs(rel[0]) <= hx + 1e-6` or `abs(rel[1]) <= hy + 1e-6`
 (in the ramp's local box frame, where `local_size` swaps `length` and `width`
-for `axis: "y"`), and
+for `axis: "y"`, except when vertical projection onto the top plane within the
+`1e-3` m tolerance band lands inside that face so rounded poses near a pitched
+ramp's low or high top corner still project onto the ramp), and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops

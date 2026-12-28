@@ -114,7 +114,7 @@ WORLD_04_DIMENSIONS_KEYS = {
 BOUNDARY_KINDS = ("wall", "floor-edge")
 ROLE_COLOURS = {
     "floor": "0.80 0.82 0.85 1",
-    "wall": "0.45 0.50 0.58 1",
+    "wall": "0.45 0.50 0.58 0.45",
     "threshold": "0.88 0.62 0.15 1",
     "coaming": "0.78 0.42 0.10 1",
     "obstacle": "0.80 0.30 0.45 1",
@@ -3675,9 +3675,10 @@ def boxes_reached(
     """Names of boxes whose surface the sphere came within ``tol`` of.
 
     Uses the sampled probe centre and the loaded world's axis-aligned boxes
-    (rotated pitched ramps therefore use their inflated ``world_aabb()`` bounds;
-    ``simulator._contacts()`` and ``compute_collider_contacts()`` use exact
-    oriented boxes). Uses the signed sum ``radius + tol`` as the effective reach
+    (rotated pitched ramps and stepped ramps therefore use their inflated/outer
+    ``world_aabb()`` bounds — for stepped ramps, that box covers empty air
+    above lower steps; ``simulator._contacts()`` and
+    ``compute_collider_contacts()`` use exact oriented boxes). Uses the signed sum ``radius + tol`` as the effective reach
     threshold (returning ``[]`` when ``radius + tol < 0``). Validates exact
     numeric inputs and falls back to exact rational arithmetic near the
     tolerance boundary, for exact integers above ``2**53``, on subnormals, or on
@@ -3813,7 +3814,9 @@ def _surface_pose_and_normal_at(
     to avoid pushing into the opposing slope.
     """
     base = [float(point[0]), float(point[1]), float(point[2])]
-    candidates: list[tuple[float, float, tuple[float, float, float]]] = []
+    candidates: list[
+        tuple[float, tuple[float, float, float], tuple[float, float, float]]
+    ] = []
     flat_dist: float | None = None
     flat_inside = False
     flat_snap_z = base[2]
@@ -3828,17 +3831,36 @@ def _surface_pose_and_normal_at(
             )
             rel = _quat_rotate(_quat_conj(quat), rel)
             hx, hy, hz = (0.5 * float(v) for v in local_size)
-            if abs(rel[0]) > hx + _EPS or abs(rel[1]) > hy + _EPS:
+            in_local_face = abs(rel[0]) <= hx + _EPS and abs(rel[1]) <= hy + _EPS
+            vertical_snap_dz: float | None = None
+            if not in_local_face:
+                up_local = _quat_rotate(_quat_conj(quat), (0.0, 0.0, 1.0))
+                if up_local[2] > _EPS:
+                    dz_to_top = (hz - rel[2]) / up_local[2]
+                    if abs(dz_to_top) <= 1e-3:
+                        proj_x = rel[0] + dz_to_top * up_local[0]
+                        proj_y = rel[1] + dz_to_top * up_local[1]
+                        if abs(proj_x) <= hx + _EPS and abs(proj_y) <= hy + _EPS:
+                            in_local_face = True
+                            vertical_snap_dz = max(0.0, dz_to_top)
+            if not in_local_face:
                 continue
             dist = abs(rel[2] - hz)
             if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
                 normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
                 if normal[2] < 0.0:
                     normal = (-normal[0], -normal[1], -normal[2])
-                    lift = 0.0
+                    snap_offset = (0.0, 0.0, 0.0)
+                elif vertical_snap_dz is not None:
+                    snap_offset = (0.0, 0.0, vertical_snap_dz)
                 else:
                     lift = max(0.0, hz - rel[2])
-                candidates.append((dist, lift, normal))
+                    snap_offset = (
+                        lift * normal[0],
+                        lift * normal[1],
+                        lift * normal[2],
+                    )
+                candidates.append((dist, snap_offset, normal))
         else:
             if item.get("role") not in ("floor", "step", "ramp"):
                 continue
@@ -3869,19 +3891,19 @@ def _surface_pose_and_normal_at(
     ):
         return base, (0.0, 0.0, 1.0)
     in_band = [
-        (lift, normal)
-        for dist, lift, normal in candidates
+        (snap_offset, normal)
+        for dist, snap_offset, normal in candidates
         if dist <= min_ramp_dist + _EPS
     ]
     if len(in_band) == 1:
-        lift, normal = in_band[0]
+        snap_offset, normal = in_band[0]
         snapped = (
             [
-                base[0] + lift * normal[0],
-                base[1] + lift * normal[1],
-                base[2] + lift * normal[2],
+                base[0] + snap_offset[0],
+                base[1] + snap_offset[1],
+                base[2] + snap_offset[2],
             ]
-            if lift > 0.0
+            if any(snap_offset)
             else base
         )
         return snapped, normal

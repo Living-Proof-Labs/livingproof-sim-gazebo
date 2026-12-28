@@ -83,7 +83,7 @@ CAMERA_SDF = (
     f"<image><width>{WIDTH}</width><height>{HEIGHT}</height><format>R8G8B8</format></image>"
     "<clip><near>0.05</near><far>100</far></clip></camera></sensor></link></model>"
 )
-# Tracking view, like MuJoCo's tracking camera: distance, azimuth and elevation.
+# Fixed-azimuth tracking view (distance, azimuth and elevation); values differ from MuJoCo.
 TRACK_DISTANCE = 1.8
 TRACK_AZIMUTH_DEG = 0.0
 TRACK_ELEVATION_DEG = -20.0

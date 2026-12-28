@@ -3166,12 +3166,16 @@ def test_cli_timeout_suggestion_scales_and_invalid_evidence_is_specific(
         cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"{bad json\n"
     )
     assert cli.main() == 2
-    assert "malformed JSON" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "malformed JSON" in err
+    assert "worker stderr" not in err
 
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _StaticProc("{}\n"))
     monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"{}\n")
     assert cli.main() == 2
-    assert "timestep/time" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "timestep/time" in err
+    assert "worker output" not in err
 
     monkeypatch.setattr(
         cli.subprocess,
@@ -3186,7 +3190,9 @@ def test_cli_timeout_suggestion_scales_and_invalid_evidence_is_specific(
         ),
     )
     assert cli.main() == 2
-    assert "unreadable or exceeded limit" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "unreadable or exceeded limit" in err
+    assert "worker logs" not in err
 
     monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"{}\n")
     monkeypatch.setattr(cli, "_validate_evidence", lambda *_a: True)
@@ -3195,4 +3201,6 @@ def test_cli_timeout_suggestion_scales_and_invalid_evidence_is_specific(
     )
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _StaticProc("{}\n"))
     assert cli.main() == 2
-    assert "could not serialize evidence JSON" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "could not serialize evidence JSON" in err
+    assert "worker output" not in err
