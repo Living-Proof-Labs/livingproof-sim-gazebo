@@ -1485,6 +1485,7 @@ def _collect_external_pair_overrides(
     defaults: dict[str, dict[str, dict[str, str]]],
     robot_geom_names: set[str],
     non_robot_dynamic_geom_names: set[str] | frozenset[str] = frozenset(),
+    all_geom_names: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, str]]:
     """Return robot geom name -> merged <pair> attributes for pairs with world geoms.
 
@@ -1499,6 +1500,11 @@ def _collect_external_pair_overrides(
     geom into world collisions or overrides world friction. Conflicting
     explicit friction overrides for the same robot geom fail loudly.
     """
+    known_geom_names = (
+        all_geom_names
+        if all_geom_names
+        else (robot_geom_names | non_robot_dynamic_geom_names)
+    )
     overrides: dict[str, dict[str, str]] = {}
     friction_by_geom: dict[str, tuple[float, float]] = {}
     for contact_block in root.findall("contact"):
@@ -1506,10 +1512,14 @@ def _collect_external_pair_overrides(
             attrs = _merged_attrs(pair_el, "pair", defaults, "")
             raw1 = attrs.get("geom1")
             raw2 = attrs.get("geom2")
-            geom1 = raw1.strip(_XML_WS) if raw1 is not None else None
-            geom2 = raw2.strip(_XML_WS) if raw2 is not None else None
-            if not geom1 or not geom2:
+            if raw1 is None or raw2 is None:
                 continue
+            geom1_stripped = raw1.strip(_XML_WS)
+            geom2_stripped = raw2.strip(_XML_WS)
+            if not geom1_stripped or not geom2_stripped:
+                continue
+            geom1 = raw1 if raw1 in known_geom_names else geom1_stripped
+            geom2 = raw2 if raw2 in known_geom_names else geom2_stripped
             g1_robot = geom1 in robot_geom_names
             g2_robot = geom2 in robot_geom_names
             if g1_robot == g2_robot:
@@ -1957,7 +1967,11 @@ def translate_robot(
         set(seen_world_geom_names) if worldbodies else set(robot_geom_names)
     )
     external_pair_overrides = _collect_external_pair_overrides(
-        root, defaults, robot_geom_names, non_robot_dynamic_geom_names
+        root,
+        defaults,
+        robot_geom_names,
+        non_robot_dynamic_geom_names,
+        seen_world_geom_names,
     )
     world_excluded_bodies = _collect_world_excluded_bodies(root)
 

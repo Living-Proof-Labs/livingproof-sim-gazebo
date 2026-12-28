@@ -7820,3 +7820,204 @@ def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch)
     )
     with pytest.raises(ValueError, match="cannot use fromto"):
         _translate_xml(tmp_path, bad_wb_site)
+
+
+def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
+    """Match verbatim whitespace-padded geom names and reject coerced worker types."""
+    from types import SimpleNamespace
+
+    from livingproof_sim_gazebo import _robot_worker
+
+    # 1. Verbatim whitespace-padded geom name matches its <pair> entry.
+    padded_xml = (
+        '<mujoco><worldbody><geom name="floor" type="plane" size="1 1 0.1"/>'
+        '<body name="base"><freejoint/>'
+        '<geom name=" foot " type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></worldbody>"
+        '<contact><pair geom1=" foot " geom2="floor" friction="0.6 0.5"/></contact></mujoco>'
+    )
+    tr_padded = _translate_xml(tmp_path, padded_xml)
+    assert [c["name"] for c in tr_padded.colliders] == [" foot "]
+    assert "<mu>0.6</mu>" in tr_padded.sdf
+    assert "<mu2>0.5</mu2>" in tr_padded.sdf
+
+    # 2. When both " foot " and "foot" exist, geom1=" foot " selects " foot " verbatim.
+    both_xml = (
+        '<mujoco><worldbody><geom name="floor" type="plane" size="1 1 0.1"/>'
+        '<body name="base"><freejoint/>'
+        '<geom name="foot" type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        '<geom name=" foot " type="sphere" size="0.1" contype="4" conaffinity="0"/>'
+        "</body></worldbody>"
+        '<contact><pair geom1=" foot " geom2="floor" friction="0.6 0.6"/></contact></mujoco>'
+    )
+    tr_both = _translate_xml(tmp_path, both_xml)
+    assert [c["name"] for c in tr_both.colliders] == [" foot "]
+
+    # 3. Non-bool ctrllimited/forcelimited fail with TypeError.
+    with pytest.raises(TypeError, match="ctrllimited must be a bool"):
+        _robot_worker.compute_actuator_force(
+            {
+                "name": "a",
+                "kind": "motor",
+                "gear": 1.0,
+                "ctrllimited": "false",
+                "ctrlrange": [-1.0, 1.0],
+                "forcelimited": False,
+            },
+            5.0,
+            0.0,
+            0.0,
+        )
+    with pytest.raises(TypeError, match="forcelimited must be a bool"):
+        _robot_worker.compute_actuator_force(
+            {
+                "name": "a",
+                "kind": "motor",
+                "gear": 1.0,
+                "ctrllimited": False,
+                "forcelimited": 1,
+                "forcerange": [-1.0, 1.0],
+            },
+            5.0,
+            0.0,
+            0.0,
+        )
+
+    # 4. step_control_period rejects bool/float/negative iterations and step_updates.
+    class _FakeServer:
+        def __init__(self, st: dict[str, object]) -> None:
+            self._st = st
+
+        def run(self, paused: bool, steps: int, blocking: bool) -> bool:
+            del paused, blocking
+            self._st["step_updates"] = int(self._st["step_updates"]) + steps  # type: ignore[arg-type]
+            self._st["iterations"] = int(self._st["iterations"]) + steps  # type: ignore[arg-type]
+            return True
+
+    for bad in (True, 1.9, -1):
+        st: dict[str, object] = {
+            "iterations": bad,
+            "step_updates": 0,
+            "target_updates": None,
+            "error": None,
+            "error_category": None,
+            "snapshot": None,
+            "has_targets": False,
+            "targets": {},
+        }
+        with pytest.raises(RuntimeError, match="invalid prior iteration count"):
+            _robot_worker.step_control_period(_FakeServer(st), st, 1, {})
+        assert st["target_updates"] is None
+
+    class _BadUpdateServer:
+        def __init__(self, st: dict[str, object], bad_updates: object) -> None:
+            self._st = st
+            self._bad_updates = bad_updates
+
+        def run(self, paused: bool, steps: int, blocking: bool) -> bool:
+            del paused, blocking
+            self._st["step_updates"] = self._bad_updates
+            self._st["iterations"] = int(self._st["iterations"]) + steps  # type: ignore[arg-type]
+            return True
+
+    for bad in (True, 1.9, -1):
+        st = {
+            "iterations": 0,
+            "step_updates": 0,
+            "target_updates": None,
+            "error": None,
+            "error_category": None,
+            "snapshot": None,
+            "has_targets": False,
+            "targets": {},
+        }
+        with pytest.raises(RuntimeError, match="invalid step update count"):
+            _robot_worker.step_control_period(_BadUpdateServer(st, bad), st, 1, {})
+
+    # 5. make_post_update records error on bool/float/negative step_updates and target_updates.
+    for key in ("step_updates", "target_updates"):
+        for bad in (True, 1.9, -1):
+            st = {
+                "links": {},
+                "joints": {},
+                "iterations": 0,
+                "step_updates": 0,
+                "target_updates": 1,
+                "error": None,
+                "error_category": None,
+                "snapshot": None,
+            }
+            st[key] = bad
+            post = _robot_worker.make_post_update(
+                resolve_entities=lambda _ecm: None,
+                state=st,
+                base_body="base",
+                joints_meta=[],
+                sensors_meta=[],
+                colliders_meta=[],
+                geometry=[],
+                gravity=(0.0, 0.0, -9.81),
+                initial_joint_positions={},
+            )
+            post(SimpleNamespace(paused=False, iterations=1), None)
+            expected_label = (
+                "step update count" if key == "step_updates" else "target update count"
+            )
+            assert st["error"] is not None
+            assert f"invalid {expected_label}" in str(st["error"])
+            assert st["snapshot"] is None
+
+    # 6. compute_collider_contacts skips int/float subclass params across all shapes.
+    class _FloatSub(float):
+        pass
+
+    geom = [
+        {
+            "name": "b1",
+            "type": "box",
+            "role": "floor",
+            "centre": [0.0, 0.0, -0.05],
+            "size": [4.0, 4.0, 0.1],
+        }
+    ]
+    links = {
+        "b": {
+            "pos": [0.0, 0.0, 0.05],
+            "quat": [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+    sub_colliders = [
+        {
+            "name": "s",
+            "link": "b",
+            "shape": "sphere",
+            "params": {"radius": _FloatSub(0.1)},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "cap_r",
+            "link": "b",
+            "shape": "capsule",
+            "params": {"radius": _FloatSub(0.1), "length": 0.2},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "cyl_l",
+            "link": "b",
+            "shape": "cylinder",
+            "params": {"radius": 0.1, "length": _FloatSub(0.2)},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "bx",
+            "link": "b",
+            "shape": "box",
+            "params": {"size": [_FloatSub(0.2), 0.2, 0.2]},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+    ]
+    assert _robot_worker.compute_collider_contacts(sub_colliders, links, geom) == []

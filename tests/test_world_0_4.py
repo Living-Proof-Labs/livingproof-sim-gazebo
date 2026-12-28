@@ -21939,3 +21939,44 @@ def test_exact_int_wall_height_and_negative_zero_surface_fields() -> None:
     sdf_int = realization.to_sdf(doc, ext_int_zero, sha256="0" * 64)
     assert "<min_depth>0</min_depth>" in sdf_int
     assert "<soft_cfm>0</soft_cfm>" in sdf_int
+
+
+def test_exact_int_geometry_bounds_above_2_53() -> None:
+    """_world_04_geometry_problem keeps exact int centre/size precision above 2**53."""
+    raised = {
+        "name": "s",
+        "type": "box",
+        "role": "step",
+        "centre": [0, 0, 2**53 + 1],
+        "size": [1, 1, 2**54],
+    }
+    msg = realization._world_04_geometry_problem(raised, 2**54 + 1)
+    assert msg is not None
+    assert "must stand on the floor" in msg
+
+    stepped = {
+        "name": "sr",
+        "type": "steps",
+        "role": "ramp",
+        "centre": [0, 0, 2**53 + 1],
+        "size": [4, 1, 2**54],
+        "axis": "x",
+        "steps": 2,
+        "uphill": "+",
+    }
+    msg_stepped = realization._world_04_geometry_problem(stepped, 2**54 + 1)
+    assert msg_stepped is not None
+    assert "must stand on the floor" in msg_stepped
+
+    pitched = {
+        "name": "rp",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0, 0, 2**52],
+        "size": [2, 1, 2**53 + 1],
+        "axis": "x",
+        "pitch_deg": 1e-8,
+    }
+    msg_pitched = realization._world_04_geometry_problem(pitched, 2**53 + 1)
+    assert msg_pitched is not None
+    assert "extends below floor" in msg_pitched

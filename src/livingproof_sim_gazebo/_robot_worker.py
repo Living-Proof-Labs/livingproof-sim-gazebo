@@ -43,6 +43,7 @@ from livingproof_sim_gazebo.realization import (
     _fraction_to_float,
     _has_subnormal,
     _normalize_quat_float,
+    _number,
     _point_box_margins_fraction,
     _point_box_signed_distance_with_err,
     _quat_rotate_rational,
@@ -56,6 +57,32 @@ from livingproof_sim_gazebo.realization import (
     geometry_primitives,
     ray_box_distance,
 )
+
+
+def _require_non_negative_int(value: Any, label: str) -> int:
+    if type(value) is not int or value < 0:
+        raise RuntimeError(f"invalid {label} {_safe_repr(value)}")
+    return value
+
+
+def _safe_exact_float(value: object) -> float | None:
+    return _safe_float(value) if _number(value) else None
+
+
+def _safe_exact_vec(value: object, length: int) -> tuple[float, ...] | None:
+    if (
+        not isinstance(value, Sequence)
+        or isinstance(value, (str, bytes, bytearray, memoryview, range))
+        or len(value) != length
+    ):
+        return None
+    out: list[float] = []
+    for item in value:
+        fval = _safe_exact_float(item)
+        if fval is None:
+            return None
+        out.append(fval)
+    return tuple(out)
 
 
 def _cross(
@@ -111,7 +138,12 @@ def compute_actuator_force(
             f"Actuator {aname!r} requires finite target/position/velocity/gear, "
             f"got target={u!r}, position={pos!r}, velocity={vel!r}, gear={gear!r}."
         )
-    if actuator.get("ctrllimited", True):
+    ctrllimited = actuator.get("ctrllimited", True)
+    if not isinstance(ctrllimited, bool):
+        raise TypeError(
+            f"Actuator {aname!r} ctrllimited must be a bool, got {ctrllimited!r}."
+        )
+    if ctrllimited:
         c_lo_raw, c_hi_raw = actuator["ctrlrange"]
         c_lo = _float_or_value_error(
             c_lo_raw, f"Actuator {aname!r} requires finite ordered ctrlrange"
@@ -148,7 +180,12 @@ def compute_actuator_force(
     if math.isnan(raw):
         raise ValueError(f"Actuator {aname!r} produced non-finite force ({raw!r}).")
     force = raw
-    if actuator.get("forcelimited", True):
+    forcelimited = actuator.get("forcelimited", True)
+    if not isinstance(forcelimited, bool):
+        raise TypeError(
+            f"Actuator {aname!r} forcelimited must be a bool, got {forcelimited!r}."
+        )
+    if forcelimited:
         f_lo_raw, f_hi_raw = actuator["forcerange"]
         f_lo = _float_or_value_error(
             f_lo_raw, f"Actuator {aname!r} requires finite ordered forcerange"
@@ -4333,12 +4370,12 @@ def compute_collider_contacts(
         shape_extent = 0.0
         subnormal_half = False
         if shape == "sphere":
-            sphere_r = _safe_float(params["radius"])
+            sphere_r = _safe_exact_float(params["radius"])
             if sphere_r is None or sphere_r < 0.0:
                 continue
         elif shape == "capsule":
-            cap_r = _safe_float(params["radius"])
-            cap_len = _safe_float(params["length"])
+            cap_r = _safe_exact_float(params["radius"])
+            cap_len = _safe_exact_float(params["length"])
             if cap_r is None or cap_len is None or cap_r < 0.0 or cap_len < 0.0:
                 continue
             half_len = 0.5 * cap_len
@@ -4347,8 +4384,8 @@ def compute_collider_contacts(
                 (cap_len, half_len)
             )
         elif shape == "cylinder":
-            cyl_r = _safe_float(params["radius"])
-            cyl_len = _safe_float(params["length"])
+            cyl_r = _safe_exact_float(params["radius"])
+            cyl_len = _safe_exact_float(params["length"])
             if cyl_r is None or cyl_len is None or cyl_r < 0.0 or cyl_len < 0.0:
                 continue
             cyl_hl = 0.5 * cyl_len
@@ -4358,7 +4395,7 @@ def compute_collider_contacts(
             )
         else:
             raw_size = params["size"]
-            size_vals = _safe_vec(raw_size, 3)
+            size_vals = _safe_exact_vec(raw_size, 3)
             if size_vals is None:
                 continue
             sx, sy, sz = size_vals
@@ -4725,12 +4762,14 @@ def step_control_period(
                     )
                 validated_targets[k] = fv
             state["targets"] = validated_targets
+    start_iterations = _require_non_negative_int(
+        state.get("iterations", 0), "prior iteration count"
+    )
     state["error"] = None
     state["error_category"] = None
     state["snapshot"] = None
     state["step_updates"] = 0
     state["target_updates"] = period_steps
-    start_iterations = int(state.get("iterations", 0))
     start_sim_time_s = state.get("sim_time_s")
 
     try:
@@ -4752,13 +4791,17 @@ def step_control_period(
             "Gazebo server.run() returned False before completing the control period",
             category="server_run_failed",
         )
-    step_updates = int(state.get("step_updates", 0))
+    step_updates = _require_non_negative_int(
+        state.get("step_updates", 0), "step update count"
+    )
     if step_updates != period_steps:
         raise _CategorizedWorkerError(
             f"Gazebo step recorded {step_updates} updates, expected {period_steps}",
             category="step_incomplete",
         )
-    end_iterations = int(state.get("iterations", 0))
+    end_iterations = _require_non_negative_int(
+        state.get("iterations", 0), "iteration count"
+    )
     advanced_iterations = end_iterations - start_iterations
     if advanced_iterations != period_steps:
         raise RuntimeError(
@@ -5498,9 +5541,18 @@ def make_post_update(
             resolve_entities(ecm)
             if getattr(info, "paused", False):
                 return
-            next_updates = int(state.get("step_updates", 0)) + 1
+            next_updates = (
+                _require_non_negative_int(
+                    state.get("step_updates", 0), "step update count"
+                )
+                + 1
+            )
             target_updates = state.get("target_updates")
-            capture = target_updates is None or next_updates >= int(target_updates)
+            capture = (
+                target_updates is None
+                or next_updates
+                >= _require_non_negative_int(target_updates, "target update count")
+            )
             link_states: dict[str, dict[str, Any]] = {}
             for lname, link in state["links"].items():
                 pose = link.world_pose(ecm)
