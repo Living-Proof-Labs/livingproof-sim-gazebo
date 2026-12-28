@@ -22342,12 +22342,37 @@ def test_lying_len_list_subclasses_rejected_in_supported():
 
     # Boundaries edges lying list raises Unsupported.
     doc_bnd = copy.deepcopy(base_doc)
-    if "boundaries" in doc_bnd:
-        doc_bnd["boundaries"]["edges"] = _LyingList(
-            [], len(doc_bnd["boundaries"]["vertices"])
-        )
-        with pytest.raises(realization.Unsupported):
-            realization.supported(doc_bnd, copy.deepcopy(base_ext))
+    assert "boundaries" in doc_bnd
+    doc_bnd["boundaries"]["edges"] = _LyingList(
+        [], len(doc_bnd["boundaries"]["vertices"])
+    )
+    with pytest.raises(realization.Unsupported):
+        realization.supported(doc_bnd, copy.deepcopy(base_ext))
+
+    # _places_problem reuses its snapshot for duplicate link checks.
+    class _FlipList2(list):
+        def __init__(self, first, second):
+            super().__init__(first)
+            self._calls = 0
+            self._first = first
+            self._second = second
+
+        def __iter__(self):
+            self._calls += 1
+            return iter(self._first if self._calls == 1 else self._second)
+
+    p1 = {"name": "a/b", "type": "pose", "position": [0.0, 0.0, 0.0], "yaw_deg": 0.0}
+    p2 = {"name": "a--b", "type": "pose", "position": [1.0, 0.0, 0.0], "yaw_deg": 0.0}
+    problem = realization._places_problem(_FlipList2([p1, p2], []))
+    assert problem is not None and "duplicated" in problem
+
+    # Variable-length _list_snapshot bounds infinite __iter__ subclasses via islice.
+    class _InfList(list):
+        def __iter__(self):
+            while True:
+                yield 1
+
+    assert realization._list_snapshot(_InfList([1]), min_len=1) is None
 
 
 def test_to_sdf_normalizes_negative_zero_fields():
@@ -22363,6 +22388,9 @@ def test_to_sdf_normalizes_negative_zero_fields():
     ext["probe"]["max_speed"] = -0.0
     doc = copy.deepcopy(doc)
     doc["geometry"][0]["centre"] = [-0.0, -0.0, -0.05]
+    for place in doc["places"]:
+        if place.get("type") == "pose":
+            place["yaw_deg"] = -0.0
     sdf = realization.to_sdf(doc, ext, sha256="0" * 64, probe=[-0.0, -0.0, -0.0])
     assert "<gravity>0.0 0.0 -9.81</gravity>" in sdf
     assert "<mu>0.0</mu><mu2>0.0</mu2>" in sdf
@@ -22372,3 +22400,7 @@ def test_to_sdf_normalizes_negative_zero_fields():
     assert '<model name="probe"><pose>0.0 0.0 0.0 0 0 0</pose>' in sdf
     assert "<pose>0.0 0.0 -0.05 0 0 0.0</pose>" in sdf
     assert re.search(r"-0\.0(?![0-9])", sdf) is None
+    assert (
+        realization._pose_rpy([-0.0, -0.0, -0.0], (-0.0, -0.0, -0.0))
+        == "0.0 0.0 0.0 0.0 0.0 0.0"
+    )

@@ -8362,7 +8362,11 @@ def test_robot_worker_safe_exact_vec_and_actuatorfrcrange_hardening():
     ) == {"j": 1.0}
     assert mut.reads == 3
 
-    for bad_range in ([_FloatSub(1.0), 2.0], [-(10**5000), 10**5000]):
+    for bad_range in (
+        [_FloatSub(1.0), 2.0],
+        [-(10**5000), 10**5000],
+        [2**53 + 1, 2**53],
+    ):
         with pytest.raises(ValueError, match="finite ordered"):
             compute_joint_torques(
                 [],

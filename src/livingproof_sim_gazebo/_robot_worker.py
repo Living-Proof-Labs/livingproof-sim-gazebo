@@ -49,6 +49,7 @@ from livingproof_sim_gazebo.realization import (
     _quat_rotate_rational,
     _ray_box_distance_fraction,
     _safe_float,
+    _safe_raw_and_float_vec,
     _safe_repr,
     _safe_vec,
     _segment_box_distance_with_err,
@@ -229,13 +230,13 @@ def compute_joint_torques(
             if not flag:
                 continue
             raw_range = joint.get("actuatorfrcrange")
-            range_vals = _safe_exact_vec(raw_range, 2)
-            if range_vals is None or range_vals[0] > range_vals[1]:
+            range_pair = _safe_raw_and_float_vec(raw_range, 2)
+            if range_pair is None or range_pair[0][0] > range_pair[0][1]:
                 raise ValueError(
                     f"Joint {jname!r} requires finite ordered actuatorfrcrange, "
                     f"got {_safe_repr(raw_range)}."
                 )
-            f_lo, f_hi = range_vals
+            f_lo, f_hi = range_pair[1]
             if jname not in tau_by_joint:
                 clamped = max(f_lo, min(f_hi, 0.0))
                 if clamped != 0.0:

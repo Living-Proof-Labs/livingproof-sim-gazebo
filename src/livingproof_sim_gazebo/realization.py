@@ -1011,8 +1011,11 @@ def _list_snapshot(
         if len(items) != exact_len or len(value) != exact_len:
             return None
         return items
-    items = list(value)
-    if len(items) != len(value) or len(items) < min_len:
+    n = len(value)
+    if n < min_len:
+        return None
+    items = list(itertools.islice(value, n + 1))
+    if len(items) != n:
         return None
     return items
 
@@ -2603,12 +2606,12 @@ def _places_problem(
                     if problem:
                         return problem
     seen_links: set[str] = set()
-    for marker, _, _ in place_points({"places": places}):
+    for marker, _, _ in place_points({"places": places_items}):
         lname = link_name(marker)
         if lname in seen_links:
             return f"place link name {lname!r} is duplicated"
         seen_links.add(lname)
-    for place in places:
+    for place in places_items:
         if place["type"] == "region":
             lname = f"region-visual--{place['name']}"
             if lname in seen_links:

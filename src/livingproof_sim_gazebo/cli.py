@@ -255,12 +255,19 @@ def main():
     try:
         metadata = identity(min(10, args.timeout))
     except subprocess.TimeoutExpired:
-        next_timeout = max(120, math.ceil(args.timeout) * 2)
-        print(
-            f"Deadline expired while checking Gazebo (timeout {args.timeout:g}s); "
-            f"try --timeout {next_timeout}.",
-            file=sys.stderr,
-        )
+        if args.timeout >= 10:
+            print(
+                "Deadline expired while checking Gazebo (10s check limit). "
+                "Check why 'gz sim --version' hung and retry.",
+                file=sys.stderr,
+            )
+        else:
+            next_timeout = max(120, math.ceil(args.timeout) * 2)
+            print(
+                f"Deadline expired while checking Gazebo (timeout {args.timeout:g}s); "
+                f"try --timeout {next_timeout}.",
+                file=sys.stderr,
+            )
         return 124
     except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
         print(
@@ -467,7 +474,7 @@ def main():
     if not lines:
         print(
             "Gazebo returned invalid evidence (worker produced no JSON output). "
-            "Verify Gazebo Sim 8 and its Python bindings with --version and retry.",
+            "Check that Gazebo Sim 8 and its Python bindings are installed and retry.",
             file=sys.stderr,
         )
         return 2
@@ -476,7 +483,7 @@ def main():
     except ValueError as exc:
         print(
             f"Gazebo returned invalid evidence (malformed JSON from worker: {exc}). "
-            "Verify Gazebo Sim 8 output with --version and retry.",
+            "Inspect the Gazebo worker stderr output and retry.",
             file=sys.stderr,
         )
         return 2
@@ -487,8 +494,8 @@ def main():
         return 2
     if not _validate_evidence(evidence, args.steps, expected_world_sha256):
         print(
-            "Gazebo returned invalid evidence (failed schema, step count, or world digest validation). "
-            "Re-run against the bundled world and inspect the worker output.",
+            "Gazebo returned invalid evidence (failed schema, step count, timestep/time, "
+            "trajectory, or world digest validation). Inspect the worker output and retry.",
             file=sys.stderr,
         )
         return 2
