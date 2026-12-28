@@ -835,7 +835,7 @@ class GazeboSimulator:
             described_snapshot = _snapshot_mappings(described)
             _check_robots_own_model(described_snapshot)
             own = _copy_robot_model(described_snapshot)
-            if own != self._robot_model:
+            if not _strict_equal(own, self._robot_model):
                 assert self._world is not None
                 self._install(
                     self._world,
@@ -972,12 +972,17 @@ class GazeboSimulator:
                             if not Decimal.is_finite(v):
                                 v = Decimal("NaN")
                             else:
+                                is_neg = Decimal.is_signed(v)
                                 try:
-                                    v = float(v)
-                                except OverflowError:
-                                    v = Decimal("1E+400")
+                                    f_val = Decimal.__float__(v)
                                 except ValueError:
                                     v = Decimal("NaN")
+                                else:
+                                    v = (
+                                        f_val
+                                        if math.isfinite(f_val)
+                                        else Decimal("-1E+400" if is_neg else "1E+400")
+                                    )
                         elif (
                             isinstance(v, numbers.Real)
                             and not isinstance(v, bool)
@@ -1070,6 +1075,8 @@ def _snapshot_mappings(value: Any) -> Any:
             stack_pos[obj_id] = depth
             try:
                 for k, v in raw.items():
+                    if isinstance(k, str) and type(k) is not str:
+                        raise ValueError("mapping keys must be plain strings")
                     snap_k = _walk(k, depth + 1) if isinstance(k, tuple) else k
                     out[snap_k] = _walk(v, depth + 1)
             finally:
@@ -1141,6 +1148,87 @@ def _snapshot_mappings(value: Any) -> Any:
         return _walk(value, 0)
     except RecursionError as exc:
         raise ValueError("container nesting depth exceeded") from exc
+
+
+def _strict_key(key: Any) -> tuple[bool, Any]:
+    """Return ``(True, tagged_key)`` for exact JSON/tuple key types, else ``(False, None)``."""
+    t = type(key)
+    if t is str:
+        return True, (str, str.__str__(key))
+    if t is bool:
+        return True, (bool, key)
+    if t is int:
+        return True, (int, int.__index__(key))
+    if t is float:
+        if not math.isfinite(key):
+            return False, None
+        return True, (float, float(key))
+    if t is Decimal:
+        if not Decimal.is_finite(key):
+            return False, None
+        return True, (Decimal, key)
+    if key is None:
+        return True, (type(None), None)
+    if t is tuple:
+        parts = []
+        for elem in tuple.__iter__(key):
+            ok, tagged = _strict_key(elem)
+            if not ok:
+                return False, None
+            parts.append(tagged)
+        return True, (tuple, tuple(parts))
+    return False, None
+
+
+def _strict_equal(left: Any, right: Any) -> bool:
+    """Compare JSON-like structures with exact types for both keys and values."""
+    if type(left) is not type(right):
+        return False
+    t = type(left)
+    try:
+        if t is dict:
+            left_items = list(dict.items(left))
+            right_items = list(dict.items(right))
+            if len(left_items) != len(right_items):
+                return False
+            right_map: dict[Any, Any] = {}
+            for rk, rv in right_items:
+                ok, tagged = _strict_key(rk)
+                if not ok or tagged in right_map:
+                    return False
+                right_map[tagged] = rv
+            for lk, lv in left_items:
+                ok, tagged = _strict_key(lk)
+                if not ok or tagged not in right_map:
+                    return False
+                if not _strict_equal(lv, right_map[tagged]):
+                    return False
+            return True
+        if t is list:
+            return len(left) == len(right) and all(
+                _strict_equal(a, b) for a, b in zip(left, right, strict=True)
+            )
+        if t is tuple:
+            return len(left) == len(right) and all(
+                _strict_equal(a, b) for a, b in zip(left, right, strict=True)
+            )
+        if t is bool:
+            return left is right
+        if t is int:
+            return int.__eq__(left, right)
+        if t is float:
+            return float.__eq__(left, right)
+        if t is str:
+            return str.__eq__(left, right)
+        if t is Decimal:
+            if not Decimal.is_finite(left) or not Decimal.is_finite(right):
+                return False
+            return Decimal.__eq__(left, right)
+        if isinstance(left, (str, int, float, Decimal)):
+            return False
+        return bool(left == right)
+    except RecursionError:
+        return False
 
 
 def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:

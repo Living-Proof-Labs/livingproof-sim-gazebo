@@ -925,7 +925,9 @@ def _safe_repr(value, *, _depth: int = 0, _seen: set[int] | None = None) -> str:
 
 def _first_unknown_key(mapping, allowed):
     """Return the first key in ``mapping`` outside ``allowed`` without mixed-type or huge-int errors."""
-    extra = [key for key in mapping if type(key) is not str or key not in allowed]
+    raw_keys = list(dict.keys(mapping)) if isinstance(mapping, dict) else []
+    keys = raw_keys + list(mapping)
+    extra = [key for key in keys if type(key) is not str or key not in allowed]
     if not extra:
         return None
     return min(
@@ -3217,11 +3219,12 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
     )
     if raw_places is None:
         return "places must be a list"
-    places = {
-        place["name"]: place.get("type")
-        for place in raw_places
-        if isinstance(place, dict) and type(place.get("name")) is str
-    }
+    places: dict[str, object] = {}
+    for place in raw_places:
+        if isinstance(place, dict):
+            pname = place.get("name")
+            if type(pname) is str:
+                places[pname] = place.get("type")
     seen_names: set[str] = set()
     for index, item in enumerate(traversals):
         if not isinstance(item, dict):
@@ -3945,7 +3948,7 @@ def _surface_pose_and_normal_at(
     cap (at or past the high top corner, from ``-gap_tol`` where ``gap_tol``
     scales ``1e-12`` m up with ``8 * sys.float_info.epsilon`` times
     ``max(1.0, |centre[axis]|, |base[axis]|, |high_top_along|)`` for float
-    rounding up to ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m, on or
+    rounding up to ``thickness * sin(|pitch_deg|) + 1e-6 + gap_tol`` m, on or
     above the ramp's bottom face ``rel[2] >= -hz - 1e-6``, and within
     ``1e-3 + 1e-12`` m of the high top edge height, matching ``livingproof-worlds``) snap straight up to
     that edge height with ``+z`` normal when below the edge; poses strictly
@@ -3954,7 +3957,8 @@ def _surface_pose_and_normal_at(
     are not projected along either ramp normal to avoid pushing into the
     opposing slope.
     """
-    base = [float(point[0]), float(point[1]), float(point[2])]
+    point_raw = (point[0], point[1], point[2])
+    base = [float(point_raw[0]), float(point_raw[1]), float(point_raw[2])]
     candidates: list[
         tuple[float, tuple[float, float, float], tuple[float, float, float]]
     ] = []
@@ -3964,7 +3968,8 @@ def _surface_pose_and_normal_at(
     for item in geometry:
         if is_pitched_ramp(item):
             local_size, _, quat = pitched_ramp_box(item)
-            centre = item["centre"]
+            centre_seq = item["centre"]
+            centre = (centre_seq[0], centre_seq[1], centre_seq[2])
             rel = (
                 base[0] - float(centre[0]),
                 base[1] - float(centre[1]),
@@ -3988,7 +3993,9 @@ def _surface_pose_and_normal_at(
             if in_local_face:
                 dist = abs(rel[2] - hz)
                 dist_tol = 1e-3 + 1e-12 if vertical_snap_dz is not None else 1e-3
-                if dist <= dist_tol and _local_z_is_positive(point, centre, quat, rel):
+                if dist <= dist_tol and _local_z_is_positive(
+                    point_raw, centre, quat, rel
+                ):
                     normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
                     if normal[2] < 0.0:
                         normal = (-normal[0], -normal[1], -normal[2])

@@ -669,13 +669,47 @@ def main():
             return 124
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             head_with_sep, detail = _split_gazebo_log(str(exc))
-            if "--render-output" in head_with_sep:
+
+            def _norm_path(
+                raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            ) -> str:
+                text = os.fsdecode(raw)
+                return os.path.normpath(os.path.abspath(text)).replace("\\", "/")
+
+            exc_filename = (
+                os.fsdecode(exc.filename).replace("\\", "/")
+                if isinstance(exc, OSError) and exc.filename is not None
+                else None
+            )
+            exc_filename_norm = (
+                _norm_path(exc.filename)
+                if isinstance(exc, OSError) and exc.filename is not None
+                else None
+            )
+            render_output_norm = _norm_path(args.render_output)
+            if (
+                "omit --render-output for physics-only runs." in head_with_sep
+                and head_with_sep.startswith(
+                    (
+                        "camera output was not a PNG ",
+                        "Gazebo stopped before producing a camera image. ",
+                        "Gazebo camera topic subscriber stopped repeatedly. ",
+                    )
+                )
+            ):
                 hint = ""
-            elif "models/render.sdf" in head_with_sep:
+            elif head_with_sep.startswith("cannot read models/render.sdf:") or (
+                exc_filename is not None
+                and (
+                    exc_filename == "models/render.sdf"
+                    or exc_filename.endswith("/models/render.sdf")
+                )
+                and exc_filename_norm != render_output_norm
+            ):
                 hint = " Check the installed package files (models/render.sdf), then retry."
-            elif "temporary render directory" in head_with_sep:
+            elif head_with_sep.startswith("cannot prepare temporary render directory:"):
                 hint = " Check TMPDIR permissions and free space, then retry."
-            elif "null device" in head_with_sep:
+            elif head_with_sep.startswith("cannot open null device:"):
                 hint = " Check access to the system null device, then retry."
             else:
                 hint = (

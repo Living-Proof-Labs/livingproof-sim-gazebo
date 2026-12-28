@@ -488,31 +488,49 @@ class Encoder:
                         dir=directory, prefix=_PARTIAL_PREFIX, suffix=_PARTIAL_SUFFIX
                     )
                     partial_name = Path(raw_partial).name
-            st = os.fstat(fd)
-            self._partial_name = partial_name
-            self._partial = Path(raw_partial)
-            self._partial_stat = (st.st_dev, st.st_ino)
-            self._owns_partial = True
             with mask_stop_signals():
+                st = os.fstat(fd)
+                self._partial_name = partial_name
+                self._partial = Path(raw_partial)
+                self._partial_stat = (st.st_dev, st.st_ino)
+                self._owns_partial = True
                 self._partial_fh = os.fdopen(fd, "w+b")
                 fd = None
         except BaseException:
             with mask_stop_signals():
+                fd_stat: tuple[int, int] | None = None
                 if self._partial_fh is not None:
                     self._close_partial_fh()
                 elif fd is not None:
+                    with suppress(OSError):
+                        st = os.fstat(fd)
+                        if stat.S_ISREG(st.st_mode):
+                            fd_stat = (st.st_dev, st.st_ino)
                     with suppress(OSError):
                         os.close(fd)
                 if self._owns_partial:
                     with suppress(OSError):
                         self._unlink_owned_partial()
-                elif partial_name is not None and self._dir_fd is not None:
-                    with suppress(OSError):
-                        os.unlink(partial_name, dir_fd=self._dir_fd)
-                elif raw_partial is not None:
-                    with suppress(OSError):
-                        if self._directory_matches_pinned():
-                            os.unlink(raw_partial)
+                elif fd_stat is not None:
+                    if partial_name is not None and self._dir_fd is not None:
+                        with suppress(OSError):
+                            cur = os.stat(
+                                partial_name, dir_fd=self._dir_fd, follow_symlinks=False
+                            )
+                            if (
+                                stat.S_ISREG(cur.st_mode)
+                                and (cur.st_dev, cur.st_ino) == fd_stat
+                            ):
+                                os.unlink(partial_name, dir_fd=self._dir_fd)
+                    elif raw_partial is not None:
+                        with suppress(OSError):
+                            if self._directory_matches_pinned():
+                                cur = os.lstat(raw_partial)
+                                if (
+                                    stat.S_ISREG(cur.st_mode)
+                                    and (cur.st_dev, cur.st_ino) == fd_stat
+                                ):
+                                    os.unlink(raw_partial)
                 self._clear_partial()
                 self._close_dir_fd()
             raise
@@ -526,13 +544,15 @@ class Encoder:
             stream.options = dict(_ENCODER_OPTIONS)
             self._stream = stream
         except Exception as exc:
-            self.abort()
+            with mask_stop_signals():
+                self.abort()
             raise RuntimeError(
                 f"cannot start the trial screencast: {exc}. "
                 "Check PyAV and libvpx installation (livingproof-sim-gazebo[media]) or disable media recording."
             ) from exc
         except BaseException:
-            self.abort()
+            with mask_stop_signals():
+                self.abort()
             raise
 
     def _clear_partial(self) -> None:
@@ -837,14 +857,16 @@ class Encoder:
                 digest = hasher.hexdigest()
                 self._promote_partial()
             except BaseException:
-                self._close_failed = True
-                self._close_partial_fh()
-                with suppress(OSError):
-                    self._unlink_owned_partial()
+                with mask_stop_signals():
+                    self._close_failed = True
+                    self._close_partial_fh()
+                    with suppress(OSError):
+                        self._unlink_owned_partial()
                 raise
         finally:
-            self._close_partial_fh()
-            self._close_dir_fd()
+            with mask_stop_signals():
+                self._close_partial_fh()
+                self._close_dir_fd()
         return {
             "role": "video",
             "path": self.name,
@@ -863,38 +885,41 @@ class Encoder:
         # Best effort: the trial's own error is the one to report.
         closed = False
         flushed = True
-        try:
+        with mask_stop_signals():
             try:
-                with suppress(Exception):
-                    self._close()
-                    closed = True
-                should_promote = (
-                    closed and self.frames and not getattr(self, "_close_failed", False)
-                )
-                fh = getattr(self, "_partial_fh", None)
-                if (
-                    should_promote
-                    and fh is not None
-                    and not getattr(fh, "closed", True)
-                ):
-                    try:
-                        fh.flush()
-                    except Exception:  # noqa: BLE001 -- best-effort abort; skip promotion if flush fails
-                        flushed = False
-                    else:
-                        with suppress(OSError):
-                            os.fsync(fh.fileno())
-                self._close_partial_fh()
-                if should_promote and flushed:
+                try:
                     with suppress(Exception):
-                        if self._owned_partial_matches():
-                            self._promote_partial()
+                        self._close()
+                        closed = True
+                    should_promote = (
+                        closed
+                        and self.frames
+                        and not getattr(self, "_close_failed", False)
+                    )
+                    fh = getattr(self, "_partial_fh", None)
+                    if (
+                        should_promote
+                        and fh is not None
+                        and not getattr(fh, "closed", True)
+                    ):
+                        try:
+                            fh.flush()
+                        except Exception:  # noqa: BLE001 -- best-effort abort; skip promotion if flush fails
+                            flushed = False
+                        else:
+                            with suppress(OSError):
+                                os.fsync(fh.fileno())
+                    self._close_partial_fh()
+                    if should_promote and flushed:
+                        with suppress(Exception):
+                            if self._owned_partial_matches():
+                                self._promote_partial()
+                finally:
+                    self._close_partial_fh()
+                    with suppress(OSError):
+                        self._unlink_owned_partial()
             finally:
-                self._close_partial_fh()
-                with suppress(OSError):
-                    self._unlink_owned_partial()
-        finally:
-            self._close_dir_fd()
+                self._close_dir_fd()
 
 
 class CameraFeed:

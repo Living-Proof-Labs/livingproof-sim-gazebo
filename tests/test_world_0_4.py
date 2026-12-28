@@ -24012,3 +24012,145 @@ def test_units_single_read_iter_bypass_and_symmetric_end_cap_upper_bound():
     )
     assert snapped_outer == pytest.approx([high_bottom_x, 0.0, hz], abs=1e-12)
     assert normal_outer == (0.0, 0.0, 1.0)
+
+
+def test_first_unknown_key_checks_raw_dict_keys_and_direct_split_reads():
+    class _HideIterDict(dict):
+        def __init__(self, data, hidden):
+            super().__init__(data)
+            self._hidden = set(hidden)
+
+        def __iter__(self):
+            return (k for k in super().__iter__() if k not in self._hidden)
+
+        def __len__(self):
+            return sum(1 for _ in self)
+
+    class _StrSub(str):
+        pass
+
+    assert (
+        realization._first_unknown_key(
+            _HideIterDict({"ok": 1, "secret": 2}, ["secret"]), {"ok"}
+        )
+        == "secret"
+    )
+    sub_key = _StrSub("ok")
+    assert isinstance(
+        realization._first_unknown_key(_HideIterDict({sub_key: 1}, [sub_key]), {"ok"}),
+        _StrSub,
+    )
+
+    fixture_path = (
+        Path(__file__).parent
+        / "fixtures/worlds-0.4/released/hallway-open/0.3.0/world.json"
+    )
+    base_world = json.loads(fixture_path.read_text(encoding="utf-8"))
+    ext = {
+        "world_id": "hallway-open",
+        "world_version": "0.3.0",
+        "world_format": "livingproof-world/0.4",
+        "physics": {"timestep_s": 0.002},
+    }
+
+    hidden_world = _HideIterDict({**base_world, "extra": 1}, ["extra"])
+    with pytest.raises(realization.Unsupported, match="extra"):
+        realization.supported(hidden_world, ext)
+
+    hidden_dims = _HideIterDict({"wall_height": 2.0, "length": 4.0}, ["length"])
+    with pytest.raises(realization.Unsupported, match="length"):
+        realization.supported({**base_world, "dimensions": hidden_dims}, ext)
+
+    hidden_sub_dim = _HideIterDict(
+        {"wall_height": 2.0, _StrSub("clear_width"): 2.0}, [_StrSub("clear_width")]
+    )
+    with pytest.raises(realization.Unsupported, match="clear_width"):
+        realization.supported({**base_world, "dimensions": hidden_sub_dim}, ext)
+
+    hidden_geom = _HideIterDict({**base_world["geometry"][0], "bogus": 1}, ["bogus"])
+    with pytest.raises(realization.Unsupported, match="bogus"):
+        realization.supported({**base_world, "geometry": [hidden_geom]}, ext)
+
+    hidden_place = _HideIterDict({**base_world["places"][0], "bogus": 1}, ["bogus"])
+    with pytest.raises(realization.Unsupported, match="bogus"):
+        realization.supported({**base_world, "places": [hidden_place]}, ext)
+
+    hidden_ext = _HideIterDict({**ext, "extra_sec": {}}, ["extra_sec"])
+    with pytest.raises(realization.Unsupported, match="extra_sec"):
+        realization.supported(base_world, hidden_ext)
+
+    hidden_phys = _HideIterDict({"timestep_s": 0.002, "extra": 1}, ["extra"])
+    with pytest.raises(realization.Unsupported, match="extra"):
+        realization.supported(base_world, {**ext, "physics": hidden_phys})
+
+    class _MutHideDict(dict):
+        def __iter__(self):
+            self.pop("secret", None)
+            return super().__iter__()
+
+    assert (
+        realization._first_unknown_key(_MutHideDict({"ok": 1, "secret": 2}), {"ok"})
+        == "secret"
+    )
+
+    # _traversals_problem() direct call reads place["name"] once.
+    class _LyingNamePlace(dict):
+        def get(self, key, default=None):
+            if key == "name":
+                return "s1"
+            return super().get(key, default)
+
+    direct_world = {
+        "places": [
+            _LyingNamePlace({"type": "pose"}),
+            {"name": "s2", "type": "pose"},
+        ],
+        "traversals": [
+            {
+                "name": "t1",
+                "from": "s1",
+                "start": "s1",
+                "route": [],
+                "finish": "s2",
+            }
+        ],
+    }
+    problem = realization._traversals_problem(direct_world)
+    assert problem == "traversals[0].from place 's1' must have type 'segment'"
+
+    # _surface_pose_and_normal_at() reads point and centre once before _local_z_is_positive().
+    class _FlipSeq:
+        def __init__(self, first, second):
+            self._first = first
+            self._second = second
+            self._calls = 0
+
+        def __getitem__(self, idx):
+            self._calls += 1
+            return (self._first if self._calls <= 3 else self._second)[idx]
+
+    ramp = {
+        "name": "r",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.0],
+        "size": [2.0, 1.0, 0.001],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    pt = [0.0, 0.0, 1e-13]
+    expected_pos, expected_norm = realization._surface_pose_and_normal_at(
+        pt, [ramp], 0.1
+    )
+    flip_pos, flip_norm = realization._surface_pose_and_normal_at(
+        _FlipSeq(pt, [0.0, 0.0, -1.0]), [ramp], 0.1
+    )
+    assert flip_pos == expected_pos
+    assert flip_norm == expected_norm
+
+    ramp_flip_centre = {**ramp, "centre": _FlipSeq([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])}
+    flip_c_pos, flip_c_norm = realization._surface_pose_and_normal_at(
+        pt, [ramp_flip_centre], 0.1
+    )
+    assert flip_c_pos == expected_pos
+    assert flip_c_norm == expected_norm

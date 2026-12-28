@@ -5289,10 +5289,11 @@ class ScreencastRecorder:
                     json.dumps(reference, allow_nan=False).encode("utf-8"),
                 )
                 result_written = True
+                _run_teardown()
             return paused_server_started
         except BaseException:
-            _run_teardown()
             with mask_stop_signals():
+                _run_teardown()
                 rolled_back: (
                     tuple[
                         Path,
