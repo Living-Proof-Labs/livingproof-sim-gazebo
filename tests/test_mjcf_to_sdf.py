@@ -8216,25 +8216,31 @@ def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path)
 
     for bad_default_xml, match in (
         (
-            '<mujoco><default><general dyntype="filter"/></default>'
-            '<worldbody><body name="base"><freejoint/><body name="c">'
-            '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
-            '<actuator><velocity name="v" joint="j" kv="5"/></actuator></mujoco>',
+            (
+                '<mujoco><default><general dyntype="filter"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><velocity name="v" joint="j" kv="5"/></actuator></mujoco>'
+            ),
             "dyntype",
         ),
         (
-            '<mujoco><default><position biastype="muscle"/>'
-            '<general biastype="none"/></default>'
-            '<worldbody><body name="base"><freejoint/><body name="c">'
-            '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
-            '<actuator><position name="p" joint="j" kp="10"/></actuator></mujoco>',
+            (
+                '<mujoco><default><position biastype="muscle"/>'
+                '<general biastype="none"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><position name="p" joint="j" kp="10"/></actuator></mujoco>'
+            ),
             "biastype",
         ),
         (
-            '<mujoco><default><general gainprm="1 2 3"/></default>'
-            '<worldbody><body name="base"><freejoint/><body name="c">'
-            '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
-            '<actuator><position name="p" joint="j" kp="10"/></actuator></mujoco>',
+            (
+                '<mujoco><default><general gainprm="1 2 3"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><position name="p" joint="j" kp="10"/></actuator></mujoco>'
+            ),
             "gainprm",
         ),
     ):
