@@ -20982,7 +20982,22 @@ def test_released_04_ramp_and_stairs_observe_in_gazebo(rel_path: str) -> None:
         assert before["places"][marker]["xyz"] == pytest.approx(xyz, abs=tol)
         assert after["places"][marker]["xyz"] == pytest.approx(xyz, abs=tol)
         if yaw is not None:
-            assert after["places"][marker]["yaw_deg"] == pytest.approx(
-                before["places"][marker]["yaw_deg"], abs=angle
+            assert (
+                abs(math.remainder(before["places"][marker]["yaw_deg"] - yaw, 360.0))
+                <= angle
+            )
+            assert (
+                abs(math.remainder(after["places"][marker]["yaw_deg"] - yaw, 360.0))
+                <= angle
+            )
+            assert (
+                abs(
+                    math.remainder(
+                        after["places"][marker]["yaw_deg"]
+                        - before["places"][marker]["yaw_deg"],
+                        360.0,
+                    )
+                )
+                <= angle
             )
     assert after["probe"] == pytest.approx(start, abs=tol)
