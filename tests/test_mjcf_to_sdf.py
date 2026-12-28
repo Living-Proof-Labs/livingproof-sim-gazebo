@@ -7690,3 +7690,104 @@ def test_mjcf_recursion_compiler_defaults_inertial_geom_actuator_and_pair_harden
     )
     with pytest.raises(ContractValidationError, match="duplicate MJCF sensor name"):
         _translate_xml(tmp_path, sensor_dup_xml)
+
+
+def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch):
+    import builtins
+    import os
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    def _forbid_io(*_args, **_kwargs):
+        raise AssertionError("filesystem access must not happen before include checks")
+
+    monkeypatch.setattr(os, "open", _forbid_io)
+    monkeypatch.setattr(os, "lstat", _forbid_io)
+    monkeypatch.setattr(os, "stat", _forbid_io)
+    monkeypatch.setattr(builtins, "open", _forbid_io)
+    monkeypatch.setattr(Path, "resolve", _forbid_io)
+
+    # 1. Unknown <include> attributes, children, text, and missing file fail before I/O.
+    bad_attr = ET.fromstring('<mujoco><include file="missing.xml" extra="1"/></mujoco>')
+    with pytest.raises(ValueError, match="unsupported attribute"):
+        mjcf_to_sdf._expand_includes(bad_attr, tmp_path)
+
+    bad_child = ET.fromstring(
+        '<mujoco><include file="missing.xml"><site name="s"/></include></mujoco>'
+    )
+    with pytest.raises(ValueError, match="cannot have child elements"):
+        mjcf_to_sdf._expand_includes(bad_child, tmp_path)
+
+    bad_text = ET.fromstring(
+        '<mujoco><include file="missing.xml">junk</include></mujoco>'
+    )
+    with pytest.raises(ValueError, match="cannot contain text"):
+        mjcf_to_sdf._expand_includes(bad_text, tmp_path)
+
+    missing_file = ET.fromstring('<mujoco><include file=""/></mujoco>')
+    with pytest.raises(ValueError, match="missing file attribute"):
+        mjcf_to_sdf._expand_includes(missing_file, tmp_path)
+
+    # 2. Nesting depth and include-count limits fail before filesystem access.
+    depth_root = ET.fromstring('<mujoco><include file="missing.xml"/></mujoco>')
+    with pytest.raises(ValueError, match="include nesting exceeds limit"):
+        mjcf_to_sdf._expand_includes(
+            depth_root, tmp_path, _depth=mjcf_to_sdf._MAX_INCLUDE_DEPTH
+        )
+
+    count_root = ET.fromstring('<mujoco><include file="missing.xml"/></mujoco>')
+    with pytest.raises(ValueError, match="include count exceeds limit"):
+        mjcf_to_sdf._expand_includes(
+            count_root,
+            tmp_path,
+            _state={"files": mjcf_to_sdf._MAX_INCLUDE_FILES, "elements": 2},
+        )
+    monkeypatch.undo()
+
+    # 3. <worldbody><site> is indexed with link=None and usable as sensor target/ref,
+    #    including class inheritance, degree angles, and inherited fromto stripping.
+    wb_site_xml = """<mujoco>
+      <compiler angle="degree"/>
+      <default>
+        <site pos="1.0 2.0 3.0"/>
+        <default class="ft">
+          <site fromto="0 0 0 0 0 2"/>
+        </default>
+      </default>
+      <worldbody>
+        <site name="ws_origin"/>
+        <site name="ws_bar" class="ft" type="sphere"/>
+        <site name="ws_rot" pos="0 0 0" euler="0 0 90"/>
+        <body name="base" pos="0 0 0.5">
+          <freejoint/>
+          <site name="bs" pos="0.1 0.0 0.0"/>
+        </body>
+      </worldbody>
+      <sensor>
+        <framepos name="p_world" objtype="site" objname="ws_origin"/>
+        <framepos name="p_rel" objtype="site" objname="bs" reftype="site" refname="ws_bar"/>
+        <framequat name="q_world" objtype="site" objname="ws_rot"/>
+      </sensor>
+    </mujoco>"""
+    tr = _translate_xml(tmp_path, wb_site_xml, sensors=["p_world", "p_rel", "q_world"])
+    sensors = {s["name"]: s for s in tr.sensors}
+    assert sensors["p_world"]["link"] is None
+    assert sensors["p_world"]["local_pos"] == pytest.approx([1.0, 2.0, 3.0])
+    assert sensors["p_world"]["local_quat"] == pytest.approx([1.0, 0.0, 0.0, 0.0])
+    assert sensors["p_rel"]["link"] == "base"
+    assert sensors["p_rel"]["ref"]["link"] is None
+    assert sensors["p_rel"]["ref"]["local_pos"] == pytest.approx([1.0, 2.0, 3.0])
+    assert sensors["q_world"]["link"] is None
+    assert sensors["q_world"]["local_quat"] == pytest.approx(
+        [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]
+    )
+
+    # 4. Invalid <worldbody><site> fails loudly via the shared helper.
+    bad_wb_site = (
+        '<mujoco><worldbody><site name="ws_bad" type="sphere" fromto="0 0 0 1 0 0"/>'
+        '<body name="base"><freejoint/></body></worldbody></mujoco>'
+    )
+    with pytest.raises(ValueError, match="cannot use fromto"):
+        _translate_xml(tmp_path, bad_wb_site)
