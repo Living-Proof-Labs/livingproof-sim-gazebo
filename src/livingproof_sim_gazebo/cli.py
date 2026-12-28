@@ -255,10 +255,19 @@ def main():
     try:
         metadata = identity(min(10, args.timeout))
     except subprocess.TimeoutExpired:
-        print(
-            "Deadline expired while checking Gazebo; try --timeout 120.",
-            file=sys.stderr,
-        )
+        if args.timeout >= 10:
+            print(
+                "Deadline expired while checking Gazebo (10s check limit). "
+                "Check why 'gz sim --version' hung and retry.",
+                file=sys.stderr,
+            )
+        else:
+            next_timeout = max(120, math.ceil(args.timeout) * 2)
+            print(
+                f"Deadline expired while checking Gazebo (timeout {args.timeout:g}s); "
+                f"try --timeout {next_timeout}.",
+                file=sys.stderr,
+            )
         return 124
     except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
         print(
@@ -272,8 +281,10 @@ def main():
     world = Path(__file__).parent / "models/falling.sdf"
     remaining = args.timeout - (time.monotonic() - started)
     if remaining <= 0:
+        next_timeout = max(120, math.ceil(args.timeout) * 2)
         print(
-            "Deadline expired before Gazebo started; try --timeout 120.",
+            f"Deadline expired before Gazebo started (timeout {args.timeout:g}s); "
+            f"try --timeout {next_timeout}.",
             file=sys.stderr,
         )
         return 124
@@ -419,13 +430,18 @@ def main():
         if isinstance(exc, Stopped):
             return 128 + exc.number
         if isinstance(exc, subprocess.TimeoutExpired):
+            next_timeout = max(120, math.ceil(args.timeout) * 2)
             print(
-                f"Gazebo exceeded {args.timeout:g}s. Try --timeout 120.",
+                f"Gazebo exceeded {args.timeout:g}s. Try --timeout {next_timeout}.",
                 file=sys.stderr,
             )
             return 124
         if isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
-            print("Gazebo returned invalid evidence.", file=sys.stderr)
+            print(
+                f"Gazebo returned invalid evidence (worker output unreadable or exceeded limit: {exc}). "
+                "Re-run with fewer --steps or inspect Gazebo worker logs.",
+                file=sys.stderr,
+            )
             return 2
         raise
     finally:
@@ -456,12 +472,20 @@ def main():
         return 2
     lines = [line for line in _split_ascii_lines(stdout) if line.strip(" \t")]
     if not lines:
-        print("Gazebo returned invalid evidence.", file=sys.stderr)
+        print(
+            "Gazebo returned invalid evidence (worker produced no JSON output). "
+            "Check that Gazebo Sim 8 and its Python bindings are installed and retry.",
+            file=sys.stderr,
+        )
         return 2
     try:
         evidence = strict_json_loads(lines[-1])
-    except ValueError:
-        print("Gazebo returned invalid evidence.", file=sys.stderr)
+    except ValueError as exc:
+        print(
+            f"Gazebo returned invalid evidence (malformed JSON from worker: {exc}). "
+            "Inspect the Gazebo worker stderr output and retry.",
+            file=sys.stderr,
+        )
         return 2
     try:
         expected_world_sha256 = hashlib.sha256(world.read_bytes()).hexdigest()
@@ -469,7 +493,11 @@ def main():
         print(f"Cannot read bundled world model {world}: {exc}", file=sys.stderr)
         return 2
     if not _validate_evidence(evidence, args.steps, expected_world_sha256):
-        print("Gazebo returned invalid evidence.", file=sys.stderr)
+        print(
+            "Gazebo returned invalid evidence (failed schema, step count, timestep/time, "
+            "trajectory, or world digest validation). Inspect the worker output and retry.",
+            file=sys.stderr,
+        )
         return 2
     evidence.update(metadata)
     if args.render_output:
@@ -507,8 +535,12 @@ def main():
             if args.output
             else None
         )
-    except (ValueError, RecursionError):
-        print("Gazebo returned invalid evidence.", file=sys.stderr)
+    except (ValueError, RecursionError) as exc:
+        print(
+            f"Gazebo returned invalid evidence (could not serialize evidence JSON: {exc}). "
+            "Re-run with fewer --steps or inspect the worker output.",
+            file=sys.stderr,
+        )
         return 2
     if args.output and full_json is not None:
 
@@ -557,9 +589,10 @@ def main():
         except TimeoutError:
             cleaning_up_write = True
             _ignore_write_signals()
+            next_timeout = max(120, math.ceil(args.timeout) * 2)
             print(
                 f"Gazebo exceeded {args.timeout:g}s while writing evidence to {args.output}. "
-                "Try --timeout 120.",
+                f"Try --timeout {next_timeout}.",
                 file=sys.stderr,
             )
             return 124

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import errno
+import itertools
 import json
 import math
 import os
@@ -992,14 +993,38 @@ def _probe_mass_inertia(radius_raw, density_raw) -> tuple[float, float] | None:
     return mass, inertia
 
 
+def _list_snapshot(
+    value: object, *, exact_len: int | None = None, min_len: int = 0
+) -> list | None:
+    """Validate ``value`` is a ``list`` and reject lying-``__len__`` subclasses."""
+    if not isinstance(value, list):
+        return None
+    if type(value) is list:
+        n = len(value)
+        if exact_len is not None and n != exact_len:
+            return None
+        if n < min_len:
+            return None
+        return value
+    if exact_len is not None:
+        items = list(itertools.islice(value, exact_len + 1))
+        if len(items) != exact_len or len(value) != exact_len:
+            return None
+        return items
+    n = len(value)
+    if n < min_len:
+        return None
+    items = list(itertools.islice(value, n + 1))
+    if len(items) != n:
+        return None
+    return items
+
+
 def _vec3_problem(value, label: str, *, positive: bool = False) -> str | None:
-    if (
-        not isinstance(value, list)
-        or len(value) != 3
-        or not all(_finite_number(item) for item in value)
-    ):
+    items = _list_snapshot(value, exact_len=3)
+    if items is None or not all(_finite_number(item) for item in items):
         return f"{label} must be a list of 3 finite numbers"
-    if positive and any(item <= 0 for item in value):
+    if positive and any(item <= 0 for item in items):
         return f"{label} values must be positive"
     return None
 
@@ -2451,13 +2476,10 @@ def _world_04_geometry_problem(geometry: dict, wall_height: float) -> str | None
 
 
 def _interval_problem(value, label: str) -> str | None:
-    if (
-        not isinstance(value, list)
-        or len(value) != 2
-        or not all(_finite_number(item) for item in value)
-    ):
+    items = _list_snapshot(value, exact_len=2)
+    if items is None or not all(_finite_number(item) for item in items):
         return f"{label} must be a list of 2 finite numbers"
-    lo, hi = float(value[0]), float(value[1])
+    lo, hi = float(items[0]), float(items[1])
     if lo >= hi:
         return f"{label} must be strictly increasing"
     if not (math.isfinite(hi - lo) and math.isfinite(lo + hi)):
@@ -2480,15 +2502,16 @@ def _places_problem(
     wall_height: float | None = None,
     reserved_names: set[str] | None = None,
 ) -> str | None:
-    if not isinstance(places, list):
+    places_items = _list_snapshot(places)
+    if places_items is None:
         return "places must be a list"
-    if not places:
+    if not places_items:
         return "places must be a non-empty list"
     if allow_z and wall_height is None:
         raise ValueError("wall_height is required when allow_z is True")
     key_map = WORLD_04_PLACE_KEYS if allow_z else PLACE_KEYS
     seen_names: set[str] = set()
-    for place in places:
+    for place in places_items:
         if not isinstance(place, dict):
             return "place item must be an object"
         name = place.get("name")
@@ -2541,8 +2564,8 @@ def _places_problem(
             if not _finite_number(place.get("yaw_deg")):
                 return f"place {name!r} yaw_deg {_safe_repr(place.get('yaw_deg'))}"
         elif kind == "segment":
-            pts = place.get("points")
-            if not isinstance(pts, list) or len(pts) != 2:
+            pts = _list_snapshot(place.get("points"), exact_len=2)
+            if pts is None:
                 return f"place {name!r} points must have 2 points"
             for idx, pt in enumerate(pts):
                 problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
@@ -2568,8 +2591,8 @@ def _places_problem(
                 if problem:
                     return problem
         elif kind == "polyline":
-            pts = place.get("points")
-            if not isinstance(pts, list) or len(pts) < 2:
+            pts = _list_snapshot(place.get("points"), min_len=2)
+            if pts is None:
                 return f"place {name!r} points must have at least 2 points"
             for idx, pt in enumerate(pts):
                 problem = _vec3_problem(pt, f"place {name!r} points[{idx}]")
@@ -2583,12 +2606,12 @@ def _places_problem(
                     if problem:
                         return problem
     seen_links: set[str] = set()
-    for marker, _, _ in place_points({"places": places}):
+    for marker, _, _ in place_points({"places": places_items}):
         lname = link_name(marker)
         if lname in seen_links:
             return f"place link name {lname!r} is duplicated"
         seen_links.add(lname)
-    for place in places:
+    for place in places_items:
         if place["type"] == "region":
             lname = f"region-visual--{place['name']}"
             if lname in seen_links:
@@ -2667,8 +2690,8 @@ def supported(world: dict, extension: dict) -> None:
                         raise Unsupported(
                             fid, ver, f"dimensions.{dim_key} {_safe_repr(dim_val)}"
                         )
-        geometries = world.get("geometry")
-        if not isinstance(geometries, list) or not geometries:
+        geometries = _list_snapshot(world.get("geometry"), min_len=1)
+        if geometries is None:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
         seen_names: set[str] = set()
         compiled_names: set[str] = set()
@@ -2714,8 +2737,8 @@ def supported(world: dict, extension: dict) -> None:
         if problem:
             raise Unsupported(fid, ver, problem)
     else:
-        geometries = world.get("geometry")
-        if not isinstance(geometries, list) or not geometries:
+        geometries = _list_snapshot(world.get("geometry"), min_len=1)
+        if geometries is None:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
         seen_names = set()
         for geometry in geometries:
@@ -2824,11 +2847,8 @@ def supported(world: dict, extension: dict) -> None:
             fid, ver, f"extension physics.max_step_size {_safe_repr(step)}"
         )
     gravity = extension["physics"].get("gravity")
-    if not (
-        isinstance(gravity, list)
-        and len(gravity) == 3
-        and all(_finite_number(v) for v in gravity)
-    ):
+    gravity_items = _list_snapshot(gravity, exact_len=3)
+    if gravity_items is None or not all(_finite_number(v) for v in gravity_items):
         raise Unsupported(fid, ver, f"extension physics.gravity {_safe_repr(gravity)}")
     engine = extension["physics"].get("engine")
     if type(engine) is not str or engine not in ENGINES:
@@ -2867,17 +2887,15 @@ def _boundaries_problem(value) -> str | None:
     unknown = _first_unknown_key(value, {"vertices", "edges"})
     if unknown is not None:
         return f"boundaries has an unknown field {_safe_repr(unknown)}"
-    vertices, edges = value.get("vertices"), value.get("edges")
-    if not isinstance(vertices, list) or not isinstance(edges, list):
+    vertices = _list_snapshot(value.get("vertices"))
+    edges = _list_snapshot(value.get("edges"))
+    if vertices is None or edges is None:
         return "boundaries vertices and edges must be lists"
     if len(vertices) < 3:
         return "boundaries vertices must have at least 3 points"
     for index, vertex in enumerate(vertices):
-        if not (
-            isinstance(vertex, list)
-            and len(vertex) == 2
-            and all(_finite_number(n) for n in vertex)
-        ):
+        vertex_items = _list_snapshot(vertex, exact_len=2)
+        if vertex_items is None or not all(_finite_number(n) for n in vertex_items):
             return f"boundaries vertices[{index}] must be a list of 2 finite numbers"
     if len(edges) != len(vertices):
         return "boundaries must have one edge per vertex"
@@ -2901,11 +2919,11 @@ def _boundaries_problem(value) -> str | None:
 
 def _traversals_problem(world: dict) -> str | None:
     """Why ``traversals`` is malformed or references unknown places, or None."""
-    traversals = world.get("traversals")
-    if not isinstance(traversals, list) or not traversals:
+    traversals = _list_snapshot(world.get("traversals"), min_len=1)
+    if traversals is None:
         return "traversals must be a non-empty list"
-    raw_places = world.get("places", [])
-    if not isinstance(raw_places, list):
+    raw_places = _list_snapshot(world.get("places", []))
+    if raw_places is None:
         return "places must be a list"
     places = {
         place["name"]: place.get("type")
@@ -2946,8 +2964,12 @@ def _traversals_problem(world: dict) -> str | None:
     return None
 
 
+def _no_neg_zero(value):
+    return 0.0 if type(value) is float and value == 0.0 else value
+
+
 def _v(values) -> str:
-    return " ".join(repr(float(v)) for v in values)
+    return " ".join(repr(0.0 if (f := float(v)) == 0.0 else f) for v in values)
 
 
 def _pose(xyz, yaw_deg=0.0) -> str:
@@ -2958,7 +2980,8 @@ def _pose(xyz, yaw_deg=0.0) -> str:
 
 
 def _pose_rpy(xyz, rpy: tuple[float, float, float]) -> str:
-    return f"{_v(xyz)} {rpy[0]!r} {rpy[1]!r} {rpy[2]!r}"
+    r, p, y = (0.0 if a == 0.0 else a for a in rpy)
+    return f"{_v(xyz)} {r!r} {p!r} {y!r}"
 
 
 def place_points(world: dict) -> list[tuple[str, list[float], float | None]]:
@@ -3002,23 +3025,18 @@ def to_sdf(
         _require_sha256(sha256)
     supported(world, extension)
     physics, surface_values = extension["physics"], extension["surface"]
-    min_depth = (
-        0.0
-        if type(surface_values["min_depth"]) is float
-        and surface_values["min_depth"] == 0.0
-        else surface_values["min_depth"]
-    )
-    soft_cfm = (
-        0.0
-        if type(surface_values["soft_cfm"]) is float
-        and surface_values["soft_cfm"] == 0.0
-        else surface_values["soft_cfm"]
-    )
+    min_depth = _no_neg_zero(surface_values["min_depth"])
+    soft_cfm = _no_neg_zero(surface_values["soft_cfm"])
+    mu = _no_neg_zero(surface_values["mu"])
+    mu2 = _no_neg_zero(surface_values["mu2"])
+    kp = _no_neg_zero(surface_values["kp"])
+    kd = _no_neg_zero(surface_values["kd"])
+    max_vel = _no_neg_zero(surface_values["max_vel"])
     surface = (
-        f"<surface><friction><ode><mu>{surface_values['mu']}</mu>"
-        f"<mu2>{surface_values['mu2']}</mu2></ode></friction>"
-        f"<contact><ode><kp>{surface_values['kp']}</kp><kd>{surface_values['kd']}</kd>"
-        f"<max_vel>{surface_values['max_vel']}</max_vel>"
+        f"<surface><friction><ode><mu>{mu}</mu>"
+        f"<mu2>{mu2}</mu2></ode></friction>"
+        f"<contact><ode><kp>{kp}</kp><kd>{kd}</kd>"
+        f"<max_vel>{max_vel}</max_vel>"
         f"<min_depth>{min_depth}</min_depth>"
         f"<soft_cfm>{soft_cfm}</soft_cfm></ode>"
         "</contact></surface>"
@@ -3161,10 +3179,13 @@ def to_sdf(
             "<inertial><mass>0.01</mass><inertia><ixx>1e-5</ixx><iyy>1e-5</iyy>"
             "<izz>1e-5</izz></inertia></inertial>"
         )
+        probe_effort = _no_neg_zero(probe_values["effort_limit"])
+        probe_speed = _no_neg_zero(probe_values["max_speed"])
+        probe_mu = _no_neg_zero(probe_values["mu"])
         limit = (
             f"<limit><lower>-1e6</lower><upper>1e6</upper>"
-            f"<effort>{probe_values['effort_limit']}</effort>"
-            f"<velocity>{probe_values['max_speed']}</velocity></limit>"
+            f"<effort>{probe_effort}</effort>"
+            f"<velocity>{probe_speed}</velocity></limit>"
         )
         out += [
             f'    <model name="probe"><pose>{_v(probe_vals)} 0 0 0</pose>',
@@ -3175,10 +3196,10 @@ def to_sdf(
                 "</inertia></inertial>"
                 f'<collision name="collision"><geometry><sphere><radius>{radius}</radius>'
                 "</sphere></geometry>"
-                f"<surface><friction><ode><mu>{probe_values['mu']}</mu>"
-                f"<mu2>{probe_values['mu']}</mu2></ode></friction>"
-                f"<contact><ode><kp>{surface_values['kp']}</kp><kd>{surface_values['kd']}</kd>"
-                f"<max_vel>{surface_values['max_vel']}</max_vel>"
+                f"<surface><friction><ode><mu>{probe_mu}</mu>"
+                f"<mu2>{probe_mu}</mu2></ode></friction>"
+                f"<contact><ode><kp>{kp}</kp><kd>{kd}</kd>"
+                f"<max_vel>{max_vel}</max_vel>"
                 "<min_depth>0</min_depth></ode></contact></surface></collision>"
                 f'<visual name="visual"><geometry><sphere><radius>{radius}</radius></sphere>'
                 "</geometry><material><diffuse>0.95 0.45 0.1 1</diffuse></material></visual>"
@@ -3438,7 +3459,7 @@ def boxes_reached(
 
     Uses the sampled probe centre and the loaded world's axis-aligned boxes
     (rotated pitched ramps therefore use their inflated ``world_aabb()`` bounds;
-    ``GazeboSimulator._contacts()`` and ``compute_collider_contacts()`` use exact
+    ``simulator._contacts()`` and ``compute_collider_contacts()`` use exact
     oriented boxes). Uses the signed sum ``radius + tol`` as the effective reach
     threshold (returning ``[]`` when ``radius + tol < 0``). Validates exact
     numeric inputs and falls back to exact rational arithmetic near the
@@ -3448,6 +3469,7 @@ def boxes_reached(
     if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError("skip must be a collection of box names, not a string or bytes")
     skip_items = skip if isinstance(skip, Collection) else tuple(skip)
+    sample_items = samples if isinstance(samples, Collection) else tuple(samples)
     radius_f = _safe_float(radius) if _number(radius) else None
     tol_f = _safe_float(tol) if _number(tol) else None
     if radius_f is None or tol_f is None:
@@ -3472,7 +3494,7 @@ def boxes_reached(
         box_needs_exact = scalar_needs_exact or any(
             type(v) is int and abs(v) > (1 << 53) for v in (*lo_raw, *hi_raw)
         )
-        for sample in samples:
+        for sample in sample_items:
             centre_pair = _safe_raw_and_float_vec(
                 (sample["x"], sample["y"], sample["z"]), 3
             )

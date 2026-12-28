@@ -3072,3 +3072,127 @@ def test_cli_strict_utf8_and_ascii_line_splitting(monkeypatch):
         lambda *a, **kw: _StaticProc(f"gazebo log line\r\n{valid}\r\n"),
     )
     assert cli.main() == 0
+
+
+def test_cli_timeout_suggestion_scales_and_invalid_evidence_is_specific(
+    monkeypatch, capsys
+):
+    import io
+    import subprocess
+
+    from livingproof_sim_gazebo import cli
+
+    class _StaticProc:
+        pid = 999
+        returncode = 0
+
+        def __init__(self, out):
+            self._out = out
+            self.stdout = io.BytesIO(out if isinstance(out, bytes) else out.encode())
+
+        def communicate(self, timeout=None):
+            return self._out, ""
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    # Clamped identity() check reports 10s limit without suggesting raising --timeout.
+    monkeypatch.setattr(
+        sys, "argv", ["livingproof-sim-gazebo", "--steps", "1", "--timeout", "120"]
+    )
+    monkeypatch.setattr(
+        cli,
+        "identity",
+        lambda _t: (_ for _ in ()).throw(subprocess.TimeoutExpired("gz", 10)),
+    )
+    assert cli.main() == 124
+    err = capsys.readouterr().err
+    assert "10s check limit" in err
+    assert "--timeout 240" not in err
+
+    # Unclamped identity() check below 10s suggests raising --timeout.
+    monkeypatch.setattr(
+        sys, "argv", ["livingproof-sim-gazebo", "--steps", "1", "--timeout", "5"]
+    )
+    assert cli.main() == 124
+    assert "--timeout 120" in capsys.readouterr().err
+
+    # Unclamped worker timeout scales above the caller-supplied --timeout 120.
+    monkeypatch.setattr(
+        sys, "argv", ["livingproof-sim-gazebo", "--steps", "1", "--timeout", "120"]
+    )
+    monkeypatch.setattr(cli, "identity", lambda _t: {"gazebo_version": "8.0.0"})
+
+    class _TimeoutProc:
+        pid = 998
+        returncode = None
+
+        def __init__(self):
+            self.stdout = io.BytesIO(b"")
+
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired("gz", timeout or 120)
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def send_signal(self, _sig):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _TimeoutProc())
+    monkeypatch.setattr(
+        cli,
+        "read_bounded_worker_stdout",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("gz", 120)),
+    )
+    assert cli.main() == 124
+    assert "--timeout 240" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _StaticProc(""))
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"")
+    assert cli.main() == 2
+    assert "no JSON output" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        cli.subprocess, "Popen", lambda *a, **kw: _StaticProc("{bad json\n")
+    )
+    monkeypatch.setattr(
+        cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"{bad json\n"
+    )
+    assert cli.main() == 2
+    assert "malformed JSON" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _StaticProc("{}\n"))
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"{}\n")
+    assert cli.main() == 2
+    assert "timestep/time" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "Popen",
+        lambda *a, **kw: _StaticProc(b"\xff\n"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "read_bounded_worker_stdout",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+        ),
+    )
+    assert cli.main() == 2
+    assert "unreadable or exceeded limit" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"{}\n")
+    monkeypatch.setattr(cli, "_validate_evidence", lambda *_a: True)
+    monkeypatch.setattr(
+        cli.json, "dumps", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad"))
+    )
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _StaticProc("{}\n"))
+    assert cli.main() == 2
+    assert "could not serialize evidence JSON" in capsys.readouterr().err
