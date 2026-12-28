@@ -245,7 +245,7 @@ def main():
                     stderr_tail = stderr_raw[-512:].strip()
                 else:
                     stderr_tail = ""
-                stderr_tail = stderr_tail.rstrip(".").strip()
+                stderr_tail = stderr_tail.rstrip(". \t\r\n")
                 if stderr_tail:
                     detail = f"{detail}: {stderr_tail}"
                 print(

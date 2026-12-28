@@ -2979,7 +2979,7 @@ def test_cli_strict_utf8_and_ascii_line_splitting(monkeypatch):
         "run",
         lambda *_a, **_kw: types.SimpleNamespace(stdout=b""),
     )
-    with pytest.raises(IndexError):
+    with pytest.raises(ValueError, match="produced no version output"):
         cli.identity(timeout=5)
 
     # Invalid UTF-8 bytes from `gz sim --version` surface as UnicodeDecodeError -> exit 2.
@@ -3964,6 +3964,8 @@ def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
     import pytest
 
     from livingproof_sim_gazebo import cli, render
+
+    monkeypatch.setattr(cli, "current_version", lambda _c: ("0.0.0", "0.0.0", "dev"))
 
     # 1. CalledProcessError surfaces bounded stderr tail with single punctuation.
     def _fail_bytes(*_a, **_kw):

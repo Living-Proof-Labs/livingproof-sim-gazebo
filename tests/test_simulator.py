@@ -4402,7 +4402,7 @@ def test_robot_control_falsy_non_mappings_and_mapping_snapshots(
                 )
 
     # Mutating Mapping returned from robot.control() cannot bypass validate_targets().
-    valid_act = minimal_robot_model["actuators"][0]["name"]
+    valid_act = minimal_robot_model["actuators"][0]
 
     class _FlipTargets(Mapping):
         def __init__(self, first, second):
