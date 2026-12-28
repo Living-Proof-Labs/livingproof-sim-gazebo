@@ -168,12 +168,6 @@ def compute_actuator_force(
         if not math.isfinite(kv):
             raise ValueError(f"Actuator {aname!r} requires finite kv, got {kv!r}.")
         raw = kv * (u - gear * vel)
-        if math.isnan(raw):
-            exact_raw = Fraction(kv) * (Fraction(u) - Fraction(gear) * Fraction(vel))
-            try:
-                raw = float(exact_raw)
-            except OverflowError:
-                raw = math.inf if exact_raw > 0 else -math.inf
     else:
         kp = _float_or_value_error(
             actuator["kp"], f"Actuator {aname!r} requires finite kp"
@@ -186,14 +180,6 @@ def compute_actuator_force(
                 f"Actuator {aname!r} requires finite kp/kv, got kp={kp!r}, kv={kv!r}."
             )
         raw = kp * (u - gear * pos) - kv * (gear * vel)
-        if math.isnan(raw):
-            exact_raw = Fraction(kp) * (
-                Fraction(u) - Fraction(gear) * Fraction(pos)
-            ) - Fraction(kv) * (Fraction(gear) * Fraction(vel))
-            try:
-                raw = float(exact_raw)
-            except OverflowError:
-                raw = math.inf if exact_raw > 0 else -math.inf
     if math.isnan(raw):
         raise ValueError(f"Actuator {aname!r} produced non-finite force ({raw!r}).")
     force = raw
@@ -215,7 +201,7 @@ def compute_actuator_force(
                 f"Actuator {aname!r} requires finite ordered forcerange, got {(f_lo, f_hi)!r}."
             )
         force = max(f_lo, min(f_hi, force))
-    force = 0.0 if gear == 0.0 else gear * force
+    force = gear * force
     if not math.isfinite(force):
         raise ValueError(f"Actuator {aname!r} produced non-finite torque ({force!r}).")
     return force
@@ -5258,9 +5244,10 @@ class ScreencastRecorder:
                     self._encoder.encode(saved, late_time_s)
             if not self._encoder.frames:
                 if attempted_paused_run and not paused_server_started:
+                    frame_label = "start-pose frame" if self._ticks == 0 else "frame"
                     raise _CategorizedWorkerError(
                         "Gazebo server.run() returned False before rendering "
-                        "start-pose frame",
+                        f"{frame_label}",
                         category="server_run_failed",
                     )
                 raise _CategorizedWorkerError(

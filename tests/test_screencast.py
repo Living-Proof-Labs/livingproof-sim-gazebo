@@ -7415,7 +7415,9 @@ def test_media_dir_nul_and_add_camera_start_validation():
     assert "screencast_camera" in ok_sdf
 
 
-def test_finish_ticks_nonzero_paused_fallback_and_json_before_capture(tmp_path):
+def test_finish_ticks_nonzero_paused_fallback_and_json_before_capture(
+    monkeypatch, tmp_path
+):
     """finish() runs a paused render when ticks >= 1 and no frame arrived yet; run_command_loop checks JSON before capture."""
     import io
     import json
@@ -7455,24 +7457,36 @@ def test_finish_ticks_nonzero_paused_fallback_and_json_before_capture(tmp_path):
     calls = []
 
     class _Server:
-        def __init__(self, frame_slot):
+        def __init__(self, frame_slot, ok=True):
             self._frame_slot = frame_slot
+            self._ok = ok
 
         def run(self, blocking, iterations, paused):
             calls.append((blocking, iterations, paused))
-            self._frame_slot[0] = (0.02, b"frame")
-            return True
+            if self._ok:
+                self._frame_slot[0] = (0.02, b"frame")
+            return self._ok
 
     # Frame missing after tick 1 -> paused render runs once and succeeds.
     slot = [None]
     rec_missing = _make_rec(lambda: slot[0])
     assert rec_missing.finish(server=_Server(slot)) is True
+    assert rec_missing._encoder.frames == 1
+    assert calls == [(False, 0, True)]
+
+    # Paused render returning False after tick 1 fails immediately as server_run_failed.
+    calls.clear()
+    rec_false = _make_rec(lambda: None)
+    with pytest.raises(RuntimeError, match="before rendering frame") as exc_info:
+        rec_false.finish(server=_Server([None], ok=False))
+    assert exc_info.value.category == "server_run_failed"
     assert calls == [(False, 0, True)]
 
     # Frame already present after tick 1 -> paused render is skipped.
     calls.clear()
     rec_present = _make_rec(lambda: (0.02, b"frame"))
     assert rec_present.finish(server=_Server([None])) is False
+    assert rec_present._encoder.frames == 1
     assert calls == []
 
     # run_command_loop rejects non-finite snapshots before calling cast.after_step.
@@ -7489,11 +7503,7 @@ def test_finish_ticks_nonzero_paused_fallback_and_json_before_capture(tmp_path):
         "error": None,
         "error_category": None,
     }
-    orig_step = rw.step_control_period
-    rw.step_control_period = lambda *_a: {"bad": float("inf")}
-    try:
-        with pytest.raises(SystemExit):
-            rw.run_command_loop(stdin, stdout, None, state, 1, cast=cast)
-    finally:
-        rw.step_control_period = orig_step
+    monkeypatch.setattr(rw, "step_control_period", lambda *_a: {"bad": float("inf")})
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(stdin, stdout, None, state, 1, cast=cast)
     assert captured == []

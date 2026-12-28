@@ -2747,7 +2747,14 @@ def translate_robot(
         "local_quat": [1.0, 0.0, 0.0, 0.0],
     }
 
-    requested_sensor_set = set(robot_model["sensors"])
+    requested_sensor_set: set[str] = set()
+    for sname in robot_model["sensors"]:
+        if sname in requested_sensor_set:
+            raise ContractValidationError(
+                f"duplicate sensor {sname!r} in robot_model.",
+                key="robot_model",
+            )
+        requested_sensor_set.add(sname)
     seen_sensor_names: set[str] = set()
     sensors_by_name: dict[str, dict[str, Any]] = {}
     for sensor_block in root.findall("sensor"):
@@ -2870,14 +2877,7 @@ def translate_robot(
                     sensors_by_name[sname] = rf_entry
 
     requested_sensors: list[dict[str, Any]] = []
-    seen_requested_sensors: set[str] = set()
     for sname in robot_model["sensors"]:
-        if sname in seen_requested_sensors:
-            raise ContractValidationError(
-                f"duplicate sensor {sname!r} in robot_model.",
-                key="robot_model",
-            )
-        seen_requested_sensors.add(sname)
         if sname not in sensors_by_name:
             raise ContractValidationError(
                 f"sensor {sname!r} not found or unsupported in MJCF {model_path}.",
