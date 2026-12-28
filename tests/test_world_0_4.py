@@ -22044,10 +22044,11 @@ def test_sdf_check_bare_cr_and_safe_vec_exact_numbers(tmp_path, monkeypatch):
     class _MyInt(int):
         pass
 
-    # _safe_float preserves numeric-string scalar conversion.
+    # _safe_float and default _safe_vec preserve numeric-string conversion
+    # (pinned by ray_box_distance tests at line 4787).
     assert realization._safe_float("1.0") == 1.0
+    assert realization._safe_vec(["1.0", 0.0, 0.0], 3) == (1.0, 0.0, 0.0)
 
-    unit_box = {"centre": [0.0, 0.0, 0.0], "size": [1.0, 1.0, 1.0]}
     for bad_scalar in (
         "1.05",
         Decimal("1.05"),
@@ -22055,21 +22056,7 @@ def test_sdf_check_bare_cr_and_safe_vec_exact_numbers(tmp_path, monkeypatch):
         _MyFloat(0.1),
         _MyInt(1),
     ):
-        assert realization._safe_vec([bad_scalar, 0.0, 0.0], 3) is None
-        assert math.isnan(
-            realization.point_box_signed_distance([bad_scalar, 0.0, 0.0], unit_box)
-        )
-        assert math.isnan(
-            realization.segment_box_distance(
-                [bad_scalar, 0.0, 0.0], [2.0, 0.0, 0.0], unit_box
-            )
-        )
-        assert (
-            realization.ray_box_distance(
-                [bad_scalar, 0.0, 0.0], [-1.0, 0.0, 0.0], unit_box
-            )
-            is None
-        )
+        assert realization._safe_vec([bad_scalar, 0.0, 0.0], 3, exact=True) is None
         assert (
             realization.boxes_reached(
                 [{"x": bad_scalar, "y": 0.5, "z": 0.5}],

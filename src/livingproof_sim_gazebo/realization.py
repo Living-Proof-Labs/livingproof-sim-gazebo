@@ -1320,8 +1320,13 @@ def _safe_float(value: object) -> float | None:
     return out if math.isfinite(out) else None
 
 
-def _safe_vec(value: object, length: int) -> tuple[float, ...] | None:
-    """Return ``length`` finite floats, rejecting strings, bytes, ranges, and non-numbers."""
+def _safe_vec(
+    value: object, length: int, *, exact: bool = False
+) -> tuple[float, ...] | None:
+    """Return ``length`` finite floats, rejecting strings, bytes, and ranges.
+
+    When ``exact=True``, each element must also be an exact ``int`` or ``float``.
+    """
     if (
         not isinstance(value, Sequence)
         or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
@@ -1330,7 +1335,7 @@ def _safe_vec(value: object, length: int) -> tuple[float, ...] | None:
         return None
     out: list[float] = []
     for v in value:
-        if not _number(v):
+        if exact and not _number(v):
             return None
         fval = _safe_float(v)
         if fval is None:
@@ -3409,8 +3414,8 @@ def boxes_reached(
     for name, box in boxes.items():
         if name in skip_items:
             continue
-        lo_vals = _safe_vec(box["min"], 3)
-        hi_vals = _safe_vec(box["max"], 3)
+        lo_vals = _safe_vec(box["min"], 3, exact=True)
+        hi_vals = _safe_vec(box["max"], 3, exact=True)
         if lo_vals is None or hi_vals is None:
             continue
         lo: tuple[float, float, float] = lo_vals  # type: ignore[assignment]
@@ -3418,7 +3423,9 @@ def boxes_reached(
         if any(lo[i] > hi[i] for i in range(3)):
             continue
         for sample in samples:
-            centre_vals = _safe_vec((sample["x"], sample["y"], sample["z"]), 3)
+            centre_vals = _safe_vec(
+                (sample["x"], sample["y"], sample["z"]), 3, exact=True
+            )
             if centre_vals is None:
                 continue
             centre: tuple[float, float, float] = centre_vals  # type: ignore[assignment]
