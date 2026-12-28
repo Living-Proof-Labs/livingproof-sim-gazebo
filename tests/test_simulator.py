@@ -4260,8 +4260,6 @@ def test_run_with_robot_reuses_validated_world_snapshot(monkeypatch):
 
 
 def test_start_pose_rejects_str_subclass_type():
-    from livingproof_sim.errors import ContractValidationError
-
     from livingproof_sim_gazebo import simulator as sim_mod
 
     class _AlwaysEqualStr(str):
