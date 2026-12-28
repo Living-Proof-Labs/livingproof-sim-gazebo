@@ -1335,6 +1335,8 @@ def _safe_vec(
         return None
     out: list[float] = []
     for v in value:
+        if len(out) == length:
+            return None
         if exact and not _number(v):
             return None
         fval = _safe_float(v)
@@ -1344,6 +1346,33 @@ def _safe_vec(
     if len(out) != length:
         return None
     return tuple(out)
+
+
+def _safe_raw_and_float_vec(
+    value: object, length: int
+) -> tuple[tuple[int | float, ...], tuple[float, ...]] | None:
+    """Return exact raw ``int``/``float`` values and finite float values in one pass."""
+    if (
+        not isinstance(value, Sequence)
+        or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
+        or len(value) != length
+    ):
+        return None
+    raw_out: list[int | float] = []
+    float_out: list[float] = []
+    for v in value:
+        if len(raw_out) == length:
+            return None
+        if not _number(v):
+            return None
+        fval = _safe_float(v)
+        if fval is None:
+            return None
+        raw_out.append(v)
+        float_out.append(fval)
+    if len(raw_out) != length:
+        return None
+    return tuple(raw_out), tuple(float_out)
 
 
 def point_box_distance(
@@ -3118,16 +3147,7 @@ def to_sdf(
         )
     out.append("    </model>")
     if probe is not None:
-        if (
-            not isinstance(probe, Sequence)
-            or isinstance(probe, (str, UserString, bytes, bytearray, memoryview, range))
-            or len(probe) != 3
-            or not all(_number(item) for item in probe)
-        ):
-            raise ValueError(
-                f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
-            )
-        probe_vals = _safe_vec(probe, 3)
+        probe_vals = _safe_vec(probe, 3, exact=True)
         if probe_vals is None:
             raise ValueError(
                 f"probe must be a sequence of 3 finite numbers, got {_safe_repr(probe)}"
@@ -3209,10 +3229,29 @@ def sdf_check(path: Path) -> dict:
     stripped_lines = [line.strip(" \t") for line in all_lines]
     has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
     has_error = any(
-        part in ("Invalid", "Invalid.", "Error")
-        or part.startswith(("Error:", "Error [", "Error ", "Error\t"))
+        part in ("Invalid", "Invalid.", "Error", "Error.")
+        or part.startswith(
+            (
+                "Error:",
+                "Error [",
+                "Error[",
+                "Error(",
+                "Error. ",
+                "Error.\t",
+                "Error ",
+                "Error\t",
+                "Invalid:",
+                "Invalid [",
+                "Invalid[",
+                "Invalid(",
+                "Invalid. ",
+                "Invalid.\t",
+                "Invalid ",
+                "Invalid\t",
+            )
+        )
         for line in all_lines
-        for part in (segment.strip(" \t") for segment in line.split("\r"))
+        for part in (segment.strip(" \t") for segment in re.split(r"[\r\v\f]", line))
     )
     raw_text = done.stdout + done.stderr
     text = raw_text.strip(" \t\r\n")
@@ -3371,9 +3410,9 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
 
 
 def _aabb_within_tol_exact(
-    centre: tuple[float, float, float],
-    lo: tuple[float, float, float],
-    hi: tuple[float, float, float],
+    centre: tuple[int | float, int | float, int | float],
+    lo: tuple[int | float, int | float, int | float],
+    hi: tuple[int | float, int | float, int | float],
     radius: float,
     tol: float,
 ) -> bool:
@@ -3400,8 +3439,11 @@ def boxes_reached(
     Uses the sampled probe centre and the loaded world's axis-aligned boxes
     (rotated pitched ramps therefore use their inflated ``world_aabb()`` bounds;
     ``GazeboSimulator._contacts()`` and ``compute_collider_contacts()`` use exact
-    oriented boxes). Validates numeric inputs and falls back to exact rational
-    arithmetic near the tolerance boundary, on subnormals, or on overflow.
+    oriented boxes). Uses the signed sum ``radius + tol`` as the effective reach
+    threshold (returning ``[]`` when ``radius + tol < 0``). Validates exact
+    numeric inputs and falls back to exact rational arithmetic near the
+    tolerance boundary, for exact integers above ``2**53``, on subnormals, or on
+    overflow.
     """
     if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError("skip must be a collection of box names, not a string or bytes")
@@ -3410,30 +3452,46 @@ def boxes_reached(
     tol_f = _safe_float(tol) if _number(tol) else None
     if radius_f is None or tol_f is None:
         return []
+    scalar_needs_exact = (type(radius) is int and abs(radius) > (1 << 53)) or (
+        type(tol) is int and abs(tol) > (1 << 53)
+    )
     hit = set()
     for name, box in boxes.items():
         if name in skip_items:
             continue
-        lo_vals = _safe_vec(box["min"], 3, exact=True)
-        hi_vals = _safe_vec(box["max"], 3, exact=True)
-        if lo_vals is None or hi_vals is None:
+        lo_pair = _safe_raw_and_float_vec(box["min"], 3)
+        hi_pair = _safe_raw_and_float_vec(box["max"], 3)
+        if lo_pair is None or hi_pair is None:
             continue
-        lo: tuple[float, float, float] = lo_vals  # type: ignore[assignment]
-        hi: tuple[float, float, float] = hi_vals  # type: ignore[assignment]
-        if any(lo[i] > hi[i] for i in range(3)):
+        lo_raw: tuple[int | float, int | float, int | float] = lo_pair[0]  # type: ignore[assignment]
+        lo: tuple[float, float, float] = lo_pair[1]  # type: ignore[assignment]
+        hi_raw: tuple[int | float, int | float, int | float] = hi_pair[0]  # type: ignore[assignment]
+        hi: tuple[float, float, float] = hi_pair[1]  # type: ignore[assignment]
+        if any(lo_raw[i] > hi_raw[i] for i in range(3)):
             continue
+        box_needs_exact = scalar_needs_exact or any(
+            type(v) is int and abs(v) > (1 << 53) for v in (*lo_raw, *hi_raw)
+        )
         for sample in samples:
-            centre_vals = _safe_vec(
-                (sample["x"], sample["y"], sample["z"]), 3, exact=True
+            centre_pair = _safe_raw_and_float_vec(
+                (sample["x"], sample["y"], sample["z"]), 3
             )
-            if centre_vals is None:
+            if centre_pair is None:
                 continue
-            centre: tuple[float, float, float] = centre_vals  # type: ignore[assignment]
+            centre_raw: tuple[int | float, int | float, int | float] = centre_pair[0]  # type: ignore[assignment]
+            centre: tuple[float, float, float] = centre_pair[1]  # type: ignore[assignment]
+            if box_needs_exact or any(
+                type(v) is int and abs(v) > (1 << 53) for v in centre_raw
+            ):
+                if _aabb_within_tol_exact(centre_raw, lo_raw, hi_raw, radius, tol):
+                    hit.add(name)
+                    break
+                continue
             lo_diffs = tuple(lo[i] - centre[i] for i in range(3))
             hi_diffs = tuple(centre[i] - hi[i] for i in range(3))
             excess = tuple(max(lo_diffs[i], 0.0, hi_diffs[i]) for i in range(3))
             if not all(math.isfinite(v) for v in (*lo_diffs, *hi_diffs, *excess)):
-                if _aabb_within_tol_exact(centre, lo, hi, radius_f, tol_f):
+                if _aabb_within_tol_exact(centre_raw, lo_raw, hi_raw, radius, tol):
                     hit.add(name)
                     break
                 continue
@@ -3465,7 +3523,7 @@ def boxes_reached(
                 )
                 or abs(margin) <= guard
             ):
-                if _aabb_within_tol_exact(centre, lo, hi, radius_f, tol_f):
+                if _aabb_within_tol_exact(centre_raw, lo_raw, hi_raw, radius, tol):
                     hit.add(name)
                     break
                 continue

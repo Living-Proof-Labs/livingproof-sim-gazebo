@@ -20,6 +20,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import io
+import itertools
 import math
 import os
 import re
@@ -29,6 +30,8 @@ import stat
 import tempfile
 import threading
 import time
+from collections import UserString
+from collections.abc import Sequence
 from contextlib import suppress
 from fractions import Fraction
 from pathlib import Path
@@ -121,6 +124,8 @@ def media_dir(raw: Any) -> Path | None:
         raise ValueError("setup config 'media_dir' must be a directory path.") from exc
     if not isinstance(raw_path, str) or not raw_path:
         raise ValueError("setup config 'media_dir' must be a directory path.")
+    if "\x00" in raw_path:
+        raise ValueError("setup config 'media_dir' must not contain NUL bytes.")
     path = Path(raw_path)
     if not path.is_dir():
         raise ValueError(f"setup config 'media_dir' {raw!r} is not a directory.")
@@ -160,21 +165,30 @@ def add_camera(
         camera = camera.replace("</clip>", "</clip>" + save, 1)
     if start is not None:
         coords: list[float] = []
-        valid_start = len(start) == 3
+        valid_start = (
+            isinstance(start, Sequence)
+            and not isinstance(
+                start, (str, UserString, bytes, bytearray, memoryview, range)
+            )
+            and len(start) == 3
+        )
         if valid_start:
-            for v in start:
-                if isinstance(v, bool) or not isinstance(v, (int, float)):
-                    valid_start = False
-                    break
-                try:
-                    fv = float(v)
-                except OverflowError:
-                    valid_start = False
-                    break
-                if not math.isfinite(fv):
-                    valid_start = False
-                    break
-                coords.append(fv)
+            raw_start = tuple(itertools.islice(start, 4))
+            valid_start = len(raw_start) == 3
+            if valid_start:
+                for v in raw_start:
+                    if type(v) not in (int, float):
+                        valid_start = False
+                        break
+                    try:
+                        fv = float(v)
+                    except OverflowError:
+                        valid_start = False
+                        break
+                    if not math.isfinite(fv):
+                        valid_start = False
+                        break
+                    coords.append(fv)
         if not valid_start:
             raise ValueError(
                 f"screencast camera start must be 3 finite numbers, got {start!r}"

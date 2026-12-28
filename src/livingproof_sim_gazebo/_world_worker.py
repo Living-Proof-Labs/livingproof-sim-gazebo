@@ -384,7 +384,9 @@ def reset_main(path, scenario):
             f"expected 5 world readback steps, got {state['before_ticks']}"
         )
     if "before" not in state:
-        raise RuntimeError("loaded world returned no bounding boxes")
+        raise RuntimeError(
+            "loaded world readback failed (missing boxes, poses, or gravity)"
+        )
     if "probe" not in state["before"]:
         raise RuntimeError("loaded world returned no probe pose")
     before_probe = state["before"]["probe"]
@@ -754,7 +756,9 @@ def main():
                     f"expected {steps} readback steps, got {state['post_steps']}"
                 )
             if state["read"] is None:
-                raise RuntimeError("loaded world returned no bounding boxes")
+                raise RuntimeError(
+                    "loaded world readback failed (missing boxes, poses, or gravity)"
+                )
             print(json.dumps(state["read"], allow_nan=False))
             return
         expected_samples = steps // stride

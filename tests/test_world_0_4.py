@@ -11450,7 +11450,7 @@ def test_world_worker_validates_inputs_and_reset_drive_guards(
             )
             return json.loads(capsys.readouterr().out)
 
-        with pytest.raises(RuntimeError, match="no bounding boxes"):
+        with pytest.raises(RuntimeError, match="loaded world readback failed"):
             _run_reset([None], [])
         with pytest.raises(RuntimeError, match="no probe pose"):
             _run_reset([{"boxes": {}}], [])
@@ -22106,3 +22106,139 @@ def test_sdf_check_bare_cr_and_safe_vec_exact_numbers(tmp_path, monkeypatch):
     assert realization._safe_vec(mut, 3) == (1.0, 1.0, 1.0)
     # 3 values plus the idx=3 IndexError sentinel terminating Sequence.__iter__.
     assert mut.calls == 4
+
+
+def test_sdf_check_prefixes_probe_single_pass_and_boxes_reached_exact_ints(
+    tmp_path, monkeypatch
+):
+    """Guard extended sdf_check errors, single-pass to_sdf probe, and >2**53 ints."""
+    import subprocess
+    from collections.abc import Sequence
+
+    sdf_file = tmp_path / "w.sdf"
+    sdf_file.write_text("<sdf/>", encoding="utf-8")
+    for stdout, stderr in (
+        ("Valid.\nInvalid: bad\n", ""),
+        ("Valid.\nInvalid SDF\n", ""),
+        ("Valid.\nInvalid [foo]: bar\n", ""),
+        ("Valid.\nInvalid[foo]: bar\n", ""),
+        ("Valid.\nInvalid(1): bar\n", ""),
+        ("Valid.\nInvalid\tbar\n", ""),
+        ("Valid.\nError[Parser]: bad\n", ""),
+        ("Valid.\nError(1): bad\n", ""),
+        ("Valid.\nError.\n", ""),
+        ("Valid.\nError. bad\n", ""),
+        ("Valid.\nInvalid. bad\n", ""),
+        ("Valid.\n", "\x0cError: bad\n"),
+        ("Valid.\n", "\x0bInvalid: bad\n"),
+    ):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _o=stdout, _e=stderr, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_o, stderr=_e
+            ),
+        )
+        assert realization.sdf_check(sdf_file)["status"] == "FAIL"
+
+    for stdout, stderr in (
+        ("Valid.\n", ""),
+        ("Valid.\n", "Warning [Model.cc:1] minor\n"),
+        ("Valid.\n", "Invalidity note ignored\n"),
+    ):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _o=stdout, _e=stderr, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_o, stderr=_e
+            ),
+        )
+        assert realization.sdf_check(sdf_file)["status"] == "PASS"
+
+    class _MutProbe(Sequence):
+        def __init__(self):
+            self.pass_num = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            if idx >= 3:
+                raise IndexError(idx)
+            if idx == 0:
+                self.pass_num += 1
+            return 0.0 if self.pass_num == 1 else "1.5"
+
+    world = json.loads(
+        (FIXTURES_04 / "coaming-and-thresholds.json").read_text(encoding="utf-8")
+    )
+    ext = realization.default_realization(world["id"], world["content_version"])
+    mut_probe = _MutProbe()
+    sdf = realization.to_sdf(world, ext, probe=mut_probe, sha256="0" * 64)
+    assert '<model name="probe"><pose>0.0 0.0 0.0 0 0 0</pose>' in sdf
+    assert mut_probe.pass_num == 1
+    with pytest.raises(
+        ValueError, match="probe must be a sequence of 3 finite numbers"
+    ):
+        realization.to_sdf(world, ext, probe=["1.5", 0.0, 0.0], sha256="0" * 64)
+
+    big = 1 << 53
+    assert realization.boxes_reached(
+        [{"x": big + 1, "y": 0, "z": 0}],
+        {"i": {"min": [big + 2, -1, -1], "max": [big + 4, 1, 1]}},
+        1.0,
+        0.0,
+    ) == ["i"]
+    assert (
+        realization.boxes_reached(
+            [{"x": big + 1, "y": 0, "z": 0}],
+            {"i": {"min": [big + 3, -1, -1], "max": [big + 4, 1, 1]}},
+            1.0,
+            0.0,
+        )
+        == []
+    )
+    assert (
+        realization.boxes_reached(
+            [{"x": big + 1, "y": 0, "z": 0}],
+            {"inv": {"min": [big + 2, -1, -1], "max": [big + 1, 1, 1]}},
+            10.0,
+            0.0,
+        )
+        == []
+    )
+    assert realization.boxes_reached(
+        [{"x": 0, "y": 0, "z": 0}],
+        {"r": {"min": [big + 1, -1, -1], "max": [big + 2, 1, 1]}},
+        big + 1,
+        0,
+    ) == ["r"]
+    assert (
+        realization.boxes_reached(
+            [{"x": 0, "y": 0, "z": 0}],
+            {"r": {"min": [big + 1, -1, -1], "max": [big + 2, 1, 1]}},
+            big,
+            0,
+        )
+        == []
+    )
+
+    class _LyingSeq(Sequence):
+        def __init__(self):
+            self.calls = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            self.calls += 1
+            if idx >= 1000:
+                raise IndexError(idx)
+            return 1.0
+
+    lying1 = _LyingSeq()
+    assert realization._safe_vec(lying1, 3) is None
+    assert lying1.calls == 4
+    lying2 = _LyingSeq()
+    assert realization._safe_raw_and_float_vec(lying2, 3) is None
+    assert lying2.calls == 4

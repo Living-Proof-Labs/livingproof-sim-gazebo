@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import itertools
 import math
 import os
 import re
@@ -1539,15 +1540,32 @@ def _collect_external_pair_overrides(
     return overrides
 
 
-def _collect_world_excluded_bodies(root: ET.Element) -> set[str]:
-    """Return robot body names excluded from contacts with 'world' via <contact><exclude>."""
+def _collect_world_excluded_bodies(
+    root: ET.Element,
+    all_body_names: set[str] | frozenset[str] = frozenset(),
+) -> set[str]:
+    """Return robot body names excluded from contacts with 'world' via <contact><exclude>.
+
+    Direct callers should pass ``all_body_names`` so padded body names are checked
+    verbatim before whitespace stripping (matching ``_collect_external_pair_overrides``).
+    """
     excluded: set[str] = set()
     for contact_block in root.findall("contact"):
         for exc_el in contact_block.findall("exclude"):
             raw1 = exc_el.get("body1")
             raw2 = exc_el.get("body2")
-            body1 = raw1.strip(_XML_WS) if raw1 is not None else None
-            body2 = raw2.strip(_XML_WS) if raw2 is not None else None
+            if raw1 is None or raw2 is None:
+                continue
+            body1 = (
+                raw1
+                if raw1 in all_body_names or raw1 == "world"
+                else raw1.strip(_XML_WS)
+            )
+            body2 = (
+                raw2
+                if raw2 in all_body_names or raw2 == "world"
+                else raw2.strip(_XML_WS)
+            )
             if body1 == "world" and body2 and body2 != "world":
                 excluded.add(body2)
             elif body2 == "world" and body1 and body1 != "world":
@@ -1801,8 +1819,8 @@ def translate_robot(
         defaults_scoped_history,
     ) = _collect_defaults_with_hierarchy(root)
     worldbodies = root.findall("worldbody")
+    all_world_body_names: set[str] = set()
     if worldbodies:
-        all_world_body_names: set[str] = set()
         for worldbody in worldbodies:
             if worldbody.find(".//frame") is not None:
                 raise ContractValidationError(
@@ -1969,7 +1987,7 @@ def translate_robot(
         non_robot_dynamic_geom_names,
         seen_world_geom_names,
     )
-    world_excluded_bodies = _collect_world_excluded_bodies(root)
+    world_excluded_bodies = _collect_world_excluded_bodies(root, all_world_body_names)
 
     actuator_elements: list[ET.Element] = []
     for act_block in root.findall("actuator"):
@@ -3100,12 +3118,18 @@ def translate_robot(
                 "start_pose must be a 3- or 4-element sequence of finite numbers, "
                 f"got {_safe_repr(start_pose)}."
             )
-        if not all(_number(v) for v in start_pose):
+        start_items = tuple(itertools.islice(start_pose, 5))
+        if len(start_items) not in (3, 4):
+            raise ValueError(
+                "start_pose must be a 3- or 4-element sequence of finite numbers, "
+                f"got {_safe_repr(start_pose)}."
+            )
+        if not all(_number(v) for v in start_items):
             raise ValueError(
                 f"start_pose requires finite numbers, got {_safe_repr(start_pose)}."
             )
         try:
-            start_vals = tuple(float(v) for v in start_pose)
+            start_vals = tuple(float(v) for v in start_items)
         except OverflowError as exc:
             raise ValueError(
                 f"start_pose requires finite numbers, got {_safe_repr(start_pose)}."
