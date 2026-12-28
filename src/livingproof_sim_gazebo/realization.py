@@ -2469,14 +2469,17 @@ def _places_problem(
                 assert wall_height is not None
                 if "z" in place:
                     z_val = place["z"]
-                    if (
-                        not _finite_number(z_val)
-                        or float(z_val) < 0.0
-                        or _at_or_above_wall_limit(float(z_val), wall_height)
-                    ):
+                    if not _finite_number(z_val):
                         return f"place {name!r} z {_safe_repr(z_val)}"
-                elif _at_or_above_wall_limit(0.0, wall_height):
-                    return f"place {name!r} z 0.0"
+                    problem = _place_z_problem(
+                        float(z_val), f"place {name!r}", wall_height
+                    )
+                    if problem:
+                        return problem
+                else:
+                    problem = _place_z_problem(0.0, f"place {name!r}", wall_height)
+                    if problem:
+                        return problem
         elif kind == "pose":
             problem = _vec3_problem(place.get("position"), f"place {name!r} position")
             if problem:
@@ -3287,15 +3290,17 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
                 raise
         finally:
             if proc is not None:
-                for stream_name in ("stdout", "stderr"):
-                    stream = getattr(proc, stream_name, None)
-                    if stream is not None and not getattr(stream, "closed", True):
-                        with suppress(OSError):
-                            stream.close()
+                with mask_stop_signals():
+                    for stream_name in ("stdout", "stderr"):
+                        stream = getattr(proc, stream_name, None)
+                        if stream is not None and not getattr(stream, "closed", True):
+                            with suppress(OSError):
+                                stream.close()
     finally:
-        if tmp_dir is not None:
-            with suppress(OSError):
-                tmp_dir.cleanup()
+        with mask_stop_signals():
+            if tmp_dir is not None:
+                with suppress(OSError):
+                    tmp_dir.cleanup()
     if proc.returncode != 0:
         raise RuntimeError(
             f"Gazebo world worker failed "

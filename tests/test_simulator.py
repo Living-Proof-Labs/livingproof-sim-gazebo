@@ -966,6 +966,12 @@ def test_point_box_within_probe_tol_validates_tol():
         assert hit_r is False
         assert math.isnan(depth_r)
         assert _contacts([0.55, 0.0, 0.0], bad_tol, [{"name": "b", **box}]) == []  # type: ignore[arg-type]
+    for neg_radius in (-0.1, -1e-9):
+        for pt in ((0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.55, 0.0, 0.0)):
+            hit_n, depth_n = _point_box_within_probe_tol(pt, box, neg_radius, 0.2)
+            assert hit_n is False
+            assert math.isnan(depth_n)
+            assert _contacts(list(pt), neg_radius, [{"name": "b", **box}]) == []
     assert _point_box_within_probe_tol((0.5, 0.0, 0.0), box, 0.0, 0.0) == (True, 0.0)
     assert _point_box_within_probe_tol((0.5 + 1e-9, 0.0, 0.0), box, 0.0, 1e-9) == (
         True,

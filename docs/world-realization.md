@@ -75,7 +75,9 @@ strictly positive; when present, optional `clear_width`, `wall_thickness`, and
 `floor_thickness` must also be finite and strictly positive (omitting optional
 keys, `boundaries`, and metadata-only fields `title`, `description`,
 `specification`, `frame`, `tolerances`, `provenance`, and `license` remains
-supported for minimal fixtures).
+supported for minimal fixtures; when present, those metadata-only fields are not
+validated by the translator, matching `livingproof-sim-mujoco`, because schema
+validation belongs to the caller and verifier).
 
 Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
 
@@ -108,7 +110,10 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   the `livingproof-sim` `values.schema.json` contract. Contacts are computed
   analytically from world poses and the spec using a `1e-6` m tolerance with
   `depth` clamped to `>= 0.0` (whereas `livingproof-sim-mujoco` reports solver
-  contacts with signed `-contact.dist`). In probe mode, Gazebo places the
+  contacts with signed `-contact.dist`). In probe mode, Gazebo emits only
+  `base_pose` and `contacts` (omitting `sensors` and `joints`, whereas
+  `livingproof-sim-mujoco` also emits empty `"sensors": {}` and
+  `"joints": {}`), and places the
   probe tangent to the supporting surface at `start` (offset by `+radius`
   along the surface normal, falling back to `spawn-centre`, the first `pose`
   place, or `[0, 0, 0]` for a spec without `traversals`), whereas `livingproof-sim-mujoco` drops the probe from
@@ -118,6 +123,15 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   simultaneously, Gazebo reports a single entry under the ramp's declared
   `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
   emits one entry per touching step).
+- Additional validator differences from `livingproof-sim-mujoco`: Gazebo rejects
+  `place` names that collide with geometry names on `0.1`, `0.3`, and `0.4`,
+  XML 1.0 invalid characters in identities or names, non-finite `region` span or
+  centre, empty or duplicate `boundaries` edge names, non-exact primitive
+  subclasses (such as `str` or `int` subclasses), and malformed `traversals`
+  place types on `0.3` as well as `0.4`; evaluates `wall_height - 1e-9` using
+  an error-bounded float64 fast path with exact `Fraction` fallback rather than
+  unguarded IEEE-754 float64 subtraction; and raises `SpecMismatch` rather than
+  `Mismatch` when caller-supplied and spec identities disagree.
 
 ## Refusal before Gazebo starts
 
@@ -249,8 +263,14 @@ specs from `tests/fixtures/worlds-0.4/` to check `PROVENANCE.json` digests,
 `gz sdf -k`, geometry, rotation, and place readback, contact channels, and probe
 setup and stepping in Gazebo, and loads released `0.4` snapshots from
 `tests/fixtures/worlds-0.4/released/` to check `PROVENANCE.json` digests,
-`accept`/`translate`, `gz sdf -k`, probe setup and `steps=0` start pose, and
-finite `steps=5` stepping in Gazebo. Each `PROVENANCE.json` (at a fixture
+`accept`/`translate`, `gz sdf -k`, probe setup and `steps=0` start pose,
+`steps=5` stepping with step-0 support contacts and height preservation, and
+`observe()` readback across released hallway, uneven-floor, ramp, and stairs
+worlds (including elevated `spawn-top` starts and a stepped-ramp fixture) in
+Gazebo, plus a generic future `livingproof-world/0.4` identity containing `.`
+and `+` through `gz sdf -k`, stepping, and a synthetic `gz.transport13`
+`/world/<world_name>/set_pose` topic advertise/subscribe check on an isolated
+`GZ_IP`/`GZ_PARTITION`. Each `PROVENANCE.json` (at a fixture
 directory root or inside a world-version subdirectory) names the
 `livingproof-worlds` tag and commit the specs were copied from. The package does
 not import those fixtures.

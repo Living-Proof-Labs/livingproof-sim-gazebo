@@ -1259,6 +1259,7 @@ def _point_box_within_probe_tol(
     tol_f_val = realization._safe_float(tol) if realization._number(tol) else None
     if (
         radius_f is None
+        or radius_f < 0.0
         or tol_f_val is None
         or p_vals is None
         or c_vals is None
@@ -1316,7 +1317,7 @@ def _contacts(
     """
     found = []
     radius_f = realization._safe_float(radius) if realization._number(radius) else None
-    if radius_f is None:
+    if radius_f is None or radius_f < 0.0:
         return found
     for item in geometry:
         best_depth: float | None = None
