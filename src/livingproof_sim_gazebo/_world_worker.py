@@ -715,10 +715,11 @@ def main():
 
 if __name__ == "__main__":
     main()
-    # Match _robot_worker._finish_with_screencast(): gz-transport13 background
+    # Similar to _robot_worker._finish_with_screencast(): gz-transport13 background
     # threads can race with C++ static destructors after Python atexit on short
     # runs (SIGABRT: "terminate called without an active exception") even after
-    # JSON output is complete. Only bypass teardown on clean normal return.
+    # JSON output is complete. Only bypass teardown on clean normal return, and
+    # leave sys.stdout.flush() unsuppressed so truncated JSON cannot exit 0.
     sys.stdout.flush()
     with suppress(OSError):
         sys.stderr.flush()
