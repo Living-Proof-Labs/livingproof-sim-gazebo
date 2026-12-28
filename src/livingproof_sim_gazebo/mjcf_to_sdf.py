@@ -1498,13 +1498,11 @@ def _collect_external_pair_overrides(
     self-collision pairs, and pairs against geoms inside non-robot dynamic
     (jointed) <body> subtrees are not world pairs; neither promotes a robot
     geom into world collisions or overrides world friction. Conflicting
-    explicit friction overrides for the same robot geom fail loudly.
+    explicit friction overrides for the same robot geom fail loudly. Direct
+    callers should pass ``all_geom_names`` (including worldbody and static
+    non-robot geom names) for full verbatim matching before whitespace stripping.
     """
-    known_geom_names = (
-        all_geom_names
-        if all_geom_names
-        else (robot_geom_names | non_robot_dynamic_geom_names)
-    )
+    known_geom_names = all_geom_names | robot_geom_names | non_robot_dynamic_geom_names
     overrides: dict[str, dict[str, str]] = {}
     friction_by_geom: dict[str, tuple[float, float]] = {}
     for contact_block in root.findall("contact"):
@@ -1514,12 +1512,10 @@ def _collect_external_pair_overrides(
             raw2 = attrs.get("geom2")
             if raw1 is None or raw2 is None:
                 continue
-            geom1_stripped = raw1.strip(_XML_WS)
-            geom2_stripped = raw2.strip(_XML_WS)
-            if not geom1_stripped or not geom2_stripped:
+            geom1 = raw1 if raw1 in known_geom_names else raw1.strip(_XML_WS)
+            geom2 = raw2 if raw2 in known_geom_names else raw2.strip(_XML_WS)
+            if not geom1 or not geom2:
                 continue
-            geom1 = raw1 if raw1 in known_geom_names else geom1_stripped
-            geom2 = raw2 if raw2 in known_geom_names else geom2_stripped
             g1_robot = geom1 in robot_geom_names
             g2_robot = geom2 in robot_geom_names
             if g1_robot == g2_robot:

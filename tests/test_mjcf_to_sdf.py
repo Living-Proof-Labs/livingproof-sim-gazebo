@@ -7853,7 +7853,30 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
     tr_both = _translate_xml(tmp_path, both_xml)
     assert [c["name"] for c in tr_both.colliders] == [" foot "]
 
-    # 3. Non-bool ctrllimited/forcelimited fail with TypeError.
+    # 2b. Whitespace-only verbatim geom name and partial all_geom_names unioning.
+    import xml.etree.ElementTree as ET
+
+    from livingproof_sim_gazebo import mjcf_to_sdf
+
+    ws_only_root = ET.fromstring(
+        '<mujoco><contact><pair geom1="  " geom2="floor" friction="0.7"/></contact></mujoco>'
+    )
+    assert set(
+        mjcf_to_sdf._collect_external_pair_overrides(
+            ws_only_root, {}, {"  "}, frozenset(), {"floor", "  "}
+        )
+    ) == {"  "}
+
+    partial_root = ET.fromstring(
+        '<mujoco><contact><pair geom1=" foot " geom2="floor" friction="0.7"/></contact></mujoco>'
+    )
+    assert set(
+        mjcf_to_sdf._collect_external_pair_overrides(
+            partial_root, {}, {"foot", " foot "}, frozenset(), {"floor"}
+        )
+    ) == {" foot "}
+
+    # 3. Non-bool ctrllimited/forcelimited (including oversized ints) fail with TypeError.
     with pytest.raises(TypeError, match="ctrllimited must be a bool"):
         _robot_worker.compute_actuator_force(
             {
@@ -7861,6 +7884,20 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
                 "kind": "motor",
                 "gear": 1.0,
                 "ctrllimited": "false",
+                "ctrlrange": [-1.0, 1.0],
+                "forcelimited": False,
+            },
+            5.0,
+            0.0,
+            0.0,
+        )
+    with pytest.raises(TypeError, match="ctrllimited must be a bool"):
+        _robot_worker.compute_actuator_force(
+            {
+                "name": "a",
+                "kind": "motor",
+                "gear": 1.0,
+                "ctrllimited": 10**5000,
                 "ctrlrange": [-1.0, 1.0],
                 "forcelimited": False,
             },
@@ -7883,7 +7920,8 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
             0.0,
         )
 
-    # 4. step_control_period rejects bool/float/negative iterations and step_updates.
+    # 4. step_control_period rejects bool/float/negative iterations and step_updates,
+    # leaving state['targets'] and state['target_updates'] untouched on bad prior iterations.
     class _FakeServer:
         def __init__(self, st: dict[str, object]) -> None:
             self._st = st
@@ -7898,16 +7936,17 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
         st: dict[str, object] = {
             "iterations": bad,
             "step_updates": 0,
-            "target_updates": None,
+            "target_updates": 7,
             "error": None,
             "error_category": None,
             "snapshot": None,
             "has_targets": False,
-            "targets": {},
+            "targets": {"j": 0.0},
         }
         with pytest.raises(RuntimeError, match="invalid prior iteration count"):
-            _robot_worker.step_control_period(_FakeServer(st), st, 1, {})
-        assert st["target_updates"] is None
+            _robot_worker.step_control_period(_FakeServer(st), st, 1, {"j": 1.0})
+        assert st["target_updates"] == 7
+        assert st["targets"] == {"j": 0.0}
 
     class _BadUpdateServer:
         def __init__(self, st: dict[str, object], bad_updates: object) -> None:
@@ -7934,8 +7973,37 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
         with pytest.raises(RuntimeError, match="invalid step update count"):
             _robot_worker.step_control_period(_BadUpdateServer(st, bad), st, 1, {})
 
-    # 5. make_post_update records error on bool/float/negative step_updates and target_updates.
-    for key in ("step_updates", "target_updates"):
+    class _BadEndIterServer:
+        def __init__(self, st: dict[str, object], bad_iters: object) -> None:
+            self._st = st
+            self._bad_iters = bad_iters
+
+        def run(self, paused: bool, steps: int, blocking: bool) -> bool:
+            del paused, blocking
+            self._st["step_updates"] = steps
+            self._st["iterations"] = self._bad_iters
+            return True
+
+    for bad in (True, 1.9, -1):
+        st = {
+            "iterations": 0,
+            "step_updates": 0,
+            "target_updates": None,
+            "error": None,
+            "error_category": None,
+            "snapshot": None,
+            "has_targets": False,
+            "targets": {},
+        }
+        with pytest.raises(RuntimeError, match="invalid iteration count"):
+            _robot_worker.step_control_period(_BadEndIterServer(st, bad), st, 1, {})
+
+    # 5. make_post_update records error on bool/float/negative step_updates, target_updates, and iterations.
+    for key, expected_label in (
+        ("step_updates", "step update count"),
+        ("target_updates", "target update count"),
+        ("iterations", "prior iteration count"),
+    ):
         for bad in (True, 1.9, -1):
             st = {
                 "links": {},
@@ -7960,16 +8028,30 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
                 initial_joint_positions={},
             )
             post(SimpleNamespace(paused=False, iterations=1), None)
-            expected_label = (
-                "step update count" if key == "step_updates" else "target update count"
-            )
             assert st["error"] is not None
             assert f"invalid {expected_label}" in str(st["error"])
             assert st["snapshot"] is None
 
-    # 6. compute_collider_contacts skips int/float subclass params across all shapes.
+    # 6. compute_collider_contacts skips int/float subclass, UserString, and short-sequence params.
+    from collections import UserString
+    from collections.abc import Sequence
+
     class _FloatSub(float):
         pass
+
+    class _SneakyUserString(UserString):
+        def __iter__(self):
+            return iter((0.2, 0.2, 0.2))
+
+    class _ShortSeq(Sequence):
+        def __len__(self) -> int:
+            return 3
+
+        def __getitem__(self, idx: int) -> float:
+            raise IndexError(idx)
+
+        def __iter__(self):
+            return iter((0.2, 0.2))
 
     geom = [
         {
@@ -8016,6 +8098,22 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
             "link": "b",
             "shape": "box",
             "params": {"size": [_FloatSub(0.2), 0.2, 0.2]},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "bx_us",
+            "link": "b",
+            "shape": "box",
+            "params": {"size": _SneakyUserString("abc")},
+            "local_pos": [0.0, 0.0, 0.0],
+            "local_quat": [1.0, 0.0, 0.0, 0.0],
+        },
+        {
+            "name": "bx_short",
+            "link": "b",
+            "shape": "box",
+            "params": {"size": _ShortSeq()},
             "local_pos": [0.0, 0.0, 0.0],
             "local_quat": [1.0, 0.0, 0.0, 0.0],
         },

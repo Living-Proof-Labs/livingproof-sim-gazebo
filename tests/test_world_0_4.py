@@ -21980,3 +21980,23 @@ def test_exact_int_geometry_bounds_above_2_53() -> None:
     msg_pitched = realization._world_04_geometry_problem(pitched, 2**53 + 1)
     assert msg_pitched is not None
     assert "extends below floor" in msg_pitched
+
+    pitched_y = {
+        "name": "rpy",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0, 0, 2**52],
+        "size": [2, 1, 2**53 + 1],
+        "axis": "y",
+        "pitch_deg": 1e-8,
+    }
+    msg_pitched_y = realization._world_04_geometry_problem(pitched_y, 2**53 + 1)
+    assert msg_pitched_y is not None
+    assert "extends below floor" in msg_pitched_y
+
+    assert (
+        realization._pitched_ramp_corners_exact(
+            [10**400, 1.0, 1.0], (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+        )
+        is None
+    )

@@ -16,6 +16,7 @@ import signal
 import sys
 import time
 import uuid
+from collections import UserString
 from collections.abc import Iterable, Sequence
 from contextlib import suppress
 from fractions import Fraction
@@ -72,7 +73,7 @@ def _safe_exact_float(value: object) -> float | None:
 def _safe_exact_vec(value: object, length: int) -> tuple[float, ...] | None:
     if (
         not isinstance(value, Sequence)
-        or isinstance(value, (str, bytes, bytearray, memoryview, range))
+        or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
         or len(value) != length
     ):
         return None
@@ -82,6 +83,8 @@ def _safe_exact_vec(value: object, length: int) -> tuple[float, ...] | None:
         if fval is None:
             return None
         out.append(fval)
+    if len(out) != length:
+        return None
     return tuple(out)
 
 
@@ -141,7 +144,7 @@ def compute_actuator_force(
     ctrllimited = actuator.get("ctrllimited", True)
     if not isinstance(ctrllimited, bool):
         raise TypeError(
-            f"Actuator {aname!r} ctrllimited must be a bool, got {ctrllimited!r}."
+            f"Actuator {aname!r} ctrllimited must be a bool, got {_safe_repr(ctrllimited)}."
         )
     if ctrllimited:
         c_lo_raw, c_hi_raw = actuator["ctrlrange"]
@@ -183,7 +186,7 @@ def compute_actuator_force(
     forcelimited = actuator.get("forcelimited", True)
     if not isinstance(forcelimited, bool):
         raise TypeError(
-            f"Actuator {aname!r} forcelimited must be a bool, got {forcelimited!r}."
+            f"Actuator {aname!r} forcelimited must be a bool, got {_safe_repr(forcelimited)}."
         )
     if forcelimited:
         f_lo_raw, f_hi_raw = actuator["forcerange"]
@@ -4732,6 +4735,9 @@ def step_control_period(
             f"period_steps must be an integer in [1, {MAX_UINT64}], "
             f"got {_safe_repr(period_steps)}"
         )
+    start_iterations = _require_non_negative_int(
+        state.get("iterations", 0), "prior iteration count"
+    )
     if targets is not None:
         if not isinstance(targets, dict):
             raise _CategorizedWorkerError(
@@ -4762,9 +4768,6 @@ def step_control_period(
                     )
                 validated_targets[k] = fv
             state["targets"] = validated_targets
-    start_iterations = _require_non_negative_int(
-        state.get("iterations", 0), "prior iteration count"
-    )
     state["error"] = None
     state["error_category"] = None
     state["snapshot"] = None
@@ -5599,14 +5602,15 @@ def make_post_update(
                             entry_state["angacc"] = angacc
                     link_states[lname] = entry_state
             joint_values: dict[str, dict[str, float]] = {}
+            prev_iterations = _require_non_negative_int(
+                state.get("iterations", 0), "prior iteration count"
+            )
             for j in joints_meta:
                 jname = j["name"]
                 joint = state["joints"][jname]
                 pos_list = joint.position(ecm)
                 vel_list = joint.velocity(ecm)
-                if (capture or state.get("iterations", 0) > 0) and (
-                    not pos_list or not vel_list
-                ):
+                if (capture or prev_iterations > 0) and (not pos_list or not vel_list):
                     raise RuntimeError(f"joint state unavailable for {jname!r}")
                 q = (
                     float(pos_list[0])
@@ -5620,11 +5624,6 @@ def make_post_update(
                     joint_values[jname] = {"position": q, "velocity": qd}
             has_iterations = hasattr(info, "iterations")
             if has_iterations:
-                prev_iterations = state.get("iterations", 0)
-                if type(prev_iterations) is not int or prev_iterations < 0:
-                    raise RuntimeError(
-                        f"invalid prior iteration count {_safe_repr(prev_iterations)}"
-                    )
                 expected_iteration = prev_iterations + 1
                 if (
                     type(info.iterations) is not int
