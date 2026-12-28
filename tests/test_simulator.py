@@ -4139,7 +4139,9 @@ def test_install_reuses_validated_world_snapshot():
             "robot": None,
         }
     )
-    assert copies == [1]
+    # _snapshot_mappings() converts _FlipCopyList to a plain list before
+    # _world_request() runs copy.deepcopy(), so __deepcopy__ is never called.
+    assert copies == [0]
     assert "nan" not in sim._sdf.lower()
     assert sim._geometry == base_spec["geometry"]
 
@@ -4450,3 +4452,362 @@ def test_robot_control_falsy_non_mappings_and_mapping_snapshots(
         len(sim.run_with_robot(_FlipTrial({"name": "ft", "steps": 1}), none_robot)) == 2
     )
     sim.stop()
+
+
+def test_nested_mapping_snapshots_and_direct_call_guards(
+    monkeypatch, minimal_robot_model, world_0_2
+):
+    from collections.abc import Mapping
+
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo import screencast
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    class _HidingDict(dict):
+        def __iter__(self):
+            return (k for k in super().__iter__() if k != "extra")
+
+        def __contains__(self, key):
+            return False if key == "extra" else super().__contains__(key)
+
+        def __len__(self):
+            return super().__len__() - int(super().__contains__("extra"))
+
+    class _HidingKeysDict(_HidingDict):
+        def keys(self):
+            return [k for k in dict.__iter__(self) if k != "extra"]
+
+    class _FlipMapping(Mapping):
+        def __init__(self, first, second):
+            self._first = first
+            self._second = second
+            self._reads = 0
+
+        def _pick(self):
+            self._reads += 1
+            return self._first if self._reads == 1 else self._second
+
+        def __iter__(self):
+            return iter(self._pick())
+
+        def __len__(self):
+            return len(self._first if self._reads <= 1 else self._second)
+
+        def __getitem__(self, key):
+            return (self._first if self._reads <= 1 else self._second)[key]
+
+    class _FakeSession:
+        def __init__(self, _sdf, _meta):
+            self.returncode = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read_observation(self):
+            return {
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.5],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def step(self, _targets):
+            return self.read_observation()
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session",
+        lambda sdf, meta: _FakeSession(sdf, meta),
+    )
+
+    # _HidingDict cannot smuggle extra keys into robot_model or trial command.
+    sim = GazeboSimulator()
+    hidden_model = _HidingDict({**copy.deepcopy(minimal_robot_model), "extra": "bad"})
+    with pytest.raises(ContractValidationError):
+        sim.setup(
+            {
+                "trial": "hidden-rm",
+                "world": copy.deepcopy(world_0_2),
+                "robot": None,
+                "robot_model": hidden_model,
+            }
+        )
+
+    # _HidingKeysDict overrides both keys() and __iter__, so dict() drops 'extra'
+    # completely instead of smuggling it into self._robot_model.
+    hidden_keys_model = _HidingKeysDict(
+        {**copy.deepcopy(minimal_robot_model), "extra": "bad"}
+    )
+    sim.setup(
+        {
+            "trial": "hidden-keys-rm",
+            "world": copy.deepcopy(world_0_2),
+            "robot": None,
+            "robot_model": hidden_keys_model,
+        }
+    )
+    assert "extra" not in sim._robot_model
+
+    # _FlipMapping on robot_model, world, and trial command is snapshotted once.
+    flip_model = _FlipMapping(
+        copy.deepcopy(minimal_robot_model),
+        {**copy.deepcopy(minimal_robot_model), "extra": "smuggled"},
+    )
+    flip_world = _FlipMapping(
+        copy.deepcopy(world_0_2),
+        {**copy.deepcopy(world_0_2), "sha256": "0" * 64},
+    )
+    sim.setup(
+        {
+            "trial": "flip-setup",
+            "world": flip_world,
+            "robot": None,
+            "robot_model": flip_model,
+        }
+    )
+    assert type(sim._robot_model) is dict
+    assert "extra" not in sim._robot_model
+    assert flip_model._reads == 1
+    assert flip_world._reads == 1
+    assert sim._world[3] == world_0_2["sha256"]
+
+    seen_commands = []
+    robot = _FakeRobot(minimal_robot_model)
+    robot.control = lambda _s, cmd: seen_commands.append(cmd) or {}
+    # trial.schema.json only requires command to be an object/null (not command.schema.json);
+    # verify _snapshot_mappings() exposes the hidden key as a plain dict to validate_trial().
+    validated_cmds = []
+    orig_validate_trial = sim_mod.validate_trial
+
+    def _spy_validate_trial(trial_arg):
+        validated_cmds.append(trial_arg.get("command"))
+        return orig_validate_trial(trial_arg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sim_mod, "validate_trial", _spy_validate_trial)
+        sim.run_with_robot(
+            {
+                "name": "hidden-cmd",
+                "steps": 1,
+                "command": _HidingDict({"extra": "smuggled"}),
+            },
+            robot,
+        )
+    assert len(validated_cmds) == 1
+    assert type(validated_cmds[0]) is dict and validated_cmds[0] == {
+        "extra": "smuggled"
+    }
+    assert seen_commands == [{"extra": "smuggled"}]
+    seen_commands.clear()
+    flip_cmd = _FlipMapping(
+        {"velocity_command": [0.2, 0.0, 0.0]},
+        {"velocity_command": [9.9, 0.0, 0.0], "extra": "smuggled"},
+    )
+    sim.run_with_robot({"name": "flip-cmd", "steps": 1, "command": flip_cmd}, robot)
+    assert flip_cmd._reads == 1
+    assert seen_commands == [{"velocity_command": [0.2, 0.0, 0.0]}]
+
+    # _FlipMapping returned by robot.model().to_config() is also snapshotted once.
+    sim.setup({"trial": "no-rm", "world": copy.deepcopy(world_0_2), "robot": None})
+    flip_desc_mapping = _FlipMapping(
+        copy.deepcopy(minimal_robot_model),
+        {**copy.deepcopy(minimal_robot_model), "extra": "smuggled"},
+    )
+
+    class _FlipModelDesc:
+        def to_config(self):
+            return flip_desc_mapping
+
+    class _FlipDescRobot(_FakeRobot):
+        def model(self):
+            return _FlipModelDesc()
+
+    desc_robot = _FlipDescRobot(minimal_robot_model)
+    desc_robot.control = lambda _s, _c: {}
+    sim.run_with_robot({"name": "flip-desc", "steps": 1}, desc_robot)
+    assert flip_desc_mapping._reads == 1
+    assert type(sim._robot_model) is dict
+    assert "extra" not in sim._robot_model
+    sim.stop()
+
+    # Cyclic dict and list become plain cyclic containers; cyclic tuple is rejected.
+    cyc_dict = _HidingDict()
+    cyc_dict["self"] = cyc_dict
+    snap_dict = sim_mod._snapshot_mappings(cyc_dict)
+    assert type(snap_dict) is dict and snap_dict["self"] is snap_dict
+
+    class _ListSub(list):
+        def __iter__(self):
+            return iter(())
+
+    cyc_list = _ListSub()
+    cyc_list.append(cyc_list)
+    snap_list = sim_mod._snapshot_mappings(cyc_list)
+    assert type(snap_list) is list and snap_list[0] is snap_list
+
+    cyc_tuple_holder = []
+    cyc_tuple = (cyc_tuple_holder,)
+    cyc_tuple_holder.append(cyc_tuple)
+    with pytest.raises(ValueError, match="cyclic container"):
+        sim_mod._snapshot_mappings(cyc_tuple)
+
+    # Tuple subclasses are converted to plain tuples and nested mappings snapshotted.
+    class _EvilTuple(tuple):
+        def __iter__(self):
+            return iter(())
+
+    evil_tuple = _EvilTuple([_HidingDict({"a": 1, "extra": 2})])
+    snap_evil_tuple = sim_mod._snapshot_mappings(evil_tuple)
+    assert type(snap_evil_tuple) is tuple
+    assert len(snap_evil_tuple) == 1
+    assert type(snap_evil_tuple[0]) is dict
+    assert snap_evil_tuple[0] == {"a": 1, "extra": 2}
+
+    # Two-level ephemeral nested Mappings do not suffer id() reuse across sibling keys.
+    class _InnerEphemeral(Mapping):
+        def __init__(self, key):
+            self._key = key
+
+        def __iter__(self):
+            return iter(["inner"])
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, _k):
+            return {"tag": self._key}
+
+    class _OuterEphemeral(Mapping):
+        def __init__(self, keys):
+            self._keys = list(keys)
+
+        def __iter__(self):
+            return iter(self._keys)
+
+        def __len__(self):
+            return len(self._keys)
+
+        def __getitem__(self, key):
+            return _InnerEphemeral(key)
+
+    eph_keys = [f"k{i}" for i in range(20)]
+    eph_snap = sim_mod._snapshot_mappings(_OuterEphemeral(eph_keys))
+    assert eph_snap == {k: {"inner": {"tag": k}} for k in eph_keys}
+
+    # _start_pose single-reads 'name' and 'type'.
+    class _AlwaysEqualStr(str):
+        def __eq__(self, _other):
+            return True
+
+        def __ne__(self, _other):
+            return False
+
+    class _FlipPlace(dict):
+        def __init__(self, data, flips):
+            super().__init__(data)
+            self._flips = {k: list(v) for k, v in flips.items()}
+
+        def get(self, key, default=None):
+            if self._flips.get(key):
+                return self._flips[key].pop(0)
+            return super().get(key, default)
+
+    flip_type_spec = {
+        "id": "w",
+        "places": [
+            _FlipPlace(
+                {
+                    "name": "p",
+                    "type": "pose",
+                    "position": [0.0, 0.0, 0.0],
+                    "yaw_deg": 0.0,
+                },
+                {"type": ["pose", "region"]},
+            )
+        ],
+    }
+    assert sim_mod._start_pose(flip_type_spec, "p") == (0.0, 0.0, 0.0)
+
+    flip_name_spec = {
+        "id": "w",
+        "places": [
+            _FlipPlace(
+                {
+                    "name": "other",
+                    "type": "pose",
+                    "position": [0.0, 0.0, 0.0],
+                    "yaw_deg": 0.0,
+                },
+                {"name": ["other", _AlwaysEqualStr("p")]},
+            )
+        ],
+    }
+    with pytest.raises(ContractValidationError, match="no pose place named 'p'"):
+        sim_mod._start_pose(flip_name_spec, "p")
+
+    # _validate_media_reference enforces exact str/int/float types and lying dicts.
+    class _StrSub(str):
+        pass
+
+    class _IntSub(int):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    class _LyingMediaDict(dict):
+        def __getitem__(self, key):
+            if key == "role":
+                raise KeyError(key)
+            return super().__getitem__(key)
+
+    valid_ref = {
+        "role": "video",
+        "path": "media/clip.webm",
+        "media_type": screencast.MEDIA_TYPE,
+        "codec": screencast.CODEC,
+        "sha256": "a" * 64,
+        "bytes": 128,
+        "width": screencast.WIDTH,
+        "height": screencast.HEIGHT,
+        "frames": 2,
+        "duration_s": 0.08,
+    }
+    assert sim_mod._validate_media_reference(valid_ref, expected_path="media/clip.webm")
+    for key, bad_val in (
+        ("role", _StrSub("video")),
+        ("path", _StrSub("media/clip.webm")),
+        ("media_type", _StrSub(screencast.MEDIA_TYPE)),
+        ("codec", _StrSub(screencast.CODEC)),
+        ("sha256", _StrSub("a" * 64)),
+        ("bytes", _IntSub(128)),
+        ("width", _IntSub(screencast.WIDTH)),
+        ("height", _IntSub(screencast.HEIGHT)),
+        ("frames", _IntSub(2)),
+        ("duration_s", _FloatSub(0.08)),
+    ):
+        assert not sim_mod._validate_media_reference(
+            {**valid_ref, key: bad_val}, expected_path="media/clip.webm"
+        ), key
+    sub_key_ref = {(_StrSub(k) if k == "role" else k): v for k, v in valid_ref.items()}
+    assert not sim_mod._validate_media_reference(
+        sub_key_ref, expected_path="media/clip.webm"
+    )
+    assert sim_mod._validate_media_reference(
+        _LyingMediaDict(valid_ref), expected_path="media/clip.webm"
+    )
+
+    class _LyingKeysMediaDict(dict):
+        def __iter__(self):
+            return (k for k in dict.__iter__(self) if k != "role")
+
+        def keys(self):
+            return [k for k in dict.__iter__(self) if k != "role"]
+
+    assert not sim_mod._validate_media_reference(
+        _LyingKeysMediaDict(valid_ref), expected_path="media/clip.webm"
+    )

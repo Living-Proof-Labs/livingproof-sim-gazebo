@@ -236,11 +236,25 @@ def main():
                 detail = str(exc).rstrip(".")
                 stderr_raw = exc.stderr
                 if isinstance(stderr_raw, (bytes, bytearray)):
-                    stderr_tail = (
-                        bytes(stderr_raw)[-512:]
-                        .decode("utf-8", errors="replace")
-                        .strip()
-                    )
+                    raw_bytes = bytes(stderr_raw)
+                    tail_bytes = raw_bytes[-512:]
+                    if len(raw_bytes) > 512:
+                        start = len(raw_bytes) - 512
+                        for back in range(1, min(3, start) + 1):
+                            for rem in range(1, min(4 - back, len(tail_bytes)) + 1):
+                                try:
+                                    decoded = raw_bytes[
+                                        start - back : start + rem
+                                    ].decode("utf-8")
+                                except UnicodeDecodeError:
+                                    continue
+                                if len(decoded) == 1:
+                                    tail_bytes = tail_bytes[rem:]
+                                    break
+                            else:
+                                continue
+                            break
+                    stderr_tail = tail_bytes.decode("utf-8", errors="replace").strip()
                 elif isinstance(stderr_raw, str):
                     stderr_tail = stderr_raw[-512:].strip()
                 else:
@@ -648,6 +662,8 @@ def main():
                 hint = " Check the installed package files (models/render.sdf), then retry."
             elif "temporary render directory" in head_with_sep:
                 hint = " Check TMPDIR permissions and free space, then retry."
+            elif "null device" in head_with_sep:
+                hint = " Check access to the system null device, then retry."
             else:
                 hint = (
                     " Check OGRE2/EGL libraries and --render-output permissions, "
