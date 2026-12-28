@@ -46,6 +46,7 @@ from livingproof_sim_gazebo._worker_errors import (
     read_regular_file_bytes,
     read_tail_text,
 )
+from livingproof_sim_gazebo.realization import _safe_repr
 
 MAX_SAVED_PNG_BYTES = 16 * 1024 * 1024
 FPS = 25
@@ -611,25 +612,25 @@ class Encoder:
     def encode(self, rgb: bytes, time_s: float) -> None:
         max_pts = (1 << 63) - 1
         try:
-            if isinstance(time_s, bool) or not isinstance(time_s, (int, float)):
-                raise ValueError(  # noqa: TRY004 -- preserve ValueError contract for time_s
-                    f"screencast frame time_s must be finite, got {time_s!r}"
+            if type(time_s) not in (int, float):
+                raise ValueError(
+                    f"screencast frame time_s must be finite, got {_safe_repr(time_s)}"
                 )
             try:
                 ftime = float(time_s)
                 scaled = ftime * 1000.0
             except OverflowError as exc:
                 raise ValueError(
-                    f"screencast frame time_s must be finite, got {time_s!r}"
+                    f"screencast frame time_s must be finite, got {_safe_repr(time_s)}"
                 ) from exc
             if not math.isfinite(ftime) or not math.isfinite(scaled) or ftime < 0.0:
                 raise ValueError(
-                    f"screencast frame time_s must be finite and non-negative, got {time_s!r}"
+                    f"screencast frame time_s must be finite and non-negative, got {_safe_repr(time_s)}"
                 )
             pts = round(scaled)
             if pts > max_pts:
                 raise ValueError(
-                    f"screencast frame time_s exceeds int64 PTS range: {time_s!r}"
+                    f"screencast frame time_s exceeds int64 PTS range: {_safe_repr(time_s)}"
                 )
             if len(rgb) != WIDTH * HEIGHT * 3:
                 raise ValueError(
@@ -638,7 +639,7 @@ class Encoder:
             if pts <= self._last_pts:
                 if self._last_pts >= max_pts:
                     raise ValueError(
-                        f"screencast frame time_s exceeds int64 PTS range: {time_s!r}"
+                        f"screencast frame time_s exceeds int64 PTS range: {_safe_repr(time_s)}"
                     )
                 pts = self._last_pts + 1
             frame = self._av.VideoFrame(WIDTH, HEIGHT, "rgb24")

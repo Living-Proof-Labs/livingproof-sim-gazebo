@@ -7507,3 +7507,24 @@ def test_finish_ticks_nonzero_paused_fallback_and_json_before_capture(
     with pytest.raises(SystemExit):
         rw.run_command_loop(stdin, stdout, None, state, 1, cast=cast)
     assert captured == []
+
+
+def test_encoder_encode_guards_huge_ints_and_subclasses():
+    import pytest
+
+    from livingproof_sim_gazebo import screencast
+
+    class _SubInt(int):
+        pass
+
+    class _SubFloat(float):
+        pass
+
+    for bad in (10**5000, _SubInt(1), _SubFloat(1.0)):
+        enc = object.__new__(screencast.Encoder)
+        enc._close_failed = False
+        enc._last_pts = -1
+        with pytest.raises(ValueError, match="must be finite") as exc:
+            enc.encode(b"", bad)
+        assert "4300 digits" not in str(exc.value)
+        assert enc._close_failed is True

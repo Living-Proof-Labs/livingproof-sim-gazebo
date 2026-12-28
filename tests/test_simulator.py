@@ -4142,3 +4142,28 @@ def test_install_reuses_validated_world_snapshot():
     assert copies == [1]
     assert "nan" not in sim._sdf.lower()
     assert sim._geometry == base_spec["geometry"]
+
+    returned_ext = {}
+    orig_accept = sim_mod.realization.accept
+
+    def _spy_accept(*args, **kwargs):
+        ext = orig_accept(*args, **kwargs)
+        returned_ext["ext"] = ext
+        return ext
+
+    sim_ext = sim_mod.GazeboSimulator()
+    orig_attr = sim_mod.realization.accept
+    sim_mod.realization.accept = _spy_accept
+    try:
+        sim_ext.setup(
+            {
+                "trial": "extension-snapshot",
+                "world": {"spec": base_spec, "sha256": digest},
+                "robot": None,
+            }
+        )
+    finally:
+        sim_mod.realization.accept = orig_attr
+    returned_ext["ext"]["probe"]["radius"] = 999.0
+    assert sim_ext._extension["probe"]["radius"] == sim_ext._radius
+    assert sim_ext._extension["probe"]["radius"] != 999.0

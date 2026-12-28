@@ -23141,3 +23141,132 @@ def test_pitched_ramp_exact_1mm_corner_boundary_and_interval_collapse():
     vals_eq, problem_eq = realization._snapshot_interval([1.0, 1.0], "region 'r' x")
     assert vals_eq is None
     assert problem_eq == "region 'r' x must be strictly increasing"
+
+
+def test_exposed_high_end_cap_exact_int_corners_and_span_overflow():
+    import math
+
+    ext = realization.DEFAULT_REALIZATION_SETTINGS
+    radius = float(ext["probe"]["radius"])
+    fixtures = Path(__file__).parent / "fixtures" / "worlds-0.4"
+    for rel_path in (
+        "released/ramp-ada/0.1.0/world.json",
+        "released/ramp-industrial/0.1.0/world.json",
+        "pitched-ramp.json",
+        "ramp-decline.json",
+    ):
+        doc = json.loads((fixtures / rel_path).read_text(encoding="utf-8"))
+        ramp = next(g for g in doc["geometry"] if realization.is_pitched_ramp(g))
+        prim = realization.geometry_primitives([ramp])[0]
+        axis_idx = realization._axis_index(ramp)
+        length, _, thickness = (float(v) for v in ramp["size"])
+        theta = math.radians(float(ramp["pitch_deg"]))
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        sign = 1.0 if sin_t >= 0.0 else -1.0
+        high_top_along = sign * 0.5 * length * cos_t - 0.5 * thickness * sin_t
+        high_z = (
+            float(ramp["centre"][2])
+            + 0.5 * length * abs(sin_t)
+            + 0.5 * thickness * cos_t
+        )
+        mid_along = high_top_along + sign * 0.5 * thickness * abs(sin_t)
+        pt = [float(ramp["centre"][0]), float(ramp["centre"][1]), high_z - 0.0005]
+        pt[axis_idx] = float(ramp["centre"][axis_idx]) + mid_along
+        world = {
+            "geometry": [ramp],
+            "places": [{"name": "p", "type": "pose", "position": pt}],
+        }
+        start = realization.probe_start(world, ext, start="p")
+        assert start[2] == pytest.approx(high_z + radius, abs=1e-9), rel_path
+        assert (
+            realization.point_box_signed_distance(tuple(start), prim) >= radius - 1e-9
+        ), rel_path
+        assert realization._surface_normal_at(pt, [ramp], radius) == (0.0, 0.0, 1.0)
+
+        above_pt = [pt[0], pt[1], high_z + 0.0005]
+        above_start = realization.probe_start(
+            {
+                "geometry": [ramp],
+                "places": [{"name": "p", "type": "pose", "position": above_pt}],
+            },
+            ext,
+            start="p",
+        )
+        assert above_start[2] == pytest.approx(high_z + 0.0005 + radius, abs=1e-9)
+
+        beyond_pt = list(pt)
+        beyond_pt[axis_idx] = float(ramp["centre"][axis_idx]) + (
+            high_top_along + sign * (thickness * abs(sin_t) + 1e-4)
+        )
+        beyond_start = realization.probe_start(
+            {
+                "geometry": [ramp],
+                "places": [{"name": "p", "type": "pose", "position": beyond_pt}],
+            },
+            ext,
+            start="p",
+        )
+        assert beyond_start[2] == pytest.approx(beyond_pt[2] + radius, abs=1e-9)
+
+    big_ramp = {
+        "name": "pi",
+        "type": "box",
+        "role": "ramp",
+        "centre": [2**53 + 1, 0, 2],
+        "size": [2, 1, 1],
+        "axis": "x",
+        "pitch_deg": 10.0,
+    }
+    _, _, quat = realization.pitched_ramp_box(big_ramp)
+    exact = realization._pitched_ramp_corners_exact([2, 1, 1], quat, (2**53 + 1, 0, 2))
+    assert exact is not None
+    expected = [
+        (
+            realization._fraction_to_float(c[0]),
+            realization._fraction_to_float(c[1]),
+            realization._fraction_to_float(c[2]),
+        )
+        for c in exact
+    ]
+    assert realization.pitched_ramp_corners(big_ramp) == expected
+
+    big_size_ramp = {
+        "name": "ps",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0, 0, 2],
+        "size": [2**53 + 1, 1, 1],
+        "axis": "y",
+        "pitch_deg": 10.0,
+    }
+    _, _, quat_s = realization.pitched_ramp_box(big_size_ramp)
+    exact_s = realization._pitched_ramp_corners_exact(
+        [1, 2**53 + 1, 1], quat_s, (0, 0, 2)
+    )
+    assert exact_s is not None
+    assert realization.pitched_ramp_corners(big_size_ramp) == [
+        (
+            realization._fraction_to_float(c[0]),
+            realization._fraction_to_float(c[1]),
+            realization._fraction_to_float(c[2]),
+        )
+        for c in exact_s
+    ]
+
+    for axis in ("x", "y"):
+        overflow_ramp = {
+            "name": f"px30-{axis}",
+            "type": "box",
+            "role": "ramp",
+            "centre": [0.0, 0.0, 0.85e308],
+            "size": [1.6e308, 1.0, 1.0e308],
+            "axis": axis,
+            "pitch_deg": 30.0,
+        }
+        clean, problem = realization._validate_world_04_geometry(
+            overflow_ramp, 1.79e308
+        )
+        assert clean is None
+        assert problem == (
+            f"geometry 'px30-{axis}' (ramp) bounds on {axis} overflow finite floats"
+        )
