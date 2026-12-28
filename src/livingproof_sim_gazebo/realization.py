@@ -3179,8 +3179,8 @@ def _boundaries_problem(value) -> str | None:
     for index, edge in enumerate(edges):
         if not isinstance(edge, dict):
             return f"boundaries edges[{index}] must have exactly name and kind"
+        iter_keys = [k for k in edge]
         raw_keys = list(dict.keys(edge))
-        iter_keys = list(edge)
         if (
             len(raw_keys) != 2
             or len(iter_keys) != 2
@@ -3226,8 +3226,8 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
     for index, item in enumerate(traversals):
         if not isinstance(item, dict):
             return f"traversals[{index}] must be an object"
+        iter_keys = [k for k in item]
         raw_keys = list(dict.keys(item))
-        iter_keys = list(item)
         if (
             len(raw_keys) != len(TRAVERSAL_KEYS)
             or len(iter_keys) != len(TRAVERSAL_KEYS)

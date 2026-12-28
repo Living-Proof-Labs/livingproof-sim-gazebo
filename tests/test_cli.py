@@ -4269,43 +4269,75 @@ def test_read_tail_text_utf8_split_probe_double_signal_and_render_exit_stack(
     assert not t2.startswith("\ufffd")
     assert t2 == "b" * 65535
 
-    # 2. _probe_identity does not leak KeyboardInterrupt if SIGTERM arrives during unwinding.
-    installed_sigterm = {}
+    # 2. _probe_identity does not leak KeyboardInterrupt or overwrite rc=130
+    #    if SIGTERM arrives during finally/unwinding after SIGINT.
+    import contextlib
+
+    installed_handlers = {}
     real_signal = signal.signal
+    real_cli_mask = cli.mask_stop_signals
+    mask_calls = [0]
 
     def _capture_signal(sig, handler):
         prev = real_signal(sig, handler)
-        if sig == signal.SIGTERM and callable(handler):
-            installed_sigterm["fn"] = handler
+        if sig in (signal.SIGINT, signal.SIGTERM) and callable(handler):
+            installed_handlers[sig] = handler
         return prev
 
-    def _interrupt_and_sigterm(_timeout):
-        try:
-            raise KeyboardInterrupt(2)
-        finally:
-            if "fn" in installed_sigterm:
-                installed_sigterm["fn"](signal.SIGTERM, None)
+    @contextlib.contextmanager
+    def _sigterm_on_restore():
+        mask_calls[0] += 1
+        # Call #1 installs handlers; call #2 is the finally restore path.
+        if mask_calls[0] == 2 and signal.SIGTERM in installed_handlers:
+            installed_handlers[signal.SIGTERM](signal.SIGTERM, None)
+        with real_cli_mask() as newly:
+            yield newly
+
+    def _sigint_in_probe(_timeout):
+        installed_handlers[signal.SIGINT](signal.SIGINT, None)
 
     monkeypatch.setattr(cli.signal, "signal", _capture_signal)
-    monkeypatch.setattr(cli, "identity", _interrupt_and_sigterm)
+    monkeypatch.setattr(cli, "mask_stop_signals", _sigterm_on_restore)
+    monkeypatch.setattr(cli, "identity", _sigint_in_probe)
     monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--version"])
-    rc = cli.main()
-    assert rc in (130, 143)
+    assert cli.main() == 130
+    assert mask_calls[0] == 2
 
-    # 3. render.capture() closes server.log via ExitStack if os.devnull open raises BaseException.
-    opened = []
+    # 3. render.capture() closes server.log inside mask_stop_signals() and suppresses
+    #    OSError from log.close() if os.devnull open raises BaseException.
+    close_masks = []
+    render_mask_depth = [0]
+    real_render_mask = render.mask_stop_signals
     real_path_open = render.Path.open
+
+    @contextlib.contextmanager
+    def _track_render_mask():
+        render_mask_depth[0] += 1
+        try:
+            with real_render_mask() as newly:
+                yield newly
+        finally:
+            render_mask_depth[0] -= 1
+
+    class _FailCloseLog:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def close(self):
+            close_masks.append(render_mask_depth[0])
+            self._inner.close()
+            raise OSError("close failed")
 
     def _track_open(self_path, *args, **kwargs):
         if str(self_path) == render.os.devnull:
             raise KeyboardInterrupt("null open interrupted")
         fh = real_path_open(self_path, *args, **kwargs)
         if self_path.name == "server.log":
-            opened.append(fh)
+            return _FailCloseLog(fh)
         return fh
 
+    monkeypatch.setattr(render, "mask_stop_signals", _track_render_mask)
     monkeypatch.setattr(render.Path, "open", _track_open)
     with pytest.raises(KeyboardInterrupt, match="null open interrupted"):
         render.capture(tmp_path / "out.png", float("inf"))
-    assert len(opened) == 1
-    assert opened[0].closed
+    assert close_masks == [1]

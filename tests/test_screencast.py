@@ -7682,38 +7682,69 @@ def test_encoder_and_recorder_init_mask_stop_signals_during_open_and_cleanup(
     )
     transferred = []
 
-    def _track_fdopen(fd, *a, **kw):
-        events.append(("fdopen", mask_depth[0]))
-        transferred.append(fd)
-        return real_fdopen(fd, *a, **kw)
-
     def _track_close(fd):
         events.append(("close", fd, mask_depth[0]))
         return real_close(fd)
 
-    monkeypatch.setattr(screencast.os, "fdopen", _track_fdopen)
     monkeypatch.setattr(screencast.os, "close", _track_close)
     monkeypatch.setitem(
         sys.modules,
         "av",
-        SimpleNamespace(
-            open=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("av fail"))
-        ),
+        SimpleNamespace(open=lambda *_a, **_kw: None),
     )
-    # Trigger failure inside rollback-covered try block (after _partial_fh assignment)
-    # by failing av.open, and also verify open/fdopen happen inside mask_stop_signals.
-    with pytest.raises(RuntimeError, match="PyAV and libvpx"):
+    # Trigger first-try rollback right after _partial_fh is assigned and fd is None
+    # by raising on exit from the os.fdopen mask_stop_signals() context.
+    fdopen_done = [False]
+    partial_fh_closed = [False]
+
+    @contextlib.contextmanager
+    def _track_mask_fail_after_fdopen():
+        mask_depth[0] += 1
+        try:
+            with real_mask() as newly:
+                yield newly
+        finally:
+            mask_depth[0] -= 1
+            if fdopen_done[0]:
+                fdopen_done[0] = False
+                raise RuntimeError("post-fdopen interrupt")
+
+    class _TrackedFileIO:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def closed(self):
+            return self._inner.closed
+
+        def close(self):
+            partial_fh_closed[0] = True
+            return self._inner.close()
+
+    def _track_fdopen_mark(fd, *a, **kw):
+        events.append(("fdopen", mask_depth[0]))
+        transferred.append(fd)
+        fdopen_done[0] = True
+        return _TrackedFileIO(real_fdopen(fd, *a, **kw))
+
+    monkeypatch.setattr(screencast, "mask_stop_signals", _track_mask_fail_after_fdopen)
+    monkeypatch.setattr(screencast.os, "fdopen", _track_fdopen_mark)
+    with pytest.raises(RuntimeError, match="post-fdopen interrupt"):
         screencast.Encoder(tmp_path, "masked.webm")
     assert all(item[1] >= 1 for item in events if item[0] in ("open", "fdopen"))
+    assert partial_fh_closed[0] is True
     assert all(
         fd not in transferred
         for item in events
         if item[0] == "close"
         for fd in [item[1]]
     )
+    assert all(item[2] >= 1 for item in events if item[0] == "close")
 
     # Trigger rollback inside the first try block by failing os.fdopen after os.open(_dir_fd).
     events.clear()
+    fdopen_done[0] = False
+    monkeypatch.setattr(screencast, "mask_stop_signals", _track_mask)
 
     def _fail_fdopen(_fd, *_a, **_kw):
         events.append(("fdopen_fail", mask_depth[0]))
@@ -7723,7 +7754,9 @@ def test_encoder_and_recorder_init_mask_stop_signals_during_open_and_cleanup(
     with pytest.raises(RuntimeError, match="fdopen boom"):
         screencast.Encoder(tmp_path, "rollback.webm")
     assert ("fdopen_fail", 1) in events
-    assert any(item[0] == "close" and item[2] >= 1 for item in events)
+    closes = [item for item in events if item[0] == "close"]
+    assert len(closes) == 2
+    assert all(item[2] >= 1 for item in closes)
 
     # 2. ScreencastRecorder.__init__ masks stop signals during except BaseException rollback.
     rec_mask_depth = [0]

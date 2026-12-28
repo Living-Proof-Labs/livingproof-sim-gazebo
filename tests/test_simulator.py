@@ -4947,6 +4947,23 @@ def test_target_normalization_snapshot_hardening_steps_and_timeout(
     with pytest.raises(ContractValidationError):
         sim.run_with_robot({"name": "t", "steps": 1}, flip_float_robot)
 
+    class _SubDec(Decimal):
+        pass
+
+    snan_robot = _FakeRobot(minimal_robot_model)
+    snan_robot.control = lambda _s, _c: {valid_act: _SubDec("sNaN")}
+    with pytest.raises(ContractValidationError, match="finite number"):
+        sim.run_with_robot({"name": "t", "steps": 1}, snan_robot)
+
+    class _OverflowReal(int):
+        def __float__(self):
+            raise OverflowError("too large")
+
+    ovf_robot = _FakeRobot(minimal_robot_model)
+    ovf_robot.control = lambda _s, _c: {valid_act: _OverflowReal(1)}
+    with pytest.raises(ContractValidationError, match="too large for a float"):
+        sim.run_with_robot({"name": "t", "steps": 1}, ovf_robot)
+
     flip_dec = _FlipDecimal("1.25")
     flip_dec_robot = _FakeRobot(minimal_robot_model)
     flip_dec_robot.control = lambda _s, _c: {valid_act: flip_dec}

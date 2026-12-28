@@ -966,17 +966,27 @@ class GazeboSimulator:
                         if type(k) is not str:
                             raise ContractValidationError(
                                 f"actuator target name must be a plain string, got {type(k).__name__}",
-                                key=str(k) if isinstance(k, str) else None,
+                                key=str.__str__(k) if isinstance(k, str) else None,
                             )
-                        if (
-                            isinstance(v, (numbers.Real, Decimal))
+                        if isinstance(v, Decimal) and type(v) is not Decimal:
+                            if not Decimal.is_finite(v):
+                                v = Decimal("NaN")
+                            else:
+                                try:
+                                    v = float(v)
+                                except OverflowError:
+                                    v = Decimal("1E+400")
+                                except ValueError:
+                                    v = Decimal("NaN")
+                        elif (
+                            isinstance(v, numbers.Real)
                             and not isinstance(v, bool)
-                            and type(v) not in (int, float, Decimal)
+                            and type(v) not in (int, float)
                         ):
                             try:
                                 v = float(v)
                             except OverflowError:
-                                v = math.inf
+                                v = 10**400
                         targets_raw[k] = v
                     validate_targets(targets_raw, self._robot_model)
                     targets = {k: float(v) for k, v in targets_raw.items()}
@@ -1097,7 +1107,7 @@ def _snapshot_mappings(value: Any) -> Any:
                 return memo[obj_id]
             keepalive.append(item)
             items = list(deque.__iter__(item))
-            out_deque: deque[Any] = deque(maxlen=item.maxlen)
+            out_deque: deque[Any] = deque(maxlen=deque.maxlen.__get__(item))
             memo[obj_id] = out_deque
             stack_pos[obj_id] = depth
             try:
@@ -1124,7 +1134,7 @@ def _snapshot_mappings(value: Any) -> Any:
         if isinstance(item, bytearray):
             return bytearray(bytearray.__getitem__(item, slice(None)))
         if isinstance(item, set):
-            return set(set.copy(item))
+            return set.copy(item)
         return item
 
     try:
