@@ -53,6 +53,18 @@
         "ghcr.io/living-proof-labs/livingproof-gazebo"
       ],
       "allowedVersions": "!/^(?:v)?17\\.8\\.17$/"
+    },
+    {
+      "description": "Native Gazebo bindings use Ubuntu Noble system Python 3.12; permit patch updates but coordinate any minor runtime migration with the shared image (PR #368).",
+      "matchManagers": [
+        "pep621",
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "python",
+        "actions/python-versions"
+      ],
+      "allowedVersions": "/^v?3\\.12(?:\\.[0-9]+)?$/"
     }
   ]
 }
