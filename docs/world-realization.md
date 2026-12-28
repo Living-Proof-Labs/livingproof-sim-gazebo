@@ -130,7 +130,8 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   robot collider touches multiple steps of the same stepped ramp
   simultaneously, Gazebo reports a single entry under the ramp's declared
   `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
-  emits one entry per touching step).
+  emits one entry per solver contact point, all under the ramp's declared
+  `name`).
 - Additional validator and default differences from `livingproof-sim-mujoco`:
   - `livingproof-world/0.2` is rejected as an unsupported format by
     `supported()` / `to_sdf()` (or by `translate()` when paired with a custom
@@ -162,10 +163,14 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
     stepped-ramp float-integrity checks, box/corner overflow guards, `place`
     names that collide with geometry names on `0.1`, `0.3`, and `0.4`, XML 1.0
     invalid characters in world `id`, `content_version`, geometry `name`, and
-    place `name`, non-finite `region` span or centre, empty or duplicate
-    `boundaries` edge names, non-exact primitive subclasses (such as `str` or
-    `int` subclasses), and malformed `traversals` place types on `0.3` as well
-    as `0.4`.
+    place `name`, empty or duplicate `boundaries` edge names, and non-exact
+    primitive subclasses (such as `str` or `int` subclasses). On `0.1` and
+    `0.3` (where `livingproof-sim-mujoco` omits or defers these checks), Gazebo
+    also rejects empty `geometry` (`[]`), non-finite or non-increasing `region`
+    intervals (`x`, `y`), and missing `region.x`/`y` or `segment.reference`
+    (raising `Unsupported` rather than `KeyError`), and on `0.3` rejects
+    malformed `traversals` (empty or duplicate names, `from == finish`, and
+    place types).
   - Gazebo emits the `<!-- livingproof:world ... -->` provenance comment only
     for `livingproof-world/0.4` (and omits `"sha256"` on direct `to_sdf()` calls
     with `sha256=None`), whereas `livingproof-sim-mujoco` requires `sha256` and
@@ -282,6 +287,16 @@ Each `realizations/*.gazebo.json` file allows only these keys:
 | `physics` | `engine` (`dartsim` only), `max_step_size`, `gravity` |
 | `surface` | `mu`, `mu2`, `kp`, `kd`, `max_vel`, `min_depth`, `soft_cfm` |
 | `probe` | `radius`, `density`, `mu`, `drive`, `effort_limit`, `max_speed` |
+
+`DEFAULT_REALIZATION_SETTINGS` (used by `default_realization()` for
+`livingproof-world/0.4` specs without an explicit file, and mirrored by the
+shipped `*.gazebo.json` files) sets:
+
+| Section | Defaults |
+|---|---|
+| `physics` | `engine = "dartsim"`, `max_step_size = 0.001`, `gravity = [0.0, 0.0, -9.81]` |
+| `surface` | `mu = 1.0`, `mu2 = 1.0`, `kp = 1000000000000.0` (`1e12`), `kd = 1.0`, `max_vel = 0.01`, `min_depth = 0.0`, `soft_cfm = 0.0` |
+| `probe` | `radius = 0.1`, `density = 1000.0`, `mu = 0.1`, `drive = "joint velocity command on x and y prismatic joints"`, `effort_limit = 50.0`, `max_speed = 0.25` |
 
 Any other key, including `geometry`, `places`, a contact margin, a surface
 layer, or an offset, is unsupported (`load_realizations()` rejects files that

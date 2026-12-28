@@ -8042,3 +8042,210 @@ def test_encoder_cleanup_and_robot_finish_teardown_mask_stop_signals(
         signal.signal(signal.SIGTERM, prev_sigterm)
     assert events == [("write", 1), ("teardown", 1)]
     assert result_path.exists()
+
+
+def test_screencast_str_subclass_and_signal_cleanup_guards(tmp_path, monkeypatch):
+    import signal
+    from pathlib import Path
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    # 1. media_dir() and _validate_output_name() reject str subclasses.
+    class _EvilStr(str):
+        def __contains__(self, _item):
+            return False
+
+        def __eq__(self, _other):
+            return False
+
+        def __hash__(self):
+            return 0
+
+        def __bool__(self):
+            return True
+
+        def startswith(self, *_a, **_kw):
+            return False
+
+        def encode(self, *_a, **_kw):
+            return b"safe.webm"
+
+    for bad in ("../escape.webm", "/tmp/escape.webm", "a\x00b", ""):
+        with pytest.raises(ValueError, match="plain filename"):
+            screencast._validate_output_name(_EvilStr(bad), max_bytes=16)
+
+    with pytest.raises(ValueError, match="media_dir"):
+        screencast.media_dir(_EvilStr(""))
+    with pytest.raises(ValueError, match="media_dir"):
+        screencast.media_dir(_EvilStr("/tmp\x00x"))
+
+    # 2. ScreencastRecorder.__init__() masks signals around Encoder() and aborts on failure.
+    sdf = tmp_path / "w.sdf"
+    sdf.write_text('<sdf version="1.9"><world name="w"/></sdf>', encoding="utf-8")
+    events: list[str] = []
+
+    class _FakeEncoder:
+        def __init__(self, _d, _n):
+            events.append("encoder_init")
+
+        def abort(self):
+            events.append("encoder_abort")
+
+    class _StopFeed:
+        def __init__(self):
+            raise SystemExit(143)
+
+    real_mask = rw.mask_stop_signals
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _track_mask():
+        events.append("mask_enter")
+        try:
+            with real_mask() as newly:
+                yield newly
+        finally:
+            events.append("mask_exit")
+
+    monkeypatch.setattr(rw, "mask_stop_signals", _track_mask)
+    monkeypatch.setattr(screencast, "Encoder", _FakeEncoder)
+    monkeypatch.setattr(screencast, "CameraFeed", _StopFeed)
+    with pytest.raises(SystemExit):
+        rw.ScreencastRecorder(
+            sdf,
+            {
+                "media_dir": str(tmp_path),
+                "file_name": "t.webm",
+                "period_s": 0.1,
+                "result_path": str(tmp_path / "media.json"),
+            },
+        )
+    assert events.index("mask_enter") < events.index("encoder_init")
+    assert events.index("encoder_init") < events.index("mask_exit")
+    assert "encoder_abort" in events
+
+    # 3. _stop_topic_echo() runs os.getpgid() inside mask_stop_signals().
+    echo_events: list[tuple[str, int]] = []
+    depth = [0]
+
+    @contextmanager
+    def _track_echo_mask():
+        depth[0] += 1
+        try:
+            yield ()
+        finally:
+            depth[0] -= 1
+
+    class _FakeProc:
+        pid = 12345
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            echo_events.append(("terminate", depth[0]))
+
+        def kill(self):
+            echo_events.append(("kill", depth[0]))
+
+        def wait(self, timeout=None):
+            return 0
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._topic_echo = _FakeProc()
+    monkeypatch.setattr(rw, "mask_stop_signals", _track_echo_mask)
+    monkeypatch.setattr(
+        rw.os,
+        "getpgid",
+        lambda pid: (echo_events.append(("getpgid", depth[0])), pid)[1],
+    )
+    monkeypatch.setattr(
+        rw.os,
+        "killpg",
+        lambda pid, sig: echo_events.append((f"killpg:{sig}", depth[0])),
+    )
+    rec._stop_topic_echo()
+    assert ("getpgid", 1) in echo_events
+    assert (f"killpg:{signal.SIGTERM}", 1) in echo_events
+
+    # 4. finish() rejects str-subclass metadata path.
+    class _PathSub(str):
+        pass
+
+    class _BadPathEncoder:
+        name = "t.webm"
+        frames = 1
+        _directory = Path(tmp_path)
+        _promoted_path = None
+
+        def finish(self):
+            return {"path": _PathSub("t.webm")}
+
+        def abort(self):
+            pass
+
+    rec_ref = object.__new__(rw.ScreencastRecorder)
+    rec_ref._sc = screencast
+    rec_ref._done = False
+    rec_ref._encoder = _BadPathEncoder()
+    rec_ref._feed = None
+    rec_ref._mover = None
+    rec_ref._topic_echo = None
+    rec_ref._result_path = tmp_path / "res.json"
+    rec_ref._paused_server_started = False
+    with pytest.raises(rw._CategorizedWorkerError, match="must be a string"):
+        rec_ref.finish()
+
+    # 5. finish() propagates KeyboardInterrupt/SystemExit from mover.close()/feed.close()
+    # on the normal return path after closing both resources.
+    closed: list[str] = []
+
+    class _GoodEncoder:
+        name = "t.webm"
+        frames = 1
+        _directory = Path(tmp_path)
+        _promoted_path = None
+
+        def finish(self):
+            return {"path": "t.webm"}
+
+        def abort(self):
+            pass
+
+    class _IntMover:
+        def close(self):
+            closed.append("mover")
+            raise KeyboardInterrupt("stop mover")
+
+    class _IntFeed:
+        def close(self):
+            closed.append("feed")
+            raise SystemExit(143)
+
+    rec_int = object.__new__(rw.ScreencastRecorder)
+    rec_int._sc = screencast
+    rec_int._done = False
+    rec_int._encoder = _GoodEncoder()
+    rec_int._feed = _IntFeed()
+    rec_int._mover = _IntMover()
+    rec_int._topic_echo = None
+    rec_int._result_path = tmp_path / "res_ok.json"
+    rec_int._paused_server_started = False
+    with pytest.raises(KeyboardInterrupt, match="stop mover"):
+        rec_int.finish()
+    assert closed == ["mover", "feed"]
+
+    # Calling finish() inside an enclosing except block still propagates KeyboardInterrupt.
+    closed.clear()
+    rec_int._done = False
+    rec_int._mover = _IntMover()
+    rec_int._feed = _IntFeed()
+    try:
+        raise RuntimeError("outer error")
+    except RuntimeError:
+        with pytest.raises(KeyboardInterrupt, match="stop mover"):
+            rec_int.finish()
+    assert closed == ["mover", "feed"]

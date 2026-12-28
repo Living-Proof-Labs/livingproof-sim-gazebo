@@ -119,6 +119,14 @@ def capture(output: Path, deadline: float) -> str:
         template = (Path(__file__).parent / "models/render.sdf").read_text(
             encoding="utf-8"
         )
+    except OSError as exc:
+        if exc.errno is not None and exc.strerror is not None:
+            raise OSError(
+                exc.errno,
+                f"cannot read models/render.sdf: {exc.strerror}",
+                exc.filename,
+            ) from exc
+        raise OSError(f"cannot read models/render.sdf: {exc}") from exc
     except UnicodeDecodeError as exc:
         raise ValueError(f"cannot read models/render.sdf: {exc}") from exc
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"

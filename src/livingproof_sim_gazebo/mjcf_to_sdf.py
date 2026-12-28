@@ -2243,30 +2243,49 @@ def translate_robot(
         inertial_pos, inertial_quat = _inertial_pose(body_el, angle_deg, eulerseq)
         body_frame_quat = inertial_quat
         inertial_el = body_el.find("inertial")
-        if (
-            inertial_el is not None
-            and "fullinertia" in inertial_el.attrib
-            and "diaginertia" not in inertial_el.attrib
-        ):
-            try:
-                fi_vals = _floats(inertial_el.attrib["fullinertia"], 6)
-            except (OverflowError, ValueError):
-                fi_vals = []
-            if len(fi_vals) == 6 and all(math.isfinite(v) for v in fi_vals):
-                ixx, iyy, izz, ixy, ixz, iyz = fi_vals
-                if ixx > 0.0 and iyy > 0.0 and izz > 0.0:
+        if inertial_el is not None:
+            if (
+                "fullinertia" in inertial_el.attrib
+                and "diaginertia" not in inertial_el.attrib
+            ):
+                try:
+                    fi_vals = _floats(inertial_el.attrib["fullinertia"], 6)
+                except (OverflowError, ValueError):
+                    fi_vals = []
+                if len(fi_vals) == 6 and all(math.isfinite(v) for v in fi_vals):
+                    ixx, iyy, izz, ixy, ixz, iyz = fi_vals
+                    if ixx > 0.0 and iyy > 0.0 and izz > 0.0:
+                        a_f, b_f, c_f = Fraction(ixx), Fraction(iyy), Fraction(izz)
+                        d_f, e_f, f_f = Fraction(ixy), Fraction(ixz), Fraction(iyz)
+                        if (
+                            a_f * b_f - d_f * d_f > 0
+                            and a_f * (b_f * c_f - f_f * f_f)
+                            - d_f * (d_f * c_f - f_f * e_f)
+                            + e_f * (d_f * f_f - b_f * e_f)
+                            > 0
+                        ):
+                            body_frame_quat = _principal_axes_quat(
+                                ixx, iyy, izz, ixy, ixz, iyz
+                            )
+            elif (
+                "diaginertia" in inertial_el.attrib
+                and "fullinertia" not in inertial_el.attrib
+            ):
+                try:
+                    di_vals = _floats(inertial_el.attrib["diaginertia"], 3)
+                except (OverflowError, ValueError):
+                    di_vals = []
+                if len(di_vals) == 3 and all(
+                    math.isfinite(v) and v > 0.0 for v in di_vals
+                ):
+                    ixx, iyy, izz = di_vals
                     a_f, b_f, c_f = Fraction(ixx), Fraction(iyy), Fraction(izz)
-                    d_f, e_f, f_f = Fraction(ixy), Fraction(ixz), Fraction(iyz)
-                    if (
-                        a_f * b_f - d_f * d_f > 0
-                        and a_f * (b_f * c_f - f_f * f_f)
-                        - d_f * (d_f * c_f - f_f * e_f)
-                        + e_f * (d_f * f_f - b_f * e_f)
-                        > 0
-                    ):
-                        body_frame_quat = _principal_axes_quat(
-                            ixx, iyy, izz, ixy, ixz, iyz
-                        )
+                    if a_f + b_f >= c_f and a_f + c_f >= b_f and b_f + c_f >= a_f:
+                        axis_quat = _principal_axes_quat(ixx, iyy, izz, 0.0, 0.0, 0.0)
+                        if axis_quat != (1.0, 0.0, 0.0, 0.0):
+                            body_frame_quat = quat_normalize(
+                                quat_mul(inertial_quat, axis_quat)
+                            )
         bodies_by_name[name] = {
             "link": name,
             "local_pos": list(inertial_pos),
