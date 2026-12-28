@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import uuid
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -511,7 +512,13 @@ def main():
         if run.get("target") is not None:
             _finite_float(run["target"], "probe run target")
     fixture = TestFixture(str(path))
-    state = {"enabled": False, "samples": [], "read": None, "error": None}
+    state = {
+        "enabled": False,
+        "samples": [],
+        "read": None,
+        "error": None,
+        "post_steps": 0,
+    }
     contacts, lock = set(), threading.Lock()
 
     def on_contacts(msg):
@@ -524,10 +531,13 @@ def main():
                     if model and model != "probe":
                         contacts.add(model)
 
+    node = None
+    subscribed = False
     if run:
         node = Node()
         if not node.subscribe(Contacts, "/probe/contact", on_contacts):
             raise RuntimeError("could not subscribe to /probe/contact")
+        subscribed = True
 
     def pre(info, ecm):
         if state["error"] is not None or getattr(info, "paused", False):
@@ -562,7 +572,7 @@ def main():
             )
             probe = Model(probe_ent)
             vx = vy = 0.0
-            if coord is not None and info.iterations > settle_steps:
+            if coord is not None and info.iterations >= settle_steps:
                 if run_target is None:
                     v = run_speed
                 else:
@@ -636,6 +646,15 @@ def main():
                 raise RuntimeError(
                     f"probe state unavailable at iteration {info.iterations}"
                 )
+            expected_iteration = state["post_steps"] + 1
+            if (
+                type(info.iterations) is not int
+                or info.iterations != expected_iteration
+            ):
+                raise RuntimeError(
+                    f"expected iteration {expected_iteration}, got {info.iterations}"
+                )
+            state["post_steps"] = expected_iteration
             if info.iterations % stride:
                 return  # sample at the shared rate: every stride-th physics step
             state["samples"].append(
@@ -652,27 +671,35 @@ def main():
             if state["error"] is None:
                 state["error"] = exc
 
-    fixture.on_pre_update(pre)
-    fixture.on_post_update(post)
-    fixture.finalize()
-    if steps:  # run(..., 0, ...) would run forever
-        ran = fixture.server().run(True, steps, False)
-        if state["error"] is not None:
-            raise state["error"]
-        if ran is False:
+    try:
+        fixture.on_pre_update(pre)
+        fixture.on_post_update(post)
+        fixture.finalize()
+        if steps:  # run(..., 0, ...) would run forever
+            ran = fixture.server().run(True, steps, False)
+            if state["error"] is not None:
+                raise state["error"]
+            if ran is False:
+                raise RuntimeError(
+                    "Gazebo server.run() returned False before completing the probe run"
+                )
+        if not run:
+            if state["read"] is None:
+                raise RuntimeError("loaded world returned no bounding boxes")
+            print(json.dumps(state["read"], allow_nan=False))
+            return
+        expected_samples = steps // stride
+        if len(state["samples"]) != expected_samples:
             raise RuntimeError(
-                "Gazebo server.run() returned False before completing the probe run"
+                f"expected {expected_samples} samples, got {len(state['samples'])}"
             )
-    if not run:
-        if state["read"] is None:
-            raise RuntimeError("loaded world returned no bounding boxes")
-        print(json.dumps(state["read"], allow_nan=False))
-        return
-    expected_samples = steps // stride
-    if len(state["samples"]) != expected_samples:
-        raise RuntimeError(
-            f"expected {expected_samples} samples, got {len(state['samples'])}"
-        )
+    finally:
+        if subscribed and node is not None:
+            unsub = getattr(node, "unsubscribe", None)
+            if callable(unsub):
+                with suppress(Exception):
+                    unsub("/probe/contact")
+            node = None
     # No wall-clock wait for contact messages: whatever has arrived is supplementary only.
     with lock:
         found = sorted(contacts)

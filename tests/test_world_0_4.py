@@ -10355,8 +10355,8 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
                 for i in range(11, _steps + 1):
                     callbacks["post"](_Info(i), None)
             else:
-                # Iteration 1 precedes stride=10 so state["samples"] is still empty.
-                callbacks["pre"](_Info(1), None)
+                # Iteration 0 precedes the first post sample so state["samples"] is still empty.
+                callbacks["pre"](_Info(0), None)
                 if probe_pose[0] is None:
                     probe_pose[0] = (0.0, 0.0, 0.1)
                 for i in range(1, _steps + 1):
@@ -17952,7 +17952,7 @@ def test_world_worker_pre_settle_cutoff_matches_step_count(monkeypatch, tmp_path
         def run(self, _blocking, iterations, _paused):
             for i in range(1, iterations + 1):
                 captured["pre"](
-                    types.SimpleNamespace(iterations=i, paused=False), object()
+                    types.SimpleNamespace(iterations=i - 1, paused=False), object()
                 )
                 captured["post"](
                     types.SimpleNamespace(iterations=i, paused=False), object()
@@ -20045,7 +20045,7 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
         out_one = json.loads(capsys.readouterr().out)
         assert out_one["steps"] == 1
         assert len(out_one["samples"]) == 1
-        assert velocities["x"] == [0.0]
+        assert velocities["x"] == [0.25]
         assert velocities["y"] == [0.0]
 
         for pose, vel, match in (
@@ -20137,6 +20137,388 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
             )
             with pytest.raises(RuntimeError, match=match):
                 tw.main()
+    finally:
+        for mod_name, prev_mod, had_attr, prev_attr, attr in (
+            (
+                "livingproof_sim_gazebo._world_worker",
+                prev_ww,
+                had_ww,
+                prev_ww_attr,
+                "_world_worker",
+            ),
+            (
+                "livingproof_sim_gazebo._trial_worker",
+                prev_tw,
+                had_tw,
+                prev_tw_attr,
+                "_trial_worker",
+            ),
+        ):
+            if prev_mod is None:
+                sys.modules.pop(mod_name, None)
+            else:
+                sys.modules[mod_name] = prev_mod
+            if had_attr:
+                setattr(pkg, attr, prev_attr)
+            elif hasattr(pkg, attr):
+                delattr(pkg, attr)
+
+
+def test_world_worker_unsubscribe_and_monotonic_iterations(
+    monkeypatch, tmp_path, capsys
+):
+    import importlib
+    import json
+    import sys
+    import types
+
+    import livingproof_sim_gazebo as pkg
+
+    callbacks = {}
+    events = []
+    cfg = {
+        "subscribe_ok": True,
+        "unsub_exc": None,
+        "finalize_exc": None,
+        "run_ret": True,
+        "post_iters": None,
+        "pose": (0.0, 0.0, 0.1),
+        "period_iters": None,
+    }
+
+    class _Vec:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self._x, self._y, self._z = x, y, z
+
+        def x(self):
+            return self._x
+
+        def y(self):
+            return self._y
+
+        def z(self):
+            return self._z
+
+    class _Pose:
+        def __init__(self, p):
+            self._p = p
+
+        def pos(self):
+            return _Vec(*self._p)
+
+    class _Link:
+        def __init__(self, _ent):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _on):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _on):
+            pass
+
+        def world_pose(self, _ecm):
+            return None if cfg["pose"] is None else _Pose(cfg["pose"])
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec(0.0, 0.0, 0.0)
+
+    class _Joint:
+        def __init__(self, _ent):
+            pass
+
+        def set_velocity(self, _ecm, _vals):
+            pass
+
+    class _Model:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, _name):
+            return 10
+
+        def joint_by_name(self, _ecm, _name):
+            return 11
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, _name):
+            return 20
+
+    class _Server:
+        def __init__(self):
+            self._calls = 0
+
+        def run(self, _blocking, total, _paused):
+            if cfg["period_iters"] is not None:
+                seq = cfg["period_iters"][self._calls]
+                self._calls += 1
+            elif cfg["post_iters"] is not None:
+                seq = cfg["post_iters"]
+            else:
+                seq = list(range(1, total + 1))
+            for it in seq:
+                if "pre" in callbacks:
+                    callbacks["pre"](
+                        types.SimpleNamespace(
+                            iterations=(it - 1) if type(it) is int and it > 0 else 0,
+                            paused=False,
+                        ),
+                        None,
+                    )
+                callbacks["post"](
+                    types.SimpleNamespace(iterations=it, paused=False), None
+                )
+            return cfg["run_ret"]
+
+    class _Fixture:
+        def __init__(self, _path):
+            self._server = _Server()
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            events.append("finalize")
+            if cfg["finalize_exc"] is not None:
+                raise cfg["finalize_exc"]
+
+        def server(self):
+            return self._server
+
+    class _Node:
+        def subscribe(self, _msg_type, topic, _cb):
+            events.append(("sub", topic))
+            return cfg["subscribe_ok"]
+
+        def unsubscribe(self, topic):
+            events.append(("unsub", topic))
+            if cfg["unsub_exc"] is not None:
+                raise cfg["unsub_exc"]
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = _Joint
+    gz_sim.Link = _Link
+    gz_sim.Model = _Model
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = _World
+    gz_sim.world_entity = lambda _ecm: 1
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for mod_name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+
+    sdf_path = tmp_path / "w.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+
+    prev_ww = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_ww = hasattr(pkg, "_world_worker")
+    prev_ww_attr = getattr(pkg, "_world_worker", None)
+    prev_tw = sys.modules.pop("livingproof_sim_gazebo._trial_worker", None)
+    had_tw = hasattr(pkg, "_trial_worker")
+    prev_tw_attr = getattr(pkg, "_trial_worker", None)
+    try:
+        ww = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        run_1 = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": {"settle": 0.0, "seconds": 0.001, "axis": "x", "speed": 0.25},
+            }
+        )
+        run_0 = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "run": {"settle": 0.0, "seconds": 0.0, "axis": "x", "speed": 0.25},
+            }
+        )
+        readback = json.dumps({"models": [], "markers": []})
+
+        # Normal run, steps=0, and unsubscribe exception all unsubscribe cleanly.
+        for scen, expected_steps, unsub_exc in (
+            (run_1, 1, None),
+            (run_0, 0, None),
+            (run_1, 1, RuntimeError("unsub boom")),
+        ):
+            events.clear()
+            callbacks.clear()
+            cfg.update(
+                {
+                    "subscribe_ok": True,
+                    "unsub_exc": unsub_exc,
+                    "finalize_exc": None,
+                    "run_ret": True,
+                    "post_iters": None,
+                    "pose": (0.0, 0.0, 0.1),
+                    "period_iters": None,
+                }
+            )
+            monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), scen])
+            ww.main()
+            assert json.loads(capsys.readouterr().out)["steps"] == expected_steps
+            assert events == [
+                ("sub", "/probe/contact"),
+                "finalize",
+                ("unsub", "/probe/contact"),
+            ]
+
+        # finalize() raising, server.run() returning False, and sample mismatch all unsubscribe.
+        for updates, exc_type, match in (
+            ({"finalize_exc": RuntimeError("fin boom")}, RuntimeError, "fin boom"),
+            ({"run_ret": False}, RuntimeError, "server.run\\(\\) returned False"),
+            ({"post_iters": [1, 2]}, RuntimeError, "expected 1 samples, got 2"),
+        ):
+            events.clear()
+            callbacks.clear()
+            cfg.update(
+                {
+                    "subscribe_ok": True,
+                    "unsub_exc": RuntimeError("masked unsub"),
+                    "finalize_exc": None,
+                    "run_ret": True,
+                    "post_iters": None,
+                    "pose": (0.0, 0.0, 0.1),
+                    "period_iters": None,
+                }
+            )
+            cfg.update(updates)
+            monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), run_1])
+            with pytest.raises(exc_type, match=match):
+                ww.main()
+            assert events == [
+                ("sub", "/probe/contact"),
+                "finalize",
+                ("unsub", "/probe/contact"),
+            ]
+
+        # Failed subscribe() and readback mode (run=None) never call unsubscribe().
+        events.clear()
+        callbacks.clear()
+        cfg.update({"subscribe_ok": False, "finalize_exc": None, "run_ret": True})
+        monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), run_1])
+        with pytest.raises(RuntimeError, match="could not subscribe to /probe/contact"):
+            ww.main()
+        assert events == [("sub", "/probe/contact")]
+
+        events.clear()
+        callbacks.clear()
+        cfg.update(
+            {
+                "subscribe_ok": True,
+                "unsub_exc": None,
+                "finalize_exc": None,
+                "run_ret": True,
+                "post_iters": None,
+            }
+        )
+        monkeypatch.setattr(
+            ww,
+            "read_back",
+            lambda *_a, **_kw: {
+                "boxes": {},
+                "rotation_deg": {},
+                "rotation_quat": {},
+                "places": {},
+                "gravity": [0.0, 0.0, -9.8],
+            },
+        )
+        monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), readback])
+        ww.main()
+        assert json.loads(capsys.readouterr().out)["gravity"] == [0.0, 0.0, -9.8]
+        assert events == ["finalize"]
+
+        # Monotonic 1-based PostUpdate iteration checks in _world_worker (including stride=2).
+        run_s2 = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "stride": 2,
+                "run": {"settle": 0.0, "seconds": 0.002, "axis": "x", "speed": 0.25},
+            }
+        )
+        for bad_seq, match in (
+            ([0, 1], "expected iteration 1, got 0"),
+            ([2], "expected iteration 1, got 2"),
+            ([True], "expected iteration 1, got True"),
+            ([1, 1], "expected iteration 2, got 1"),
+            ([1, 3], "expected iteration 2, got 3"),
+        ):
+            events.clear()
+            callbacks.clear()
+            cfg.update(
+                {
+                    "subscribe_ok": True,
+                    "unsub_exc": None,
+                    "finalize_exc": None,
+                    "run_ret": True,
+                    "post_iters": bad_seq,
+                    "pose": (0.0, 0.0, 0.1),
+                    "period_iters": None,
+                }
+            )
+            monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), run_s2])
+            with pytest.raises(RuntimeError, match=match):
+                ww.main()
+            assert events == [
+                ("sub", "/probe/contact"),
+                "finalize",
+                ("unsub", "/probe/contact"),
+            ]
+
+        # _trial_worker cumulative monotonic 1-based PostUpdate checks across periods.
+        tw = importlib.import_module("livingproof_sim_gazebo._trial_worker")
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["_trial_worker", str(sdf_path), '{"periods": 2, "period_steps": 2}'],
+        )
+        callbacks.clear()
+        cfg.update({"pose": (0.0, 0.0, 0.1), "period_iters": [[1, 2], [3, 4]]})
+        tw.main()
+        assert json.loads(capsys.readouterr().out) == {
+            "samples": [[0.0, 0.0, 0.1], [0.0, 0.0, 0.1]]
+        }
+
+        for bad_periods, match in (
+            ([[0, 1], [2, 3]], "expected iteration 1, got 0"),
+            ([[2, 3], [4, 5]], "expected iteration 1, got 2"),
+            ([[True, 2], [3, 4]], "expected iteration 1, got True"),
+            ([[1, 1], [2, 3]], "expected iteration 2, got 1"),
+            ([[1, 2], [2, 3]], "expected iteration 3, got 2"),
+            ([[1, 2], [4, 5]], "expected iteration 3, got 4"),
+        ):
+            callbacks.clear()
+            cfg.update({"pose": (0.0, 0.0, 0.1), "period_iters": bad_periods})
+            with pytest.raises(RuntimeError, match=match):
+                tw.main()
+
+        # Missing pose still takes precedence over iteration mismatch.
+        callbacks.clear()
+        cfg.update({"pose": None, "period_iters": [[10]]})
+        with pytest.raises(
+            RuntimeError, match="probe pose unavailable at iteration 10"
+        ):
+            tw.main()
     finally:
         for mod_name, prev_mod, had_attr, prev_attr, attr in (
             (

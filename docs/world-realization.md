@@ -175,7 +175,8 @@ Gazebo is not started in any of these cases.
   centre. The collision and visual box size is the declared size, copied
   verbatim. Box bounds (`centre +/- size / 2`) and spans must remain finite.
 - Geometry names (for boxes and ramps) may not collide with Gazebo's reserved
-  model names (`places`, `probe`, `robot`, and `livingproof_screencast_camera`).
+  model names (`places`, `probe`, `robot`, `livingproof_screencast_camera`, and
+  `world`).
   For cross-simulator parity with `livingproof-sim-mujoco`, stepped-ramp
   expanded names (`<name>-step-<k>`) also may not collide with any other
   geometry name in either declaration order (even though Gazebo emits a single
