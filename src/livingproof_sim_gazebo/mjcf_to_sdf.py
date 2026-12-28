@@ -501,7 +501,7 @@ def _expand_includes(
                     )
                 if len(child) > 0:
                     raise ValueError("<include> element cannot have child elements.")
-                if child.text and child.text.strip():
+                if child.text and child.text.strip(_XML_WS):
                     raise ValueError("<include> element cannot contain text.")
                 rel = child.get("file")
                 if not rel:

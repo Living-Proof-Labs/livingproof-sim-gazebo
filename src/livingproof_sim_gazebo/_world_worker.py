@@ -40,6 +40,7 @@ from gz.sim8 import (
 from gz.transport13 import Node
 
 from livingproof_sim_gazebo._worker_errors import (
+    exit_after_stdout_flush,
     is_valid_entity,
     read_regular_file_text,
     strict_json_loads,
@@ -264,6 +265,7 @@ def reset_main(path, scenario):
         "enabled": False,
         "error": None,
         "before_prev_iter": None,
+        "before_ticks": 0,
         "drive_prev_iter": None,
         "drive_ticks": 0,
     }
@@ -315,6 +317,11 @@ def reset_main(path, scenario):
                     f"expected iteration {prev_iter + 1} in {phase} phase, "
                     f"got {_safe_repr(iteration)}"
                 )
+        elif phase == "before":
+            if iteration != 1:
+                raise RuntimeError(
+                    f"expected iteration 1 in before phase, got {_safe_repr(iteration)}"
+                )
         elif phase == "drive":
             before_last = state["before_prev_iter"]
             if before_last is not None and iteration not in (1, before_last + 1):
@@ -332,6 +339,7 @@ def reset_main(path, scenario):
             phase = state["phase"]
             if phase == "before":
                 _check_phase_iteration("before", "before_prev_iter", info.iterations)
+                state["before_ticks"] += 1
                 if info.iterations >= 3:
                     read = read_back(world, ecm, names, markers)
                     if read is not None:
@@ -370,6 +378,10 @@ def reset_main(path, scenario):
     if ran is False:
         raise RuntimeError(
             "Gazebo server.run() returned False before completing world readback"
+        )
+    if state["before_ticks"] != 5 or state["before_prev_iter"] != 5:
+        raise RuntimeError(
+            f"expected 5 world readback steps, got {state['before_ticks']}"
         )
     if "before" not in state:
         raise RuntimeError("loaded world returned no bounding boxes")
@@ -655,6 +667,15 @@ def main():
         try:
             world = World(_require_entity(world_entity(ecm), "world", "world"))
             if not run:
+                expected_iteration = state["post_steps"] + 1
+                if (
+                    type(info.iterations) is not int
+                    or info.iterations != expected_iteration
+                ):
+                    raise RuntimeError(
+                        f"expected iteration {expected_iteration}, got {_safe_repr(info.iterations)}"
+                    )
+                state["post_steps"] = expected_iteration
                 if info.iterations < 3:
                     return
                 read = read_back(
@@ -723,6 +744,10 @@ def main():
                     "Gazebo server.run() returned False before completing the probe run"
                 )
         if not run:
+            if state["post_steps"] != steps:
+                raise RuntimeError(
+                    f"expected {steps} readback steps, got {state['post_steps']}"
+                )
             if state["read"] is None:
                 raise RuntimeError("loaded world returned no bounding boxes")
             print(json.dumps(state["read"], allow_nan=False))
@@ -754,12 +779,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    # Similar to _robot_worker._finish_with_screencast(): gz-transport13 background
-    # threads can race with C++ static destructors after Python atexit on short
-    # runs (SIGABRT: "terminate called without an active exception") even after
-    # JSON output is complete. Only bypass teardown on clean normal return, and
-    # leave sys.stdout.flush() unsuppressed so truncated JSON cannot exit 0.
-    sys.stdout.flush()
-    with suppress(OSError):
-        sys.stderr.flush()
-    os._exit(0)
+    exit_after_stdout_flush()

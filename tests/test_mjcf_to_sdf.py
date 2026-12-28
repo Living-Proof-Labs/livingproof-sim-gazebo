@@ -7726,6 +7726,20 @@ def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="cannot contain text"):
         mjcf_to_sdf._expand_includes(bad_text, tmp_path)
 
+    for ws_ch in ("\u00a0", "\u2003", "\u0085", "\u3000"):
+        bad_ws = ET.fromstring(
+            f'<mujoco><include file="missing.xml">{ws_ch}</include></mujoco>'
+        )
+        with pytest.raises(ValueError, match="cannot contain text"):
+            mjcf_to_sdf._expand_includes(bad_ws, tmp_path)
+
+    # ASCII XML whitespace inside <include> remains allowed (reaches filesystem lookup).
+    ok_ws = ET.fromstring(
+        '<mujoco><include file="missing.xml"> \t\r\n</include></mujoco>'
+    )
+    with pytest.raises(AssertionError, match="filesystem access must not happen"):
+        mjcf_to_sdf._expand_includes(ok_ws, tmp_path)
+
     missing_file = ET.fromstring('<mujoco><include file=""/></mujoco>')
     with pytest.raises(ValueError, match="missing file attribute"):
         mjcf_to_sdf._expand_includes(missing_file, tmp_path)
@@ -7760,6 +7774,7 @@ def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch)
         <site name="ws_origin"/>
         <site name="ws_bar" class="ft" type="sphere"/>
         <site name="ws_rot" pos="0 0 0" euler="0 0 90"/>
+        <site name="ws_fromto" fromto="1 0 0 3 0 0"/>
         <body name="base" pos="0 0 0.5">
           <freejoint/>
           <site name="bs" pos="0.1 0.0 0.0"/>
@@ -7769,9 +7784,15 @@ def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch)
         <framepos name="p_world" objtype="site" objname="ws_origin"/>
         <framepos name="p_rel" objtype="site" objname="bs" reftype="site" refname="ws_bar"/>
         <framequat name="q_world" objtype="site" objname="ws_rot"/>
+        <framepos name="p_fromto" objtype="site" objname="ws_fromto"/>
+        <framequat name="q_fromto" objtype="site" objname="ws_fromto"/>
       </sensor>
     </mujoco>"""
-    tr = _translate_xml(tmp_path, wb_site_xml, sensors=["p_world", "p_rel", "q_world"])
+    tr = _translate_xml(
+        tmp_path,
+        wb_site_xml,
+        sensors=["p_world", "p_rel", "q_world", "p_fromto", "q_fromto"],
+    )
     sensors = {s["name"]: s for s in tr.sensors}
     assert sensors["p_world"]["link"] is None
     assert sensors["p_world"]["local_pos"] == pytest.approx([1.0, 2.0, 3.0])
@@ -7782,6 +7803,12 @@ def test_include_validation_before_io_and_worldbody_sites(tmp_path, monkeypatch)
     assert sensors["q_world"]["link"] is None
     assert sensors["q_world"]["local_quat"] == pytest.approx(
         [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)]
+    )
+    assert sensors["p_fromto"]["link"] is None
+    assert sensors["p_fromto"]["local_pos"] == pytest.approx([2.0, 0.0, 0.0])
+    assert sensors["q_fromto"]["link"] is None
+    assert sensors["q_fromto"]["local_quat"] == pytest.approx(
+        [math.sqrt(0.5), 0.0, math.sqrt(0.5), 0.0]
     )
 
     # 4. Invalid <worldbody><site> fails loudly via the shared helper.

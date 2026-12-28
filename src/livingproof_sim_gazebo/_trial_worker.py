@@ -28,7 +28,11 @@ if __name__ == "__main__":
 import gz.math7  # noqa: F401 -- registers Pose3d/Vector3d with pybind
 from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
-from livingproof_sim_gazebo._worker_errors import is_valid_entity, strict_json_loads
+from livingproof_sim_gazebo._worker_errors import (
+    exit_after_stdout_flush,
+    is_valid_entity,
+    strict_json_loads,
+)
 from livingproof_sim_gazebo.realization import MAX_UINT64, _safe_repr
 
 
@@ -132,3 +136,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    exit_after_stdout_flush()

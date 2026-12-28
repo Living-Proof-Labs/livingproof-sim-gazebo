@@ -3172,12 +3172,16 @@ def sdf_check(path: Path) -> dict:
         errors="replace",
         timeout=60,
     )
-    text = (done.stdout + done.stderr).strip()
+    raw_text = done.stdout + done.stderr
+    text = raw_text.strip(" \t\r\n")
     return {
         "status": (
             "PASS"
             if done.returncode == 0
-            and any(line.strip() in ("Valid", "Valid.") for line in text.splitlines())
+            and any(
+                line.strip(" \t") in ("Valid", "Valid.")
+                for line in split_ascii_lines(raw_text)
+            )
             else "FAIL"
         ),
         "method": "gz sdf -k",

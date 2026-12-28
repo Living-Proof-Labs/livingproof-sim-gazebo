@@ -16830,8 +16830,9 @@ def test_world_worker_transport_isolation_and_run_guards(
             if isinstance(ret, list):
                 ret = ret[min(self.calls - 1, len(ret) - 1)]
             if server_cfg["swallow"]:
-                callbacks["pre"](_Info(2 + self.calls), None)
-                callbacks["post"](_Info(2 + self.calls), None)
+                for i in range(1, _steps + 1):
+                    callbacks["pre"](_Info(i), None)
+                    callbacks["post"](_Info(i), None)
             elif ret is not False:
                 for i in range(1, _steps + 1):
                     callbacks["pre"](_Info(i - 1), None)
@@ -16931,8 +16932,9 @@ def test_world_worker_transport_isolation_and_run_guards(
         orig_run = _Server.run
 
         def _run_iter3(self, _blocking, _steps, _paused):
-            callbacks["pre"](_Info(3), None)
-            callbacks["post"](_Info(3), None)
+            for it in range(1, 6):
+                callbacks["pre"](_Info(it), None)
+                callbacks["post"](_Info(it), None)
             return True
 
         monkeypatch.setattr(_Server, "run", _run_iter3)
@@ -19111,7 +19113,19 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
     assert "ValueError" in str(exc_info.value)
 
     # 5. sdf_check requires an exact "Valid" or "Valid." line on rc=0.
-    for bad_out in ("Not Valid\n", "Valid? No\n", "Validation failed\n"):
+    for bad_out in (
+        "Not Valid\n",
+        "Valid? No\n",
+        "Validation failed\n",
+        "warn\u2028Valid\u2028tail\n",
+        "warn\x85Valid\x85tail\n",
+        "warn\u2029Valid\u2029tail\n",
+        "\u2028Valid\u2028",
+        "foo\n\u2028Valid\u2028\nbar",
+        "\rValid\r",
+        "foo\rValid\rbar",
+        "foo\nValid\r\r\nbar",
+    ):
         monkeypatch.setattr(
             realization.subprocess,
             "run",
@@ -19120,14 +19134,15 @@ def test_file_reader_symlink_bounds_sdf_check_pdeathsig_and_world_worker_keys(
             ),
         )
         assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "FAIL"
-    monkeypatch.setattr(
-        realization.subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            [], 0, stdout="Valid.\n", stderr=""
-        ),
-    )
-    assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "PASS"
+    for good_out in ("Valid.\n", "Valid.\r\n"):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _out=good_out, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_out, stderr=""
+            ),
+        )
+        assert realization.sdf_check(tmp_path / "w.sdf")["status"] == "PASS"
 
     # 6. realization._worker wraps _world_worker with linux_pdeathsig_command on Linux.
     seen_cmds = []
@@ -20449,6 +20464,20 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
         assert json.loads(capsys.readouterr().out)["gravity"] == [0.0, 0.0, -9.8]
         assert events == ["finalize"]
 
+        for bad_read_seq, match in (
+            ([10, 3], "expected iteration 1, got 10"),
+            ([True], "expected iteration 1, got True"),
+            ([1, 1, 2, 3, 4], "expected iteration 2, got 1"),
+            ([(0, True)] * 5, "expected 5 readback steps, got 0"),
+            ([1, 2, 3, 4], "expected 5 readback steps, got 4"),
+            ([1, 2, 3, 4, 5, 6], "expected 5 readback steps, got 6"),
+        ):
+            cfg["post_iters"] = bad_read_seq
+            monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), readback])
+            with pytest.raises(RuntimeError, match=match):
+                ww.main()
+        cfg["post_iters"] = None
+
         # Monotonic 1-based PostUpdate iteration checks in _world_worker (including stride=2).
         run_s2 = json.dumps(
             {
@@ -20634,7 +20663,12 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
     import livingproof_sim_gazebo as pkg
 
     callbacks: dict = {}
-    server_plan: dict = {"before_iters": [1, 2, 3, 4, 5], "drive_iters": [1, 2]}
+    server_plan: dict = {
+        "before_iters": [1, 2, 3, 4, 5],
+        "drive_iters": [1, 2],
+        "drive_poses": None,
+        "drive_pose_idx": 0,
+    }
 
     class _Vec:
         def __init__(self, xyz):
@@ -20664,7 +20698,13 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
             pass
 
         def world_pose(self, _ecm):
-            return _Pose((1.25, 0.0, 0.1))
+            poses = server_plan.get("drive_poses")
+            if poses is None:
+                return _Pose((1.25, 0.0, 0.1))
+            idx = server_plan["drive_pose_idx"]
+            server_plan["drive_pose_idx"] = idx + 1
+            xyz = poses[idx]
+            return None if xyz is None else _Pose(xyz)
 
     class _Joint:
         def __init__(self, _ent):
@@ -20771,11 +20811,37 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
 
         # Happy path: cumulative drive iterations (6, 7) work just like restarted (1, 2).
         callbacks.clear()
-        server_plan.update({"before_iters": [1, 2, 3, 4, 5], "drive_iters": [6, 7]})
+        server_plan.update(
+            {
+                "before_iters": [1, 2, 3, 4, 5],
+                "drive_iters": [6, 7],
+                "drive_poses": None,
+                "drive_pose_idx": 0,
+            }
+        )
         worker.reset_main(sdf_path, scenario)
         assert json.loads(capsys.readouterr().out)["moved_x"] == pytest.approx(0.25)
 
-        # Partial, empty, paused-only, and overrun drives fail when returning True.
+        # Partial, empty, paused-only, and overrun before/drive phases fail when returning True.
+        for bad_before, match in (
+            ([1, 2, 3, 4], "expected 5 world readback steps, got 4"),
+            ([], "expected 5 world readback steps, got 0"),
+            ([(0, True)] * 5, "expected 5 world readback steps, got 0"),
+            ([2, 3, 4, 5, 6], "expected iteration 1 in before phase, got 2"),
+            ([1, 2, 3, 4, 5, 6], "expected 5 world readback steps, got 6"),
+        ):
+            callbacks.clear()
+            server_plan.update(
+                {
+                    "before_iters": bad_before,
+                    "drive_iters": [1, 2],
+                    "drive_poses": None,
+                    "drive_pose_idx": 0,
+                }
+            )
+            with pytest.raises(RuntimeError, match=match):
+                worker.reset_main(sdf_path, scenario)
+
         for bad_drive, match in (
             ([1], "expected 2 reset drive steps, got 1"),
             ([], "expected 2 reset drive steps, got 0"),
@@ -20784,10 +20850,42 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
         ):
             callbacks.clear()
             server_plan.update(
-                {"before_iters": [1, 2, 3, 4, 5], "drive_iters": bad_drive}
+                {
+                    "before_iters": [1, 2, 3, 4, 5],
+                    "drive_iters": bad_drive,
+                    "drive_poses": None,
+                    "drive_pose_idx": 0,
+                }
             )
             with pytest.raises(RuntimeError, match=match):
                 worker.reset_main(sdf_path, scenario)
+
+        # All-None poses fail; transient None preserves the last finite driven_x.
+        callbacks.clear()
+        server_plan.update(
+            {
+                "before_iters": [1, 2, 3, 4, 5],
+                "drive_iters": [1, 2],
+                "drive_poses": [None, None],
+                "drive_pose_idx": 0,
+            }
+        )
+        with pytest.raises(
+            RuntimeError, match="probe pose unavailable during reset drive"
+        ):
+            worker.reset_main(sdf_path, scenario)
+
+        callbacks.clear()
+        server_plan.update(
+            {
+                "before_iters": [1, 2, 3, 4, 5],
+                "drive_iters": [1, 2],
+                "drive_poses": [(1.05, 0.0, 0.1), None],
+                "drive_pose_idx": 0,
+            }
+        )
+        worker.reset_main(sdf_path, scenario)
+        assert json.loads(capsys.readouterr().out)["moved_x"] == pytest.approx(0.05)
 
         # Non-monotonic / non-int / invalid cross-phase iterations fail clearly.
         for phase_key, bad_iters, match in (
@@ -20828,7 +20926,14 @@ def test_reset_main_rejects_partial_drive_and_bad_iterations(
             ),
         ):
             callbacks.clear()
-            server_plan.update({"before_iters": [1, 2, 3, 4, 5], "drive_iters": [1, 2]})
+            server_plan.update(
+                {
+                    "before_iters": [1, 2, 3, 4, 5],
+                    "drive_iters": [1, 2],
+                    "drive_poses": None,
+                    "drive_pose_idx": 0,
+                }
+            )
             server_plan[phase_key] = bad_iters
             with pytest.raises(RuntimeError, match=match):
                 worker.reset_main(sdf_path, scenario)
@@ -21001,3 +21106,138 @@ def test_released_04_ramp_and_stairs_observe_in_gazebo(rel_path: str) -> None:
                 <= angle
             )
     assert after["probe"] == pytest.approx(start, abs=tol)
+
+
+def test_exit_after_stdout_flush_and_demo_worker_bool_iteration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """exit_after_stdout_flush isolates stderr errors only; _worker rejects bool iterations."""
+    import importlib
+    import os
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _worker_errors
+
+    events: list[str] = []
+
+    class _Stream:
+        def __init__(self, name: str, exc: Exception | None = None) -> None:
+            self._name = name
+            self._exc = exc
+
+        def flush(self) -> None:
+            events.append(f"flush:{self._name}")
+            if self._exc is not None:
+                raise self._exc
+
+    def _fake_exit(code: int) -> None:
+        events.append(f"exit:{code}")
+        raise SystemExit(code)
+
+    monkeypatch.setattr(os, "_exit", _fake_exit)
+
+    # Clean flush + stderr OSError suppression.
+    monkeypatch.setattr(sys, "stdout", _Stream("out"))
+    monkeypatch.setattr(sys, "stderr", _Stream("err", OSError("broken pipe")))
+    with pytest.raises(SystemExit) as exc_info:
+        _worker_errors.exit_after_stdout_flush()
+    assert exc_info.value.code == 0
+    assert events == ["flush:out", "flush:err", "exit:0"]
+
+    # stdout flush OSError propagates and never calls os._exit(0).
+    events.clear()
+    monkeypatch.setattr(sys, "stdout", _Stream("out", OSError("disk full")))
+    monkeypatch.setattr(sys, "stderr", _Stream("err"))
+    with pytest.raises(OSError, match="disk full"):
+        _worker_errors.exit_after_stdout_flush()
+    assert events == ["flush:out"]
+
+    # _worker.py rejects bool info.iterations (True == 1 in Python).
+    callbacks: dict = {}
+
+    class _Pos:
+        def z(self) -> float:
+            return 0.5
+
+    class _Pose:
+        def pos(self) -> _Pos:
+            return _Pos()
+
+    class _Link:
+        def __init__(self, _ent) -> None:
+            pass
+
+        def world_pose(self, _ecm) -> _Pose:
+            return _Pose()
+
+    class _Model:
+        def __init__(self, _ent) -> None:
+            pass
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+    class _World:
+        def __init__(self, _ent) -> None:
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Server:
+        def run(self, _blocking, _steps, _paused) -> bool:
+            callbacks["post"](
+                types.SimpleNamespace(iterations=True, paused=False), None
+            )
+            return True
+
+    class _Fixture:
+        def __init__(self, _sdf) -> None:
+            pass
+
+        def on_post_update(self, cb) -> None:
+            callbacks["post"] = cb
+
+        def finalize(self) -> None:
+            pass
+
+        def server(self) -> _Server:
+            return _Server()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Link = _Link
+    gz_sim8.Model = _Model
+    gz_sim8.TestFixture = _Fixture
+    gz_sim8.World = _World
+    gz_sim8.world_entity = lambda _ecm: 1
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.sim8", gz_sim8),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    import livingproof_sim_gazebo as pkg
+
+    prev_mod = sys.modules.pop("livingproof_sim_gazebo._worker", None)
+    had_attr = hasattr(pkg, "_worker")
+    prev_attr = getattr(pkg, "_worker", None)
+    try:
+        demo_worker = importlib.import_module("livingproof_sim_gazebo._worker")
+        sdf_path = tmp_path / "falling.sdf"
+        sdf_path.write_bytes(b"<sdf/>")
+        monkeypatch.setattr(sys, "argv", ["_worker", str(sdf_path), "1"])
+        with pytest.raises(RuntimeError, match="expected iteration 1, got True"):
+            demo_worker.main()
+    finally:
+        if prev_mod is None:
+            sys.modules.pop("livingproof_sim_gazebo._worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._worker"] = prev_mod
+        if had_attr:
+            pkg._worker = prev_attr
+        elif hasattr(pkg, "_worker"):
+            delattr(pkg, "_worker")

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from livingproof_sim_gazebo._worker_errors import (
+    exit_after_stdout_flush,
     is_valid_entity,
     linux_pdeathsig_command,
     mask_stop_signals,
@@ -6019,3 +6020,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    exit_after_stdout_flush()

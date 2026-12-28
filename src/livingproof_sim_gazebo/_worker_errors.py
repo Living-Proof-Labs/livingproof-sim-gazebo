@@ -22,7 +22,7 @@ import zlib
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 try:
     import fcntl
@@ -878,3 +878,18 @@ def split_ascii_lines(text: str) -> list[str]:
     if parts and parts[-1] == "":
         parts.pop()
     return [part.removesuffix("\r") for part in parts]
+
+
+def exit_after_stdout_flush() -> NoReturn:
+    """Flush stdio and exit cleanly without racing C++ static destructors.
+
+    Similar to _robot_worker._finish_with_screencast(): gz-transport13 background
+    threads can race with C++ static destructors after Python atexit on short
+    runs (SIGABRT: "terminate called without an active exception") even after
+    JSON output is complete. Only call this on clean normal return, and leave
+    sys.stdout.flush() unsuppressed so truncated JSON cannot exit 0.
+    """
+    sys.stdout.flush()
+    with suppress(OSError):
+        sys.stderr.flush()
+    os._exit(0)
