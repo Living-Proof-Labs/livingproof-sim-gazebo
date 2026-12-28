@@ -572,7 +572,7 @@ def main():
             )
             probe = Model(probe_ent)
             vx = vy = 0.0
-            if coord is not None and info.iterations >= settle_steps:
+            if coord is not None and info.iterations > settle_steps:
                 if run_target is None:
                     v = run_speed
                 else:
@@ -693,6 +693,8 @@ def main():
             raise RuntimeError(
                 f"expected {expected_samples} samples, got {len(state['samples'])}"
             )
+        if state["post_steps"] != steps:
+            raise RuntimeError(f"expected {steps} steps, got {state['post_steps']}")
     finally:
         if subscribed and node is not None:
             unsub = getattr(node, "unsubscribe", None)

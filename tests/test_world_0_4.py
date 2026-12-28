@@ -10355,8 +10355,8 @@ def test_stepped_ramp_midpoint_overflow_contacts_tol_and_worker_initial_pos(
                 for i in range(11, _steps + 1):
                     callbacks["post"](_Info(i), None)
             else:
-                # Iteration 0 precedes the first post sample so state["samples"] is still empty.
-                callbacks["pre"](_Info(0), None)
+                # Iteration 1 precedes stride=10 so state["samples"] is still empty.
+                callbacks["pre"](_Info(1), None)
                 if probe_pose[0] is None:
                     probe_pose[0] = (0.0, 0.0, 0.1)
                 for i in range(1, _steps + 1):
@@ -17952,7 +17952,7 @@ def test_world_worker_pre_settle_cutoff_matches_step_count(monkeypatch, tmp_path
         def run(self, _blocking, iterations, _paused):
             for i in range(1, iterations + 1):
                 captured["pre"](
-                    types.SimpleNamespace(iterations=i - 1, paused=False), object()
+                    types.SimpleNamespace(iterations=i, paused=False), object()
                 )
                 captured["post"](
                     types.SimpleNamespace(iterations=i, paused=False), object()
@@ -20045,7 +20045,7 @@ def test_world_worker_missing_state_sample_count_trial_substeps_and_probe_snap(
         out_one = json.loads(capsys.readouterr().out)
         assert out_one["steps"] == 1
         assert len(out_one["samples"]) == 1
-        assert velocities["x"] == [0.25]
+        assert velocities["x"] == [0.0]
         assert velocities["y"] == [0.0]
 
         for pose, vel, match in (
@@ -20258,17 +20258,18 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
                 seq = cfg["post_iters"]
             else:
                 seq = list(range(1, total + 1))
-            for it in seq:
+            for item in seq:
+                it, paused = item if isinstance(item, tuple) else (item, False)
                 if "pre" in callbacks:
                     callbacks["pre"](
                         types.SimpleNamespace(
                             iterations=(it - 1) if type(it) is int and it > 0 else 0,
-                            paused=False,
+                            paused=paused,
                         ),
                         None,
                     )
                 callbacks["post"](
-                    types.SimpleNamespace(iterations=it, paused=False), None
+                    types.SimpleNamespace(iterations=it, paused=paused), None
                 )
             return cfg["run_ret"]
 
@@ -20293,6 +20294,8 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
     class _Node:
         def subscribe(self, _msg_type, topic, _cb):
             events.append(("sub", topic))
+            if cfg.get("subscribe_exc") is not None:
+                raise cfg["subscribe_exc"]
             return cfg["subscribe_ok"]
 
         def unsubscribe(self, topic):
@@ -20468,7 +20471,7 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
             cfg.update(
                 {
                     "subscribe_ok": True,
-                    "unsub_exc": None,
+                    "unsub_exc": RuntimeError("masked unsub"),
                     "finalize_exc": None,
                     "run_ret": True,
                     "post_iters": bad_seq,
@@ -20485,6 +20488,74 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
                 ("unsub", "/probe/contact"),
             ]
 
+        # subscribe() raising skips unsubscribe(), and missing pose takes precedence in _world_worker.
+        events.clear()
+        callbacks.clear()
+        cfg.update({"subscribe_exc": RuntimeError("sub boom"), "unsub_exc": None})
+        monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), run_s2])
+        with pytest.raises(RuntimeError, match="sub boom"):
+            ww.main()
+        assert events == [("sub", "/probe/contact")]
+
+        events.clear()
+        callbacks.clear()
+        cfg.update(
+            {
+                "subscribe_exc": None,
+                "subscribe_ok": True,
+                "unsub_exc": None,
+                "post_iters": [10],
+                "pose": None,
+            }
+        )
+        with pytest.raises(
+            RuntimeError, match="probe state unavailable at iteration 10"
+        ):
+            ww.main()
+        assert events == [
+            ("sub", "/probe/contact"),
+            "finalize",
+            ("unsub", "/probe/contact"),
+        ]
+
+        # Mid-run paused tick does not advance post_steps; short final step count fails loudly.
+        run_s2_3 = json.dumps(
+            {
+                "models": [],
+                "markers": [],
+                "dt": 0.001,
+                "stride": 2,
+                "run": {"settle": 0.0, "seconds": 0.003, "axis": "x", "speed": 0.25},
+            }
+        )
+        events.clear()
+        callbacks.clear()
+        cfg.update(
+            {
+                "post_iters": [1, (1, True), 2, 3],
+                "pose": (0.0, 0.0, 0.1),
+            }
+        )
+        monkeypatch.setattr(sys, "argv", ["_world_worker", str(sdf_path), run_s2_3])
+        ww.main()
+        assert json.loads(capsys.readouterr().out)["steps"] == 3
+        assert events == [
+            ("sub", "/probe/contact"),
+            "finalize",
+            ("unsub", "/probe/contact"),
+        ]
+
+        events.clear()
+        callbacks.clear()
+        cfg.update({"post_iters": [1, 2], "pose": (0.0, 0.0, 0.1)})
+        with pytest.raises(RuntimeError, match="expected 3 steps, got 2"):
+            ww.main()
+        assert events == [
+            ("sub", "/probe/contact"),
+            "finalize",
+            ("unsub", "/probe/contact"),
+        ]
+
         # _trial_worker cumulative monotonic 1-based PostUpdate checks across periods.
         tw = importlib.import_module("livingproof_sim_gazebo._trial_worker")
         monkeypatch.setattr(
@@ -20493,7 +20564,12 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
             ["_trial_worker", str(sdf_path), '{"periods": 2, "period_steps": 2}'],
         )
         callbacks.clear()
-        cfg.update({"pose": (0.0, 0.0, 0.1), "period_iters": [[1, 2], [3, 4]]})
+        cfg.update(
+            {
+                "pose": (0.0, 0.0, 0.1),
+                "period_iters": [[1, (1, True), 2], [(2, True), 3, 4]],
+            }
+        )
         tw.main()
         assert json.loads(capsys.readouterr().out) == {
             "samples": [[0.0, 0.0, 0.1], [0.0, 0.0, 0.1]]
@@ -20506,6 +20582,7 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
             ([[1, 1], [2, 3]], "expected iteration 2, got 1"),
             ([[1, 2], [2, 3]], "expected iteration 3, got 2"),
             ([[1, 2], [4, 5]], "expected iteration 3, got 4"),
+            ([[1, 2], [3, 4, 5]], "expected 4 steps, got 5"),
         ):
             callbacks.clear()
             cfg.update({"pose": (0.0, 0.0, 0.1), "period_iters": bad_periods})

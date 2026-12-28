@@ -125,6 +125,8 @@ def main():
                 )
     if len(samples) != periods:
         raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
+    if state["post_steps"] != total_steps:
+        raise RuntimeError(f"expected {total_steps} steps, got {state['post_steps']}")
     print(json.dumps({"samples": samples}, allow_nan=False))
 
 
