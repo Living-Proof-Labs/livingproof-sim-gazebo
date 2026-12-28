@@ -228,7 +228,7 @@ jobs:
       - name: Run verify-action with the gazebo simulator
         id: verify
         continue-on-error: true
-        uses: Living-Proof-Labs/verify-action@7b45828e7fb9c8b43c17475b373d9ae10e746692 # v2.0.19
+        uses: Living-Proof-Labs/verify-action@f7ab0a322c551b42d33952e5ad4336cc18d83bd2 # v2.0.20
         with:
           config: ${{ runner.temp }}/scenario-config/${{ matrix.robot }}-${{ matrix.scenario }}.json
           evaluators: system-test/evaluator.json scenarios/scenario-evaluator.json
