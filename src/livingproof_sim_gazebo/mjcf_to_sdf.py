@@ -889,6 +889,19 @@ def _actuator_attrs(
         raise ValueError(f"Unknown MJCF default class {cls!r}.")
     base: dict[str, str] = {}
     is_shortcut = element.tag in ("motor", "position", "velocity")
+
+    def _merge_default_actuator(tag: str, entry_attrs: dict[str, str]) -> None:
+        if tag == "general" and is_shortcut:
+            overridden = (
+                ("biastype", "gaintype", "dyntype")
+                if element.tag == "motor"
+                else ("biastype", "gaintype")
+            )
+            filtered = {k: v for k, v in entry_attrs.items() if k not in overridden}
+            _update_attrs(base, filtered)
+        else:
+            _update_attrs(base, entry_attrs)
+
     if own_by_class is not None and parents is not None and is_shortcut:
         # Walk root -> leaf so a child <general> overrides a parent <motor>/<position>/<velocity>
         # without sibling shortcut tags leaking into one another within the same class.
@@ -918,22 +931,22 @@ def _actuator_attrs(
                     if cutoffs is not None and blk in cutoffs and idx >= cutoffs[blk]:
                         continue
                     if tag in ("general", element.tag):
-                        _update_attrs(base, entry_attrs)
+                        _merge_default_actuator(tag, entry_attrs)
             elif actuator_entries_by_class is not None:
                 # Replay <general> and this shortcut tag in document order within each class.
                 for tag, entry_attrs in actuator_entries_by_class.get(level, ()):
                     if tag in ("general", element.tag):
-                        _update_attrs(base, entry_attrs)
+                        _merge_default_actuator(tag, entry_attrs)
             else:
                 level_own = own_by_class.get(level, {})
-                _update_attrs(base, level_own.get("general", {}))
-                _update_attrs(base, level_own.get(element.tag, {}))
+                _merge_default_actuator("general", level_own.get("general", {}))
+                _merge_default_actuator(element.tag, level_own.get(element.tag, {}))
     else:
         cls_defaults = defaults.get(cls, {})
         if is_shortcut:
             # In MuJoCo, <motor>, <position>, and <velocity> are shortcuts for <general>.
-            base = dict(cls_defaults.get("general", {}))
-        _update_attrs(base, cls_defaults.get(element.tag, {}))
+            _merge_default_actuator("general", cls_defaults.get("general", {}))
+        _merge_default_actuator(element.tag, cls_defaults.get(element.tag, {}))
     _update_attrs(base, element.attrib)
     return base
 
@@ -2857,7 +2870,14 @@ def translate_robot(
                     sensors_by_name[sname] = rf_entry
 
     requested_sensors: list[dict[str, Any]] = []
+    seen_requested_sensors: set[str] = set()
     for sname in robot_model["sensors"]:
+        if sname in seen_requested_sensors:
+            raise ContractValidationError(
+                f"duplicate sensor {sname!r} in robot_model.",
+                key="robot_model",
+            )
+        seen_requested_sensors.add(sname)
         if sname not in sensors_by_name:
             raise ContractValidationError(
                 f"sensor {sname!r} not found or unsupported in MJCF {model_path}.",

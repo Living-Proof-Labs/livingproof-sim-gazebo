@@ -1003,7 +1003,7 @@ def _check_robots_own_model(described: Any) -> None:
             "trial": "robot-model-check",
             "world": None,
             "robot": None,
-            "robot_model": _copy_robot_model(described),
+            "robot_model": described,
         }
     )
 

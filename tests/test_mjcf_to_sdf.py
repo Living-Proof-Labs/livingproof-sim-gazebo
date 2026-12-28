@@ -8163,3 +8163,177 @@ def test_world_excluded_bodies_verbatim_and_start_pose_snapshot(tmp_path):
             ValueError, match="start_pose must be a 3- or 4-element sequence"
         ):
             translate_robot(robot_model, start_pose=_MutStartPose(bad_items))
+
+
+def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path):
+    """Shortcut actuators reset <default><general> overrides; duplicate sensors fail; actuator math avoids spurious NaN and clamps unactuated actuatorfrcrange."""
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo._robot_worker import (
+        compute_actuator_force,
+        compute_joint_torques,
+    )
+
+    xml_defaults = """
+    <mujoco>
+      <default>
+        <general biastype="none" gaintype="user" dyntype="filter"/>
+      </default>
+      <worldbody>
+        <body name="base">
+          <freejoint/>
+          <body name="c">
+            <joint name="j" type="hinge" axis="0 1 0"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="m" joint="j"/>
+      </actuator>
+    </mujoco>
+    """
+    tr_motor = _translate_xml(tmp_path, xml_defaults, actuators=["m"])
+    assert [a["name"] for a in tr_motor.actuators] == ["m"]
+
+    xml_pos_vel = """
+    <mujoco>
+      <default>
+        <general biastype="none" gaintype="user"/>
+      </default>
+      <worldbody>
+        <body name="base">
+          <freejoint/>
+          <body name="c">
+            <joint name="j" type="hinge" axis="0 1 0"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <position name="p" joint="j" kp="10"/>
+        <velocity name="v" joint="j" kv="5"/>
+      </actuator>
+    </mujoco>
+    """
+    tr_pv = _translate_xml(tmp_path, xml_pos_vel, actuators=["p", "v"])
+    assert [a["name"] for a in tr_pv.actuators] == ["p", "v"]
+
+    xml_dup_sensor = """
+    <mujoco>
+      <worldbody>
+        <body name="base">
+          <freejoint/>
+          <site name="s"/>
+        </body>
+      </worldbody>
+      <sensor>
+        <gyro name="g" site="s"/>
+      </sensor>
+    </mujoco>
+    """
+    with pytest.raises(ContractValidationError, match="duplicate sensor 'g'") as exc:
+        _translate_xml(tmp_path, xml_dup_sensor, sensors=["g", "g"])
+    assert exc.value.key == "robot_model"
+
+    assert (
+        compute_actuator_force(
+            {
+                "name": "p",
+                "kind": "position",
+                "kp": 0.0,
+                "kv": 0.0,
+                "gear": 2.0,
+                "ctrllimited": False,
+                "forcelimited": False,
+            },
+            1.0,
+            1e308,
+            0.0,
+        )
+        == 0.0
+    )
+    assert (
+        compute_actuator_force(
+            {
+                "name": "v",
+                "kind": "velocity",
+                "kv": 0.0,
+                "gear": 2.0,
+                "ctrllimited": False,
+                "forcelimited": False,
+            },
+            1.0,
+            0.0,
+            1e308,
+        )
+        == 0.0
+    )
+    assert (
+        compute_actuator_force(
+            {
+                "name": "p",
+                "kind": "position",
+                "kp": 10.0,
+                "kv": 10.0,
+                "gear": 1.0,
+                "ctrllimited": False,
+                "forcelimited": True,
+                "forcerange": (-10.0, 10.0),
+            },
+            0.0,
+            -1e308,
+            1e308,
+        )
+        == 0.0
+    )
+    assert (
+        compute_actuator_force(
+            {
+                "name": "v",
+                "kind": "velocity",
+                "kv": 10.0,
+                "gear": 0.0,
+                "ctrllimited": False,
+                "forcelimited": False,
+            },
+            1e308,
+            0.0,
+            0.0,
+        )
+        == 0.0
+    )
+    # Overflowing exact cancellation still clamps to forcerange when forcelimited.
+    assert (
+        compute_actuator_force(
+            {
+                "name": "p",
+                "kind": "position",
+                "kp": 10.0,
+                "kv": 5.0,
+                "gear": 1.0,
+                "ctrllimited": False,
+                "forcelimited": True,
+                "forcerange": (-10.0, 10.0),
+            },
+            0.0,
+            -1e308,
+            1e308,
+        )
+        == 10.0
+    )
+    assert compute_joint_torques(
+        [],
+        {},
+        {},
+        [
+            {
+                "name": "j_pos",
+                "actuatorfrclimited": True,
+                "actuatorfrcrange": [5.0, 10.0],
+            },
+            {
+                "name": "j_zero",
+                "actuatorfrclimited": True,
+                "actuatorfrcrange": [-5.0, 5.0],
+            },
+        ],
+    ) == {"j_pos": 5.0}
