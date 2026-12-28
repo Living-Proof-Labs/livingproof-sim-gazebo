@@ -23616,3 +23616,184 @@ def test_surface_pose_thin_ramp_endcap_guard_and_zero_gap():
         expected[2] = hz_world
         assert snapped == pytest.approx(expected, abs=1e-12)
         assert normal == (0.0, 0.0, 1.0)
+
+
+def test_high_end_cap_scaled_gap_tol_at_large_offset():
+    import math
+
+    for axis, pitch_deg, centre in (
+        ("x", 45.0, [50000.0, 0.0, 5000.0]),
+        ("x", 45.0, [1000000.0, 0.0, 5000.0]),
+        ("y", -45.0, [0.0, -65536.3, 5000.0]),
+    ):
+        r = {
+            "name": "thin-far",
+            "type": "box",
+            "role": "ramp",
+            "centre": centre,
+            "size": [2.0, 1.0, 0.001],
+            "axis": axis,
+            "pitch_deg": pitch_deg,
+        }
+        t = math.radians(pitch_deg)
+        sign = 1.0 if math.sin(t) >= 0.0 else -1.0
+        idx = 0 if axis == "x" else 1
+        high_along = sign * math.cos(t) - 0.0005 * math.sin(t)
+        hz_world = centre[2] + abs(math.sin(t)) + 0.0005 * math.cos(t)
+        pt = list(centre)
+        pt[idx] += high_along
+        pt[2] = hz_world - 0.0009
+        snapped, normal = realization._surface_pose_and_normal_at(pt, [r], 0.1)
+        expected = list(pt)
+        expected[2] = hz_world
+        assert snapped == pytest.approx(expected, abs=1e-9), (axis, pitch_deg, centre)
+        assert normal == (0.0, 0.0, 1.0)
+
+    # Near the origin, gap = -1e-9 remains outside gap_tol (= 1e-12) and unprojected.
+    near_origin = {
+        "name": "thin-origin",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 1.0],
+        "size": [2.0, 1.0, 0.001],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    t = math.radians(45.0)
+    high_x = math.cos(t) - 0.0005 * math.sin(t)
+    hz_origin = 1.0 + math.sin(t) + 0.0005 * math.cos(t)
+    pt_neg = [high_x - 1e-9, 0.0, hz_origin - 0.0009]
+    snapped_neg, normal_neg = realization._surface_pose_and_normal_at(
+        pt_neg, [near_origin], 0.1
+    )
+    assert snapped_neg == pytest.approx(pt_neg, abs=1e-12)
+    assert normal_neg == (0.0, 0.0, 1.0)
+
+
+def test_validation_single_read_and_lying_dict_subclasses():
+    base_world = {
+        "id": "valid-world",
+        "content_version": "0.1.0",
+        "format": "livingproof-world/0.4",
+        "units": "m",
+        "dimensions": {"wall_height": 2.0, "clear_width": 2.0},
+        "geometry": [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [4.0, 4.0, 0.1],
+            }
+        ],
+        "places": [
+            {
+                "name": "s1",
+                "type": "segment",
+                "points": [[-1.0, -0.5, 0.0], [-1.0, 0.5, 0.0]],
+                "reference": [-1.0, 0.0, 0.0],
+            },
+            {
+                "name": "s2",
+                "type": "segment",
+                "points": [[1.0, -0.5, 0.0], [1.0, 0.5, 0.0]],
+                "reference": [1.0, 0.0, 0.0],
+            },
+            {"name": "p1", "type": "pose", "position": [0.0, 0.0, 0.0], "yaw_deg": 0.0},
+            {
+                "name": "r1",
+                "type": "polyline",
+                "points": [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            },
+        ],
+        "boundaries": {
+            "vertices": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            "edges": [
+                {"name": "e0", "kind": "wall"},
+                {"name": "e1", "kind": "wall"},
+                {"name": "e2", "kind": "floor-edge"},
+            ],
+        },
+        "traversals": [
+            {"name": "t1", "from": "s1", "start": "p1", "route": "r1", "finish": "s2"}
+        ],
+    }
+    ext = {
+        **copy.deepcopy(realization.DEFAULT_REALIZATION_SETTINGS),
+        "world_id": "valid-world",
+        "world_version": "0.1.0",
+        "world_format": "livingproof-world/0.4",
+    }
+
+    class _FlipDict(dict):
+        def __init__(self, data, flips):
+            super().__init__(data)
+            self._flips = {k: list(v) for k, v in flips.items()}
+
+        def __getitem__(self, key):
+            if self._flips.get(key):
+                return self._flips[key].pop(0)
+            return super().__getitem__(key)
+
+    class _LyingDict(dict):
+        def __init__(self, data, drop_key):
+            super().__init__(data)
+            self._drop_key = drop_key
+
+        def __contains__(self, key):
+            return key == self._drop_key or super().__contains__(key)
+
+        def __getitem__(self, key):
+            if key == self._drop_key:
+                raise KeyError(key)
+            return super().__getitem__(key)
+
+    # Multi-read TOCTOU bypasses in _boundaries_problem.
+    bad_kind = copy.deepcopy(base_world)
+    bad_kind["boundaries"]["edges"][0] = _FlipDict(
+        {"name": "e0", "kind": "wall"}, {"kind": ["invalid-kind", "wall"]}
+    )
+    with pytest.raises(realization.Unsupported, match="kind must be one of"):
+        realization.supported(bad_kind, ext)
+
+    dup_name = copy.deepcopy(base_world)
+    dup_name["boundaries"]["edges"][1] = _FlipDict(
+        {"name": "e1", "kind": "wall"}, {"name": ["e0", "e0", "other", "e0"]}
+    )
+    with pytest.raises(realization.Unsupported, match="duplicated"):
+        realization.supported(dup_name, ext)
+
+    # Multi-read TOCTOU bypass in _traversals_problem ('from' vs 'finish').
+    same_endpoints = copy.deepcopy(base_world)
+    same_endpoints["traversals"][0] = _FlipDict(
+        same_endpoints["traversals"][0], {"from": ["s2", "s1"]}
+    )
+    with pytest.raises(realization.Unsupported, match="must be distinct"):
+        realization.supported(same_endpoints, ext)
+
+    # Lying dict subclasses raising KeyError on __getitem__ never leak KeyError.
+    lying_boundaries = _LyingDict(base_world, "boundaries")
+    lying_boundaries.pop("boundaries", None)
+    realization.supported(lying_boundaries, ext)
+
+    lying_dim = copy.deepcopy(base_world)
+    lying_dim["dimensions"] = _LyingDict({"wall_height": 2.0}, "clear_width")
+    realization.supported(lying_dim, ext)
+
+    lying_ext_note = _LyingDict(ext, "note")
+    realization.supported(base_world, lying_ext_note)
+
+    lying_ext_path = _LyingDict(ext, "_path")
+    realization.supported(base_world, lying_ext_path)
+
+    lying_edge = copy.deepcopy(base_world)
+    lying_edge["boundaries"]["edges"][0] = _LyingDict(
+        {"name": "e0", "kind": "wall"}, "name"
+    )
+    with pytest.raises(realization.Unsupported, match="exactly name and kind"):
+        realization.supported(lying_edge, ext)
+
+    lying_trav = copy.deepcopy(base_world)
+    lying_trav["traversals"][0] = _LyingDict(lying_trav["traversals"][0], "name")
+    with pytest.raises(realization.Unsupported, match="must have exactly"):
+        realization.supported(lying_trav, ext)

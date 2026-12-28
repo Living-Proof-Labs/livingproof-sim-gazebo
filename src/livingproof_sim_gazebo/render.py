@@ -144,8 +144,9 @@ def capture(output: Path, deadline: float) -> str:
             **os.environ,
             "LIBGL_ALWAYS_SOFTWARE": "1",
             "DISPLAY": "",
-            "GZ_PARTITION": "livingproof_" + uuid.uuid4().hex,
         }
+        if not env.get("GZ_PARTITION"):
+            env["GZ_PARTITION"] = "livingproof_" + uuid.uuid4().hex
         if not env.get("GZ_IP"):
             env["GZ_IP"] = "127.0.0.1"
         home = env.get("HOME", "")
@@ -199,7 +200,7 @@ def capture(output: Path, deadline: float) -> str:
             with mask_stop_signals():
                 for number in (signal.SIGINT, signal.SIGTERM):
                     prev_handler = signal.getsignal(number)
-                    if prev_handler is signal.SIG_IGN:
+                    if prev_handler is signal.SIG_IGN or prev_handler is None:
                         continue
                     previous_handler = prev_handler
                     signal.signal(number, interrupt)

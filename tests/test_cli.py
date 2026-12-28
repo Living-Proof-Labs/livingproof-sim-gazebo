@@ -3952,3 +3952,135 @@ def test_cli_render_timeout_and_pre_capture_hints(tmp_path, monkeypatch, capsys)
     tmp_err = capsys.readouterr().err
     assert "TMPDIR permissions and free space" in tmp_err
     assert "OGRE2/EGL" not in tmp_err
+
+
+def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
+    tmp_path, monkeypatch, capsys
+):
+    import signal
+    import subprocess
+    import time
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli, render
+
+    # 1. CalledProcessError surfaces bounded stderr tail with single punctuation.
+    def _fail_bytes(*_a, **_kw):
+        raise subprocess.CalledProcessError(
+            127,
+            ["gz", "sim", "--version"],
+            output=b"",
+            stderr=b"missing libgz-sim8.so.8.\n",
+        )
+
+    monkeypatch.setattr(cli.subprocess, "run", _fail_bytes)
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--version"])
+    assert cli.main() == 2
+    err = capsys.readouterr().err
+    assert "missing libgz-sim8.so.8" in err
+    assert ".." not in err
+
+    long_stderr = "x" * 700 + "TAIL_MARKER"
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(
+                1, ["gz", "sim", "--version"], output="", stderr=long_stderr
+            )
+        ),
+    )
+    assert cli.main() == 2
+    long_err = capsys.readouterr().err
+    assert "TAIL_MARKER" in long_err
+    assert "x" * 600 not in long_err
+
+    # 2. Empty or whitespace-only version stdout raises clear ValueError (no IndexError).
+    for raw_stdout in (b"", b"   \n"):
+        monkeypatch.setattr(
+            cli.subprocess,
+            "run",
+            lambda *_a, out=raw_stdout, **_kw: subprocess.CompletedProcess(
+                ["gz", "sim", "--version"], 0, stdout=out, stderr=b""
+            ),
+        )
+        assert cli.main() == 2
+        empty_err = capsys.readouterr().err
+        assert "produced no version output" in empty_err
+        assert "list index out of range" not in empty_err
+
+    # 3. render.capture preserves non-empty caller GZ_PARTITION and isolates empty ones.
+    seen_envs = []
+
+    class _DeadProc:
+        pid = 999999
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    def _fake_popen(*_a, **kwargs):
+        seen_envs.append(kwargs["env"])
+        return _DeadProc()
+
+    monkeypatch.setattr(render.subprocess, "Popen", _fake_popen)
+    monkeypatch.setenv("GZ_PARTITION", "caller_partition")
+    with pytest.raises(RuntimeError, match="stopped before producing a camera image"):
+        render.capture(tmp_path / "out1.png", time.monotonic() + 5.0)
+    assert seen_envs[0]["GZ_PARTITION"] == "caller_partition"
+    assert seen_envs[1]["GZ_PARTITION"] == "caller_partition"
+
+    seen_envs.clear()
+    monkeypatch.setenv("GZ_PARTITION", "")
+    with pytest.raises(RuntimeError, match="stopped before producing a camera image"):
+        render.capture(tmp_path / "out2.png", time.monotonic() + 5.0)
+    assert seen_envs[0]["GZ_PARTITION"].startswith("livingproof_")
+    assert seen_envs[0]["GZ_PARTITION"] == seen_envs[1]["GZ_PARTITION"]
+
+    # 4. signal.getsignal returning None is skipped in render.capture() and cli.main().
+    real_getsignal = signal.getsignal
+    real_signal = signal.signal
+
+    def _none_getsignal(sig):
+        if sig in (signal.SIGINT, signal.SIGTERM):
+            return None
+        return real_getsignal(sig)
+
+    def _forbid_none_handler(sig, handler):
+        if handler is None:
+            raise TypeError("must not restore None signal handler")
+        return real_signal(sig, handler)
+
+    monkeypatch.setattr(signal, "getsignal", _none_getsignal)
+    monkeypatch.setattr(signal, "signal", _forbid_none_handler)
+
+    with pytest.raises(RuntimeError, match="stopped before producing a camera image"):
+        render.capture(tmp_path / "out3.png", time.monotonic() + 5.0)
+
+    monkeypatch.setattr(
+        cli, "identity", lambda _t: {"engine": "Gazebo Sim, version 8.0.0"}
+    )
+
+    class _OkProc:
+        pid = 999999
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return (
+                b'{"steps": 1, "trajectory": [{"step": 1, "z_m": 1.0}]}\n',
+                b"",
+            )
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _OkProc())
+    out_json = tmp_path / "out.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--output", str(out_json)],
+    )
+    assert cli.main() == 0
+    assert out_json.exists()

@@ -659,6 +659,7 @@ class GazeboSimulator:
         """
         if not isinstance(config, Mapping):
             raise TypeError("setup config must be a mapping.")
+        config = dict(config)
         validate_setup(config)
         world_req = _world_request(config.get("world"))
         robot_model = _copy_robot_model(config.get("robot_model"))
@@ -764,10 +765,11 @@ class GazeboSimulator:
             raise RuntimeError("Simulator.setup() must be called before run().")
         if not isinstance(trial, Mapping):
             raise TypeError("trial must be a mapping.")
+        trial = dict(trial)
         validate_trial(trial)
         steps = _validate_steps(trial.get("steps", DEFAULT_LOOP_STEPS))
         if self._translated is not None:
-            return self._execute_robot(steps, {}, None, dict(trial))
+            return self._execute_robot(steps, {}, None, trial)
         _validate_time_span(steps, self._period_steps, self._timestep)
         samples = _worker(self._sdf, steps, self._period_steps) if steps else []
         observations = []
@@ -800,11 +802,14 @@ class GazeboSimulator:
             raise TypeError("robot must have model() and control(sensors, command).")
         if not isinstance(trial, Mapping):
             raise TypeError("trial must be a mapping.")
+        trial = dict(trial)
         validate_trial(trial)
         steps = _validate_steps(trial.get("steps", DEFAULT_LOOP_STEPS))
-        command = trial.get("command") or {}
+        raw_command = trial.get("command")
+        command = {} if raw_command is None else raw_command
         if not isinstance(command, Mapping):
             raise TypeError("trial 'command' must be a mapping.")
+        command_copy = copy.deepcopy(dict(command))
         if not self._setup_has_robot_model:
             try:
                 described = robot.model().to_config()
@@ -812,8 +817,11 @@ class GazeboSimulator:
                 raise TypeError(
                     "robot.model().to_config() must return the robot_model mapping."
                 ) from exc
-            _check_robots_own_model(described)
-            own = _copy_robot_model(described)
+            if not isinstance(described, Mapping):
+                _check_robots_own_model(described)
+            described_snapshot = dict(described)
+            _check_robots_own_model(described_snapshot)
+            own = _copy_robot_model(described_snapshot)
             if own != self._robot_model:
                 assert self._world is not None
                 self._install(
@@ -822,9 +830,7 @@ class GazeboSimulator:
                     self._start_name,
                     validated=self._validated_world,
                 )
-        return self._execute_robot(
-            steps, copy.deepcopy(dict(command)), robot, dict(trial)
-        )
+        return self._execute_robot(steps, command_copy, robot, trial)
 
     def _execute_robot(
         self,
@@ -934,17 +940,17 @@ class GazeboSimulator:
                 if robot is not None:
                     sensors_in = copy.deepcopy(observations[-1].values)
                     try:
-                        returned = (
-                            robot.control(sensors_in, copy.deepcopy(command)) or {}
-                        )
+                        raw_returned = robot.control(sensors_in, copy.deepcopy(command))
                     except EndTrial:
                         break
+                    returned = {} if raw_returned is None else raw_returned
                     if not isinstance(returned, Mapping):
                         raise TypeError(
                             "robot.control() must return a mapping of actuator targets."
                         )
-                    validate_targets(returned, self._robot_model)
-                    targets = {str(k): float(v) for k, v in returned.items()}
+                    targets_raw = dict(returned)
+                    validate_targets(targets_raw, self._robot_model)
+                    targets = {k: float(v) for k, v in targets_raw.items()}
                 values = session.step(targets)
                 if "media" in values:
                     raise RuntimeError(
@@ -1087,19 +1093,20 @@ def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
 
     An id and version alone are refused: this simulator never opens or fetches a world.
     """
-    if not isinstance(world, Mapping) or "spec" not in world or "sha256" not in world:
+    world_dict = dict(world) if isinstance(world, Mapping) else None
+    if world_dict is None or "spec" not in world_dict or "sha256" not in world_dict:
         raise ValueError(
             "setup config 'world' must include the parsed world spec as 'spec' and the "
             "sha256 of the file the caller parsed as 'sha256'. This simulator does not "
             "fetch or substitute a world."
         )
-    spec = world["spec"]
+    spec = world_dict["spec"]
     if not isinstance(spec, Mapping):
         raise TypeError("world 'spec' must be the parsed world document.")
     spec = copy.deepcopy(dict(spec))
-    world_id = world.get("id", spec.get("id"))
-    world_version = world.get("version", spec.get("content_version"))
-    return spec, world_id, world_version, world["sha256"]
+    world_id = world_dict.get("id", spec.get("id"))
+    world_version = world_dict.get("version", spec.get("content_version"))
+    return spec, world_id, world_version, world_dict["sha256"]
 
 
 def _validate_steps(steps: Any) -> int:

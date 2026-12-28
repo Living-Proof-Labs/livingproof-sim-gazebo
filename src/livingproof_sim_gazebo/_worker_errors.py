@@ -476,10 +476,10 @@ def read_regular_file_text(path: Path, *, max_bytes: int = MAX_JSON_FILE_BYTES) 
 
 
 def is_valid_entity(entity: Any) -> bool:
-    """Return True when ``entity`` is a non-null, non-bool Gazebo entity handle."""
+    """Return True when ``entity`` is a non-null, non-bool, non-float Gazebo entity handle."""
     return (
         entity is not None
-        and not isinstance(entity, bool)
+        and not isinstance(entity, (bool, float))
         and (not isinstance(entity, int) or entity > 0)
         and bool(entity)
     )

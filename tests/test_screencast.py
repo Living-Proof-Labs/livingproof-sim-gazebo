@@ -7596,3 +7596,45 @@ def test_screencast_error_messages_include_context_and_hints(tmp_path, monkeypat
     monkeypatch.setitem(sys.modules, "gz.transport13", fake_gz.transport13)
     with pytest.raises(RuntimeError, match="GZ_IP and GZ_PARTITION"):
         screencast.CameraFeed()
+
+
+def test_worker_direct_call_exact_type_guards():
+    from types import SimpleNamespace
+
+    import pytest
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo._worker_errors import is_valid_entity
+
+    class _StrSub(str):
+        pass
+
+    class _FloatSub(float):
+        pass
+
+    # _float_or_value_error rejects numeric strings and other non-(int, float) types.
+    for bad in ("2.5", b"2.5", None, []):
+        with pytest.raises(ValueError, match="requires finite target"):
+            rw._float_or_value_error(bad, "Actuator 'a' requires finite target")
+
+    # _parse_finite_mapping rejects non-str keys and str/float subclasses.
+    with pytest.raises(TypeError, match="key must be a string"):
+        rw._parse_finite_mapping({"m": {1: 0.0, "1": 2.0}}, "m")
+    with pytest.raises(TypeError, match="key must be a string"):
+        rw._parse_finite_mapping({"m": {_StrSub("j"): 1.0}}, "m")
+    with pytest.raises(TypeError, match="must be a real number"):
+        rw._parse_finite_mapping({"m": {"j": _FloatSub(1.5)}}, "m")
+
+    # step_control_period rejects str/float subclasses on direct calls.
+    state = {"iterations": 0}
+    for bad_targets in ({_StrSub("a"): 1.0}, {"a": _FloatSub(1.0)}):
+        with pytest.raises(rw._CategorizedWorkerError) as exc_info:
+            rw.step_control_period(
+                SimpleNamespace(run=lambda *_a: True), state, 1, bad_targets
+            )
+        assert exc_info.value.category == "worker_error:TypeError"
+
+    # is_valid_entity rejects float (including NaN/Inf) while keeping valid int handles.
+    assert is_valid_entity(1) is True
+    for bad_entity in (None, False, True, 0, -1, 1.0, float("nan"), float("inf")):
+        assert is_valid_entity(bad_entity) is False

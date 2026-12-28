@@ -2858,8 +2858,12 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
     unknown = _first_unknown_key(world, WORLD_KEYS)
     if unknown is not None:
         raise Unsupported(fid, ver, f"top-level field {_safe_repr(unknown)}")
-    if "boundaries" in world:
-        problem = _boundaries_problem(world["boundaries"])
+    try:
+        boundaries = world["boundaries"]
+    except KeyError:
+        pass
+    else:
+        problem = _boundaries_problem(boundaries)
         if problem:
             raise Unsupported(fid, ver, problem)
     if _same_value(world_format, SUPPORTED_FORMAT) and "traversals" in world:
@@ -2882,12 +2886,14 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
             )
         if isinstance(dimensions, dict):
             for dim_key in ("clear_width", "wall_thickness", "floor_thickness"):
-                if dim_key in dimensions:
+                try:
                     dim_val = dimensions[dim_key]
-                    if not _finite_number(dim_val) or float(dim_val) <= 0.0:
-                        raise Unsupported(
-                            fid, ver, f"dimensions.{dim_key} {_safe_repr(dim_val)}"
-                        )
+                except KeyError:
+                    continue
+                if not _finite_number(dim_val) or float(dim_val) <= 0.0:
+                    raise Unsupported(
+                        fid, ver, f"dimensions.{dim_key} {_safe_repr(dim_val)}"
+                    )
         geometries = _list_snapshot(world.get("geometry"), min_len=1)
         if geometries is None:
             raise Unsupported(fid, ver, "geometry must be a non-empty list")
@@ -3013,10 +3019,20 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
     unknown = _first_unknown_key(extension, EXTENSION_KEYS[""] | {"_path"})
     if unknown is not None:
         raise Unsupported(fid, ver, f"extension field {_safe_repr(unknown)}")
-    if "note" in extension and type(extension["note"]) is not str:
-        raise Unsupported(fid, ver, f"extension note {_safe_repr(extension['note'])}")
-    if "_path" in extension and type(extension["_path"]) is not str:
-        raise Unsupported(fid, ver, f"extension _path {_safe_repr(extension['_path'])}")
+    try:
+        note = extension["note"]
+    except KeyError:
+        pass
+    else:
+        if type(note) is not str:
+            raise Unsupported(fid, ver, f"extension note {_safe_repr(note)}")
+    try:
+        ext_path = extension["_path"]
+    except KeyError:
+        pass
+    else:
+        if type(ext_path) is not str:
+            raise Unsupported(fid, ver, f"extension _path {_safe_repr(ext_path)}")
     if not _same_identity(
         (
             extension.get("world_id"),
@@ -3151,12 +3167,17 @@ def _boundaries_problem(value) -> str | None:
             or any(type(k) is not str or k not in {"name", "kind"} for k in edge)
         ):
             return f"boundaries edges[{index}] must have exactly name and kind"
-        if type(edge["name"]) is not str or not edge["name"]:
+        try:
+            edge_name = edge["name"]
+            edge_kind = edge["kind"]
+        except KeyError:
+            return f"boundaries edges[{index}] must have exactly name and kind"
+        if type(edge_name) is not str or not edge_name:
             return f"boundaries edges[{index}] name must be a non-empty string"
-        if edge["name"] in seen_edge_names:
-            return f"boundaries edges[{index}] name {edge['name']!r} is duplicated"
-        seen_edge_names.add(edge["name"])
-        if type(edge["kind"]) is not str or edge["kind"] not in BOUNDARY_KINDS:
+        if edge_name in seen_edge_names:
+            return f"boundaries edges[{index}] name {edge_name!r} is duplicated"
+        seen_edge_names.add(edge_name)
+        if type(edge_kind) is not str or edge_kind not in BOUNDARY_KINDS:
             return f"boundaries edges[{index}] kind must be one of {BOUNDARY_KINDS}"
     return None
 
@@ -3189,14 +3210,27 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
                 f"traversals[{index}] must have exactly "
                 f"{', '.join(sorted(TRAVERSAL_KEYS))}"
             )
-        name = item["name"]
+        try:
+            name = item["name"]
+        except KeyError:
+            return (
+                f"traversals[{index}] must have exactly "
+                f"{', '.join(sorted(TRAVERSAL_KEYS))}"
+            )
         if type(name) is not str or not name:
             return f"traversals[{index}].name must be a non-empty string"
         if name in seen_names:
             return f"traversals[{index}].name {name!r} is duplicated"
         seen_names.add(name)
+        resolved: dict[str, str] = {}
         for field in TRAVERSAL_PLACE_FIELDS:
-            target = item[field]
+            try:
+                target = item[field]
+            except KeyError:
+                return (
+                    f"traversals[{index}] must have exactly "
+                    f"{', '.join(sorted(TRAVERSAL_KEYS))}"
+                )
             if type(target) is not str or not target:
                 return f"traversals[{index}].{field} must be a non-empty string"
             if target not in places:
@@ -3207,7 +3241,8 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
                     f"traversals[{index}].{field} place {target!r} must have type "
                     f"{expected_type!r}"
                 )
-        if item["from"] == item["finish"]:
+            resolved[field] = target
+        if resolved["from"] == resolved["finish"]:
             return f"traversals[{index}] endpoints 'from' and 'finish' must be distinct"
     return None
 
@@ -3877,9 +3912,11 @@ def _surface_pose_and_normal_at(
     past the high top corner still falls inside the local face within the
     perpendicular ``1e-3`` m band, that sloped-face snap takes precedence over
     the end-cap branch. Otherwise, poses over a pitched ramp's exposed high end
-    cap (at or past the high top corner, from ``-1e-12`` m for float rounding
-    up to ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m, on or above the ramp's
-    bottom face ``rel[2] >= -hz - 1e-6``, and within ``1e-3 + 1e-12`` m of the
+    cap (at or past the high top corner, from ``-gap_tol`` where ``gap_tol``
+    scales ``1e-12`` m up with ``8 * sys.float_info.epsilon`` times coordinate
+    magnitude for float rounding up to ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m,
+    on or above the ramp's bottom
+    face ``rel[2] >= -hz - 1e-6``, and within ``1e-3 + 1e-12`` m of the
     high top edge height, matching ``livingproof-worlds``) snap straight up to
     that edge height with ``+z`` normal when below the edge; poses strictly
     above the edge do not override another pitched ramp's snap and return
@@ -3951,10 +3988,22 @@ def _surface_pose_and_normal_at(
                     high_top_along = (
                         sign * 0.5 * length * cos_t - 0.5 * thickness * sin_t
                     )
-                    along = base[axis_idx] - float(centre[axis_idx])
+                    centre_along = float(centre[axis_idx])
+                    along = base[axis_idx] - centre_along
                     gap = (along - high_top_along) * sign
+                    gap_tol = max(
+                        1e-12,
+                        8.0
+                        * sys.float_info.epsilon
+                        * max(
+                            1.0,
+                            abs(centre_along),
+                            abs(base[axis_idx]),
+                            abs(high_top_along),
+                        ),
+                    )
                     if (
-                        -1e-12 <= gap <= thickness * abs(sin_t) + _EPS + 1e-12
+                        -gap_tol <= gap <= thickness * abs(sin_t) + _EPS + 1e-12
                         and rel[2] >= -hz - _EPS
                     ):
                         high_z = (
