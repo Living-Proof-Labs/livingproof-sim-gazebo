@@ -23549,3 +23549,70 @@ def test_robot_worker_main_validates_argv_meta_regular_file_and_geometry(
         monkeypatch.setattr(sys, "argv", ["_robot_worker", str(sdf), str(meta_path)])
         with pytest.raises(ValueError, match=match):
             rw.main()
+
+
+def test_surface_pose_thin_ramp_endcap_guard_and_zero_gap():
+    ramp = {
+        "name": "thin",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 1.0],
+        "size": [2.0, 1.0, 0.001],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    theta = math.radians(45.0)
+    high_top_x = math.cos(theta) - 0.0005 * math.sin(theta)
+    high_z = 1.0 + math.sin(theta) + 0.0005 * math.cos(theta)
+
+    # Strictly below the bottom face in open air: must not snap upward.
+    below_pt = [high_top_x + 0.0007, 0.0, high_z - 0.0009]
+    below_snapped, below_normal = realization._surface_pose_and_normal_at(
+        below_pt, [ramp], 0.1
+    )
+    assert below_snapped == below_pt
+    assert below_normal == (0.0, 0.0, 1.0)
+
+    # At gap == 0.0 and inside the ramp (rel[2] >= -hz): snaps up to high_z,
+    # matching an interior point just past gap == 0.0.
+    zero_gap_pt = [high_top_x, 0.0, high_z - 0.0009]
+    near_gap_pt = [high_top_x + 1e-9, 0.0, high_z - 0.0009]
+    zero_snapped, zero_normal = realization._surface_pose_and_normal_at(
+        zero_gap_pt, [ramp], 0.1
+    )
+    near_snapped, near_normal = realization._surface_pose_and_normal_at(
+        near_gap_pt, [ramp], 0.1
+    )
+    assert zero_snapped == pytest.approx([high_top_x, 0.0, high_z], abs=1e-12)
+    assert near_snapped == pytest.approx([high_top_x + 1e-9, 0.0, high_z], abs=1e-12)
+    assert zero_normal == (0.0, 0.0, 1.0)
+    assert near_normal == (0.0, 0.0, 1.0)
+
+    # Non-zero centre, y-axis, and negative pitch: float rounding can yield
+    # slightly negative gap (~-6.7e-16 m) at the high top corner.
+    for axis, pitch_deg, centre in (
+        ("x", 45.0, [10.0, 20.0, 5.0]),
+        ("y", -45.0, [3.0, 10.0, 5.0]),
+    ):
+        r = {
+            "name": "thin-offset",
+            "type": "box",
+            "role": "ramp",
+            "centre": centre,
+            "size": [2.0, 1.0, 0.001],
+            "axis": axis,
+            "pitch_deg": pitch_deg,
+        }
+        t = math.radians(pitch_deg)
+        sign = 1.0 if math.sin(t) >= 0.0 else -1.0
+        idx = 0 if axis == "x" else 1
+        high_along = sign * math.cos(t) - 0.0005 * math.sin(t)
+        hz_world = centre[2] + abs(math.sin(t)) + 0.0005 * math.cos(t)
+        pt = list(centre)
+        pt[idx] += high_along
+        pt[2] = hz_world - 0.0009
+        snapped, normal = realization._surface_pose_and_normal_at(pt, [r], 0.1)
+        expected = list(pt)
+        expected[2] = hz_world
+        assert snapped == pytest.approx(expected, abs=1e-12)
+        assert normal == (0.0, 0.0, 1.0)

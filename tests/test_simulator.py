@@ -4293,3 +4293,37 @@ def test_open_robot_session_rejects_oversized_meta():
         sim_mod._open_robot_session("<sdf/>", big_meta),
     ):
         pass
+
+
+def test_install_isolates_extension_from_validated_world():
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    spec_path = (
+        Path(__file__).parent
+        / "fixtures"
+        / "worlds-0.4"
+        / "released"
+        / "hallway-open"
+        / "0.3.0"
+        / "world.json"
+    )
+    raw = spec_path.read_bytes()
+    spec = json.loads(raw.decode("utf-8"))
+    digest = hashlib.sha256(raw).hexdigest()
+    sim = sim_mod.GazeboSimulator()
+    sim.setup(
+        {
+            "trial": "ext-isolation",
+            "world": {"spec": spec, "sha256": digest},
+            "robot": None,
+        }
+    )
+    assert sim._extension is not sim._validated_world[1]
+    assert sim._extension["physics"] is not sim._validated_world[1]["physics"]
+    orig_step = sim._validated_world[1]["physics"]["max_step_size"]
+    orig_radius = sim._validated_world[1]["probe"]["radius"]
+    sim._extension["physics"]["max_step_size"] = 0.5
+    sim._extension["probe"]["radius"] = 999.0
+    assert sim._validated_world[1]["physics"]["max_step_size"] == orig_step
+    assert sim._validated_world[1]["probe"]["radius"] == orig_radius
+    sim.stop()

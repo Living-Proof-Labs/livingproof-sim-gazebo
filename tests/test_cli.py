@@ -3502,12 +3502,13 @@ def test_cli_timeout_stderr_worker_hints_and_punctuation(tmp_path, monkeypatch, 
     assert "Gazebo worker failed (exit -9): oom killer" in err
     assert "terminated by signal 9" in err
 
-    # WorkerStdoutLimitError while still running suggests fewer --steps.
+    # WorkerStdoutLimitError while still running points to excessive stdout.
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc())
     assert cli.main() == 2
     err = capsys.readouterr().err
     assert "unreadable or exceeded limit" in err
-    assert "Re-run with fewer --steps and retry." in err
+    assert "excessive output to stdout" in err
+    assert "fewer --steps" not in err
 
     # UnicodeDecodeError suggests UTF-8, not fewer --steps.
     monkeypatch.setattr(
@@ -3700,7 +3701,7 @@ def test_stopped_and_bad_output_skip_unused_stderr_tail_read(monkeypatch, capsys
     assert cli.main() == 2
     assert killed_proc.returncode == -15
     assert reads == []
-    assert "Re-run with fewer --steps" in capsys.readouterr().err
+    assert "excessive output to stdout" in capsys.readouterr().err
 
 
 def test_render_capture_appends_server_log_on_timeout_and_strips_empty_log(
@@ -3738,8 +3739,38 @@ def test_render_capture_appends_server_log_on_timeout_and_strips_empty_log(
     monkeypatch.setattr(render.subprocess, "Popen", _popen_timeout)
     t_vals = iter([0.0, 0.1, 2.0])
     monkeypatch.setattr(render.time, "monotonic", lambda: next(t_vals, 2.0))
-    with pytest.raises(TimeoutError, match=r"(?s)before the deadline.*EGL_BAD_CONTEXT"):
+    with pytest.raises(TimeoutError) as timeout_info:
         render.capture(tmp_path / "out.png", 1.0)
+    assert "before the deadline.\nGazebo log:\nEGL_BAD_CONTEXT" in str(
+        timeout_info.value
+    )
+
+    def _popen_crash_log(_cmd, **kwargs):
+        return _LogProc(1, "[Err] EGL init failed", kwargs["stdout"])
+
+    monkeypatch.setattr(render.subprocess, "Popen", _popen_crash_log)
+    monkeypatch.setattr(render.time, "monotonic", lambda: 0.0)
+    with pytest.raises(RuntimeError) as crash_info:
+        render.capture(tmp_path / "out.png", 5.0)
+    crash_msg = str(crash_info.value)
+    assert "camera image. Check OGRE2/EGL" in crash_msg
+    assert "physics-only runs.\nGazebo log:\n[Err] EGL init failed" in crash_msg
+
+    sub_calls = []
+
+    def _popen_sub_exit(_cmd, **kwargs):
+        sub_calls.append(kwargs["stdout"])
+        if len(sub_calls) == 1:
+            return _LogProc(None, "[Err] transport down", kwargs["stdout"])
+        return _LogProc(1)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _popen_sub_exit)
+    monkeypatch.setattr(render.time, "monotonic", lambda: 0.0)
+    with pytest.raises(RuntimeError) as sub_info:
+        render.capture(tmp_path / "out.png", 5.0)
+    sub_msg = str(sub_info.value)
+    assert "subscriber stopped repeatedly. Check Gazebo Transport" in sub_msg
+    assert "physics-only runs.\nGazebo log:\n[Err] transport down" in sub_msg
 
     def _popen_empty_exit(_cmd, **_kwargs):
         return _LogProc(1)
@@ -3751,6 +3782,7 @@ def test_render_capture_appends_server_log_on_timeout_and_strips_empty_log(
     msg = str(exc_info.value)
     assert "Gazebo stopped before producing a camera image." in msg
     assert "camera image: " not in msg
+    assert "Gazebo log:" not in msg
 
 
 def test_probe_identity_handles_sigint_and_sigterm(monkeypatch):
@@ -3781,3 +3813,142 @@ def test_cli_help_includes_defaults_timeout_scope_and_version_json():
     assert "(default: 60.0)" in help_text
     assert "10s-capped identity check" in help_text
     assert "as JSON and exit" in help_text
+
+
+def test_cli_handles_sigterm_during_stdout_decode(monkeypatch, capsys):
+    import signal as sig
+
+    from livingproof_sim_gazebo import cli
+
+    class _SignalingBytes(bytes):
+        def decode(self, encoding="utf-8", errors="strict"):
+            sig.raise_signal(sig.SIGTERM)
+            return super().decode(encoding, errors)
+
+    class _Proc:
+        args = ("worker",)
+        pid = 4321
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    monkeypatch.setattr(cli, "identity", lambda _t: {"package": "0.0.0"})
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc())
+    monkeypatch.setattr(cli, "signal_process_group", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        cli, "read_bounded_worker_stdout", lambda *_a, **_kw: _SignalingBytes(b"{}")
+    )
+    assert cli.main() == 143
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_render_timeout_and_pre_capture_hints(tmp_path, monkeypatch, capsys):
+    import hashlib
+    from pathlib import Path
+
+    from livingproof_sim_gazebo import cli, render
+
+    orig_capture = render.capture
+    orig_tempdir = render.tempfile.TemporaryDirectory
+    world = Path(cli.__file__).parent / "models/falling.sdf"
+    payload = json.dumps(
+        {
+            "ok": True,
+            "steps": 1,
+            "timestep": 0.001,
+            "time": 0.001,
+            "trajectory": [[0.0, 0.0, 0.0, 1.0]],
+            "world_sha256": hashlib.sha256(world.read_bytes()).hexdigest(),
+        }
+    ).encode("utf-8")
+
+    class _Proc:
+        args = ("worker",)
+        pid = 5678
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(cli, "identity", lambda _t: {"package": "0.0.0"})
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc())
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: payload)
+    monkeypatch.setattr(cli, "_validate_evidence", lambda *_a, **_kw: True)
+    render_out = tmp_path / "frame.png"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--render-output", str(render_out)],
+    )
+
+    def _timeout(_out, _deadline):
+        raise TimeoutError(
+            "Gazebo camera did not produce a frame before the deadline.\n"
+            "Gazebo log:\n[Wrn] EGL unavailable"
+        )
+
+    monkeypatch.setattr(render, "capture", _timeout)
+    assert cli.main() == 124
+    timeout_err = capsys.readouterr().err
+    assert (
+        "before the deadline. Try --timeout 120.\nGazebo log:\n[Wrn] EGL unavailable"
+        in timeout_err
+    )
+
+    def _timeout_empty(_out, _deadline):
+        raise TimeoutError(
+            "Gazebo camera did not produce a frame before the deadline.\nGazebo log:\n"
+        )
+
+    monkeypatch.setattr(render, "capture", _timeout_empty)
+    assert cli.main() == 124
+    empty_timeout_err = capsys.readouterr().err
+    assert "before the deadline. Try --timeout 120." in empty_timeout_err
+    assert "Gazebo log:" not in empty_timeout_err
+
+    def _crash_with_log(_out, _deadline):
+        raise RuntimeError(
+            "Gazebo stopped before producing a camera image. "
+            "Check OGRE2/EGL libraries (LIBGL_ALWAYS_SOFTWARE=1) or omit "
+            "--render-output for physics-only runs.\n"
+            "Gazebo log:\n[Err] EGL init failed"
+        )
+
+    monkeypatch.setattr(render, "capture", _crash_with_log)
+    assert cli.main() == 2
+    crash_err = capsys.readouterr().err
+    assert "physics-only runs.\nGazebo log:\n[Err] EGL init failed\n" in crash_err
+    assert "EGL init failed." not in crash_err
+
+    def _missing_sdf(_out, _deadline):
+        raise FileNotFoundError(2, "No such file or directory", ".../models/render.sdf")
+
+    monkeypatch.setattr(render, "capture", _missing_sdf)
+    assert cli.main() == 2
+    sdf_err = capsys.readouterr().err
+    assert "models/render.sdf" in sdf_err
+    assert "OGRE2/EGL" not in sdf_err
+
+    def _bad_tmpdir(*args, **kwargs):
+        if kwargs.get("prefix") == "gazebo-render-":
+            raise PermissionError(13, "Permission denied", "/tmp")
+        return orig_tempdir(*args, **kwargs)
+
+    monkeypatch.setattr(render, "capture", orig_capture)
+    monkeypatch.setattr(render.tempfile, "TemporaryDirectory", _bad_tmpdir)
+    assert cli.main() == 2
+    tmp_err = capsys.readouterr().err
+    assert "TMPDIR permissions and free space" in tmp_err
+    assert "OGRE2/EGL" not in tmp_err

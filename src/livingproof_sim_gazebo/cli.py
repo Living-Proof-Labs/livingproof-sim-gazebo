@@ -448,12 +448,12 @@ def main():
         raw_stdout = read_bounded_worker_stdout(
             process, left, MAX_WORKER_STDOUT_BYTES, label="worker"
         )
-        cleaning_up = True
         if isinstance(raw_stdout, (bytes, bytearray)):
             stdout = raw_stdout.decode("utf-8", errors="strict")
         else:
             raw_stdout.encode("utf-8", errors="strict")
             stdout = raw_stdout
+        cleaning_up = True
     except BaseException as exc:
         cleaning_up = True
         _ignore_signals()
@@ -518,6 +518,13 @@ def main():
         )
         return 124
 
+    def _split_gazebo_log(text: str) -> tuple[str, str]:
+        head, log_sep, log_tail = text.partition("Gazebo log:\n")
+        head = head.rstrip()
+        sep = "" if head.endswith(".") else "."
+        detail = f"\nGazebo log:\n{log_tail}" if log_sep and log_tail.strip() else ""
+        return f"{head}{sep}", detail
+
     def _format_worker_failure(rc: int, stderr_text: str) -> str:
         detail = f": {stderr_text}" if stderr_text else "."
         if rc < 0:
@@ -547,7 +554,8 @@ def main():
             print(_format_worker_failure(pre_kill_rc, stderr_tail), file=sys.stderr)
         else:
             hint = (
-                "Re-run with fewer --steps and retry."
+                "Check that Gazebo Sim 8 and its plugins do not write excessive "
+                "output to stdout, then retry."
                 if isinstance(bad_output_exc, WorkerStdoutLimitError)
                 else "Check that Gazebo Sim 8 and its Python bindings emit valid UTF-8 output, then retry."
             )
@@ -601,27 +609,28 @@ def main():
             return 128 + exc.number
         except TimeoutError as exc:
             next_timeout = max(120, math.ceil(args.timeout) * 2)
-            exc_text = str(exc)
-            sep = "" if exc_text.endswith(".") else "."
+            head_with_sep, detail = _split_gazebo_log(str(exc))
             print(
-                f"Headless camera capture timed out: {exc_text}{sep} "
-                f"Try --timeout {next_timeout}.",
+                f"Headless camera capture timed out: {head_with_sep} "
+                f"Try --timeout {next_timeout}.{detail}",
                 file=sys.stderr,
             )
             return 124
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
-            exc_text = str(exc)
-            sep = "" if exc_text.endswith(".") else "."
-            hint = (
-                ""
-                if "--render-output" in exc_text
-                else (
+            head_with_sep, detail = _split_gazebo_log(str(exc))
+            if "--render-output" in head_with_sep:
+                hint = ""
+            elif "models/render.sdf" in head_with_sep:
+                hint = " Check the installed package files (models/render.sdf), then retry."
+            elif "temporary render directory" in head_with_sep:
+                hint = " Check TMPDIR permissions and free space, then retry."
+            else:
+                hint = (
                     " Check OGRE2/EGL libraries and --render-output permissions, "
                     "or omit --render-output for physics-only runs."
                 )
-            )
             print(
-                f"Headless camera capture failed: {exc_text}{sep}{hint}",
+                f"Headless camera capture failed: {head_with_sep}{hint}{detail}",
                 file=sys.stderr,
             )
             return 2
