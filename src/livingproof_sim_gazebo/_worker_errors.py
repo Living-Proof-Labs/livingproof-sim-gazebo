@@ -445,8 +445,8 @@ def read_regular_file_bytes(
     path: Path, *, max_bytes: int, follow_symlinks: bool = False
 ) -> bytes:
     """Read bounded bytes from a regular file without blocking on FIFOs or reading devices."""
-    if max_bytes < 0:
-        raise ValueError("max_bytes must be non-negative")
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if not follow_symlinks:
         flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -515,6 +515,8 @@ def signal_process_group(proc: Any, sig: int, *, fallback_kill: bool = False) ->
 
 def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> str:
     """Read at most ``max_bytes`` from the end of regular file ``path`` and return last ``limit`` chars."""
+    if type(max_bytes) is not int or type(limit) is not int:
+        raise ValueError("max_bytes and limit must be integers")
     if max_bytes <= 0 or limit <= 0:
         return ""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -880,16 +882,23 @@ def split_ascii_lines(text: str) -> list[str]:
     return [part.removesuffix("\r") for part in parts]
 
 
-def exit_after_stdout_flush() -> NoReturn:
+def exit_after_stdout_flush(*, suppress_stdout_error: bool = False) -> NoReturn:
     """Flush stdio and exit cleanly without racing C++ static destructors.
 
     Similar to _robot_worker._finish_with_screencast(): gz-transport13 background
     threads can race with C++ static destructors after Python atexit on short
     runs (SIGABRT: "terminate called without an active exception") even after
-    JSON output is complete. Only call this on clean normal return, and leave
-    sys.stdout.flush() unsuppressed so truncated JSON cannot exit 0.
+    JSON output is complete. Only call this on clean normal return. Single-shot
+    workers leave sys.stdout.flush() unsuppressed so truncated JSON cannot exit 0;
+    streaming IPC workers (which flush every reply inline) pass
+    ``suppress_stdout_error=True`` so a late broken pipe does not fall through
+    to normal shutdown destructors.
     """
-    sys.stdout.flush()
+    if suppress_stdout_error:
+        with suppress(OSError):
+            sys.stdout.flush()
+    else:
+        sys.stdout.flush()
     with suppress(OSError):
         sys.stderr.flush()
     os._exit(0)

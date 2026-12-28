@@ -93,12 +93,12 @@ def main():
             ).world_pose(ecm)
             if pose is None:
                 raise RuntimeError(
-                    f"probe pose unavailable at iteration {info.iterations}"
+                    f"probe pose unavailable at iteration {_safe_repr(info.iterations)}"
                 )
             position = [pose.pos().x(), pose.pos().y(), pose.pos().z()]
             if not all(math.isfinite(value) for value in position):
                 raise RuntimeError(
-                    f"non-finite probe state at iteration {info.iterations}"
+                    f"non-finite probe state at iteration {_safe_repr(info.iterations)}"
                 )
             expected_iteration = state["post_steps"] + 1
             if (
@@ -106,7 +106,7 @@ def main():
                 or info.iterations != expected_iteration
             ):
                 raise RuntimeError(
-                    f"expected iteration {expected_iteration}, got {info.iterations}"
+                    f"expected iteration {expected_iteration}, got {_safe_repr(info.iterations)}"
                 )
             state["post_steps"] = expected_iteration
             if info.iterations % period_steps:

@@ -310,5 +310,5 @@ def capture(output: Path, deadline: float) -> str:
                 for number, handler in previous.items():
                     signal.signal(number, handler)
     finally:
-        with suppress(OSError):
+        with mask_stop_signals(), suppress(OSError):
             tmp_dir.cleanup()

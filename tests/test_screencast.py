@@ -5620,9 +5620,17 @@ def test_main_aborts_screencast_on_server_exception_and_sigterm_setup_error(
     assert exc.value.code == 1
     assert aborted == [True]
 
-    # Failure while installing SIGTERM guard must also abort cast.
+    # Failure while installing SIGTERM guard happens before ScreencastRecorder()
+    # is constructed, so no recorder is created or leaked.
     aborted.clear()
+    constructed: list[bool] = []
     _Fixture.calls = 0
+
+    class _TrackingCast(_StubCast):
+        def __init__(self, *_a, **_kw):
+            constructed.append(True)
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _TrackingCast)
 
     def _bad_signal(*_a, **_kw):
         raise ValueError("signal only works in main thread")
@@ -5630,6 +5638,27 @@ def test_main_aborts_screencast_on_server_exception_and_sigterm_setup_error(
     monkeypatch.setattr(rw.signal, "signal", _bad_signal)
     with pytest.raises(ValueError, match="main thread"):
         rw.main()
+    assert constructed == []
+    assert aborted == []
+
+    # Failure after ScreencastRecorder() returns (e.g., wiring _on_teardown) must abort cast.
+    aborted.clear()
+    _Fixture.calls = 0
+    monkeypatch.setattr(rw.signal, "signal", lambda *_a, **_kw: None)
+
+    class _RejectTeardownCast(_StubCast):
+        @property
+        def _on_teardown(self):
+            return None
+
+        @_on_teardown.setter
+        def _on_teardown(self, _value):
+            raise RuntimeError("teardown hook failed")
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _RejectTeardownCast)
+    with pytest.raises(SystemExit) as exc_hook:
+        rw.main()
+    assert exc_hook.value.code == 1
     assert aborted == [True]
 
 
@@ -6993,3 +7022,327 @@ def test_screencast_ownership_rollback_and_directory_identity(tmp_path, monkeypa
         assert (rec_old / "rec_swap.webm").read_bytes() == b"webm-payload"
         if mode == "new_dir":
             assert (rec_dir / "rec_swap.webm").read_bytes() == b"foreign-rec-new"
+
+
+def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monkeypatch):
+    import datetime
+    import json
+    import math
+    import signal
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import render
+
+    # 1. _float_or_value_error rejects booleans.
+    for bad_bool in (True, False):
+        with pytest.raises(ValueError, match="requires finite target"):
+            rw._float_or_value_error(bad_bool, "Actuator 'a' requires finite target")
+
+    # 2. _sim_time_seconds rejects bool, non-numeric, non-finite, and overflowing values.
+    assert rw._sim_time_seconds(types.SimpleNamespace(sim_time=None)) is None
+    assert rw._sim_time_seconds(
+        types.SimpleNamespace(sim_time=datetime.timedelta(milliseconds=2))
+    ) == pytest.approx(0.002)
+    for bad_time in (True, False, "0.1", math.nan, math.inf, -math.inf, 10**5000):
+        with pytest.raises(RuntimeError, match="finite number"):
+            rw._sim_time_seconds(types.SimpleNamespace(sim_time=bad_time))
+
+    # 3. make_post_update enforces exact integer iteration continuity and monotonic sim_time
+    #    without mutating state on failure.
+    class _Vec:
+        def __init__(self, x=0.0, y=0.0, z=0.0):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Rot:
+        def w(self):
+            return 1.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Pose:
+        def pos(self):
+            return _Vec()
+
+        def rot(self):
+            return _Rot()
+
+    class _Link:
+        def world_pose(self, _ecm):
+            return _Pose()
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec()
+
+        def world_angular_velocity(self, _ecm):
+            return _Vec()
+
+        def world_linear_acceleration(self, _ecm):
+            return _Vec()
+
+    for bad_iter in (True, 1.9, "1", 2):
+        st = {
+            "error": None,
+            "error_category": None,
+            "iterations": 0,
+            "sim_time_s": None,
+            "step_updates": 0,
+            "target_updates": 1,
+            "snapshot": None,
+            "links": {"base": _Link()},
+            "joints": {},
+        }
+        post = rw.make_post_update(
+            resolve_entities=lambda _ecm: None,
+            state=st,
+            base_body="base",
+            joints_meta=[],
+            sensors_meta=[],
+            colliders_meta=[],
+            geometry=[],
+            gravity=(0.0, 0.0, -9.81),
+            initial_joint_positions={},
+        )
+        post(
+            types.SimpleNamespace(paused=False, iterations=bad_iter, sim_time=0.002),
+            None,
+        )
+        assert "expected iteration 1" in str(st["error"])
+        assert st["step_updates"] == 0
+        assert st["iterations"] == 0
+        assert st["sim_time_s"] is None
+        assert st["snapshot"] is None
+
+    st_time = {
+        "error": None,
+        "error_category": None,
+        "iterations": 0,
+        "sim_time_s": None,
+        "step_updates": 0,
+        "target_updates": 2,
+        "snapshot": None,
+        "links": {"base": _Link()},
+        "joints": {},
+    }
+    post_time = rw.make_post_update(
+        resolve_entities=lambda _ecm: None,
+        state=st_time,
+        base_body="base",
+        joints_meta=[],
+        sensors_meta=[],
+        colliders_meta=[],
+        geometry=[],
+        gravity=(0.0, 0.0, -9.81),
+        initial_joint_positions={},
+    )
+    post_time(types.SimpleNamespace(paused=False, iterations=1, sim_time=0.002), None)
+    assert st_time["error"] is None
+    assert st_time["iterations"] == 1
+    assert st_time["sim_time_s"] == pytest.approx(0.002)
+    for stalled_time in (0.002, 0.001):
+        st_time["error"] = None
+        post_time(
+            types.SimpleNamespace(paused=False, iterations=2, sim_time=stalled_time),
+            None,
+        )
+        assert "simulation time did not advance" in str(st_time["error"])
+        assert st_time["step_updates"] == 1
+        assert st_time["iterations"] == 1
+        assert st_time["sim_time_s"] == pytest.approx(0.002)
+        assert st_time["snapshot"] is None
+
+    # 4. step_control_period rejects NaN, bool, and overflowing start/end sim_time_s via _safe_repr.
+    for bad_start, bad_end in (
+        (math.nan, 0.002),
+        (True, 0.002),
+        (10**5000, 0.002),
+        (0.001, 10**5000),
+    ):
+        st_step = {
+            "error": None,
+            "error_category": None,
+            "iterations": 0,
+            "sim_time_s": bad_start,
+            "step_updates": 0,
+            "target_updates": None,
+            "snapshot": None,
+        }
+
+        class _StepSrv:
+            def run(self, *_a, _st=st_step, _end=bad_end):
+                _st["step_updates"] = 1
+                _st["iterations"] = 1
+                _st["sim_time_s"] = _end
+                _st["snapshot"] = {"ok": True}
+                return True
+
+        with pytest.raises(RuntimeError, match="simulation time did not advance"):
+            rw.step_control_period(_StepSrv(), st_step, 1)
+
+    # 5. _robot_worker.main() installs SIGTERM guard before ScreencastRecorder()
+    #    and propagates KeyboardInterrupt from cast.abort() on unclean loop exit.
+    events = []
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text("<sdf/>", encoding="utf-8")
+    meta_path = tmp_path / "meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_name": "robot",
+                "base_body": "base",
+                "period_steps": 1,
+                "joints": [],
+                "actuators": [],
+                "sensors": [],
+                "colliders": [],
+                "geometry": [],
+                "gravity": [0.0, 0.0, -9.81],
+                "initial_joint_positions": {},
+                "initial_actuator_targets": {},
+                "initial_link_states": {},
+                "screencast": {"media_dir": str(tmp_path), "file_name": "x.webm"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeServer:
+        def run(self, *_a):
+            return True
+
+    class _FakeFixture:
+        def __init__(self, _p):
+            pass
+
+        def on_pre_update(self, _cb):
+            pass
+
+        def on_post_update(self, _cb):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _FakeServer()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Joint = object
+    gz_sim8.Link = object
+    gz_sim8.Model = object
+    gz_sim8.TestFixture = _FakeFixture
+    gz_sim8.World = object
+    gz_sim8.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim8)
+    monkeypatch.setattr(rw, "emit_step0_snapshot", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sys, "argv", ["_robot_worker", str(sdf_path), str(meta_path)])
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(
+        rw,
+        "_make_sigterm_guard",
+        lambda: (
+            lambda _n, _f: (_ for _ in ()).throw(SystemExit(143)),
+            lambda: events.append("ignore"),
+        ),
+    )
+
+    def _sigterm_during_init(_sdf, _cfg):
+        events.append(
+            ("handler_installed", signal.getsignal(signal.SIGTERM) is not prev_handler)
+        )
+        raise SystemExit(143)
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _sigterm_during_init)
+    with pytest.raises(SystemExit) as exc_init:
+        rw.main()
+    assert exc_init.value.code == 143
+    assert events == [("handler_installed", True), "ignore"]
+    assert signal.getsignal(signal.SIGTERM) is prev_handler
+
+    events.clear()
+
+    def _exc_during_init(_sdf, _cfg):
+        events.append(
+            ("handler_installed", signal.getsignal(signal.SIGTERM) is not prev_handler)
+        )
+        raise ValueError("init failed")
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _exc_during_init)
+    with pytest.raises(SystemExit) as exc_init_val:
+        rw.main()
+    assert exc_init_val.value.code == 1
+    assert events == [("handler_installed", True), "ignore"]
+    assert signal.getsignal(signal.SIGTERM) is prev_handler
+
+    events.clear()
+
+    class _AbortBaseExcCast:
+        def __init__(self, _sdf, _cfg):
+            events.append("init")
+            self._on_teardown = None
+
+        def abort(self):
+            events.append("abort")
+            raise KeyboardInterrupt("late interrupt")
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _AbortBaseExcCast)
+    monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: False)
+    with pytest.raises(KeyboardInterrupt, match="late interrupt"):
+        rw.main()
+    assert events == ["init", "ignore", "abort"]
+    assert signal.getsignal(signal.SIGTERM) is prev_handler
+
+    # 6. render.capture() masks stop signals around tmp_dir.cleanup().
+    in_mask = []
+    real_cleanup = render.tempfile.TemporaryDirectory.cleanup
+    real_mask = render.mask_stop_signals
+    mask_depth = [0]
+
+    import contextlib
+
+    @contextlib.contextmanager
+    def _tracking_mask():
+        mask_depth[0] += 1
+        try:
+            with real_mask() as newly:
+                yield newly
+        finally:
+            mask_depth[0] -= 1
+
+    def _tracking_cleanup(self_td):
+        in_mask.append(mask_depth[0])
+        return real_cleanup(self_td)
+
+    monkeypatch.setattr(render, "mask_stop_signals", _tracking_mask)
+    monkeypatch.setattr(
+        render.tempfile.TemporaryDirectory, "cleanup", _tracking_cleanup
+    )
+    monkeypatch.setattr(
+        render.subprocess,
+        "Popen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("no gz")),
+    )
+    with pytest.raises(OSError, match="no gz"):
+        render.capture(tmp_path / "r.png", float("inf"))
+    assert in_mask == [1]

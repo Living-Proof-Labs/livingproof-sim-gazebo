@@ -35,7 +35,7 @@ from livingproof_sim_gazebo._worker_errors import (
     is_valid_entity,
     read_regular_file_bytes,
 )
-from livingproof_sim_gazebo.realization import MAX_UINT64
+from livingproof_sim_gazebo.realization import MAX_UINT64, _safe_repr
 
 
 def _require_entity(entity, kind: str, name: str):
@@ -79,12 +79,12 @@ def main():
             ).world_pose(ecm)
             if pose is None:
                 raise RuntimeError(
-                    f"ball pose unavailable at iteration {info.iterations}"
+                    f"ball pose unavailable at iteration {_safe_repr(info.iterations)}"
                 )
             z = pose.pos().z()
             if not math.isfinite(z):
                 raise RuntimeError(
-                    f"non-finite ball z position at iteration {info.iterations}"
+                    f"non-finite ball z position at iteration {_safe_repr(info.iterations)}"
                 )
             expected_iteration = len(samples) + 1
             if (
@@ -92,7 +92,7 @@ def main():
                 or info.iterations != expected_iteration
             ):
                 raise RuntimeError(
-                    f"expected iteration {expected_iteration}, got {info.iterations}"
+                    f"expected iteration {expected_iteration}, got {_safe_repr(info.iterations)}"
                 )
             samples.append({"step": info.iterations, "z_m": z})
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()

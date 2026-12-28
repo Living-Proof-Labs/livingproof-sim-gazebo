@@ -69,6 +69,8 @@ def _cross(
 
 
 def _float_or_value_error(value: Any, label: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label}, got {value!r}.")  # noqa: TRY004 -- preserve ValueError contract
     try:
         return float(value)
     except OverflowError as exc:
@@ -4644,9 +4646,22 @@ def _sim_time_seconds(info: Any) -> float | None:
     sim_time = getattr(info, "sim_time", None)
     if sim_time is None:
         return None
-    if hasattr(sim_time, "total_seconds"):
-        return float(sim_time.total_seconds())
-    return float(sim_time)
+    raw = sim_time.total_seconds() if hasattr(sim_time, "total_seconds") else sim_time
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+            f"Gazebo simulation time must be a finite number, got {_safe_repr(raw)}"
+        )
+    try:
+        value = float(raw)
+    except OverflowError:
+        raise RuntimeError(
+            f"Gazebo simulation time must be a finite number, got {_safe_repr(raw)}"
+        ) from None
+    if not math.isfinite(value):
+        raise RuntimeError(
+            f"Gazebo simulation time must be a finite number, got {_safe_repr(raw)}"
+        )
+    return value
 
 
 class _CategorizedWorkerError(RuntimeError):
@@ -4752,14 +4767,38 @@ def step_control_period(
         )
     end_sim_time_s = state.get("sim_time_s")
     if end_sim_time_s is not None:
-        baseline_time = 0.0 if start_sim_time_s is None else float(start_sim_time_s)
         if (
-            not math.isfinite(float(end_sim_time_s))
-            or float(end_sim_time_s) <= baseline_time
+            isinstance(start_sim_time_s, bool)
+            or (
+                start_sim_time_s is not None
+                and not isinstance(start_sim_time_s, (int, float))
+            )
+            or isinstance(end_sim_time_s, bool)
+            or not isinstance(end_sim_time_s, (int, float))
         ):
             raise RuntimeError(
                 f"Gazebo simulation time did not advance "
-                f"({baseline_time!r} -> {end_sim_time_s!r})"
+                f"({_safe_repr(start_sim_time_s)} -> {_safe_repr(end_sim_time_s)})"
+            )
+        try:
+            baseline_time = 0.0 if start_sim_time_s is None else float(start_sim_time_s)
+        except OverflowError:
+            baseline_time = math.nan
+        try:
+            end_time = float(end_sim_time_s)
+        except OverflowError:
+            end_time = math.nan
+        if (
+            not math.isfinite(baseline_time)
+            or not math.isfinite(end_time)
+            or end_time <= baseline_time
+        ):
+            shown_start = (
+                "0.0" if start_sim_time_s is None else _safe_repr(start_sim_time_s)
+            )
+            raise RuntimeError(
+                f"Gazebo simulation time did not advance "
+                f"({shown_start} -> {_safe_repr(end_sim_time_s)})"
             )
     if state["snapshot"] is None:
         raise RuntimeError("missing step snapshot")
@@ -5527,6 +5566,44 @@ def make_post_update(
                     raise RuntimeError(f"non-finite joint state on {jname!r}")
                 if capture:
                     joint_values[jname] = {"position": q, "velocity": qd}
+            has_iterations = hasattr(info, "iterations")
+            if has_iterations:
+                prev_iterations = state.get("iterations", 0)
+                if type(prev_iterations) is not int or prev_iterations < 0:
+                    raise RuntimeError(
+                        f"invalid prior iteration count {_safe_repr(prev_iterations)}"
+                    )
+                expected_iteration = prev_iterations + 1
+                if (
+                    type(info.iterations) is not int
+                    or info.iterations != expected_iteration
+                ):
+                    raise RuntimeError(
+                        f"expected iteration {expected_iteration}, got {_safe_repr(info.iterations)}"
+                    )
+            sim_time_s = _sim_time_seconds(info)
+            if sim_time_s is not None:
+                prev_sim_time_s = state.get("sim_time_s")
+                if prev_sim_time_s is not None:
+                    if isinstance(prev_sim_time_s, bool) or not isinstance(
+                        prev_sim_time_s, (int, float)
+                    ):
+                        raise RuntimeError(
+                            f"invalid prior simulation time {_safe_repr(prev_sim_time_s)}"
+                        )
+                    try:
+                        prev_time_f = float(prev_sim_time_s)
+                    except OverflowError:
+                        prev_time_f = math.nan
+                    if not math.isfinite(prev_time_f):
+                        raise RuntimeError(
+                            f"invalid prior simulation time {_safe_repr(prev_sim_time_s)}"
+                        )
+                    if sim_time_s <= prev_time_f:
+                        raise RuntimeError(
+                            f"Gazebo simulation time did not advance "
+                            f"({prev_sim_time_s!r} -> {sim_time_s!r})"
+                        )
             if capture:
                 base = link_states[base_body]
                 state["snapshot"] = {
@@ -5540,9 +5617,8 @@ def make_post_update(
                     ),
                 }
             state["step_updates"] = next_updates
-            if hasattr(info, "iterations"):
-                state["iterations"] = int(info.iterations)
-            sim_time_s = _sim_time_seconds(info)
+            if has_iterations:
+                state["iterations"] = info.iterations
             if sim_time_s is not None:
                 state["sim_time_s"] = sim_time_s
         except Exception as exc:  # noqa: BLE001 -- stored and re-raised after server.run()
@@ -5929,24 +6005,12 @@ def main() -> None:
         initial_joint_positions=initial_joint_positions,
     )
 
-    cast = None
-    if meta.get("screencast"):
-        try:
-            cast = ScreencastRecorder(sdf_path, meta["screencast"])
-        except Exception as exc:
-            _report_local_stderr(f"screencast init error: {type(exc).__name__}: {exc}")
-            category = (
-                exc.category
-                if isinstance(exc, _CategorizedWorkerError)
-                else worker_exception_category("worker_error", exc)
-            )
-            _emit_worker_error(sys.stdout, category)
-            raise SystemExit(1) from exc
     prev_sigterm = None
     installed_sigterm = False
     _ignore_sigterm = lambda: None
-    if cast is not None:
-        try:
+    cast = None
+    try:
+        if meta.get("screencast"):
             import threading
 
             if (
@@ -5954,19 +6018,34 @@ def main() -> None:
                 and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
             ):
                 _terminate, _ignore_sigterm = _make_sigterm_guard()
-
                 prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
                 installed_sigterm = True
+            try:
+                cast = ScreencastRecorder(sdf_path, meta["screencast"])
                 cast._on_teardown = _ignore_sigterm
-        except BaseException:
-            if installed_sigterm:
-                _ignore_sigterm()
-            with suppress(BaseException):
-                cast.abort()
-            if installed_sigterm and prev_sigterm is not None:
-                signal.signal(signal.SIGTERM, prev_sigterm)
-            raise
-    try:
+            except Exception as exc:
+                if installed_sigterm:
+                    _ignore_sigterm()
+                if cast is not None:
+                    with suppress(BaseException):
+                        cast.abort()
+                _report_local_stderr(
+                    f"screencast init error: {type(exc).__name__}: {exc}"
+                )
+                category = (
+                    exc.category
+                    if isinstance(exc, _CategorizedWorkerError)
+                    else worker_exception_category("worker_error", exc)
+                )
+                _emit_worker_error(sys.stdout, category)
+                raise SystemExit(1) from exc
+            except BaseException:
+                if installed_sigterm:
+                    _ignore_sigterm()
+                if cast is not None:
+                    with suppress(BaseException):
+                        cast.abort()
+                raise
         try:
             stopped_cleanly = run_command_loop(
                 sys.stdin.buffer,
@@ -6020,4 +6099,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    exit_after_stdout_flush()
+    exit_after_stdout_flush(suppress_stdout_error=True)

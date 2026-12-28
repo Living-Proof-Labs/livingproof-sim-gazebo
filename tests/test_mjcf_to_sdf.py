@@ -604,6 +604,8 @@ def test_post_update_evaluates_sensors_and_contacts_only_when_due(monkeypatch):
 
     # Overshoot (step 11 while target_updates == 10) refreshes snapshot.
     state["step_updates"] = 10
+    state["iterations"] = 10
+    state["sim_time_s"] = 0.020
     state["target_updates"] = 10
     link.next_pos = (11.0, 0.0, 0.5)
     post(FakeInfo(11, 0.022), None)

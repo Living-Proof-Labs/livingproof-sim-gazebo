@@ -123,7 +123,13 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   simultaneously, Gazebo reports a single entry under the ramp's declared
   `name` keeping the deepest penetration (whereas `livingproof-sim-mujoco`
   emits one entry per touching step).
-- Additional validator differences from `livingproof-sim-mujoco`: Gazebo rejects
+- Additional validator differences from `livingproof-sim-mujoco`:
+  `livingproof-world/0.2` (and `hallway-corner` `0.1.0`/`0.2.0`) is not
+  supported in Gazebo; Gazebo rejects unknown `dimensions` keys and invalid
+  optional `clear_width`, `wall_thickness`, or `floor_thickness` (whereas
+  `livingproof-sim-mujoco` validates only `dimensions.wall_height`), checks
+  omitted `region` `z` (`0.0`) against `wall_height - 1e-9` (whereas
+  `livingproof-sim-mujoco` checks `z` only when present on the place), rejects
   `place` names that collide with geometry names on `0.1`, `0.3`, and `0.4`,
   XML 1.0 invalid characters in identities or names, non-finite `region` span or
   centre, empty or duplicate `boundaries` edge names, non-exact primitive

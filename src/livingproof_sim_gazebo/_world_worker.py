@@ -623,32 +623,37 @@ def main():
             )
             probe = Model(probe_ent)
             vx = vy = 0.0
-            if coord is not None and info.iterations > settle_steps:
-                if run_target is None:
-                    v = run_speed
-                else:
-                    if stride == 1 and state["samples"]:
-                        pos = state["samples"][-1][coord]
-                    else:
-                        ball_ent = _require_entity(
-                            probe.link_by_name(ecm, "ball"), "link", "probe/ball"
-                        )
-                        pose = Link(ball_ent).world_pose(ecm)
-                        if pose is None:
-                            pos = None
-                        else:
-                            pos = pose.pos().x() if coord == "x" else pose.pos().y()
-                            if not math.isfinite(pos):
-                                raise RuntimeError("non-finite probe state")
-                    v = (
-                        0.0
-                        if pos is None
-                        else max(
-                            -abs(run_speed),
-                            min(abs(run_speed), 10.0 * (run_target - pos)),
-                        )
+            if coord is not None:
+                if type(info.iterations) is not int:
+                    raise RuntimeError(
+                        f"expected integer iteration, got {_safe_repr(info.iterations)}"
                     )
-                vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
+                if info.iterations > settle_steps:
+                    if run_target is None:
+                        v = run_speed
+                    else:
+                        if stride == 1 and state["samples"]:
+                            pos = state["samples"][-1][coord]
+                        else:
+                            ball_ent = _require_entity(
+                                probe.link_by_name(ecm, "ball"), "link", "probe/ball"
+                            )
+                            pose = Link(ball_ent).world_pose(ecm)
+                            if pose is None:
+                                pos = None
+                            else:
+                                pos = pose.pos().x() if coord == "x" else pose.pos().y()
+                                if not math.isfinite(pos):
+                                    raise RuntimeError("non-finite probe state")
+                        v = (
+                            0.0
+                            if pos is None
+                            else max(
+                                -abs(run_speed),
+                                min(abs(run_speed), 10.0 * (run_target - pos)),
+                            )
+                        )
+                    vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
             joint_x = _require_entity(
                 probe.joint_by_name(ecm, "probe-x"), "joint", "probe/probe-x"
             )
@@ -696,15 +701,15 @@ def main():
             v = None if vel is None else vec(vel)
             if p is not None and not all(math.isfinite(a) for a in p):
                 raise RuntimeError(
-                    f"non-finite probe state at iteration {info.iterations}"
+                    f"non-finite probe state at iteration {_safe_repr(info.iterations)}"
                 )
             if v is not None and not all(math.isfinite(a) for a in v):
                 raise RuntimeError(
-                    f"non-finite probe state at iteration {info.iterations}"
+                    f"non-finite probe state at iteration {_safe_repr(info.iterations)}"
                 )
             if p is None or v is None:
                 raise RuntimeError(
-                    f"probe state unavailable at iteration {info.iterations}"
+                    f"probe state unavailable at iteration {_safe_repr(info.iterations)}"
                 )
             expected_iteration = state["post_steps"] + 1
             if (
@@ -712,7 +717,7 @@ def main():
                 or info.iterations != expected_iteration
             ):
                 raise RuntimeError(
-                    f"expected iteration {expected_iteration}, got {info.iterations}"
+                    f"expected iteration {expected_iteration}, got {_safe_repr(info.iterations)}"
                 )
             state["post_steps"] = expected_iteration
             if info.iterations % stride:

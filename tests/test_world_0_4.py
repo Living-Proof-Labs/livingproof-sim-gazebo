@@ -21495,3 +21495,319 @@ def test_exit_after_stdout_flush_and_demo_worker_bool_iteration(
             pkg._worker = prev_attr
         elif hasattr(pkg, "_worker"):
             delattr(pkg, "_worker")
+
+
+def test_worker_exit_ast_safe_repr_pre_guard_and_sdf_check(tmp_path, monkeypatch):
+    import ast
+    import importlib
+    import json
+    import subprocess
+    import sys
+    import types
+    from pathlib import Path
+
+    from livingproof_sim_gazebo import _worker_errors as we
+    from livingproof_sim_gazebo import realization
+
+    # 1. All four workers invoke exit_after_stdout_flush in their final __main__ block;
+    #    only _robot_worker.py passes suppress_stdout_error=True.
+    src_dir = Path(realization.__file__).parent
+    expectations = {
+        "_worker.py": False,
+        "_trial_worker.py": False,
+        "_world_worker.py": False,
+        "_robot_worker.py": True,
+    }
+    for filename, expect_suppress in expectations.items():
+        tree = ast.parse((src_dir / filename).read_text(encoding="utf-8"))
+        main_blocks = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Compare)
+            and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__"
+            and len(node.test.comparators) == 1
+            and isinstance(node.test.comparators[0], ast.Constant)
+            and node.test.comparators[0].value == "__main__"
+        ]
+        assert main_blocks, f"missing __main__ block in {filename}"
+        calls = [
+            stmt.value
+            for stmt in main_blocks[-1].body
+            if isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "exit_after_stdout_flush"
+        ]
+        assert len(calls) == 1, f"expected exit_after_stdout_flush in {filename}"
+        kw = {k.arg: k.value for k in calls[0].keywords}
+        if expect_suppress:
+            assert "suppress_stdout_error" in kw
+            assert (
+                isinstance(kw["suppress_stdout_error"], ast.Constant)
+                and kw["suppress_stdout_error"].value is True
+            )
+        else:
+            assert "suppress_stdout_error" not in kw
+
+    # 2. exit_after_stdout_flush suppresses BrokenPipeError only when requested.
+    exits = []
+
+    class _BrokenStdout:
+        def flush(self):
+            raise BrokenPipeError("pipe closed")
+
+    class _OkStderr:
+        def flush(self):
+            pass
+
+    monkeypatch.setattr(we.sys, "stdout", _BrokenStdout())
+    monkeypatch.setattr(we.sys, "stderr", _OkStderr())
+    monkeypatch.setattr(we.os, "_exit", lambda code: exits.append(code))
+    with pytest.raises(BrokenPipeError):
+        we.exit_after_stdout_flush()
+    assert exits == []
+    we.exit_after_stdout_flush(suppress_stdout_error=True)
+    assert exits == [0]
+
+    # 3. read_regular_file_bytes and read_tail_text reject bool / non-int bounds.
+    import enum
+
+    class _BoundEnum(enum.IntEnum):
+        FIVE = 5
+
+    regular = tmp_path / "data.txt"
+    regular.write_bytes(b"hello")
+    for bad in (None, True, False, 1.5, "5", _BoundEnum.FIVE):
+        with pytest.raises(ValueError, match="non-negative integer"):
+            we.read_regular_file_bytes(regular, max_bytes=bad)
+        with pytest.raises(ValueError, match="must be integers"):
+            we.read_tail_text(regular, max_bytes=bad, limit=5)
+        with pytest.raises(ValueError, match="must be integers"):
+            we.read_tail_text(regular, max_bytes=5, limit=bad)
+
+    # 4. sdf_check separates stdout/stderr lines and rejects Invalid/Error lines.
+    sdf_file = tmp_path / "w.sdf"
+    sdf_file.write_text("<sdf/>", encoding="utf-8")
+    for stdout, stderr in (
+        ("Invalid.\nValid.\n", ""),
+        ("Error: foo\nValid\n", ""),
+        ("Error foo\nValid.\n", ""),
+        ("Error\nValid.\n", ""),
+        ("Error\tfoo\nValid.\n", ""),
+        ("Error [Element.cc:1] bad\nValid.\n", ""),
+        ("Valid.", "Error: bar"),
+        ("Valid.", "Invalid."),
+        ("Val", "id.\n"),
+    ):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _o=stdout, _e=stderr, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_o, stderr=_e
+            ),
+        )
+        assert realization.sdf_check(sdf_file)["status"] == "FAIL"
+    monkeypatch.setattr(
+        realization.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            [], 0, stdout="Valid.\n", stderr="Warning [Model.cc:1] minor\n"
+        ),
+    )
+    assert realization.sdf_check(sdf_file)["status"] == "PASS"
+
+    # 5. _worker, _trial_worker, and _world_worker format huge/str/bool iterations
+    #    with _safe_repr, and _world_worker pre() rejects bad iterations before set_velocity.
+    import livingproof_sim_gazebo as pkg
+
+    def _run_with_stub_gz(mod_name, gz_sim8, fn):
+        gz_mod = types.ModuleType("gz")
+        gz_math = types.ModuleType("gz.math7")
+        gz_transport = types.ModuleType("gz.transport13")
+        gz_msgs = types.ModuleType("gz.msgs10")
+        gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+        gz_contacts.Contacts = object
+        gz_transport.Node = lambda: types.SimpleNamespace(
+            subscribe=lambda *a, **kw: True, unsubscribe=lambda *a, **kw: None
+        )
+        gz_msgs.contacts_pb2 = gz_contacts
+        saved_mods = {
+            k: sys.modules.get(k)
+            for k in (
+                "gz",
+                "gz.math7",
+                "gz.sim8",
+                "gz.transport13",
+                "gz.msgs10",
+                "gz.msgs10.contacts_pb2",
+                mod_name,
+            )
+        }
+        attr = mod_name.rsplit(".", 1)[1]
+        had_attr = hasattr(pkg, attr)
+        prev_attr = getattr(pkg, attr, None)
+        try:
+            sys.modules["gz"] = gz_mod
+            sys.modules["gz.math7"] = gz_math
+            sys.modules["gz.sim8"] = gz_sim8
+            sys.modules["gz.transport13"] = gz_transport
+            sys.modules["gz.msgs10"] = gz_msgs
+            sys.modules["gz.msgs10.contacts_pb2"] = gz_contacts
+            sys.modules.pop(mod_name, None)
+            mod = importlib.import_module(mod_name)
+            return fn(mod)
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+            if had_attr:
+                setattr(pkg, attr, prev_attr)
+            elif hasattr(pkg, attr):
+                delattr(pkg, attr)
+
+    class _Vec:
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.5
+
+    class _Pose:
+        def pos(self):
+            return _Vec()
+
+    for bad_iter, needle in (
+        (10**5000, "<int with "),
+        ("1", "'1'"),
+        (True, "True"),
+    ):
+        vels = []
+
+        class _Joint:
+            def __init__(self, _e):
+                pass
+
+            def set_velocity(self, _ecm, v, _vels=vels):
+                _vels.append(v)
+
+        class _Link:
+            def __init__(self, _e):
+                pass
+
+            def world_pose(self, _ecm):
+                return _Pose()
+
+            def world_linear_velocity(self, _ecm):
+                return _Vec()
+
+            def enable_velocity_checks(self, _ecm, _flag):
+                pass
+
+        class _Model:
+            def __init__(self, _e):
+                pass
+
+            def link_by_name(self, _ecm, _n):
+                return 2
+
+            def joint_by_name(self, _ecm, _n):
+                return 3
+
+        class _World:
+            def __init__(self, _e):
+                pass
+
+            def model_by_name(self, _ecm, _n):
+                return 4
+
+        def _make_fixture(with_pre=False, _bad=bad_iter):
+            class _Server:
+                def run(self_s, *_a):
+                    info = types.SimpleNamespace(paused=False, iterations=_bad)
+                    if with_pre and self_s._pre is not None:
+                        self_s._pre(info, object())
+                    if self_s._post is not None:
+                        self_s._post(info, object())
+                    return True
+
+            class _Fixture:
+                def __init__(self_f, _p):
+                    self_f._pre = None
+                    self_f._post = None
+
+                def on_pre_update(self_f, cb):
+                    self_f._pre = cb
+
+                def on_post_update(self_f, cb):
+                    self_f._post = cb
+
+                def finalize(self_f):
+                    pass
+
+                def server(self_f):
+                    srv = _Server()
+                    srv._pre = self_f._pre
+                    srv._post = self_f._post
+                    return srv
+
+            return _Fixture
+
+        for mod_name, argv_fn, is_world in (
+            (
+                "livingproof_sim_gazebo._worker",
+                lambda p: ["_worker", str(p), "1"],
+                False,
+            ),
+            (
+                "livingproof_sim_gazebo._trial_worker",
+                lambda p: [
+                    "_trial_worker",
+                    str(p),
+                    json.dumps({"periods": 1, "period_steps": 1}),
+                ],
+                False,
+            ),
+            (
+                "livingproof_sim_gazebo._world_worker",
+                lambda p: [
+                    "_world_worker",
+                    str(p),
+                    json.dumps(
+                        {
+                            "dt": 0.001,
+                            "stride": 1,
+                            "models": [],
+                            "markers": [],
+                            "run": {
+                                "settle": 0.0,
+                                "seconds": 0.001,
+                                "axis": "x",
+                                "speed": 0.25,
+                            },
+                        }
+                    ),
+                ],
+                True,
+            ),
+        ):
+            gz_sim8 = types.ModuleType("gz.sim8")
+            gz_sim8.Joint = _Joint
+            gz_sim8.Link = _Link
+            gz_sim8.Model = _Model
+            gz_sim8.TestFixture = _make_fixture(with_pre=is_world)
+            gz_sim8.World = _World
+            gz_sim8.world_entity = lambda _ecm: 1
+            monkeypatch.setattr(sys, "argv", argv_fn(sdf_file))
+            with pytest.raises(RuntimeError) as exc_info:
+                _run_with_stub_gz(mod_name, gz_sim8, lambda m: m.main())
+            assert needle in str(exc_info.value)
+            if is_world and type(bad_iter) is not int:
+                assert "expected integer iteration" in str(exc_info.value)
+                assert vels == []
