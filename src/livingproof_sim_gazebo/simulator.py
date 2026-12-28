@@ -659,7 +659,7 @@ class GazeboSimulator:
         """
         if not isinstance(config, Mapping):
             raise TypeError("setup config must be a mapping.")
-        config = dict(config)
+        config = _snapshot_mappings(config)
         validate_setup(config)
         world_req = _world_request(config.get("world"))
         robot_model = _copy_robot_model(config.get("robot_model"))
@@ -765,7 +765,7 @@ class GazeboSimulator:
             raise RuntimeError("Simulator.setup() must be called before run().")
         if not isinstance(trial, Mapping):
             raise TypeError("trial must be a mapping.")
-        trial = dict(trial)
+        trial = _snapshot_mappings(trial)
         validate_trial(trial)
         steps = _validate_steps(trial.get("steps", DEFAULT_LOOP_STEPS))
         if self._translated is not None:
@@ -802,7 +802,7 @@ class GazeboSimulator:
             raise TypeError("robot must have model() and control(sensors, command).")
         if not isinstance(trial, Mapping):
             raise TypeError("trial must be a mapping.")
-        trial = dict(trial)
+        trial = _snapshot_mappings(trial)
         validate_trial(trial)
         steps = _validate_steps(trial.get("steps", DEFAULT_LOOP_STEPS))
         raw_command = trial.get("command")
@@ -819,7 +819,7 @@ class GazeboSimulator:
                 ) from exc
             if not isinstance(described, Mapping):
                 _check_robots_own_model(described)
-            described_snapshot = dict(described)
+            described_snapshot = _snapshot_mappings(described)
             _check_robots_own_model(described_snapshot)
             own = _copy_robot_model(described_snapshot)
             if own != self._robot_model:
@@ -1006,6 +1006,44 @@ class GazeboSimulator:
         self._media_dir = None
 
 
+def _snapshot_mappings(value: Any, _memo: dict[int, Any] | None = None) -> Any:
+    """Recursively snapshot Mapping, list, and exact tuple containers."""
+    if isinstance(value, Mapping):
+        memo = {} if _memo is None else _memo
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        raw = dict(value)
+        out: dict[Any, Any] = {}
+        memo[obj_id] = out
+        for k, v in raw.items():
+            out[k] = _snapshot_mappings(v, memo)
+        return out
+    if isinstance(value, list):
+        memo = {} if _memo is None else _memo
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        items = list(value)
+        out_list: list[Any] = []
+        memo[obj_id] = out_list
+        out_list.extend(_snapshot_mappings(item, memo) for item in items)
+        return out_list
+    if type(value) is tuple:
+        memo = {} if _memo is None else _memo
+        obj_id = id(value)
+        if obj_id in memo:
+            return memo[obj_id]
+        memo[obj_id] = value
+        try:
+            snap = tuple(_snapshot_mappings(item, memo) for item in value)
+        finally:
+            memo.pop(obj_id, None)
+        memo[obj_id] = snap
+        return snap
+    return value
+
+
 def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:
     if robot_model is None:
         return None
@@ -1055,8 +1093,10 @@ def _start_pose(
     for place in places:
         if not isinstance(place, dict):
             continue
-        if type(place.get("name")) is str and place.get("name") == start:
-            if type(place.get("type")) is not str or place.get("type") != "pose":
+        place_name = place.get("name")
+        if type(place_name) is str and place_name == start:
+            place_type = place.get("type")
+            if type(place_type) is not str or place_type != "pose":
                 raise ContractValidationError(
                     f"world place {realization._safe_repr(start)} is not a pose place.",
                     key="start",
@@ -1225,42 +1265,46 @@ def _validate_media_reference(
     reference: dict[str, Any] | None, *, expected_path: str
 ) -> bool:
     """Return True only when reference matches screencast.Encoder.finish() output."""
-    if not isinstance(reference, dict) or set(reference) != _MEDIA_REF_KEYS:
+    if not isinstance(reference, dict):
         return False
-    if reference["role"] != "video" or reference["path"] != expected_path:
-        return False
-    if (
-        reference["media_type"] != screencast.MEDIA_TYPE
-        or reference["codec"] != screencast.CODEC
+    snapshot = dict(reference)
+    if set(snapshot) != _MEDIA_REF_KEYS or not all(
+        type(key) is str for key in snapshot
     ):
         return False
-    sha256 = reference["sha256"]
-    if not isinstance(sha256, str) or len(sha256) != 64:
-        return False
-    if any(ch not in _HEX_LOWER for ch in sha256):
-        return False
-    size = reference["bytes"]
-    width = reference["width"]
-    height = reference["height"]
-    frames = reference["frames"]
-    duration_s = reference["duration_s"]
-    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-        return False
+    role = snapshot["role"]
+    path = snapshot["path"]
+    media_type = snapshot["media_type"]
+    codec = snapshot["codec"]
+    sha256 = snapshot["sha256"]
     if (
-        isinstance(width, bool)
-        or not isinstance(width, int)
-        or width != screencast.WIDTH
+        type(role) is not str
+        or role != "video"
+        or type(path) is not str
+        or path != expected_path
+        or type(media_type) is not str
+        or media_type != screencast.MEDIA_TYPE
+        or type(codec) is not str
+        or codec != screencast.CODEC
+        or type(sha256) is not str
+        or len(sha256) != 64
+        or any(ch not in _HEX_LOWER for ch in sha256)
     ):
         return False
-    if (
-        isinstance(height, bool)
-        or not isinstance(height, int)
-        or height != screencast.HEIGHT
-    ):
+    size = snapshot["bytes"]
+    width = snapshot["width"]
+    height = snapshot["height"]
+    frames = snapshot["frames"]
+    duration_s = snapshot["duration_s"]
+    if type(size) is not int or size <= 0:
         return False
-    if isinstance(frames, bool) or not isinstance(frames, int) or frames < 1:
+    if type(width) is not int or width != screencast.WIDTH:
         return False
-    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+    if type(height) is not int or height != screencast.HEIGHT:
+        return False
+    if type(frames) is not int or frames < 1:
+        return False
+    if type(duration_s) not in (int, float):
         return False
     try:
         duration_f = float(duration_s)

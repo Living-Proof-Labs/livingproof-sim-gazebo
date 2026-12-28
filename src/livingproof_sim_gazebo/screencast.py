@@ -482,10 +482,11 @@ class Encoder:
                 self._dir_stat = dir_stat
                 self._dir_lstat = (dir_lstat.st_dev, dir_lstat.st_ino)
                 _validate_output_name(name, max_bytes=_DEFAULT_NAME_MAX)
-                fd, raw_partial = tempfile.mkstemp(
-                    dir=directory, prefix=_PARTIAL_PREFIX, suffix=_PARTIAL_SUFFIX
-                )
-                partial_name = Path(raw_partial).name
+                with mask_stop_signals():
+                    fd, raw_partial = tempfile.mkstemp(
+                        dir=directory, prefix=_PARTIAL_PREFIX, suffix=_PARTIAL_SUFFIX
+                    )
+                    partial_name = Path(raw_partial).name
             st = os.fstat(fd)
             self._partial_name = partial_name
             self._partial = Path(raw_partial)

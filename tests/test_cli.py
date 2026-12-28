@@ -3953,6 +3953,75 @@ def test_cli_render_timeout_and_pre_capture_hints(tmp_path, monkeypatch, capsys)
     assert "TMPDIR permissions and free space" in tmp_err
     assert "OGRE2/EGL" not in tmp_err
 
+    # UnicodeDecodeError reading models/render.sdf gives the package-file hint.
+    orig_read_text = render.Path.read_text
+
+    def _bad_sdf_read(self, *args, **kwargs):
+        if self.name == "render.sdf" and self.parent.name == "models":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(render.tempfile, "TemporaryDirectory", orig_tempdir)
+    monkeypatch.setattr(render.Path, "read_text", _bad_sdf_read)
+    assert cli.main() == 2
+    sdf_decode_err = capsys.readouterr().err
+    assert "models/render.sdf" in sdf_decode_err
+    assert "OGRE2/EGL" not in sdf_decode_err
+    monkeypatch.setattr(render.Path, "read_text", orig_read_text)
+
+    # OSError in frames.mkdir(), world.write_text(), and server.log open() gives TMPDIR hint.
+    orig_mkdir = render.Path.mkdir
+    orig_write_text = render.Path.write_text
+    orig_path_open = render.Path.open
+
+    def _bad_frames_mkdir(self, *args, **kwargs):
+        if self.name == "frames":
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(render.Path, "mkdir", _bad_frames_mkdir)
+    assert cli.main() == 2
+    mkdir_err = capsys.readouterr().err
+    assert "TMPDIR permissions and free space" in mkdir_err
+    assert "OGRE2/EGL" not in mkdir_err
+    monkeypatch.setattr(render.Path, "mkdir", orig_mkdir)
+
+    def _bad_world_write(self, *args, **kwargs):
+        if self.name == "render.sdf" and self.parent.name != "models":
+            raise OSError(28, "No space left on device", str(self))
+        return orig_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(render.Path, "write_text", _bad_world_write)
+    assert cli.main() == 2
+    write_err = capsys.readouterr().err
+    assert "TMPDIR permissions and free space" in write_err
+    assert "OGRE2/EGL" not in write_err
+    monkeypatch.setattr(render.Path, "write_text", orig_write_text)
+
+    def _bad_log_open(self, *args, **kwargs):
+        if self.name == "server.log":
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_path_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(render.Path, "open", _bad_log_open)
+    assert cli.main() == 2
+    log_err = capsys.readouterr().err
+    assert "TMPDIR permissions and free space" in log_err
+    assert "OGRE2/EGL" not in log_err
+    monkeypatch.setattr(render.Path, "open", orig_path_open)
+
+    # OSError opening os.devnull gives the null-device hint instead of OGRE2/EGL.
+    def _bad_devnull(self, *args, **kwargs):
+        if str(self) == render.os.devnull:
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_path_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(render.Path, "open", _bad_devnull)
+    assert cli.main() == 2
+    null_err = capsys.readouterr().err
+    assert "system null device" in null_err
+    assert "OGRE2/EGL" not in null_err
+
 
 def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
     tmp_path, monkeypatch, capsys
@@ -4011,6 +4080,49 @@ def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
     dot_err = capsys.readouterr().err
     assert ": ." not in dot_err
     assert ".." not in dot_err
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(
+                1, ["gz", "sim", "--version"], output=b"", stderr=None
+            )
+        ),
+    )
+    assert cli.main() == 2
+    none_err = capsys.readouterr().err
+    assert "Gazebo Harmonic is unavailable:" in none_err
+    assert ".." not in none_err
+
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(
+                1, ["gz", "sim", "--version"], output=b"", stderr=b"\xff\xfe bad"
+            )
+        ),
+    )
+    assert cli.main() == 2
+    invalid_utf8_err = capsys.readouterr().err
+    assert "bad" in invalid_utf8_err
+
+    # Slicing >512 bytes across a valid UTF-8 sequence must not emit a leading U+FFFD.
+    split_utf8_stderr = b"z" * 20 + "é".encode() + b"y" * 511
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(
+                1, ["gz", "sim", "--version"], output=b"", stderr=split_utf8_stderr
+            )
+        ),
+    )
+    assert cli.main() == 2
+    split_err = capsys.readouterr().err
+    assert "\ufffd" not in split_err
+    assert "y" * 511 in split_err
 
     # 2. Empty or whitespace-only version stdout raises clear ValueError (no IndexError).
     for raw_stdout in (b"", b"   \n"):

@@ -122,8 +122,9 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   `livingproof-sim-mujoco` also emits empty `"sensors": {}` and
   `"joints": {}`), and places the
   probe tangent to the supporting surface at `start` (offset by `+radius`
-  along the surface normal, falling back to `spawn-centre`, the first `pose`
-  place, or `[0, 0, 0]` for a spec without `traversals`), whereas `livingproof-sim-mujoco` drops the probe from
+  along the surface normal, falling back to `spawn-centre`, else the first
+  `pose` place, else `[0, 0, 0]` when a spec without `traversals` has no
+  `pose` place), whereas `livingproof-sim-mujoco` drops the probe from
   `0.75` m above the `start` pose (or from `[0, 0, 0.75]` when `start` is
   omitted, without a `spawn-centre` fallback). When the probe or a
   robot collider touches multiple steps of the same stepped ramp

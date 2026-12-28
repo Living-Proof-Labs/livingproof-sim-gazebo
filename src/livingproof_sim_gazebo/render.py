@@ -213,7 +213,19 @@ def capture(output: Path, deadline: float) -> str:
                 raise OSError(
                     f"cannot prepare temporary render directory: {exc}"
                 ) from exc
-            with log, open(os.devnull, "w", encoding="utf-8") as null:
+            try:
+                null = Path(os.devnull).open(  # noqa: SIM115 -- entered in with below
+                    "w", encoding="utf-8"
+                )
+            except OSError as exc:
+                with suppress(OSError):
+                    log.close()
+                raise OSError(f"cannot open null device: {exc}") from exc
+            except BaseException:
+                with suppress(OSError):
+                    log.close()
+                raise
+            with log, null:
                 try:
                     _spawn_tracked(
                         lambda newly_blocked: subprocess.Popen(

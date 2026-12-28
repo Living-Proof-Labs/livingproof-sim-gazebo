@@ -23669,6 +23669,26 @@ def test_high_end_cap_scaled_gap_tol_at_large_offset():
     assert snapped_neg == pytest.approx(pt_neg, abs=1e-12)
     assert normal_neg == (0.0, 0.0, 1.0)
 
+    # At large offsets, a gap strictly outside -gap_tol remains unprojected.
+    for cx in (50000.0, 1000000.0):
+        far_ramp = {
+            **near_origin,
+            "name": "thin-far-neg",
+            "centre": [cx, 0.0, 5000.0],
+        }
+        high_top_x = cx + high_x
+        hz_far = 5000.0 + math.sin(t) + 0.0005 * math.cos(t)
+        gap_tol = max(
+            1e-12,
+            8.0 * sys.float_info.epsilon * max(1.0, abs(cx), abs(high_top_x)),
+        )
+        pt_far_neg = [high_top_x - 10.0 * gap_tol, 0.0, hz_far - 0.0009]
+        snapped_far_neg, normal_far_neg = realization._surface_pose_and_normal_at(
+            pt_far_neg, [far_ramp], 0.1
+        )
+        assert snapped_far_neg == pytest.approx(pt_far_neg, abs=1e-12), cx
+        assert normal_far_neg == (0.0, 0.0, 1.0)
+
 
 def test_validation_single_read_and_lying_dict_subclasses():
     base_world = {
@@ -23797,3 +23817,55 @@ def test_validation_single_read_and_lying_dict_subclasses():
     lying_trav["traversals"][0] = _LyingDict(lying_trav["traversals"][0], "name")
     with pytest.raises(realization.Unsupported, match="must have exactly"):
         realization.supported(lying_trav, ext)
+
+    # Lying dict subclasses missing id or content_version cannot bypass presence checks.
+    lying_id = _LyingDict(base_world, "id")
+    lying_id.pop("id", None)
+    with pytest.raises(
+        realization.Unsupported, match="id and content_version must be non-empty"
+    ):
+        realization.supported(lying_id, {**ext, "world_id": "?"})
+
+    lying_ver = _LyingDict(base_world, "content_version")
+    lying_ver.pop("content_version", None)
+    with pytest.raises(
+        realization.Unsupported, match="id and content_version must be non-empty"
+    ):
+        realization.supported(lying_ver, {**ext, "world_version": "?"})
+
+    class _HideContainsDict(dict):
+        def __init__(self, data, hidden_key):
+            super().__init__(data)
+            self._hidden_key = hidden_key
+
+        def __contains__(self, key):
+            return False if key == self._hidden_key else super().__contains__(key)
+
+    world_01_trav = _HideContainsDict(
+        {
+            "id": "w01",
+            "content_version": "0.1.0",
+            "format": "livingproof-world/0.1",
+            "units": "m",
+            "geometry": [
+                {
+                    "name": "floor",
+                    "type": "box",
+                    "role": "floor",
+                    "centre": [0.0, 0.0, -0.05],
+                    "size": [4.0, 4.0, 0.1],
+                }
+            ],
+            "places": [],
+            "traversals": [],
+        },
+        "traversals",
+    )
+    ext_01 = {
+        **copy.deepcopy(realization.DEFAULT_REALIZATION_SETTINGS),
+        "world_id": "w01",
+        "world_version": "0.1.0",
+        "world_format": "livingproof-world/0.1",
+    }
+    with pytest.raises(realization.Unsupported, match="traversals in world format"):
+        realization.supported(world_01_trav, ext_01)

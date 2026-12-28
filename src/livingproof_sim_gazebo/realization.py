@@ -2845,7 +2845,17 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
     """Validate world/extension and return clean plain copies consumed by to_sdf()."""
     if not isinstance(world, dict):
         raise Unsupported("?", "?", "world must be an object")
-    fid, ver = world.get("id", "?"), world.get("content_version", "?")
+    missing = object()
+    try:
+        raw_id = world["id"]
+    except KeyError:
+        raw_id = missing
+    try:
+        raw_ver = world["content_version"]
+    except KeyError:
+        raw_ver = missing
+    fid = "?" if raw_id is missing else raw_id
+    ver = "?" if raw_ver is missing else raw_ver
     if type(fid) is str and _INVALID_XML_10_RE.search(fid):
         raise Unsupported(fid, ver, f"world id {fid!r} contains invalid XML characters")
     if type(ver) is str and _INVALID_XML_10_RE.search(ver):
@@ -2866,8 +2876,13 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
         problem = _boundaries_problem(boundaries)
         if problem:
             raise Unsupported(fid, ver, problem)
-    if _same_value(world_format, SUPPORTED_FORMAT) and "traversals" in world:
-        raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
+    if _same_value(world_format, SUPPORTED_FORMAT):
+        try:
+            world["traversals"]
+        except KeyError:
+            pass
+        else:
+            raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
     if not _same_value(world.get("units"), "m"):
         raise Unsupported(fid, ver, f"units {_safe_repr(world.get('units'))}")
     clean_geometries: list[dict] = []
@@ -3045,12 +3060,12 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
             fid, ver, "extension written for another world, version, or format"
         )
     if (
-        "id" not in world
-        or "content_version" not in world
-        or type(fid) is not str
-        or not fid
-        or type(ver) is not str
-        or not ver
+        raw_id is missing
+        or raw_ver is missing
+        or type(raw_id) is not str
+        or not raw_id
+        or type(raw_ver) is not str
+        or not raw_ver
     ):
         raise Unsupported(
             fid, ver, "world id and content_version must be non-empty strings"
