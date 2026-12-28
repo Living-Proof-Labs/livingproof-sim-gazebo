@@ -8163,3 +8163,130 @@ def test_world_excluded_bodies_verbatim_and_start_pose_snapshot(tmp_path):
             ValueError, match="start_pose must be a 3- or 4-element sequence"
         ):
             translate_robot(robot_model, start_pose=_MutStartPose(bad_items))
+
+
+def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path):
+    """Shortcut actuators reset <default><general> overrides; duplicate sensors fail upfront; unactuated actuatorfrcrange clamps 0.0."""
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo._robot_worker import compute_joint_torques
+
+    xml_defaults = """
+    <mujoco>
+      <default>
+        <general biastype="none" gaintype="user" dyntype="filter"/>
+      </default>
+      <worldbody>
+        <body name="base">
+          <freejoint/>
+          <body name="c">
+            <joint name="j" type="hinge" axis="0 1 0"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <motor name="m" joint="j"/>
+      </actuator>
+    </mujoco>
+    """
+    tr_motor = _translate_xml(tmp_path, xml_defaults, actuators=["m"])
+    assert [a["name"] for a in tr_motor.actuators] == ["m"]
+
+    xml_pos_vel = """
+    <mujoco>
+      <default>
+        <general biastype="none" gaintype="user"/>
+      </default>
+      <worldbody>
+        <body name="base">
+          <freejoint/>
+          <body name="c">
+            <joint name="j" type="hinge" axis="0 1 0"/>
+          </body>
+        </body>
+      </worldbody>
+      <actuator>
+        <position name="p" joint="j" kp="10"/>
+        <velocity name="v" joint="j" kv="5"/>
+      </actuator>
+    </mujoco>
+    """
+    tr_pv = _translate_xml(tmp_path, xml_pos_vel, actuators=["p", "v"])
+    assert [a["name"] for a in tr_pv.actuators] == ["p", "v"]
+
+    for bad_default_xml, match in (
+        (
+            (
+                '<mujoco><default><general dyntype="filter"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><velocity name="v" joint="j" kv="5"/></actuator></mujoco>'
+            ),
+            "dyntype",
+        ),
+        (
+            (
+                '<mujoco><default><position biastype="muscle"/>'
+                '<general biastype="none"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><position name="p" joint="j" kp="10"/></actuator></mujoco>'
+            ),
+            "biastype",
+        ),
+        (
+            (
+                '<mujoco><default><general gainprm="1 2 3"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><position name="p" joint="j" kp="10"/></actuator></mujoco>'
+            ),
+            "gainprm",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            _translate_xml(
+                tmp_path,
+                bad_default_xml,
+                actuators=["v" if 'name="v"' in bad_default_xml else "p"],
+            )
+
+    xml_dup_sensor = """
+    <mujoco>
+      <worldbody>
+        <body name="base">
+          <freejoint/>
+          <site name="s"/>
+        </body>
+      </worldbody>
+      <sensor>
+        <gyro name="g" site="s" cutoff="5"/>
+      </sensor>
+    </mujoco>
+    """
+    with pytest.raises(ContractValidationError, match="duplicate sensor 'g'") as exc:
+        _translate_xml(tmp_path, xml_dup_sensor, sensors=["g", "g"])
+    assert exc.value.key == "robot_model"
+
+    assert compute_joint_torques(
+        [],
+        {},
+        {},
+        [
+            {
+                "name": "j_pos",
+                "actuatorfrclimited": True,
+                "actuatorfrcrange": [5.0, 10.0],
+            },
+            {
+                "name": "j_zero",
+                "actuatorfrclimited": True,
+                "actuatorfrcrange": [-5.0, 5.0],
+            },
+            {
+                "name": "j_neg_zero",
+                "actuatorfrclimited": True,
+                "actuatorfrcrange": [-5.0, -0.0],
+            },
+        ],
+    ) == {"j_pos": 5.0}

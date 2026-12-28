@@ -4058,3 +4058,15 @@ def test_start_pose_single_pass_exact_validation():
     with pytest.raises(ContractValidationError, match="invalid position"):
         sim_mod._start_pose(spec, "s")
     assert spec["places"][0]["position"].pass_num == 1
+
+
+def test_check_robots_own_model_validates_before_deepcopy():
+    import threading
+
+    from livingproof_sim import ContractValidationError
+
+    from livingproof_sim_gazebo.simulator import _check_robots_own_model
+
+    with pytest.raises(ContractValidationError) as exc_info:
+        _check_robots_own_model({"format": "mjcf", "extra": threading.Lock()})
+    assert exc_info.value.key == "robot_model.extra"

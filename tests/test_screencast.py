@@ -7413,3 +7413,97 @@ def test_media_dir_nul_and_add_camera_start_validation():
 
     ok_sdf = sc_mod.add_camera(base_sdf, start=(0.0, 1.0, 0.5))
     assert "screencast_camera" in ok_sdf
+
+
+def test_finish_ticks_nonzero_paused_fallback_and_json_before_capture(
+    monkeypatch, tmp_path
+):
+    """finish() runs a paused render when ticks >= 1 and no frame arrived yet; run_command_loop checks JSON before capture."""
+    import io
+    import json
+    from types import SimpleNamespace
+
+    import livingproof_sim_gazebo._robot_worker as rw
+
+    def _make_rec(latest_fn):
+        rec = rw.ScreencastRecorder.__new__(rw.ScreencastRecorder)
+        rec._done = False
+        rec._ticks = 1
+        rec._last_time_s = 0.02
+        rec._first_frame_wait_s = 0.0
+        rec._frames_dir = None
+        rec._result_path = tmp_path / "media_fb.json"
+        rec._sc = SimpleNamespace(
+            FRAME_WAIT_S=0.05,
+            FIRST_FRAME_WAIT_S=0.05,
+            FIRST_FRAME_TOTAL_WAIT_S=0.05,
+        )
+        rec._mover_ok = 0
+        rec._mover_failed = 0
+        rec._feed = SimpleNamespace(
+            latest=latest_fn, count=lambda: 0, close=lambda: None
+        )
+        rec._encoder = SimpleNamespace(
+            frames=0,
+            _directory=tmp_path,
+            encode=lambda _b, _t: setattr(rec._encoder, "frames", 1),
+            finish=lambda: {"path": "out.webm"},
+            abort=lambda: None,
+        )
+        rec._stop_topic_echo = lambda: None
+        rec._missing_image_error = lambda: "no image"
+        return rec
+
+    calls = []
+
+    class _Server:
+        def __init__(self, frame_slot, ok=True):
+            self._frame_slot = frame_slot
+            self._ok = ok
+
+        def run(self, blocking, iterations, paused):
+            calls.append((blocking, iterations, paused))
+            if self._ok:
+                self._frame_slot[0] = (0.02, b"frame")
+            return self._ok
+
+    # Frame missing after tick 1 -> paused render runs once and succeeds.
+    slot = [None]
+    rec_missing = _make_rec(lambda: slot[0])
+    assert rec_missing.finish(server=_Server(slot)) is True
+    assert rec_missing._encoder.frames == 1
+    assert calls == [(False, 0, True)]
+
+    # Paused render returning False after tick 1 fails immediately as server_run_failed.
+    calls.clear()
+    rec_false = _make_rec(lambda: None)
+    with pytest.raises(RuntimeError, match="before rendering frame") as exc_info:
+        rec_false.finish(server=_Server([None], ok=False))
+    assert exc_info.value.category == "server_run_failed"
+    assert calls == [(False, 0, True)]
+
+    # Frame already present after tick 1 -> paused render is skipped.
+    calls.clear()
+    rec_present = _make_rec(lambda: (0.02, b"frame"))
+    assert rec_present.finish(server=_Server([None])) is False
+    assert rec_present._encoder.frames == 1
+    assert calls == []
+
+    # run_command_loop rejects non-finite snapshots before calling cast.after_step.
+    captured = []
+    cast = SimpleNamespace(after_step=lambda *_a: captured.append(True))
+    stdin = io.StringIO(json.dumps({"cmd": "step", "targets": {}}) + "\n")
+    stdout = io.StringIO()
+    state = {
+        "initialized": True,
+        "iterations": 0,
+        "sim_time_s": 0.02,
+        "snapshot": {"bad": float("inf")},
+        "targets": {},
+        "error": None,
+        "error_category": None,
+    }
+    monkeypatch.setattr(rw, "step_control_period", lambda *_a: {"bad": float("inf")})
+    with pytest.raises(SystemExit):
+        rw.run_command_loop(stdin, stdout, None, state, 1, cast=cast)
+    assert captured == []

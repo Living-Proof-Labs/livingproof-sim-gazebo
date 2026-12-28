@@ -271,6 +271,9 @@ def compute_joint_torques(
                     f"got {(f_lo, f_hi)!r}."
                 )
             if jname not in tau_by_joint:
+                clamped = max(f_lo, min(f_hi, 0.0))
+                if clamped != 0.0:
+                    tau_by_joint[jname] = clamped
                 continue
             tau_by_joint[jname] = max(f_lo, min(f_hi, tau_by_joint[jname]))
     return tau_by_joint
@@ -4859,8 +4862,9 @@ class ScreencastRecorder:
         from livingproof_sim_gazebo import screencast
 
         self._sc = screencast
-        # Software rendering needs no GPU; keep a caller's explicit choice.
-        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        # Software rendering needs no GPU; keep a caller's explicit non-empty choice.
+        if not os.environ.get("LIBGL_ALWAYS_SOFTWARE"):
+            os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
         import xml.etree.ElementTree as ET
 
         world = ET.parse(sdf_path).getroot().find("world")
@@ -5175,18 +5179,35 @@ class ScreencastRecorder:
                 expected_dir_lstat=expected_dir_lstat,
             )
 
+        def _find_frame() -> tuple[Any, Any]:
+            found_latest = self._feed.latest()
+            if found_latest is not None:
+                return found_latest, None
+            if self._frames_dir is not None:
+                for frame_path in reversed(self._sc.saved_frames(self._frames_dir)):
+                    found_saved = self._sc.read_saved_frame(frame_path)
+                    if found_saved is not None:
+                        return None, found_saved
+            return None, None
+
         try:
-            if not self._encoder.frames and self._ticks == 0 and server is not None:
-                # No control period ran, so the camera has not rendered yet. Running
-                # the server paused renders the start pose without advancing time.
-                attempted_paused_run = True
-                try:
-                    paused_server_started = bool(server.run(False, 0, True))
-                except (SystemExit, KeyboardInterrupt):
-                    self._paused_server_started = True
-                    raise
-                self._paused_server_started = paused_server_started
-            if not self._encoder.frames:
+            latest = None
+            saved = None
+            if not self._encoder.frames and server is not None:
+                if self._ticks != 0:
+                    latest, saved = _find_frame()
+                if latest is None and saved is None:
+                    # Either no control period ran yet, or tick 1 initialized OGRE2
+                    # without producing a frame. Running paused triggers a render
+                    # without advancing simulation time.
+                    attempted_paused_run = True
+                    try:
+                        paused_server_started = bool(server.run(False, 0, True))
+                    except (SystemExit, KeyboardInterrupt):
+                        self._paused_server_started = True
+                        raise
+                    self._paused_server_started = paused_server_started
+            if not self._encoder.frames and latest is None and saved is None:
                 if attempted_paused_run and not paused_server_started:
                     wait_s = 0.0
                 elif self._ticks == 0:
@@ -5208,22 +5229,14 @@ class ScreencastRecorder:
                             else self._sc.FRAME_WAIT_S
                         )
                 deadline = time.monotonic() + wait_s
-                latest = None
-                saved = None
                 while True:
-                    latest = self._feed.latest()
-                    if latest is not None:
+                    latest, saved = _find_frame()
+                    if latest is not None or saved is not None:
                         break
-                    if self._frames_dir is not None:
-                        for path in reversed(self._sc.saved_frames(self._frames_dir)):
-                            saved = self._sc.read_saved_frame(path)
-                            if saved is not None:
-                                break
-                        if saved is not None:
-                            break
                     if time.monotonic() >= deadline:
                         break
                     time.sleep(0.02)
+            if not self._encoder.frames:
                 late_time_s = float(getattr(self, "_last_time_s", 0.0))
                 if latest is not None:
                     self._encoder.encode(latest[1], late_time_s)
@@ -5231,9 +5244,10 @@ class ScreencastRecorder:
                     self._encoder.encode(saved, late_time_s)
             if not self._encoder.frames:
                 if attempted_paused_run and not paused_server_started:
+                    frame_label = "start-pose frame" if self._ticks == 0 else "frame"
                     raise _CategorizedWorkerError(
                         "Gazebo server.run() returned False before rendering "
-                        "start-pose frame",
+                        f"{frame_label}",
                         category="server_run_failed",
                     )
                 raise _CategorizedWorkerError(
@@ -5486,9 +5500,9 @@ def run_command_loop(
             snapshot = step_control_period(
                 server, state, period_steps, msg.get("targets")
             )
+            encoded = json.dumps({"ok": True, "values": snapshot}, allow_nan=False)
             if cast is not None:
                 cast.after_step(snapshot, state.get("sim_time_s"))
-            encoded = json.dumps({"ok": True, "values": snapshot}, allow_nan=False)
         except Exception as exc:
             _report_local_stderr(f"{type(exc).__name__}: {exc}")
             category = (
@@ -5921,7 +5935,8 @@ def main() -> None:
     if meta.get("screencast"):
         # Match the headless camera CLI, which renders with gz sim --headless-rendering.
         os.environ["DISPLAY"] = ""
-        os.environ.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        if not os.environ.get("LIBGL_ALWAYS_SOFTWARE"):
+            os.environ["LIBGL_ALWAYS_SOFTWARE"] = "1"
         home = os.environ.get("HOME", "")
         if not home or not os.path.isdir(home) or not os.access(home, os.W_OK):
             scratch = str(Path(sys.argv[1]).resolve().parent)
