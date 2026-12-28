@@ -8235,6 +8235,69 @@ def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path)
         ),
         (
             (
+                '<mujoco><default><general timeconst="0.2"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j"/></actuator></mujoco>'
+            ),
+            "timeconst",
+        ),
+        (
+            (
+                '<mujoco><default><general timeconst="0.2"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                "<actuator/></mujoco>"
+            ),
+            "timeconst",
+        ),
+        (
+            (
+                '<mujoco><default><general dynprm="bogus"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j"/></actuator></mujoco>'
+            ),
+            "dynprm",
+        ),
+        (
+            (
+                '<mujoco><default><general dynprm=""/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j"/></actuator></mujoco>'
+            ),
+            "dynprm",
+        ),
+        (
+            (
+                '<mujoco><default><general dynprm="nan"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j"/></actuator></mujoco>'
+            ),
+            "dynprm",
+        ),
+        (
+            (
+                '<mujoco><default><general dynprm="1e309"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j"/></actuator></mujoco>'
+            ),
+            "dynprm",
+        ),
+        (
+            (
+                '<mujoco><default><general dynprm="0 0 0 0 0 0 0 0 0 0 0"/></default>'
+                '<worldbody><body name="base"><freejoint/><body name="c">'
+                '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
+                '<actuator><motor name="m" joint="j"/></actuator></mujoco>'
+            ),
+            "dynprm",
+        ),
+        (
+            (
                 '<mujoco><default><general dynprm="0.2 0 0"/></default>'
                 '<worldbody><body name="base"><freejoint/><body name="c">'
                 '<joint name="j" type="hinge" axis="0 1 0"/></body></body></worldbody>'
@@ -8284,17 +8347,21 @@ def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path)
             _translate_xml(
                 tmp_path,
                 bad_default_xml,
-                actuators=[
-                    "m"
-                    if 'name="m"' in bad_default_xml
-                    else ("v" if 'name="v"' in bad_default_xml else "p")
-                ],
+                actuators=(
+                    []
+                    if "<actuator/>" in bad_default_xml
+                    else [
+                        "m"
+                        if 'name="m"' in bad_default_xml
+                        else ("v" if 'name="v"' in bad_default_xml else "p")
+                    ]
+                ),
             )
 
     xml_motor_general_dyn = """
     <mujoco>
       <default>
-        <general dyntype="filter" timeconst="0.2" dynprm="0.2 0 0"/>
+        <general dyntype="filter" dynprm="0.2 0 0"/>
       </default>
       <worldbody>
         <body name="base">
@@ -8311,6 +8378,7 @@ def test_mujoco_parity_shortcut_defaults_sensors_and_actuator_clamping(tmp_path)
     """
     tr_motor_dyn = _translate_xml(tmp_path, xml_motor_general_dyn, actuators=["m"])
     assert [a["name"] for a in tr_motor_dyn.actuators] == ["m"]
+    assert tr_motor_dyn.actuators[0]["kind"] == "motor"
 
     xml_dup_sensor = """
     <mujoco>

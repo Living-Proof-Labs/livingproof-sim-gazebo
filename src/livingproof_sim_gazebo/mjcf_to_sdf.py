@@ -675,6 +675,28 @@ _KNOWN_ACTUATOR_TAGS = frozenset(
 )
 
 
+def _validate_default_general_attrs(entry_attrs: dict[str, str]) -> None:
+    """Validate <default><general> schema attributes before shortcut reset."""
+    if "timeconst" in entry_attrs:
+        raise ValueError(
+            "MJCF <default><general> attribute 'timeconst' is not part of the "
+            "general actuator schema."
+        )
+    if "dynprm" in entry_attrs:
+        raw_dynprm = entry_attrs["dynprm"]
+        try:
+            vals = _floats(raw_dynprm)
+        except ValueError as exc:
+            raise ValueError(
+                f"MJCF <default><general> has invalid dynprm={raw_dynprm!r}: {exc}"
+            ) from exc
+        if not (1 <= len(vals) <= 10) or not all(math.isfinite(v) for v in vals):
+            raise ValueError(
+                f"MJCF <default><general> requires 1 to 10 finite dynprm values, "
+                f"got {raw_dynprm!r}."
+            )
+
+
 def _update_attrs(dst: dict[str, str], src: dict[str, str]) -> None:
     """Update attributes, letting child range and orientation modes override inherited ones."""
     has_ctrl = "ctrlrange" in src
@@ -784,6 +806,8 @@ def _collect_defaults_with_hierarchy(
                     default_stack.append(_enter_default(child, cls))
                     break
                 attrib_copy = dict(child.attrib)
+                if child.tag == "general":
+                    _validate_default_general_attrs(attrib_copy)
                 _update_attrs(own.setdefault(child.tag, {}), attrib_copy)
                 hist.append((child.tag, attrib_copy, block_id))
                 if child.tag in _ACTUATOR_DEFAULT_TAGS:
@@ -891,9 +915,11 @@ def _actuator_attrs(
     is_shortcut = element.tag in ("motor", "position", "velocity")
 
     def _merge_default_actuator(tag: str, entry_attrs: dict[str, str]) -> None:
+        if tag == "general":
+            _validate_default_general_attrs(entry_attrs)
         if tag == "general" and is_shortcut:
             overridden = (
-                ("biastype", "gaintype", "dyntype", "timeconst", "dynprm")
+                ("biastype", "gaintype", "dyntype", "dynprm")
                 if element.tag == "motor"
                 else ("biastype", "gaintype")
             )
