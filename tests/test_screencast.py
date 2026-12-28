@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
@@ -183,10 +184,30 @@ def test_file_name_is_a_plain_webm_name():
 
 
 def test_media_dir_must_be_an_existing_directory(tmp_path, av_module):
+    class _BytesPath:
+        def __fspath__(self):
+            return os.fsencode(tmp_path)
+
+    class _IntPath:
+        def __fspath__(self):
+            return 123
+
     assert screencast.media_dir(None) is None
     assert screencast.media_dir(str(tmp_path)) == tmp_path
+    assert screencast.media_dir(tmp_path) == tmp_path
     with pytest.raises(ValueError):
         screencast.media_dir(str(tmp_path / "missing"))
+    with pytest.raises(ValueError):
+        screencast.media_dir("")
+    with pytest.raises(ValueError):
+        screencast.media_dir(_BytesPath())
+    with pytest.raises(ValueError):
+        screencast.media_dir(_IntPath())
+    regular_file = tmp_path / "file.txt"
+    regular_file.write_text("x", encoding="utf-8")
+    for bad in (regular_file, "\x00", 123, False):
+        with pytest.raises(ValueError):
+            screencast.media_dir(bad)
 
 
 # --- encoding ---------------------------------------------------------------

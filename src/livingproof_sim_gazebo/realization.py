@@ -1320,18 +1320,30 @@ def _safe_float(value: object) -> float | None:
     return out if math.isfinite(out) else None
 
 
-def _safe_vec(value: object, length: int) -> tuple[float, ...] | None:
-    """Return ``length`` finite floats, rejecting strings, bytes, and ranges."""
+def _safe_vec(
+    value: object, length: int, *, exact: bool = False
+) -> tuple[float, ...] | None:
+    """Return ``length`` finite floats, rejecting strings, bytes, and ranges.
+
+    When ``exact=True``, each element must also be an exact ``int`` or ``float``.
+    """
     if (
         not isinstance(value, Sequence)
         or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
         or len(value) != length
     ):
         return None
-    vals = tuple(_safe_float(v) for v in value)
-    if any(v is None for v in vals):
+    out: list[float] = []
+    for v in value:
+        if exact and not _number(v):
+            return None
+        fval = _safe_float(v)
+        if fval is None:
+            return None
+        out.append(fval)
+    if len(out) != length:
         return None
-    return vals  # type: ignore[return-value]
+    return tuple(out)
 
 
 def point_box_distance(
@@ -3197,9 +3209,10 @@ def sdf_check(path: Path) -> dict:
     stripped_lines = [line.strip(" \t") for line in all_lines]
     has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
     has_error = any(
-        line in ("Invalid", "Invalid.", "Error")
-        or line.startswith(("Error:", "Error [", "Error ", "Error\t"))
-        for line in stripped_lines
+        part in ("Invalid", "Invalid.", "Error")
+        or part.startswith(("Error:", "Error [", "Error ", "Error\t"))
+        for line in all_lines
+        for part in (segment.strip(" \t") for segment in line.split("\r"))
     )
     raw_text = done.stdout + done.stderr
     text = raw_text.strip(" \t\r\n")
@@ -3401,8 +3414,8 @@ def boxes_reached(
     for name, box in boxes.items():
         if name in skip_items:
             continue
-        lo_vals = _safe_vec(box["min"], 3)
-        hi_vals = _safe_vec(box["max"], 3)
+        lo_vals = _safe_vec(box["min"], 3, exact=True)
+        hi_vals = _safe_vec(box["max"], 3, exact=True)
         if lo_vals is None or hi_vals is None:
             continue
         lo: tuple[float, float, float] = lo_vals  # type: ignore[assignment]
@@ -3410,7 +3423,9 @@ def boxes_reached(
         if any(lo[i] > hi[i] for i in range(3)):
             continue
         for sample in samples:
-            centre_vals = _safe_vec((sample["x"], sample["y"], sample["z"]), 3)
+            centre_vals = _safe_vec(
+                (sample["x"], sample["y"], sample["z"]), 3, exact=True
+            )
             if centre_vals is None:
                 continue
             centre: tuple[float, float, float] = centre_vals  # type: ignore[assignment]

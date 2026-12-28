@@ -22000,3 +22000,109 @@ def test_exact_int_geometry_bounds_above_2_53() -> None:
         )
         is None
     )
+
+
+def test_sdf_check_bare_cr_and_safe_vec_exact_numbers(tmp_path, monkeypatch):
+    """Guard bare CR error detection in sdf_check() and exact numbers in _safe_vec()."""
+    import subprocess
+    from decimal import Decimal
+
+    sdf_file = tmp_path / "w.sdf"
+    sdf_file.write_text("<sdf/>", encoding="utf-8")
+    for stdout, stderr in (
+        ("Valid.\n\rError: bad\n", ""),
+        ("Valid.\nWarning [Model.cc:1] minor\rError: bad\n", ""),
+        ("Valid.\n\rInvalid.\n", ""),
+        ("Valid.\n", "\rError [Element.cc:1] bad\n"),
+        ("foo\rValid.\rbar\n", ""),
+    ):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _o=stdout, _e=stderr, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_o, stderr=_e
+            ),
+        )
+        assert realization.sdf_check(sdf_file)["status"] == "FAIL"
+    for stdout, stderr in (
+        ("Valid.\n", ""),
+        ("Valid.\r\n", ""),
+        ("Valid.\n", "Warning [Model.cc:1] minor\n"),
+    ):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "run",
+            lambda *_a, _o=stdout, _e=stderr, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=_o, stderr=_e
+            ),
+        )
+        assert realization.sdf_check(sdf_file)["status"] == "PASS"
+
+    class _MyFloat(float):
+        pass
+
+    class _MyInt(int):
+        pass
+
+    # _safe_float and default _safe_vec preserve numeric-string conversion
+    # (pinned by ray_box_distance tests at line 4787).
+    assert realization._safe_float("1.0") == 1.0
+    assert realization._safe_vec(["1.0", 0.0, 0.0], 3) == (1.0, 0.0, 0.0)
+
+    for bad_scalar in (
+        "1.05",
+        Decimal("1.05"),
+        Fraction(1, 2),
+        _MyFloat(0.1),
+        _MyInt(1),
+    ):
+        assert realization._safe_vec([bad_scalar, 0.0, 0.0], 3, exact=True) is None
+        assert (
+            realization.boxes_reached(
+                [{"x": bad_scalar, "y": 0.5, "z": 0.5}],
+                {"b": {"min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0]}},
+                0.1,
+                0.0,
+            )
+            == []
+        )
+        assert (
+            realization.boxes_reached(
+                [{"x": 1.05, "y": 0.5, "z": 0.5}],
+                {"b": {"min": [bad_scalar, 0.0, 0.0], "max": [1.0, 1.0, 1.0]}},
+                0.1,
+                0.0,
+            )
+            == []
+        )
+
+    from collections.abc import Sequence
+
+    class _ShortSeq(Sequence):
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            if idx == 0:
+                return 1.0
+            raise IndexError(idx)
+
+    assert realization._safe_vec(_ShortSeq(), 3) is None
+
+    class _MutSeq(Sequence):
+        def __init__(self):
+            self.calls = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            self.calls += 1
+            if idx >= 3:
+                raise IndexError(idx)
+            return 1.0 if self.calls <= 3 else "2.5"
+
+    mut = _MutSeq()
+    assert realization._safe_vec(mut, 3) == (1.0, 1.0, 1.0)
+    # 3 values plus the idx=3 IndexError sentinel terminating Sequence.__iter__.
+    assert mut.calls == 4

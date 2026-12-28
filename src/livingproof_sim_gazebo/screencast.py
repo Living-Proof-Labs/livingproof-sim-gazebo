@@ -115,9 +115,13 @@ def media_dir(raw: Any) -> Path | None:
     """The setup config's `media_dir`: `None` (no media) or an existing directory."""
     if raw is None:
         return None
-    if not isinstance(raw, (str, os.PathLike)) or not os.fspath(raw):
+    try:
+        raw_path = os.fspath(raw)
+    except TypeError as exc:
+        raise ValueError("setup config 'media_dir' must be a directory path.") from exc
+    if not isinstance(raw_path, str) or not raw_path:
         raise ValueError("setup config 'media_dir' must be a directory path.")
-    path = Path(os.fspath(raw))
+    path = Path(raw_path)
     if not path.is_dir():
         raise ValueError(f"setup config 'media_dir' {raw!r} is not a directory.")
     require_encoder()
