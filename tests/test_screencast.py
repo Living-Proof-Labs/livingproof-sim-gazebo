@@ -7367,3 +7367,49 @@ def test_robot_worker_validation_sigterm_init_and_render_cleanup(tmp_path, monke
     with pytest.raises(OSError, match="no gz"):
         render.capture(tmp_path / "r.png", float("inf"))
     assert in_mask == [1]
+
+
+def test_media_dir_nul_and_add_camera_start_validation():
+    from collections.abc import Sequence
+
+    from livingproof_sim_gazebo import screencast as sc_mod
+
+    with pytest.raises(ValueError, match="NUL"):
+        sc_mod.media_dir("abc\x00def")
+
+    base_sdf = (
+        '<sdf version="1.9"><world name="w">'
+        '    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>'
+        "  </world></sdf>"
+    )
+
+    class _FloatSub(float):
+        pass
+
+    class _MutStart(Sequence):
+        def __init__(self, items):
+            self._items = items
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+    for bad_start in (
+        123,
+        range(3),
+        {0.0, 1.0, 2.0},
+        {0: 1.0, 1: 2.0, 2: 3.0},
+        (True, 0.0, 0.0),
+        (_FloatSub(0.0), 0.0, 0.0),
+        _MutStart([0.0, 1.0]),
+        _MutStart([0.0, 1.0, 2.0, 3.0]),
+    ):
+        with pytest.raises(
+            ValueError, match="screencast camera start must be 3 finite numbers"
+        ):
+            sc_mod.add_camera(base_sdf, start=bad_start)
+
+    ok_sdf = sc_mod.add_camera(base_sdf, start=(0.0, 1.0, 0.5))
+    assert "screencast_camera" in ok_sdf

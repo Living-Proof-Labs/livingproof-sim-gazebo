@@ -1034,16 +1034,14 @@ def _start_pose(
                     f"world place {realization._safe_repr(start)} is not a pose place.",
                     key="start",
                 )
-            pos_vals = realization._safe_vec(place.get("position"), 3)
+            pos_vals = realization._safe_vec(place.get("position"), 3, exact=True)
             raw_yaw = place.get("yaw_deg", 0.0)
             yaw = (
                 realization._safe_float(raw_yaw)
                 if realization._number(raw_yaw)
                 else None
             )
-            if pos_vals is None or not all(
-                realization._number(coord) for coord in place["position"]
-            ):
+            if pos_vals is None:
                 raise ContractValidationError(
                     f"world place {realization._safe_repr(start)} has invalid position.",
                     key="start",

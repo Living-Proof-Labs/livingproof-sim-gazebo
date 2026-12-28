@@ -4023,3 +4023,39 @@ def test_contacts_sorts_by_geom_pair_then_depth():
         {"geom_a": "probe", "geom_b": "wall-a", "depth": pytest.approx(0.05)},
         {"geom_a": "probe", "geom_b": "wall-a", "depth": pytest.approx(0.07)},
     ]
+
+
+def test_start_pose_single_pass_exact_validation():
+    from collections.abc import Sequence
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+    from livingproof_sim_gazebo.realization import ContractValidationError
+
+    class _MutPos(Sequence):
+        def __init__(self):
+            self.pass_num = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            if idx >= 3:
+                raise IndexError(idx)
+            if idx == 0:
+                self.pass_num += 1
+            return "1.5" if self.pass_num == 1 else 0.0
+
+    spec = {
+        "id": "mut-start",
+        "places": [
+            {
+                "name": "s",
+                "type": "pose",
+                "position": _MutPos(),
+                "yaw_deg": 0.0,
+            }
+        ],
+    }
+    with pytest.raises(ContractValidationError, match="invalid position"):
+        sim_mod._start_pose(spec, "s")
+    assert spec["places"][0]["position"].pass_num == 1

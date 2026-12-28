@@ -8119,3 +8119,47 @@ def test_pair_verbatim_whitespace_name_and_worker_type_guards(tmp_path) -> None:
         },
     ]
     assert _robot_worker.compute_collider_contacts(sub_colliders, links, geom) == []
+
+
+def test_world_excluded_bodies_verbatim_and_start_pose_snapshot(tmp_path):
+    from collections.abc import Sequence
+
+    padded_body_xml = (
+        '<mujoco><worldbody><body name="base" pos="0 0 0.5"><freejoint/>'
+        '<geom name="foot" type="sphere" size="0.1"/>'
+        '<body name=" base " pos="0 0 0.2"><joint name="j1" type="hinge" axis="1 0 0"/></body>'
+        '<body name="world " pos="0 0 0.3"><joint name="j2" type="hinge" axis="1 0 0"/></body>'
+        "</body></worldbody>"
+        '<contact><exclude body1="world" body2=" base "/>'
+        '<exclude body1="world " body2="base"/></contact></mujoco>'
+    )
+    xml_path = tmp_path / "padded.xml"
+    xml_path.write_text(padded_body_xml, encoding="utf-8")
+    digest = hashlib.sha256(xml_path.read_bytes()).hexdigest()
+    robot_model = {
+        "format": "mjcf",
+        "path": str(xml_path),
+        "sha256": digest,
+        "base_body": "base",
+        "actuators": [],
+        "sensors": [],
+        "control_dt_s": 0.02,
+    }
+    translated = translate_robot(robot_model)
+    assert [c["name"] for c in translated.colliders] == ["foot"]
+
+    class _MutStartPose(Sequence):
+        def __init__(self, items):
+            self._items = items
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            return self._items[idx]
+
+    for bad_items in ([1.0, 2.0], [1.0, 2.0, 3.0, 4.0, 5.0]):
+        with pytest.raises(
+            ValueError, match="start_pose must be a 3- or 4-element sequence"
+        ):
+            translate_robot(robot_model, start_pose=_MutStartPose(bad_items))
