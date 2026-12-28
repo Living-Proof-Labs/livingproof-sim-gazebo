@@ -4327,3 +4327,126 @@ def test_install_isolates_extension_from_validated_world():
     assert sim._validated_world[1]["physics"]["max_step_size"] == orig_step
     assert sim._validated_world[1]["probe"]["radius"] == orig_radius
     sim.stop()
+
+
+def test_robot_control_falsy_non_mappings_and_mapping_snapshots(
+    monkeypatch, minimal_robot_model, world_0_2
+):
+    from collections.abc import Mapping
+
+    from livingproof_sim import ContractValidationError
+
+    class _FakeSession:
+        def __init__(self, _sdf, _meta):
+            self.returncode = 0
+            self.step_calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read_observation(self):
+            return {
+                "base_pose": {
+                    "position": [0.0, 0.0, 0.5],
+                    "quaternion": [1.0, 0.0, 0.0, 0.0],
+                },
+                "contacts": [],
+            }
+
+        def step(self, targets):
+            self.step_calls.append(dict(targets))
+            return self.read_observation()
+
+    sessions = []
+
+    def _fake_open(sdf, meta):
+        sess = _FakeSession(sdf, meta)
+        sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(
+        "livingproof_sim_gazebo.simulator._open_robot_session", _fake_open
+    )
+
+    sim = GazeboSimulator()
+    sim.setup({"trial": "snap", "world": copy.deepcopy(world_0_2), "robot": None})
+
+    # Only None or {} is treated as empty targets; falsy non-mappings raise TypeError.
+    none_robot = _FakeRobot(minimal_robot_model)
+    none_robot.control = lambda _s, _c: None
+    assert len(sim.run_with_robot({"name": "none", "steps": 1}, none_robot)) == 2
+    assert sessions[-1].step_calls == [{}]
+
+    for bad_ret in (False, 0, 0.0, "", [], ()):
+        bad_robot = _FakeRobot(minimal_robot_model)
+        bad_robot.control = lambda _s, _c, v=bad_ret: v
+        with pytest.raises(TypeError, match="mapping of actuator targets"):
+            sim.run_with_robot({"name": "bad", "steps": 1}, bad_robot)
+
+    # Falsy non-mapping trial command is rejected by validate_trial() (and by the
+    # defensive isinstance guard when validate_trial() is bypassed).
+    for bad_cmd in (False, 0, "", []):
+        with pytest.raises(ContractValidationError):
+            sim.run_with_robot(
+                {"name": "bad-cmd", "steps": 1, "command": bad_cmd}, none_robot
+            )
+    with monkeypatch.context() as mp:
+        mp.setattr("livingproof_sim_gazebo.simulator.validate_trial", lambda _t: None)
+        for bad_cmd in (False, 0, "", []):
+            with pytest.raises(TypeError, match="trial 'command' must be a mapping"):
+                sim.run_with_robot(
+                    {"name": "bad-cmd", "steps": 1, "command": bad_cmd}, none_robot
+                )
+
+    # Mutating Mapping returned from robot.control() cannot bypass validate_targets().
+    valid_act = minimal_robot_model["actuators"][0]
+
+    class _FlipTargets(Mapping):
+        def __init__(self, first, second):
+            self._first = first
+            self._second = second
+            self._reads = 0
+
+        def _active(self):
+            # dict(returned) calls __iter__ and __getitem__ once; a second pass sees _second.
+            self._reads += 1
+            return self._first if self._reads == 1 else self._second
+
+        def __iter__(self):
+            return iter(self._active())
+
+        def __len__(self):
+            return len(self._first if self._reads <= 1 else self._second)
+
+        def __getitem__(self, key):
+            return (self._first if self._reads <= 1 else self._second)[key]
+
+    flip_robot = _FakeRobot(minimal_robot_model)
+    flip_robot.control = lambda _s, _c: _FlipTargets(
+        {valid_act: 0.5}, {"unknown_act": 0.5}
+    )
+    sim.run_with_robot({"name": "flip-ok", "steps": 1}, flip_robot)
+    assert sessions[-1].step_calls == [{valid_act: 0.5}]
+
+    # If the first snapshot contains an invalid actuator, it is rejected immediately.
+    bad_flip_robot = _FakeRobot(minimal_robot_model)
+    bad_flip_robot.control = lambda _s, _c: _FlipTargets(
+        {"unknown_act": 0.5}, {valid_act: 0.5}
+    )
+    with pytest.raises(ContractValidationError):
+        sim.run_with_robot({"name": "flip-bad", "steps": 1}, bad_flip_robot)
+
+    # Mutable Mapping for trial is snapshotted via dict(trial) before .get("steps").
+    class _FlipTrial(dict):
+        def get(self, key, default=None):
+            if key == "steps":
+                return -1
+            return super().get(key, default)
+
+    assert (
+        len(sim.run_with_robot(_FlipTrial({"name": "ft", "steps": 1}), none_robot)) == 2
+    )
+    sim.stop()

@@ -88,7 +88,7 @@ def _cross(
 
 
 def _float_or_value_error(value: Any, label: str) -> float:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{label}, got {value!r}.")  # noqa: TRY004 -- preserve ValueError contract
     try:
         return float(value)
@@ -4720,12 +4720,12 @@ def step_control_period(
         if targets:
             validated_targets: dict[str, float] = {}
             for k, v in targets.items():
-                if not isinstance(k, str):
+                if type(k) is not str:
                     raise _CategorizedWorkerError(
                         f"target name must be a string, got {type(k).__name__}",
                         category="worker_error:TypeError",
                     )
-                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                if type(v) not in (int, float):
                     raise _CategorizedWorkerError(
                         f"target {k!r} must be a finite number, got {_safe_repr(v)}",
                         category="worker_error:TypeError",
@@ -5861,7 +5861,9 @@ def _parse_finite_mapping(
         raise TypeError(f"{key} must be a dict, got {type(raw).__name__}")
     parsed: dict[str, float] = {}
     for k, v in raw.items():
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
+        if type(k) is not str:
+            raise TypeError(f"{key} key must be a string, got {type(k).__name__}")
+        if type(v) not in (int, float):
             raise TypeError(f"{key}[{k!r}] must be a real number, got {_safe_repr(v)}")
         try:
             val = float(v)
@@ -5869,7 +5871,7 @@ def _parse_finite_mapping(
             val = math.inf
         if not math.isfinite(val):
             raise ValueError(f"{key}[{k!r}] must be finite, got {_safe_repr(v)}")
-        parsed[str(k)] = val
+        parsed[k] = val
     return parsed
 
 

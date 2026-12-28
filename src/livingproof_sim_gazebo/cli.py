@@ -110,7 +110,10 @@ def identity(timeout=10):
         check=True,
     ).stdout
     raw_stdout = raw_bytes.decode("utf-8", errors="strict")
-    engine = _split_ascii_lines(raw_stdout)[0]
+    lines = _split_ascii_lines(raw_stdout)
+    if not lines or not lines[0].strip():
+        raise ValueError("'gz sim --version' produced no version output")
+    engine = lines[0].strip()
     if not engine.startswith("Gazebo Sim, version 8."):
         raise ValueError(f"expected Gazebo Sim 8, got {engine}")
     return {
@@ -229,9 +232,30 @@ def main():
                         file=sys.stderr,
                     )
                 return None, 124
+            except subprocess.CalledProcessError as exc:
+                detail = str(exc).rstrip(".")
+                stderr_raw = exc.stderr
+                if isinstance(stderr_raw, (bytes, bytearray)):
+                    stderr_tail = (
+                        bytes(stderr_raw)[-512:]
+                        .decode("utf-8", errors="replace")
+                        .strip()
+                    )
+                elif isinstance(stderr_raw, str):
+                    stderr_tail = stderr_raw[-512:].strip()
+                else:
+                    stderr_tail = ""
+                stderr_tail = stderr_tail.rstrip(". \t\r\n")
+                if stderr_tail:
+                    detail = f"{detail}: {stderr_tail}"
+                print(
+                    f"Gazebo Harmonic is unavailable: {detail}. Install Gazebo Sim 8 and retry.",
+                    file=sys.stderr,
+                )
+                return None, 2
             except (OSError, subprocess.SubprocessError, IndexError, ValueError) as exc:
                 print(
-                    f"Gazebo Harmonic is unavailable: {exc}. Install Gazebo Sim 8 and retry.",
+                    f"Gazebo Harmonic is unavailable: {str(exc).rstrip('.')}. Install Gazebo Sim 8 and retry.",
                     file=sys.stderr,
                 )
                 return None, 2
@@ -387,7 +411,7 @@ def main():
         with mask_stop_signals():
             for number in (signal.SIGINT, signal.SIGTERM):
                 prev_handler = signal.getsignal(number)
-                if prev_handler is signal.SIG_IGN:
+                if prev_handler is signal.SIG_IGN or prev_handler is None:
                     continue
                 signal.signal(number, stop)
                 old[number] = prev_handler
@@ -700,7 +724,7 @@ def main():
             with mask_stop_signals():
                 for number in (signal.SIGINT, signal.SIGTERM):
                     prev_handler = signal.getsignal(number)
-                    if prev_handler is signal.SIG_IGN:
+                    if prev_handler is signal.SIG_IGN or prev_handler is None:
                         continue
                     signal.signal(number, _stop_write)
                     old_write_handlers[number] = prev_handler
