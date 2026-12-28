@@ -74,7 +74,7 @@ def main():
     total_steps = _total_steps(periods, period_steps)
     fixture = TestFixture(str(path))
     samples = []
-    state = {"error": None}
+    state = {"error": None, "post_steps": 0}
 
     def post(info, ecm):
         if state["error"] is not None or getattr(info, "paused", False):
@@ -96,6 +96,15 @@ def main():
                 raise RuntimeError(
                     f"non-finite probe state at iteration {info.iterations}"
                 )
+            expected_iteration = state["post_steps"] + 1
+            if (
+                type(info.iterations) is not int
+                or info.iterations != expected_iteration
+            ):
+                raise RuntimeError(
+                    f"expected iteration {expected_iteration}, got {info.iterations}"
+                )
+            state["post_steps"] = expected_iteration
             if info.iterations % period_steps:
                 return
             samples.append(position)
@@ -116,6 +125,8 @@ def main():
                 )
     if len(samples) != periods:
         raise RuntimeError(f"expected {periods} samples, got {len(samples)}")
+    if state["post_steps"] != total_steps:
+        raise RuntimeError(f"expected {total_steps} steps, got {state['post_steps']}")
     print(json.dumps({"samples": samples}, allow_nan=False))
 
 
