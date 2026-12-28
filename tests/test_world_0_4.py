@@ -3290,8 +3290,21 @@ def test_released_04_world_passes_sdf_check_and_steps_in_gazebo(
         finally:
             simulator.stop()
         assert len(samples) == 6
+        expected_support = "landing-top" if start_name == "spawn-top" else "floor"
+        step0_contacts = samples[0].values["contacts"]
+        assert [(c["geom_a"], c["geom_b"]) for c in step0_contacts] == [
+            (expected_support, "probe")
+        ], (rel_path, start_name, step0_contacts)
+        assert step0_contacts[0]["depth"] <= 1e-6
         for obs in samples:
             assert all(math.isfinite(v) for v in obs.values["base_pose"]["position"])
+        assert (
+            abs(
+                samples[-1].values["base_pose"]["position"][2]
+                - samples[0].values["base_pose"]["position"][2]
+            )
+            <= 0.01
+        ), (rel_path, start_name, samples[0].values, samples[-1].values)
 
 
 def test_generic_04_accepts_future_world_and_rejects_bad_identities_and_drift(
@@ -5708,12 +5721,41 @@ def test_world_04_normals_validation_and_contact_bounds() -> None:
     }
     assert realization._world_04_geometry_problem(valid_dense, 2.0) is None
 
-    # 9. Omitted region z is checked against wall_height - _BOUND_EPS.
+    # 9. Region z (omitted or explicit) uses _place_z_problem bounds and messages.
     assert (
         realization._world_04_places_problem(
             [{"name": "reg", "type": "region", "x": [0, 1], "y": [0, 1]}], 5e-10
         )
-        == "place 'reg' z 0.0"
+        == "place 'reg' z 0.0 must be below wall_height 5e-10"
+    )
+    assert (
+        realization._world_04_places_problem(
+            [{"name": "reg", "type": "region", "x": [0, 1], "y": [0, 1], "z": -0.1}],
+            1.0,
+        )
+        == "place 'reg' z must be >= 0"
+    )
+    assert (
+        realization._world_04_places_problem(
+            [{"name": "reg", "type": "region", "x": [0, 1], "y": [0, 1], "z": 1.0}],
+            1.0,
+        )
+        == "place 'reg' z 1.0 must be below wall_height 1.0"
+    )
+    assert (
+        realization._world_04_places_problem(
+            [
+                {
+                    "name": "reg",
+                    "type": "region",
+                    "x": [0, 1],
+                    "y": [0, 1],
+                    "z": math.nan,
+                }
+            ],
+            1.0,
+        )
+        == "place 'reg' z nan"
     )
     assert (
         realization._world_04_places_problem(
@@ -14996,7 +15038,7 @@ def test_world_04_exact_wall_limit_bounds():
             [{"name": "reg", "type": "region", "x": [0.0, 1.0], "y": [0.0, 1.0]}],
             1e-9,
         )
-        == "place 'reg' z 0.0"
+        == "place 'reg' z 0.0 must be below wall_height 1e-09"
     )
     assert (
         realization._world_04_places_problem(
@@ -21047,23 +21089,9 @@ def test_world_worker_ascii_lines_and_observe_payload_validation(monkeypatch) ->
     }
 
 
-@pytest.mark.parametrize(
-    "rel_path",
-    ("ramp-ada/0.1.0/world.json", "stairs-straight/0.1.0/world.json"),
-)
-def test_released_04_ramp_and_stairs_observe_in_gazebo(rel_path: str) -> None:
-    """Exercise realization.observe() and reset_main() on released pitched/stepped worlds."""
-    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
-    document, digest = _load_released_04(rel_path)
-    ext = realization.accept(
-        document,
-        sha256=digest,
-        world_id=document["id"],
-        content_version=document["content_version"],
-    )
-    start = realization.probe_start(document, ext)
-    sdf = realization.to_sdf(document, ext, probe=start, sha256=digest)
-    observed = realization.observe(sdf, document, ext)
+def _assert_observe_matches_spec(
+    document: dict, ext: dict, start: list[float], observed: dict
+) -> None:
     assert set(observed) == {"before", "after", "moved_x"}
     assert math.isfinite(observed["moved_x"])
     assert observed["moved_x"] > 0.0
@@ -21075,7 +21103,24 @@ def test_released_04_ramp_and_stairs_observe_in_gazebo(rel_path: str) -> None:
     expected_names = {item["name"] for item in document["geometry"]}
     assert set(before["boxes"]) == expected_names
     assert set(after["boxes"]) == expected_names
-    for name in expected_names:
+    for item in document["geometry"]:
+        name = item["name"]
+        if realization.is_pitched_ramp(item):
+            _, _, expected_quat = realization.pitched_ramp_box(item)
+            assert before["rotation_deg"][name] == pytest.approx(
+                abs(item["pitch_deg"]), abs=angle
+            )
+            _assert_quat_matches(before["rotation_quat"][name], expected_quat)
+            corners = _ref_pitched_ramp_corners(item)
+            expected_min = [min(c[i] for c in corners) for i in range(3)]
+            expected_max = [max(c[i] for c in corners) for i in range(3)]
+        else:
+            assert before["rotation_deg"][name] == pytest.approx(0.0, abs=angle)
+            _assert_quat_matches(before["rotation_quat"][name], (1.0, 0.0, 0.0, 0.0))
+            expected_min = [item["centre"][i] - 0.5 * item["size"][i] for i in range(3)]
+            expected_max = [item["centre"][i] + 0.5 * item["size"][i] for i in range(3)]
+        assert before["boxes"][name]["min"] == pytest.approx(expected_min, abs=tol)
+        assert before["boxes"][name]["max"] == pytest.approx(expected_max, abs=tol)
         assert after["boxes"][name]["min"] == pytest.approx(
             before["boxes"][name]["min"], abs=tol
         )
@@ -21106,6 +21151,186 @@ def test_released_04_ramp_and_stairs_observe_in_gazebo(rel_path: str) -> None:
                 <= angle
             )
     assert after["probe"] == pytest.approx(start, abs=tol)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "start_name"),
+    (
+        ("hallway-open/0.8.0/world.json", None),
+        ("floor-uneven/0.1.0/world.json", None),
+        ("ramp-industrial/0.1.0/world.json", None),
+        ("ramp-industrial/0.1.0/world.json", "spawn-top"),
+        ("ramp-ada/0.1.0/world.json", None),
+        ("ramp-ada/0.1.0/world.json", "spawn-top"),
+        ("stairs-straight/0.1.0/world.json", None),
+        ("stairs-straight/0.1.0/world.json", "spawn-top"),
+    ),
+)
+def test_released_04_ramp_and_stairs_observe_in_gazebo(
+    rel_path: str, start_name: str | None
+) -> None:
+    """Exercise realization.observe() and reset_main() across released Phase A & B worlds."""
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    document, digest = _load_released_04(rel_path)
+    ext = realization.accept(
+        document,
+        sha256=digest,
+        world_id=document["id"],
+        content_version=document["content_version"],
+    )
+    start = realization.probe_start(document, ext, start=start_name)
+    sdf = realization.to_sdf(document, ext, probe=start, sha256=digest)
+    observed = realization.observe(sdf, document, ext)
+    _assert_observe_matches_spec(document, ext, start, observed)
+
+
+def test_stepped_ramp_observe_in_gazebo() -> None:
+    """Exercise realization.observe() on a stepped-ramp 0.4 fixture."""
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    document, digest = _load_fixture("stepped-ramp.json")
+    ext = realization.accept(
+        document,
+        sha256=digest,
+        world_id=document["id"],
+        content_version=document["content_version"],
+    )
+    start = realization.probe_start(document, ext)
+    sdf = realization.to_sdf(document, ext, probe=start, sha256=digest)
+    observed = realization.observe(sdf, document, ext)
+    _assert_observe_matches_spec(document, ext, start, observed)
+
+
+def test_generic_04_world_id_with_dot_and_plus_in_gazebo(tmp_path: Path) -> None:
+    """Verify generic 0.4 IDs containing '.' and '+' work in Gazebo and gz.transport13."""
+    import shutil
+
+    from livingproof_sim_gazebo.simulator import GazeboSimulator
+
+    if shutil.which("gz") is None:
+        pytest.skip("Gazebo CLI is not installed in this environment")
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    transport = pytest.importorskip(
+        "gz.transport13", reason="Gazebo transport bindings are not installed"
+    )
+    msgs_bool = pytest.importorskip("gz.msgs10.boolean_pb2")
+    msgs_pose = pytest.importorskip("gz.msgs10.pose_pb2")
+
+    base, digest = _load_fixture("coaming-and-thresholds.json")
+    future = copy.deepcopy(base)
+    future["id"] = "phase-c.future+world"
+    future["content_version"] = "0.1.0-alpha.1+build.42"
+    sdf = realization.translate(
+        future,
+        sha256=digest,
+        world_id=future["id"],
+        content_version=future["content_version"],
+    )
+    sdf_path = tmp_path / "world.sdf"
+    sdf_path.write_text(sdf, encoding="utf-8")
+    checked = realization.sdf_check(sdf_path)
+    assert checked["status"] == "PASS", checked
+
+    service = f"/world/{future['id']}/set_pose"
+    node = transport.Node()
+    seen: list[str] = []
+
+    def _handler(req):
+        seen.append(req.name)
+        resp = msgs_bool.Boolean()
+        resp.data = True
+        return resp
+
+    assert node.advertise(service, _handler, msgs_pose.Pose, msgs_bool.Boolean), service
+    req = msgs_pose.Pose()
+    req.name = "livingproof_screencast_camera"
+    executed, response = node.request(
+        service, req, msgs_pose.Pose, msgs_bool.Boolean, 1000
+    )
+    assert executed and response is not None and response.data, service
+    assert seen == ["livingproof_screencast_camera"]
+
+    sim = GazeboSimulator()
+    try:
+        sim.setup(
+            {
+                "trial": "probe",
+                "world": {"spec": future, "sha256": digest},
+                "robot": None,
+            }
+        )
+        samples = sim.run({"name": "probe", "steps": 2})
+    finally:
+        sim.stop()
+    assert len(samples) == 3
+    assert all(
+        math.isfinite(v) for obs in samples for v in obs.values["base_pose"]["position"]
+    )
+
+
+@pytest.mark.parametrize("should_fail", (False, True))
+def test_world_worker_masks_stop_signals_during_cleanup(
+    should_fail: bool, tmp_path: Path, monkeypatch
+) -> None:
+    """realization._worker() masks stop signals around stream close and temp-dir cleanup."""
+    from contextlib import contextmanager
+
+    events: list[tuple[str, int]] = []
+    depth = 0
+
+    @contextmanager
+    def _fake_mask():
+        nonlocal depth
+        depth += 1
+        try:
+            yield ()
+        finally:
+            depth -= 1
+
+    class _FakeStream:
+        closed = False
+
+        def close(self) -> None:
+            events.append(("stream.close", depth))
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = _FakeStream()
+            self.stderr = _FakeStream()
+            self.returncode = 0
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    class _FakeTempDir:
+        def __init__(self, **_kwargs) -> None:
+            self.name = str(tmp_path)
+
+        def cleanup(self) -> None:
+            events.append(("tmp_dir.cleanup", depth))
+
+    def _fake_read(*_args, **_kwargs):
+        if should_fail:
+            raise OSError("boom")
+        return b'{"before": {}}\n'
+
+    monkeypatch.setattr(realization, "mask_stop_signals", _fake_mask)
+    monkeypatch.setattr(realization, "_kill_worker_group", lambda _proc: None)
+    monkeypatch.setattr(realization.subprocess, "Popen", lambda *_a, **_kw: _FakeProc())
+    monkeypatch.setattr(realization, "read_bounded_worker_stdout", _fake_read)
+    monkeypatch.setattr(realization.tempfile, "TemporaryDirectory", _FakeTempDir)
+
+    if should_fail:
+        with pytest.raises(RuntimeError, match="category=world_worker_io_error"):
+            realization._worker("<sdf/>", {"dt": 0.001})
+    else:
+        assert realization._worker("<sdf/>", {"dt": 0.001}) == {"before": {}}
+
+    assert events == [
+        ("stream.close", 1),
+        ("stream.close", 1),
+        ("tmp_dir.cleanup", 1),
+    ]
 
 
 def test_exit_after_stdout_flush_and_demo_worker_bool_iteration(
