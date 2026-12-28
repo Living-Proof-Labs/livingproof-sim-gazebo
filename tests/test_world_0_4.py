@@ -21811,3 +21811,131 @@ def test_worker_exit_ast_safe_repr_pre_guard_and_sdf_check(tmp_path, monkeypatch
             if is_world and type(bad_iter) is not int:
                 assert "expected integer iteration" in str(exc_info.value)
                 assert vels == []
+
+
+def test_exact_int_wall_height_and_negative_zero_surface_fields() -> None:
+    """Keep exact int wall_height precision above 2**53 and normalize -0.0 ZERO_ONLY SDF fields."""
+    wh = 2**53 + 1
+    doc = {
+        "id": "exact-height-check",
+        "content_version": "0.1.0",
+        "format": "livingproof-world/0.4",
+        "units": "m",
+        "dimensions": {"wall_height": wh},
+        "geometry": [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [4.0, 4.0, 0.1],
+            },
+            {
+                "name": "step-ok",
+                "type": "box",
+                "role": "step",
+                "centre": [0.0, 0.0, 2**52],
+                "size": [1.0, 1.0, 2**53],
+            },
+        ],
+        "places": [
+            {
+                "name": "start-reg",
+                "type": "segment",
+                "points": [[0.0, -1.0, 0.0], [0.0, 1.0, 0.0]],
+                "reference": [0.0, 0.0, 0.0],
+            },
+            {
+                "name": "start",
+                "type": "pose",
+                "position": [0.0, 0.0, 0.0],
+                "yaw_deg": 0.0,
+            },
+            {
+                "name": "route",
+                "type": "polyline",
+                "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            },
+            {
+                "name": "end",
+                "type": "segment",
+                "points": [[1.0, -1.0, 0.0], [1.0, 1.0, 0.0]],
+                "reference": [1.0, 0.0, 0.0],
+            },
+        ],
+        "traversals": [
+            {
+                "name": "forward",
+                "from": "start-reg",
+                "start": "start",
+                "route": "route",
+                "finish": "end",
+            }
+        ],
+    }
+    ext = realization.accept(
+        doc,
+        sha256="0" * 64,
+        world_id="exact-height-check",
+        content_version="0.1.0",
+    )
+    realization.supported(doc, ext)
+
+    bad_doc = copy.deepcopy(doc)
+    bad_doc["dimensions"]["wall_height"] = 2**53
+    with pytest.raises(
+        realization.Unsupported,
+        match=rf"must be below wall_height {2**53}$",
+    ):
+        realization.supported(bad_doc, ext)
+
+    bad_places = [
+        {"name": "high-reg", "type": "region", "x": [0, 1], "y": [0, 1], "z": wh},
+        {
+            "name": "high-pose",
+            "type": "pose",
+            "position": [0.0, 0.0, wh],
+            "yaw_deg": 0.0,
+        },
+        {
+            "name": "high-seg-pt",
+            "type": "segment",
+            "points": [[0.0, 0.0, wh], [0.0, 1.0, 0.0]],
+            "reference": [0.0, 0.0, 0.0],
+        },
+        {
+            "name": "high-seg-ref",
+            "type": "segment",
+            "points": [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            "reference": [0.0, 0.0, wh],
+        },
+        {
+            "name": "high-poly",
+            "type": "polyline",
+            "points": [[0.0, 0.0, 0.0], [1.0, 0.0, wh]],
+        },
+    ]
+    for bad_place in bad_places:
+        bad_place_doc = copy.deepcopy(doc)
+        bad_place_doc["places"].append(bad_place)
+        with pytest.raises(
+            realization.Unsupported,
+            match=rf"z {wh} must be below wall_height {wh}$",
+        ):
+            realization.supported(bad_place_doc, ext)
+
+    ext_neg_zero = copy.deepcopy(ext)
+    ext_neg_zero["surface"]["min_depth"] = -0.0
+    ext_neg_zero["surface"]["soft_cfm"] = -0.0
+    sdf = realization.to_sdf(doc, ext_neg_zero, sha256="0" * 64)
+    assert "<min_depth>0.0</min_depth>" in sdf
+    assert "<soft_cfm>0.0</soft_cfm>" in sdf
+    assert "<min_depth>-0.0</min_depth>" not in sdf
+    assert "<soft_cfm>-0.0</soft_cfm>" not in sdf
+
+    ext_int_zero = copy.deepcopy(ext)
+    ext_int_zero["surface"]["min_depth"] = 0
+    ext_int_zero["surface"]["soft_cfm"] = 0
+    sdf_int = realization.to_sdf(doc, ext_int_zero, sha256="0" * 64)
+    assert "<min_depth>0</min_depth>" in sdf_int
+    assert "<soft_cfm>0</soft_cfm>" in sdf_int
