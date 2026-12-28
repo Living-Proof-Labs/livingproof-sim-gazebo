@@ -1321,12 +1321,14 @@ def _safe_float(value: object) -> float | None:
 
 
 def _safe_vec(value: object, length: int) -> tuple[float, ...] | None:
-    """Return ``length`` finite floats, rejecting strings, bytes, and ranges."""
+    """Return ``length`` finite floats, rejecting strings, bytes, ranges, and non-numbers."""
     if (
         not isinstance(value, Sequence)
         or isinstance(value, (str, UserString, bytes, bytearray, memoryview, range))
         or len(value) != length
     ):
+        return None
+    if not all(_number(v) for v in value):
         return None
     vals = tuple(_safe_float(v) for v in value)
     if any(v is None for v in vals):
@@ -3197,9 +3199,10 @@ def sdf_check(path: Path) -> dict:
     stripped_lines = [line.strip(" \t") for line in all_lines]
     has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
     has_error = any(
-        line in ("Invalid", "Invalid.", "Error")
-        or line.startswith(("Error:", "Error [", "Error ", "Error\t"))
-        for line in stripped_lines
+        part in ("Invalid", "Invalid.", "Error")
+        or part.startswith(("Error:", "Error [", "Error ", "Error\t"))
+        for line in all_lines
+        for part in (segment.strip(" \t") for segment in line.split("\r"))
     )
     raw_text = done.stdout + done.stderr
     text = raw_text.strip(" \t\r\n")
