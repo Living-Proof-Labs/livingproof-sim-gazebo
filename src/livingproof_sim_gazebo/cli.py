@@ -343,6 +343,7 @@ def main():
     old = {}
     bad_output_exc: WorkerStdoutLimitError | UnicodeError | None = None
     pre_kill_rc: int | None = None
+    timed_out = False
     try:
         with mask_stop_signals():
             for number in (signal.SIGINT, signal.SIGTERM):
@@ -438,13 +439,8 @@ def main():
         if isinstance(exc, Stopped):
             return 128 + exc.number
         if isinstance(exc, subprocess.TimeoutExpired):
-            next_timeout = max(120, math.ceil(args.timeout) * 2)
-            print(
-                f"Gazebo exceeded {args.timeout:g}s. Try --timeout {next_timeout}.",
-                file=sys.stderr,
-            )
-            return 124
-        if isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
+            timed_out = True
+        elif isinstance(exc, (WorkerStdoutLimitError, UnicodeError)):
             bad_output_exc = exc
         else:
             raise
@@ -453,7 +449,7 @@ def main():
         try:
             _ignore_signals()
             _close_streams()
-            if process is not None and (process.returncode or pre_kill_rc):
+            if process is not None and (process.returncode or pre_kill_rc or timed_out):
                 stderr_tail = (
                     read_tail_text(stderr_path, max_bytes=2000, limit=2000).strip()
                     if stderr_path is not None
@@ -468,24 +464,56 @@ def main():
             with mask_stop_signals():
                 for number, handler in old.items():
                     signal.signal(number, handler)
-    if bad_output_exc is not None:
-        if pre_kill_rc:
-            print(
-                f"Gazebo worker failed (exit {pre_kill_rc}): {stderr_tail}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
-                file=sys.stderr,
+    if timed_out:
+        next_timeout = max(120, math.ceil(args.timeout) * 2)
+        detail = f"\nGazebo stderr:\n{stderr_tail}" if stderr_tail else ""
+        print(
+            f"Gazebo exceeded {args.timeout:g}s. Try --timeout {next_timeout}.{detail}",
+            file=sys.stderr,
+        )
+        return 124
+
+    def _format_worker_failure(rc: int, stderr_text: str) -> str:
+        detail = f": {stderr_text}" if stderr_text else "."
+        if rc < 0:
+            if stderr_text:
+                hint = (
+                    f"The worker was terminated by signal {-rc}. "
+                    "Check available memory and stderr above, then retry."
+                )
+            else:
+                hint = (
+                    f"The worker was terminated by signal {-rc}. "
+                    "Check available memory and retry."
+                )
+        elif stderr_text:
+            hint = (
+                "Check Gazebo stderr above and verify Gazebo Sim 8 and its "
+                "Python bindings are working, then retry."
             )
         else:
+            hint = (
+                "Verify Gazebo Sim 8 and its Python bindings are working, then retry."
+            )
+        return f"Gazebo worker failed (exit {rc}){detail}\n{hint}"
+
+    if bad_output_exc is not None:
+        if pre_kill_rc:
+            print(_format_worker_failure(pre_kill_rc, stderr_tail), file=sys.stderr)
+        else:
+            hint = (
+                "Re-run with fewer --steps and retry."
+                if isinstance(bad_output_exc, WorkerStdoutLimitError)
+                else "Check that Gazebo Sim 8 and its Python bindings emit valid UTF-8 output, then retry."
+            )
             print(
                 f"Gazebo returned invalid evidence (worker output unreadable or exceeded limit: {bad_output_exc}). "
-                "Re-run with fewer --steps and retry.",
+                f"{hint}",
                 file=sys.stderr,
             )
         return 2
     if process.returncode:
-        print(
-            f"Gazebo worker failed (exit {process.returncode}): {stderr_tail}\nInstall Gazebo Harmonic and its Python bindings, then retry.",
-            file=sys.stderr,
-        )
+        print(_format_worker_failure(process.returncode, stderr_tail), file=sys.stderr)
         return 2
     lines = [line for line in _split_ascii_lines(stdout) if line.strip(" \t")]
     if not lines:
@@ -527,7 +555,14 @@ def main():
         except RenderInterrupted as exc:
             return 128 + exc.number
         except TimeoutError as exc:
-            print(f"Headless camera capture timed out: {exc}", file=sys.stderr)
+            next_timeout = max(120, math.ceil(args.timeout) * 2)
+            exc_text = str(exc)
+            sep = "" if exc_text.endswith(".") else "."
+            print(
+                f"Headless camera capture timed out: {exc_text}{sep} "
+                f"Try --timeout {next_timeout}.",
+                file=sys.stderr,
+            )
             return 124
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             print(f"Headless camera capture failed: {exc}", file=sys.stderr)
@@ -540,8 +575,10 @@ def main():
                 (Path(__file__).parent / "models/render.sdf").read_bytes()
             ).hexdigest()
         except OSError as exc:
+            exc_text = str(exc)
+            sep = "" if exc_text.endswith(".") else "."
             print(
-                f"Headless camera capture failed: {exc}.{render_note}",
+                f"Headless camera capture failed: {exc_text}{sep}{render_note}",
                 file=sys.stderr,
             )
             return 2
@@ -561,7 +598,7 @@ def main():
     except (ValueError, RecursionError) as exc:
         print(
             f"Gazebo returned invalid evidence (could not serialize evidence JSON: {exc}). "
-            f"Re-run with fewer --steps and retry.{render_note}",
+            f"Check that Gazebo Sim 8 and its Python bindings produce finite JSON-serializable evidence, then retry.{render_note}",
             file=sys.stderr,
         )
         return 2
@@ -622,8 +659,10 @@ def main():
         except OSError as exc:
             cleaning_up_write = True
             _ignore_write_signals()
+            exc_text = str(exc)
+            sep = "" if exc_text.endswith(".") else "."
             print(
-                f"Cannot write evidence to {args.output}: {exc}.{render_note}",
+                f"Cannot write evidence to {args.output}: {exc_text}{sep}{render_note}",
                 file=sys.stderr,
             )
             return 2

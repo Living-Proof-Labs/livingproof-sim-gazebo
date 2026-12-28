@@ -1170,11 +1170,24 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
     """Eight world-frame corners of a pitched ramp box."""
     local_size, _, quat = pitched_ramp_box(geometry)
     centre = geometry["centre"]
+    raw_size = geometry["size"]
+    axis_idx = _axis_index(geometry)
+    local_size_exact = (
+        [raw_size[0], raw_size[1], raw_size[2]]
+        if axis_idx == 0
+        else [raw_size[1], raw_size[0], raw_size[2]]
+    )
     c = (float(centre[0]), float(centre[1]), float(centre[2]))
     all_finite = all(math.isfinite(v) for v in (*local_size, *quat, *c))
 
     def _exact_corners() -> list[tuple[float, float, float]]:
-        corners_exact = _pitched_ramp_corners_exact(local_size, quat, c)
+        norm_size = [v if type(v) is int else float(v) for v in local_size_exact]
+        norm_centre = (
+            centre[0] if type(centre[0]) is int else float(centre[0]),
+            centre[1] if type(centre[1]) is int else float(centre[1]),
+            centre[2] if type(centre[2]) is int else float(centre[2]),
+        )
+        corners_exact = _pitched_ramp_corners_exact(norm_size, quat, norm_centre)
         assert corners_exact is not None
         return [
             (
@@ -1191,7 +1204,6 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
         or any(abs(v) > 1e6 for v in (*local_size, *c))
     ):
         return _exact_corners()
-    axis_idx = _axis_index(geometry)
     hx, hy, hz = (0.5 * v for v in local_size)
     plane_scale = max(abs(hy if axis_idx == 1 else hx), abs(hz))
     corners: list[tuple[float, float, float]] = []
@@ -2381,6 +2393,13 @@ def _validate_world_04_geometry(
             for coord in corner
         ):
             return None, f"geometry {name!r} (ramp) corners overflow finite floats"
+        for axis_i, axis_label in enumerate(("x", "y", "z")):
+            coords_f = [_fraction_to_float(corner[axis_i]) for corner in corners_exact]
+            if not math.isfinite(max(coords_f) - min(coords_f)):
+                return (
+                    None,
+                    f"geometry {name!r} (ramp) bounds on {axis_label} overflow finite floats",
+                )
         zs = [corner[2] for corner in corners_exact]
         min_z = min(zs)
         max_z = max(zs)
@@ -3847,9 +3866,12 @@ def _surface_pose_and_normal_at(
     surface). For pitched ramps whose perpendicular local-face check misses, a
     vertical top-plane projection within 1 mm is also checked so rounded poses
     near the low or high top corner stay matched (downward-rounded poses snap
-    vertically; upward-rounded poses stay unprojected). Tied pitched-ramp seams
-    are not projected along either ramp normal to avoid pushing into the
-    opposing slope.
+    vertically; upward-rounded poses stay unprojected). Poses over a pitched
+    ramp's exposed high end cap (within ``thickness * sin(|pitch_deg|)`` past
+    the high top corner and within ``1e-3 + 1e-12`` m of the high top edge
+    height, matching ``livingproof-worlds``) snap straight up to that edge
+    height with ``+z`` normal. Tied pitched-ramp seams are not projected along
+    either ramp normal to avoid pushing into the opposing slope.
     """
     base = [float(point[0]), float(point[1]), float(point[2])]
     candidates: list[
@@ -3881,24 +3903,54 @@ def _surface_pose_and_normal_at(
                         if abs(proj_x) <= hx + _EPS and abs(proj_y) <= hy + _EPS:
                             in_local_face = True
                             vertical_snap_dz = max(0.0, dz_to_top)
-            if not in_local_face:
-                continue
-            dist = abs(rel[2] - hz)
-            if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
-                normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
-                if normal[2] < 0.0:
-                    normal = (-normal[0], -normal[1], -normal[2])
-                    snap_offset = (0.0, 0.0, 0.0)
-                elif vertical_snap_dz is not None:
-                    snap_offset = (0.0, 0.0, vertical_snap_dz)
-                else:
-                    lift = max(0.0, hz - rel[2])
-                    snap_offset = (
-                        lift * normal[0],
-                        lift * normal[1],
-                        lift * normal[2],
+            matched_ramp = False
+            if in_local_face:
+                dist = abs(rel[2] - hz)
+                if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
+                    normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
+                    if normal[2] < 0.0:
+                        normal = (-normal[0], -normal[1], -normal[2])
+                        snap_offset = (0.0, 0.0, 0.0)
+                    elif vertical_snap_dz is not None:
+                        snap_offset = (0.0, 0.0, vertical_snap_dz)
+                    else:
+                        lift = max(0.0, hz - rel[2])
+                        snap_offset = (
+                            lift * normal[0],
+                            lift * normal[1],
+                            lift * normal[2],
+                        )
+                    candidates.append((dist, snap_offset, normal))
+                    matched_ramp = True
+            if not matched_ramp:
+                axis_idx = _axis_index(item)
+                cross_idx = 1 - axis_idx
+                length, width, thickness = (float(v) for v in item["size"])
+                if (
+                    abs(base[cross_idx] - float(centre[cross_idx]))
+                    <= 0.5 * width + _EPS
+                ):
+                    theta = math.radians(float(item["pitch_deg"]))
+                    cos_t, sin_t = math.cos(theta), math.sin(theta)
+                    sign = 1.0 if sin_t >= 0.0 else -1.0
+                    high_top_along = (
+                        sign * 0.5 * length * cos_t - 0.5 * thickness * sin_t
                     )
-                candidates.append((dist, snap_offset, normal))
+                    along = base[axis_idx] - float(centre[axis_idx])
+                    gap = (along - high_top_along) * sign
+                    if 0.0 < gap <= thickness * abs(sin_t) + _EPS:
+                        high_z = (
+                            float(centre[2])
+                            + 0.5 * length * abs(sin_t)
+                            + 0.5 * thickness * cos_t
+                        )
+                        dz_high = high_z - base[2]
+                        if abs(dz_high) <= 1e-3 + 1e-12:
+                            if dz_high > 0.0:
+                                flat_inside = True
+                                flat_snap_z = max(flat_snap_z, high_z)
+                            elif flat_dist is None or abs(dz_high) < flat_dist:
+                                flat_dist = abs(dz_high)
         else:
             if item.get("role") not in ("floor", "step", "ramp"):
                 continue

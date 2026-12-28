@@ -188,9 +188,7 @@ translation raises `SpecMismatch` and does not start Gazebo. The message names
 the expected id, version, and format and the received id, version, and format:
 
 ```text
-world spec does not match this Gazebo realization, so Gazebo was not started:
-expected id 'hallway-open', version '0.1.0', format 'livingproof-world/0.1';
-received id 'hallway-closed', version '0.1.0', format 'livingproof-world/0.1'.
+world spec does not match this Gazebo realization, so Gazebo was not started: expected id 'hallway-open', version '0.1.0', format 'livingproof-world/0.1'; received id 'hallway-closed', version '0.1.0', format 'livingproof-world/0.1'. Pass the parsed world document, the SHA-256 of those bytes, and the same world id and content version. Example: translate(document, sha256=digest, world_id='hallway-open', content_version='0.1.0').
 ```
 
 Pass a document whose `id`, `content_version`, and `format` equal that
@@ -334,9 +332,14 @@ points inside a walkable flat box within the `1e-3` m top band, pitched-ramp
 overhangs outside `abs(rel[0]) <= hx + 1e-6` or `abs(rel[1]) <= hy + 1e-6`
 (in the ramp's local box frame, where `local_size` swaps `length` and `width`
 for `axis: "y"`, except when vertical projection onto the top plane within the
-`1e-3` m tolerance band lands inside that face so rounded poses near a pitched
-ramp's low or high top corner stay matched — snapping downward-rounded low
-corners vertically while leaving upward-rounded high corners unprojected), and
+`1e-3 + 1e-12` m tolerance band lands inside that face so rounded poses near a
+pitched ramp's low or high top corner stay matched — snapping downward-rounded
+low corners vertically while leaving upward-rounded high corners unprojected —
+or when the pose lies over a pitched ramp's exposed high end cap (within
+`thickness * sin(|pitch_deg|) + 1e-6` m past the high top corner, within
+`width / 2 + 1e-6` m across, and within `1e-3 + 1e-12` m of the high top edge
+height — snapping downward-rounded poses straight up to that edge height with
+`+z` normal while leaving at-or-above poses unprojected with `+z` normal), and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops
