@@ -3177,7 +3177,9 @@ def sdf_check(path: Path) -> dict:
         "status": (
             "PASS"
             if done.returncode == 0
-            and any(line.strip() in ("Valid", "Valid.") for line in text.splitlines())
+            and any(
+                line.strip() in ("Valid", "Valid.") for line in split_ascii_lines(text)
+            )
             else "FAIL"
         ),
         "method": "gz sdf -k",

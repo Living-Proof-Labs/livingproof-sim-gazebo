@@ -31,6 +31,7 @@ from gz.sim8 import Link, Model, TestFixture, World, world_entity
 
 from livingproof_sim_gazebo._worker_errors import (
     MAX_JSON_FILE_BYTES,
+    exit_after_stdout_flush,
     is_valid_entity,
     read_regular_file_bytes,
 )
@@ -86,7 +87,10 @@ def main():
                     f"non-finite ball z position at iteration {info.iterations}"
                 )
             expected_iteration = len(samples) + 1
-            if info.iterations != expected_iteration:
+            if (
+                type(info.iterations) is not int
+                or info.iterations != expected_iteration
+            ):
                 raise RuntimeError(
                     f"expected iteration {expected_iteration}, got {info.iterations}"
                 )
@@ -122,3 +126,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    exit_after_stdout_flush()
