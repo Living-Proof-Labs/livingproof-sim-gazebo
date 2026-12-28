@@ -7562,3 +7562,37 @@ def test_read_saved_frame_requires_encoder_and_diagnostics_caps_globs_separately
     assert "gz-0.log" in diag
     assert "gz-2.log" in diag
     assert "gz-3.log" not in diag
+
+
+def test_screencast_error_messages_include_context_and_hints(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    import pytest
+
+    from livingproof_sim_gazebo import screencast
+
+    with pytest.raises(RuntimeError, match="missing.*gz-sim-contact-system.*</world>"):
+        screencast.add_camera("<sdf/>")
+
+    fake_av = SimpleNamespace(
+        open=lambda *_a, **_kw: (_ for _ in ()).throw(OSError("codec unavailable"))
+    )
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    with pytest.raises(RuntimeError, match="PyAV and libvpx"):
+        screencast.Encoder(tmp_path, "trial.webm")
+
+    class _FakeNode:
+        def subscribe(self, *_a):
+            return False
+
+    fake_msgs = SimpleNamespace(image_pb2=SimpleNamespace(Image=object))
+    fake_gz = SimpleNamespace(
+        msgs10=fake_msgs, transport13=SimpleNamespace(Node=_FakeNode)
+    )
+    monkeypatch.setitem(sys.modules, "gz", fake_gz)
+    monkeypatch.setitem(sys.modules, "gz.msgs10", fake_msgs)
+    monkeypatch.setitem(sys.modules, "gz.msgs10.image_pb2", fake_msgs.image_pb2)
+    monkeypatch.setitem(sys.modules, "gz.transport13", fake_gz.transport13)
+    with pytest.raises(RuntimeError, match="GZ_IP and GZ_PARTITION"):
+        screencast.CameraFeed()

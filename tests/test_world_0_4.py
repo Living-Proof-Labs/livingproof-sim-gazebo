@@ -23391,3 +23391,160 @@ def test_exposed_high_end_cap_exact_int_corners_and_span_overflow():
         assert problem == (
             f"geometry 'px30-{axis}' (ramp) bounds on {axis} overflow finite floats"
         )
+
+
+def test_exposed_high_end_cap_above_does_not_suppress_second_ramp():
+    radius = 0.1
+    r1 = {
+        "name": "r1",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.45],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    c1 = math.cos(math.radians(45.0))
+    s1 = math.sin(math.radians(45.0))
+    high_top_along = 0.5 * c1 - 0.05 * s1
+    high_z = 0.45 + 0.5 * s1 + 0.05 * c1
+    ext = {"probe": {"radius": radius}}
+
+    for dz_above in (0.0002, 5e-7):
+        pt = [high_top_along + 0.04, 0.0, high_z + dz_above]
+        t2 = 0.002
+        shift = 0.03
+        embed = 0.0005 if dz_above > 1e-6 else 0.0
+        r2 = {
+            "name": "r2",
+            "type": "box",
+            "role": "ramp",
+            "centre": [
+                pt[0] + (t2 / 2 - embed) * c1 + shift * c1,
+                0.0,
+                pt[2] - (t2 / 2 - embed) * c1 + shift * s1,
+            ],
+            "size": [0.1, 0.5, t2],
+            "axis": "x",
+            "pitch_deg": 45.0,
+        }
+        prim2 = realization.geometry_primitives([r2])[0]
+        for order in ([r1, r2], [r2, r1]):
+            start = realization.probe_start(
+                {
+                    "geometry": order,
+                    "places": [{"name": "p", "type": "pose", "position": pt}],
+                },
+                ext,
+                start="p",
+            )
+            sd = realization.point_box_signed_distance(tuple(start), prim2)
+            assert sd == pytest.approx(radius, abs=1e-6)
+        # Single-ramp case still stays unprojected with +z normal.
+        single = realization.probe_start(
+            {
+                "geometry": [r1],
+                "places": [{"name": "p", "type": "pose", "position": pt}],
+            },
+            ext,
+            start="p",
+        )
+        assert single == pytest.approx([pt[0], pt[1], pt[2] + radius], abs=1e-9)
+
+
+def test_exposed_high_end_cap_outer_boundary_rounding_and_tiny_pitch_tolerance():
+    radius = 0.1
+    ext = {"probe": {"radius": radius}}
+    for rel_path in (
+        "tests/fixtures/worlds-0.4/released/ramp-ada/0.1.0/world.json",
+        "tests/fixtures/worlds-0.4/released/ramp-industrial/0.1.0/world.json",
+    ):
+        world = json.loads(Path(rel_path).read_text(encoding="utf-8"))
+        ramp = next(g for g in world["geometry"] if realization.is_pitched_ramp(g))
+        axis_idx = realization._axis_index(ramp)
+        length, _width, thickness = (float(v) for v in ramp["size"])
+        theta = math.radians(float(ramp["pitch_deg"]))
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        sign = 1.0 if sin_t >= 0.0 else -1.0
+        high_top_along = sign * 0.5 * length * cos_t - 0.5 * thickness * sin_t
+        high_z = (
+            float(ramp["centre"][2])
+            + 0.5 * length * abs(sin_t)
+            + 0.5 * thickness * cos_t
+        )
+        pt = [float(ramp["centre"][0]), float(ramp["centre"][1]), high_z - 0.0005]
+        pt[axis_idx] = float(ramp["centre"][axis_idx]) + (
+            high_top_along + sign * (thickness * abs(sin_t) + 1e-6)
+        )
+        start = realization.probe_start(
+            {
+                "geometry": [ramp],
+                "places": [{"name": "p", "type": "pose", "position": pt}],
+            },
+            ext,
+            start="p",
+        )
+        assert start[2] == pytest.approx(high_z + radius, abs=1e-9), rel_path
+
+    tiny_ramp = {
+        "name": "tiny",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 1e-4,
+    }
+    theta = math.radians(1e-4)
+    hx, hz = 0.5, 0.05
+    local_size, _, quat = realization.pitched_ramp_box(tiny_ramp)
+    assert local_size[0] == 1.0
+    rel_edge = (-hx - 1e-6 - 1e-9, 0.0, hz - (1e-3 + 5e-13))
+    world_off = realization._quat_rotate(quat, rel_edge)
+    pt = [
+        tiny_ramp["centre"][0] + world_off[0],
+        tiny_ramp["centre"][1] + world_off[1],
+        tiny_ramp["centre"][2] + world_off[2],
+    ]
+    snapped, normal = realization._surface_pose_and_normal_at(pt, [tiny_ramp], radius)
+    assert snapped[2] > pt[2] + 1e-3
+    assert normal[0] < 0.0
+    assert normal[2] == pytest.approx(math.cos(theta), abs=1e-9)
+
+
+def test_robot_worker_main_validates_argv_meta_regular_file_and_geometry(
+    tmp_path, monkeypatch
+):
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    monkeypatch.setattr(sys, "argv", ["_robot_worker"])
+    with pytest.raises(SystemExit, match="usage: _robot_worker"):
+        rw.main()
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text("<sdf/>", encoding="utf-8")
+    real_meta = tmp_path / "real.json"
+    real_meta.write_text("{}", encoding="utf-8")
+    link_meta = tmp_path / "link.json"
+    link_meta.symlink_to(real_meta)
+    monkeypatch.setattr(sys, "argv", ["_robot_worker", str(sdf), str(link_meta)])
+    with pytest.raises((OSError, ValueError), match="symlink|regular"):
+        rw.main()
+
+    for bad_meta, match in (
+        ({"geometry": "bad"}, "geometry must be a list of objects"),
+        ({"geometry": [123]}, "geometry must be a list of objects"),
+        (
+            {"geometry": [{"name": "r", "type": "steps", "steps": 1}]},
+            "steps must be an integer",
+        ),
+        (
+            {"geometry": [{"name": "r", "type": "steps", "steps": 1025}]},
+            "steps must be an integer",
+        ),
+    ):
+        meta_path = tmp_path / "meta.json"
+        meta_path.write_text(json.dumps(bad_meta), encoding="utf-8")
+        monkeypatch.setattr(sys, "argv", ["_robot_worker", str(sdf), str(meta_path)])
+        with pytest.raises(ValueError, match=match):
+            rw.main()

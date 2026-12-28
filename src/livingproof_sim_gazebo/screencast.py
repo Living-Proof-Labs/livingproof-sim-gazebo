@@ -159,8 +159,16 @@ def add_camera(
     tracking pose, so the first rendered image already shows the robot.
     """
     marker = '    <plugin filename="gz-sim-contact-system"'
-    if marker not in sdf or "</world>" not in sdf:
-        raise RuntimeError("cannot add the screencast camera to this world SDF")
+    missing = [
+        item
+        for item in (marker.strip(), "</world>")
+        if (marker if item != "</world>" else "</world>") not in sdf
+    ]
+    if missing:
+        raise RuntimeError(
+            "cannot add the screencast camera to this world SDF "
+            f"(missing {', '.join(missing)}; pass a Gazebo world SDF from realization translation)."
+        )
     sdf = sdf.replace(marker, WORLD_PLUGINS + "\n" + marker, 1)
     camera = CAMERA_SDF
     if save_dir is not None:
@@ -512,7 +520,10 @@ class Encoder:
             self._stream = stream
         except Exception as exc:
             self.abort()
-            raise RuntimeError(f"cannot start the trial screencast: {exc}") from exc
+            raise RuntimeError(
+                f"cannot start the trial screencast: {exc}. "
+                "Check PyAV and libvpx installation (livingproof-sim-gazebo[media]) or disable media recording."
+            ) from exc
         except BaseException:
             self.abort()
             raise
@@ -944,7 +955,8 @@ class CameraFeed:
             self._node = None
             self._cb = None
             raise RuntimeError(
-                f"cannot subscribe to the screencast camera topic {topic}"
+                f"cannot subscribe to the screencast camera topic {topic}. "
+                "Check Gazebo Transport settings (GZ_IP and GZ_PARTITION) and retry."
             )
 
     def close(self) -> None:

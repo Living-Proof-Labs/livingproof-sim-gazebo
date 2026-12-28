@@ -97,7 +97,9 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   oriented static box (`roll = +pitch_deg` for `axis: "y"` with swapped
   `x`/`y` local box size; `pitch = -pitch_deg` for `axis: "x"`).
 - Stepped ramps (`role: "ramp"`, `type: "steps"`): expanded into `steps`
-  equal axis-aligned box collisions and visuals inside a single static model
+  axis-aligned box collisions and visuals with equal horizontal run and
+  cross-width and cumulatively increasing heights (`rise`, `2 * rise`, ...,
+  `steps * rise`) resting on the ramp base, inside a single static model
   named after the ramp (`collision` names `step-1` .. `step-N`). `steps` is
   capped at `MAX_RAMP_STEPS` (`1024`), a defensive simulator bound tighter than
   `world-0.4.schema.json`, which sets no `maximum`. Expanded step names
@@ -332,14 +334,20 @@ points inside a walkable flat box within the `1e-3` m top band, pitched-ramp
 overhangs outside `abs(rel[0]) <= hx + 1e-6` or `abs(rel[1]) <= hy + 1e-6`
 (in the ramp's local box frame, where `local_size` swaps `length` and `width`
 for `axis: "y"`, except when vertical projection onto the top plane within the
-`1e-3 + 1e-12` m tolerance band lands inside that face so rounded poses near a
-pitched ramp's low or high top corner stay matched — snapping downward-rounded
-low corners vertically while leaving upward-rounded high corners unprojected —
-or when the pose lies over a pitched ramp's exposed high end cap (within
-`thickness * sin(|pitch_deg|) + 1e-6` m past the high top corner, within
-`width / 2 + 1e-6` m across, and within `1e-3 + 1e-12` m of the high top edge
-height — snapping downward-rounded poses straight up to that edge height with
-`+z` normal while leaving at-or-above poses unprojected with `+z` normal), and
+`1e-3 + 1e-12` m tolerance band lands inside that face (with matching
+`1e-3 + 1e-12` m distance tolerance) so rounded poses near a pitched ramp's low
+or high top corner stay matched — snapping downward-rounded low corners
+vertically while leaving upward-rounded high corners unprojected; note that when
+a pose past the high top corner still falls inside the local face within the
+perpendicular `1e-3` m band, that sloped-face snap takes precedence over the
+end-cap branch — or when the pose lies over a pitched ramp's exposed high end
+cap (strictly past the high top corner within
+`thickness * sin(|pitch_deg|) + 1e-6 + 1e-12` m, within `width / 2 + 1e-6` m
+across, and within `1e-3 + 1e-12` m of the high top edge height — snapping
+downward-rounded poses straight up to that edge height with `+z` normal, while
+poses at the edge height enter `flat_dist = 0.0` and poses strictly above the
+edge leave `flat_dist` untouched so they stay unprojected with `+z` unless
+another pitched ramp matches), and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops

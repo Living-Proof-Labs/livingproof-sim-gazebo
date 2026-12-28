@@ -106,7 +106,11 @@ def _try_read_complete_frame(
             _sleep_until(0.2, deadline)
             continue
         if saw_invalid_png and not saw_incomplete_png:
-            raise RuntimeError("camera output was not a PNG")
+            raise RuntimeError(
+                f"camera output was not a PNG (must be a valid {RENDER_SIZE[0]}x{RENDER_SIZE[1]} "
+                f"PNG up to {MAX_RENDER_PNG_BYTES} bytes). Check OGRE2/EGL rendering or omit "
+                "--render-output for physics-only runs."
+            )
         return None
 
 
@@ -235,40 +239,71 @@ def capture(output: Path, deadline: float) -> str:
                     _spawn_tracked(subscribe)
                     topic_restarts = 0
                     while deadline > time.monotonic():
-                        digest = _try_read_complete_frame(frames, output, deadline)
+                        try:
+                            digest = _try_read_complete_frame(frames, output, deadline)
+                        except TimeoutError:
+                            log.flush()
+                            tail = read_tail_text(root / "server.log").strip()
+                            cleaning_up = True
+                            if tail:
+                                raise TimeoutError(
+                                    "Gazebo camera did not produce a frame before the deadline. "
+                                    f"Gazebo log:\n{tail}"
+                                ) from None
+                            raise
                         if digest is not None:
                             cleaning_up = True
                             return digest
                         if processes[0].poll() is not None:
-                            digest = _try_read_complete_frame(
-                                frames, output, deadline, allow_wait=False
-                            )
+                            try:
+                                digest = _try_read_complete_frame(
+                                    frames, output, deadline, allow_wait=False
+                                )
+                            except TimeoutError:
+                                log.flush()
+                                tail = read_tail_text(root / "server.log").strip()
+                                cleaning_up = True
+                                if tail:
+                                    raise TimeoutError(
+                                        "Gazebo camera did not produce a frame before the deadline. "
+                                        f"Gazebo log:\n{tail}"
+                                    ) from None
+                                raise
                             if digest is not None:
                                 cleaning_up = True
                                 return digest
                             log.flush()
+                            tail = read_tail_text(root / "server.log").strip()
                             cleaning_up = True
+                            detail = f": {tail}" if tail else "."
                             raise RuntimeError(
-                                "Gazebo stopped before producing a camera image: "
-                                + read_tail_text(root / "server.log")
+                                f"Gazebo stopped before producing a camera image{detail} "
+                                "Check OGRE2/EGL libraries (LIBGL_ALWAYS_SOFTWARE=1) or omit "
+                                "--render-output for physics-only runs."
                             )
                         if processes[1].poll() is not None:
                             topic_restarts += 1
                             if topic_restarts > max_topic_restarts:
                                 log.flush()
+                                tail = read_tail_text(root / "server.log").strip()
                                 cleaning_up = True
+                                detail = f": {tail}" if tail else "."
                                 raise RuntimeError(
-                                    "Gazebo camera topic subscriber stopped repeatedly: "
-                                    + read_tail_text(root / "server.log")
+                                    f"Gazebo camera topic subscriber stopped repeatedly{detail} "
+                                    "Check Gazebo Transport (GZ_IP/GZ_PARTITION) and OGRE2/EGL "
+                                    "rendering, or omit --render-output for physics-only runs."
                                 )
                             _spawn_tracked(subscribe, replace_index=1)
                             _sleep_until(min(0.1 * topic_restarts, 0.5), deadline)
                             continue
                         _sleep_until(0.1, deadline)
+                    log.flush()
+                    tail = read_tail_text(root / "server.log").strip()
                     cleaning_up = True
-                    raise TimeoutError(
-                        "Gazebo camera did not produce a frame before the deadline"
-                    )
+                    msg = "Gazebo camera did not produce a frame before the deadline"
+                    if tail:
+                        msg += f". Gazebo log:\n{tail}"
+                    raise TimeoutError(msg)
                 finally:
                     cleaning_up = True
                     with mask_stop_signals():

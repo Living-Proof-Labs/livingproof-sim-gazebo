@@ -158,7 +158,7 @@ def parser():
     parser.add_argument(
         "--version",
         action="store_true",
-        help="show package, provenance, and native engine versions",
+        help="print package, provenance, and native engine versions as JSON and exit",
     )
     parser.add_argument(
         "--headless",
@@ -169,10 +169,17 @@ def parser():
         "--steps",
         type=positive_int,
         default=1000,
-        help="positive integer from 1 to 100000",
+        help="positive integer from 1 to 100000 (default: 1000)",
     )
     parser.add_argument(
-        "--timeout", type=positive_time, default=60.0, help="wall deadline in seconds"
+        "--timeout",
+        type=positive_time,
+        default=60.0,
+        help=(
+            "finite positive wall deadline in seconds covering the 10s-capped identity check, "
+            "worker run, optional render capture, and evidence write; shutdown cleanup may add "
+            "up to 7s for the physics worker or 14s for render capture (default: 60.0)"
+        ),
     )
     parser.add_argument(
         "--output", type=Path, help="write trajectory JSON to this path"
@@ -189,8 +196,23 @@ def main():
     args = parser().parse_args()
 
     def _probe_identity(timeout: float) -> tuple[dict[str, str] | None, int]:
+        terminated = False
+        prev_sigterm = None
+
+        def _handle_sigterm(number, _frame):
+            nonlocal terminated
+            terminated = True
+            raise KeyboardInterrupt(number)
+
         try:
+            with mask_stop_signals():
+                current = signal.getsignal(signal.SIGTERM)
+                if current is not signal.SIG_IGN:
+                    prev_sigterm = current
+                    signal.signal(signal.SIGTERM, _handle_sigterm)
             return identity(min(10, timeout)), 0
+        except KeyboardInterrupt:
+            return None, 143 if terminated else 130
         except subprocess.TimeoutExpired:
             if timeout >= 10:
                 print(
@@ -212,6 +234,10 @@ def main():
                 file=sys.stderr,
             )
             return None, 2
+        finally:
+            if prev_sigterm is not None:
+                with mask_stop_signals():
+                    signal.signal(signal.SIGTERM, prev_sigterm)
 
     if args.version:
         metadata, rc = _probe_identity(args.timeout)
@@ -353,6 +379,7 @@ def main():
     bad_output_exc: WorkerStdoutLimitError | UnicodeError | None = None
     pre_kill_rc: int | None = None
     timed_out = False
+    stopped = False
     try:
         with mask_stop_signals():
             for number in (signal.SIGINT, signal.SIGTERM):
@@ -368,7 +395,7 @@ def main():
         except OSError as exc:
             print(
                 f"Gazebo worker could not be started: {exc}. "
-                "Install Gazebo Harmonic and its Python bindings, then retry.",
+                "Check TMPDIR, directory permissions, and free disk space, then retry.",
                 file=sys.stderr,
             )
             return 2
@@ -398,7 +425,7 @@ def main():
                 raise Stopped(stopped_signal) from None
             print(
                 f"Gazebo worker could not be started: {exc}. "
-                "Install Gazebo Harmonic and its Python bindings, then retry.",
+                "Check sys.executable, environment, process limits, and permissions, then retry.",
                 file=sys.stderr,
             )
             return 2
@@ -446,6 +473,7 @@ def main():
                 with suppress(subprocess.TimeoutExpired, OSError, ValueError):
                     process.wait(timeout=5)
         if isinstance(exc, Stopped):
+            stopped = True
             return 128 + exc.number
         if isinstance(exc, subprocess.TimeoutExpired):
             timed_out = True
@@ -458,7 +486,12 @@ def main():
         try:
             _ignore_signals()
             _close_streams()
-            if process is not None and (process.returncode or pre_kill_rc or timed_out):
+            if (
+                process is not None
+                and not stopped
+                and (bad_output_exc is None or pre_kill_rc)
+                and (process.returncode or pre_kill_rc or timed_out)
+            ):
                 stderr_tail = (
                     read_tail_text(stderr_path, max_bytes=2000, limit=2000).strip()
                     if stderr_path is not None
@@ -574,7 +607,14 @@ def main():
             )
             return 124
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
-            print(f"Headless camera capture failed: {exc}", file=sys.stderr)
+            exc_text = str(exc)
+            sep = "" if exc_text.endswith(".") else "."
+            print(
+                f"Headless camera capture failed: {exc_text}{sep} "
+                "Check OGRE2/EGL libraries and --render-output permissions, or omit "
+                "--render-output for physics-only runs.",
+                file=sys.stderr,
+            )
             return 2
         render_note = f" Note: render output {args.render_output} was already written."
         try:
@@ -587,7 +627,8 @@ def main():
             exc_text = str(exc)
             sep = "" if exc_text.endswith(".") else "."
             print(
-                f"Headless camera capture failed: {exc_text}{sep}{render_note}",
+                f"Headless camera capture failed: {exc_text}{sep}{render_note} "
+                "Check the installed package files (models/render.sdf), then retry.",
                 file=sys.stderr,
             )
             return 2
@@ -671,7 +712,8 @@ def main():
             exc_text = str(exc)
             sep = "" if exc_text.endswith(".") else "."
             print(
-                f"Cannot write evidence to {args.output}: {exc_text}{sep}{render_note}",
+                f"Cannot write evidence to {args.output}: {exc_text}{sep}{render_note} "
+                "Check the output path, directory permissions, and free disk space, then retry.",
                 file=sys.stderr,
             )
             return 2

@@ -1228,7 +1228,11 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
 
 
 def stepped_ramp_steps(geometry: dict) -> list[dict]:
-    """Expand a stepped ramp into its equal axis-aligned step boxes (low to high)."""
+    """Expand a stepped ramp into axis-aligned step boxes (low to high).
+
+    Each box has equal horizontal run and cross-width, with cumulatively
+    increasing height (``(k + 1) * rise``) resting on the ramp base.
+    """
     axis = _axis_index(geometry)
     count = int(geometry["steps"])
     centre_in = geometry["centre"]
@@ -3731,7 +3735,10 @@ def boxes_reached(
     threshold (returning ``[]`` when ``radius + tol < 0``). Validates exact
     numeric inputs and falls back to exact rational arithmetic near the
     tolerance boundary, for exact integers above ``2**53``, on subnormals, or on
-    overflow.
+    overflow. Callers evaluating ``livingproof-world/0.4`` specs should pass
+    ``skip`` derived from ``role == "floor"`` geometry names (for example,
+    ``{g["name"] for g in world["geometry"] if g["role"] == "floor"}``) rather
+    than relying on the legacy ``("floor",)`` default.
     """
     if isinstance(skip, (str, UserString, bytes, bytearray, memoryview, range)):
         raise TypeError("skip must be a collection of box names, not a string or bytes")
@@ -3864,13 +3871,19 @@ def _surface_pose_and_normal_at(
     onto the supporting top plane when it lies strictly below that face within
     the 1 mm surface tolerance band (so ``probe_start`` does not penetrate the
     surface). For pitched ramps whose perpendicular local-face check misses, a
-    vertical top-plane projection within 1 mm is also checked so rounded poses
-    near the low or high top corner stay matched (downward-rounded poses snap
-    vertically; upward-rounded poses stay unprojected). Poses over a pitched
-    ramp's exposed high end cap (within ``thickness * sin(|pitch_deg|)`` past
-    the high top corner and within ``1e-3 + 1e-12`` m of the high top edge
-    height, matching ``livingproof-worlds``) snap straight up to that edge
-    height with ``+z`` normal. Tied pitched-ramp seams are not projected along
+    vertical top-plane projection within ``1e-3 + 1e-12`` m is also checked so
+    rounded poses near the low or high top corner stay matched (downward-rounded
+    poses snap vertically; upward-rounded poses stay unprojected). When a pose
+    past the high top corner still falls inside the local face within the
+    perpendicular ``1e-3`` m band, that sloped-face snap takes precedence over
+    the end-cap branch. Otherwise, poses over a pitched ramp's exposed high end
+    cap (strictly past the high top corner within
+    ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m and within
+    ``1e-3 + 1e-12`` m of the high top edge height, matching
+    ``livingproof-worlds``) snap straight up to that edge height with ``+z``
+    normal when below the edge; poses strictly above the edge do not override
+    another pitched ramp's snap and return ``(point, +z)`` only when no
+    pitched ramp matches. Tied pitched-ramp seams are not projected along
     either ramp normal to avoid pushing into the opposing slope.
     """
     base = [float(point[0]), float(point[1]), float(point[2])]
@@ -3906,7 +3919,8 @@ def _surface_pose_and_normal_at(
             matched_ramp = False
             if in_local_face:
                 dist = abs(rel[2] - hz)
-                if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
+                dist_tol = 1e-3 + 1e-12 if vertical_snap_dz is not None else 1e-3
+                if dist <= dist_tol and _local_z_is_positive(point, centre, quat, rel):
                     normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
                     if normal[2] < 0.0:
                         normal = (-normal[0], -normal[1], -normal[2])
@@ -3938,7 +3952,7 @@ def _surface_pose_and_normal_at(
                     )
                     along = base[axis_idx] - float(centre[axis_idx])
                     gap = (along - high_top_along) * sign
-                    if 0.0 < gap <= thickness * abs(sin_t) + _EPS:
+                    if 0.0 < gap <= thickness * abs(sin_t) + _EPS + 1e-12:
                         high_z = (
                             float(centre[2])
                             + 0.5 * length * abs(sin_t)
@@ -3949,8 +3963,8 @@ def _surface_pose_and_normal_at(
                             if dz_high > 0.0:
                                 flat_inside = True
                                 flat_snap_z = max(flat_snap_z, high_z)
-                            elif flat_dist is None or abs(dz_high) < flat_dist:
-                                flat_dist = abs(dz_high)
+                            elif dz_high == 0.0:
+                                flat_dist = 0.0
         else:
             if item.get("role") not in ("floor", "step", "ramp"):
                 continue

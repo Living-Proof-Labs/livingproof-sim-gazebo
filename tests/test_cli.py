@@ -3619,3 +3619,157 @@ def test_version_skips_output_path_validation(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert json.loads(out)["engine"] == "Gazebo Sim, version 8.9.0"
+
+
+def test_tempdir_and_spawn_errors_give_specific_hints(monkeypatch, capsys):
+    from livingproof_sim_gazebo import cli
+
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    monkeypatch.setattr(cli, "identity", lambda _t: {"package": "0.0.0"})
+
+    def _fail_tmpdir(*_a, **_kw):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(cli.tempfile, "TemporaryDirectory", _fail_tmpdir)
+    assert cli.main() == 2
+    err = capsys.readouterr().err
+    assert "TMPDIR" in err
+    assert "Install Gazebo Harmonic" not in err
+
+    monkeypatch.undo()
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    monkeypatch.setattr(cli, "identity", lambda _t: {"package": "0.0.0"})
+
+    def _fail_popen(*_a, **_kw):
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _fail_popen)
+    assert cli.main() == 2
+    err = capsys.readouterr().err
+    assert "sys.executable" in err
+    assert "Install Gazebo Harmonic" not in err
+
+
+def test_stopped_and_bad_output_skip_unused_stderr_tail_read(monkeypatch, capsys):
+    import signal as sig
+
+    from livingproof_sim_gazebo import cli
+
+    reads = []
+    monkeypatch.setattr(cli, "read_tail_text", lambda *a, **kw: reads.append(a) or "x")
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+    monkeypatch.setattr(cli, "identity", lambda _t: {"package": "0.0.0"})
+
+    class _Proc:
+        def __init__(self, rc):
+            self.args = ["worker"]
+            self.pid = 1234
+            self.returncode = rc
+            self.stdout = None
+            self.stderr = None
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    monkeypatch.setattr(cli, "signal_process_group", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc(-15))
+
+    def _raise_sigint(*_a, **_kw):
+        sig.raise_signal(sig.SIGINT)
+
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", _raise_sigint)
+    assert cli.main() == 130
+    assert reads == []
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _Proc(None))
+
+    def _raise_limit(*_a, **_kw):
+        raise cli.WorkerStdoutLimitError("too big")
+
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", _raise_limit)
+    assert cli.main() == 2
+    assert reads == []
+    assert "Re-run with fewer --steps" in capsys.readouterr().err
+
+
+def test_render_capture_appends_server_log_on_timeout_and_strips_empty_log(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from livingproof_sim_gazebo import render
+
+    class _LogProc:
+        def __init__(self, rc, write_msg=None, log_file=None):
+            self._rc = rc
+            self.pid = 100
+            if write_msg and log_file is not None:
+                log_file.write(write_msg)
+                log_file.flush()
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            return self._rc if self._rc is not None else 0
+
+    monkeypatch.setattr(render, "signal_process_group", lambda *_a, **_kw: None)
+    monkeypatch.setattr(render, "_sleep_until", lambda *_a, **_kw: None)
+
+    calls = []
+
+    def _popen_timeout(_cmd, **kwargs):
+        calls.append(kwargs["stdout"])
+        if len(calls) == 1:
+            return _LogProc(None, "EGL_BAD_CONTEXT\n", kwargs["stdout"])
+        return _LogProc(None)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _popen_timeout)
+    t_vals = iter([0.0, 0.1, 2.0])
+    monkeypatch.setattr(render.time, "monotonic", lambda: next(t_vals, 2.0))
+    with pytest.raises(TimeoutError, match=r"(?s)before the deadline.*EGL_BAD_CONTEXT"):
+        render.capture(tmp_path / "out.png", 1.0)
+
+    def _popen_empty_exit(_cmd, **_kwargs):
+        return _LogProc(1)
+
+    monkeypatch.setattr(render.subprocess, "Popen", _popen_empty_exit)
+    monkeypatch.setattr(render.time, "monotonic", lambda: 0.0)
+    with pytest.raises(RuntimeError) as exc_info:
+        render.capture(tmp_path / "out.png", 5.0)
+    msg = str(exc_info.value)
+    assert "Gazebo stopped before producing a camera image." in msg
+    assert "camera image: " not in msg
+
+
+def test_probe_identity_handles_sigint_and_sigterm(monkeypatch):
+    import signal as sig
+
+    from livingproof_sim_gazebo import cli
+
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--version"])
+
+    def _raise_ki(_t):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "identity", _raise_ki)
+    assert cli.main() == 130
+
+    def _raise_term(_t):
+        sig.raise_signal(sig.SIGTERM)
+
+    monkeypatch.setattr(cli, "identity", _raise_term)
+    assert cli.main() == 143
+
+
+def test_cli_help_includes_defaults_timeout_scope_and_version_json():
+    from livingproof_sim_gazebo import cli
+
+    help_text = cli.parser().format_help()
+    assert "(default: 1000)" in help_text
+    assert "(default: 60.0)" in help_text
+    assert "10s-capped identity check" in help_text
+    assert "as JSON and exit" in help_text
