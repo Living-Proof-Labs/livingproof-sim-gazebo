@@ -203,6 +203,11 @@ def test_media_dir_must_be_an_existing_directory(tmp_path, av_module):
         screencast.media_dir(_BytesPath())
     with pytest.raises(ValueError):
         screencast.media_dir(_IntPath())
+    regular_file = tmp_path / "file.txt"
+    regular_file.write_text("x", encoding="utf-8")
+    for bad in (regular_file, "\x00", 123, False):
+        with pytest.raises(ValueError):
+            screencast.media_dir(bad)
 
 
 # --- encoding ---------------------------------------------------------------

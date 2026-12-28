@@ -22088,3 +22088,33 @@ def test_sdf_check_bare_cr_and_safe_vec_exact_numbers(tmp_path, monkeypatch):
             )
             == []
         )
+
+    from collections.abc import Sequence
+
+    class _ShortSeq(Sequence):
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            if idx == 0:
+                return 1.0
+            raise IndexError(idx)
+
+    assert realization._safe_vec(_ShortSeq(), 3) is None
+
+    class _MutSeq(Sequence):
+        def __init__(self):
+            self.calls = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, idx):
+            self.calls += 1
+            if idx >= 3:
+                raise IndexError(idx)
+            return 1.0 if self.calls <= 3 else "2.5"
+
+    mut = _MutSeq()
+    assert realization._safe_vec(mut, 3) == (1.0, 1.0, 1.0)
+    assert mut.calls == 3

@@ -1328,12 +1328,17 @@ def _safe_vec(value: object, length: int) -> tuple[float, ...] | None:
         or len(value) != length
     ):
         return None
-    if not all(_number(v) for v in value):
+    out: list[float] = []
+    for v in value:
+        if not _number(v):
+            return None
+        fval = _safe_float(v)
+        if fval is None:
+            return None
+        out.append(fval)
+    if len(out) != length:
         return None
-    vals = tuple(_safe_float(v) for v in value)
-    if any(v is None for v in vals):
-        return None
-    return vals  # type: ignore[return-value]
+    return tuple(out)
 
 
 def point_box_distance(
