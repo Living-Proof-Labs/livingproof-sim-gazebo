@@ -24083,6 +24083,16 @@ def test_first_unknown_key_checks_raw_dict_keys_and_direct_split_reads():
     with pytest.raises(realization.Unsupported, match="extra"):
         realization.supported(base_world, {**ext, "physics": hidden_phys})
 
+    class _MutHideDict(dict):
+        def __iter__(self):
+            self.pop("secret", None)
+            return super().__iter__()
+
+    assert (
+        realization._first_unknown_key(_MutHideDict({"ok": 1, "secret": 2}), {"ok"})
+        == "secret"
+    )
+
     # _traversals_problem() direct call reads place["name"] once.
     class _LyingNamePlace(dict):
         def get(self, key, default=None):
@@ -24091,19 +24101,22 @@ def test_first_unknown_key_checks_raw_dict_keys_and_direct_split_reads():
             return super().get(key, default)
 
     direct_world = {
-        "places": [_LyingNamePlace({"type": "segment"})],
+        "places": [
+            _LyingNamePlace({"type": "pose"}),
+            {"name": "s2", "type": "pose"},
+        ],
         "traversals": [
             {
                 "name": "t1",
                 "from": "s1",
-                "to": "s1",
-                "kind": "clear",
-                "height_m": 0.2,
+                "start": "s1",
+                "route": [],
+                "finish": "s2",
             }
         ],
     }
     problem = realization._traversals_problem(direct_world)
-    assert problem is not None and "KeyError" not in problem
+    assert problem == "traversals[0].from place 's1' must have type 'segment'"
 
     # _surface_pose_and_normal_at() reads point and centre once before _local_z_is_positive().
     class _FlipSeq:

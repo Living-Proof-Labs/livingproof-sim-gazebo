@@ -8556,18 +8556,33 @@ def test_translate_robot_rejects_str_subclasses_for_robot_model_fields(tmp_path)
         "base_body": "base",
         "keyframe": "home",
         "actuators": ["a"],
-        "sensors": ["s"],
+        "sensors": [],
         "control_dt_s": 0.02,
     }
     cases = [
-        {**base_model, "format": _BypassSha("mock")},
-        {**base_model, "path": _BypassSha(str(xml))},
-        {**base_model, "sha256": _BypassSha("0" * 64)},
-        {**base_model, "base_body": _BypassSha("base")},
-        {**base_model, "actuators": [_BypassSha("a")]},
-        {**base_model, "sensors": [_BypassSha("s")]},
-        {**base_model, "keyframe": _BypassSha("home")},
+        ({**base_model, "format": _BypassSha("mock")}, "only 'mjcf'"),
+        ({**base_model, "path": _BypassSha(str(xml))}, "path must be a plain string"),
+        (
+            {**base_model, "sha256": _BypassSha("0" * 64)},
+            "sha256 must be a plain string",
+        ),
+        (
+            {**base_model, "base_body": _BypassSha("base")},
+            "base_body must be a plain string",
+        ),
+        (
+            {**base_model, "actuators": [_BypassSha("a")]},
+            "actuator name must be a plain string",
+        ),
+        (
+            {**base_model, "sensors": [_BypassSha("s")]},
+            "sensor name must be a plain string",
+        ),
+        (
+            {**base_model, "keyframe": _BypassSha("home")},
+            "keyframe must be a plain string",
+        ),
     ]
-    for model in cases:
-        with pytest.raises(ContractValidationError):
+    for model, pattern in cases:
+        with pytest.raises(ContractValidationError, match=pattern):
             translate_robot(model)

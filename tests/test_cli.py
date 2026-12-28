@@ -4377,6 +4377,7 @@ def test_render_output_path_substrings_do_not_misroute_hints(
         "temporary render directory.png",
         "null device.png",
         "models/render.sdf",
+        "omit --render-output for physics-only runs.png",
     ):
         target = tmp_path / filename
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -4391,3 +4392,43 @@ def test_render_output_path_substrings_do_not_misroute_hints(
         assert "Check the installed package files" not in err
         assert "TMPDIR permissions" not in err
         assert "system null device" not in err
+
+    # Relative unnormalized --render-output matching exc.filename does not get the package hint.
+    rel_target = tmp_path / "models" / ".." / "models" / "render.sdf"
+    monkeypatch.setattr(
+        render,
+        "capture",
+        lambda _out, _deadline: (_ for _ in ()).throw(
+            PermissionError(13, "Permission denied", str(rel_target.resolve()))
+        ),
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--render-output", str(rel_target)],
+    )
+    assert cli.main() == 2
+    assert "Check OGRE2/EGL libraries" in capsys.readouterr().err
+
+    # bytes exc.filename pointing at package models/render.sdf still gets the package hint.
+    monkeypatch.setattr(
+        render,
+        "capture",
+        lambda _out, _deadline: (_ for _ in ()).throw(
+            FileNotFoundError(2, "No such file or directory", b"/pkg/models/render.sdf")
+        ),
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--render-output",
+            str(tmp_path / "frame.png"),
+        ],
+    )
+    assert cli.main() == 2
+    bytes_err = capsys.readouterr().err
+    assert "Check the installed package files (models/render.sdf)" in bytes_err

@@ -925,9 +925,8 @@ def _safe_repr(value, *, _depth: int = 0, _seen: set[int] | None = None) -> str:
 
 def _first_unknown_key(mapping, allowed):
     """Return the first key in ``mapping`` outside ``allowed`` without mixed-type or huge-int errors."""
-    keys = list(mapping)
-    if isinstance(mapping, dict):
-        keys = list(dict.keys(mapping)) + keys
+    raw_keys = list(dict.keys(mapping)) if isinstance(mapping, dict) else []
+    keys = raw_keys + list(mapping)
     extra = [key for key in keys if type(key) is not str or key not in allowed]
     if not extra:
         return None

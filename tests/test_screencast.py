@@ -7915,6 +7915,7 @@ def test_encoder_cleanup_and_robot_finish_teardown_mask_stop_signals(
     with pytest.raises(KeyboardInterrupt):
         enc.finish()
     assert unlink_depths and all(d >= 1 for d in unlink_depths)
+    assert not p.exists()
 
     p2 = enc_dir / ".lp-sc-abort.partial"
     p2.write_bytes(b"data")
@@ -7929,9 +7930,43 @@ def test_encoder_cleanup_and_robot_finish_teardown_mask_stop_signals(
     unlink_depths.clear()
     enc.abort()
     assert unlink_depths and all(d >= 1 for d in unlink_depths)
+    assert not p2.exists()
+
+    # 3b. Unowned rollback refuses to unlink a replaced inode when partial fstat fails.
+    swap_dir = tmp_path / "swap"
+    swap_dir.mkdir()
+    monkeypatch.setattr(screencast, "_SUPPORTS_DIR_FD", False)
+    real_fstat = os.fstat
+    real_lstat = os.lstat
+    swapped_marker = []
+    fstat_hits = [0]
+
+    def _fail_and_swap_fstat(fd, _rf=real_fstat):
+        st = _rf(fd)
+        if stat.S_ISREG(st.st_mode):
+            fstat_hits[0] += 1
+            if fstat_hits[0] == 1:
+                partials = [
+                    x for x in swap_dir.iterdir() if x.name.endswith(".partial")
+                ]
+                if partials:
+                    partials[0].unlink()
+                    partials[0].write_bytes(b"replacement")
+                    swapped_marker.append(partials[0])
+                raise OSError("fstat boom")
+        return st
+
+    monkeypatch.setattr(screencast.os, "fstat", _fail_and_swap_fstat)
+    monkeypatch.setattr(screencast.os, "lstat", real_lstat)
+    with pytest.raises(OSError, match="fstat boom"):
+        screencast.Encoder(swap_dir, "clip.webm")
+    assert len(swapped_marker) == 1
+    assert swapped_marker[0].exists()
+    assert swapped_marker[0].read_bytes() == b"replacement"
+    monkeypatch.setattr(screencast.os, "fstat", real_fstat)
 
     # 4. ScreencastRecorder.finish() calls _run_teardown() while still inside mask_stop_signals()
-    #    so a SIGTERM arriving during write_atomic_bytes cannot abort a committed trial.
+    #    so a real SIGTERM arriving during write_atomic_bytes cannot abort a committed trial.
     rec_dir = tmp_path / "rec"
     rec_dir.mkdir()
     result_path = rec_dir / "media.json"
@@ -7974,17 +8009,31 @@ def test_encoder_cleanup_and_robot_finish_teardown_mask_stop_signals(
     rec._last_time_s = 0.0
     events = []
     prev_sigterm = signal.getsignal(signal.SIGTERM)
+    real_mask = rw.mask_stop_signals
+
+    @contextlib.contextmanager
+    def _real_track_mask():
+        depth[0] += 1
+        try:
+            with real_mask():
+                yield
+        finally:
+            depth[0] -= 1
+
     rec._on_teardown = lambda: (
         events.append(("teardown", depth[0])),
         signal.signal(signal.SIGTERM, signal.SIG_IGN),
     )
-    monkeypatch.setattr(rw, "mask_stop_signals", _track_mask)
+    sigterm_handler, _ignore_sigterm = rw._make_sigterm_guard()
+    signal.signal(signal.SIGTERM, sigterm_handler)
+    monkeypatch.setattr(rw, "mask_stop_signals", _real_track_mask)
     monkeypatch.setattr(
         rw,
         "write_atomic_bytes",
         lambda path, payload: (
             events.append(("write", depth[0])),
             path.write_bytes(payload),
+            os.kill(os.getpid(), signal.SIGTERM),
         ),
     )
     try:

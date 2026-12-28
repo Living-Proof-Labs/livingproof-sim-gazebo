@@ -5039,8 +5039,19 @@ def test_snapshot_rejects_str_subclass_keys_strict_equal_and_decimal_overflow(
     assert not sim_mod._strict_equal(
         {"sha256": _BypassSha("0" * 64)}, {"sha256": "f" * 64}
     )
+
+    class _BypassHashStr(str):
+        def __hash__(self):
+            return hash("f")
+
+        def __eq__(self, _other):
+            return True
+
     assert not sim_mod._strict_equal({"n": _IntSub(1)}, {"n": 1})
     assert not sim_mod._strict_equal({"flag": True}, {"flag": 1})
+    assert not sim_mod._strict_equal({True: 1}, {1: 1})
+    assert not sim_mod._strict_equal({1: "a"}, {1.0: "a"})
+    assert not sim_mod._strict_equal({_BypassHashStr("x"): 1}, {"f": 1})
     assert not sim_mod._strict_equal({"d": Decimal("sNaN")}, {"d": Decimal("sNaN")})
     assert sim_mod._strict_equal(
         {
@@ -5063,6 +5074,10 @@ def test_snapshot_rejects_str_subclass_keys_strict_equal_and_decimal_overflow(
 
     class _SubDec(Decimal):
         pass
+
+    class _SpoofFloatDec(Decimal):
+        def __float__(self):
+            return 0.5
 
     seen_targets = []
 
@@ -5124,6 +5139,7 @@ def test_snapshot_rejects_str_subclass_keys_strict_equal_and_decimal_overflow(
     for raw_dec, expected in (
         (_SubDec("1E+400"), Decimal("1E+400")),
         (_SubDec("-1E+400"), Decimal("-1E+400")),
+        (_SpoofFloatDec("1E+400"), Decimal("1E+400")),
     ):
         robot = type(
             "_R",
