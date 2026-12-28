@@ -3204,3 +3204,134 @@ def test_cli_timeout_suggestion_scales_and_invalid_evidence_is_specific(
     err = capsys.readouterr().err
     assert "could not serialize evidence JSON" in err
     assert "worker output" not in err
+
+
+def test_read_bounded_worker_stdout_rejects_int_float_subclasses():
+    import pytest
+
+    from livingproof_sim_gazebo._worker_errors import read_bounded_worker_stdout
+
+    class _LyingInt(int):
+        def __lt__(self, other):
+            return False
+
+        def __gt__(self, other):
+            return False
+
+    class _LyingFloat(float):
+        pass
+
+    class _FakeProc:
+        stdout = None
+
+        def communicate(self, timeout=None):
+            return ("ok", "")
+
+    with pytest.raises(ValueError, match="max_bytes"):
+        read_bounded_worker_stdout(_FakeProc(), 1.0, _LyingInt(-5))
+    with pytest.raises(ValueError, match="timeout_s"):
+        read_bounded_worker_stdout(_FakeProc(), _LyingFloat(1.0), 16)
+
+
+def test_cli_surfaces_failed_worker_stderr_and_notes_written_render(
+    monkeypatch, capsys, tmp_path
+):
+    from livingproof_sim_gazebo import cli, render
+    from livingproof_sim_gazebo._worker_errors import WorkerStdoutLimitError
+
+    monkeypatch.setattr(
+        cli, "identity", lambda _t: {"engine": "Gazebo Sim, version 8."}
+    )
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--steps", "1"])
+
+    class _FailingProc:
+        pid = 999
+        returncode = 1
+
+        def __init__(self):
+            self.stdout = None
+
+        def poll(self):
+            return 1
+
+        def wait(self, timeout=None):
+            return 1
+
+    def _popen_with_stderr(_cmd, **kwargs):
+        stderr_file = kwargs["stderr"]
+        stderr_file.write(b"gz init crashed\n")
+        stderr_file.flush()
+        return _FailingProc()
+
+    monkeypatch.setattr(cli.subprocess, "Popen", _popen_with_stderr)
+    for exc in (
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte"),
+        WorkerStdoutLimitError("worker stdout exceeded size limit"),
+    ):
+        monkeypatch.setattr(
+            cli,
+            "read_bounded_worker_stdout",
+            lambda *_a, e=exc, **_kw: (_ for _ in ()).throw(e),
+        )
+        assert cli.main() == 2
+        err = capsys.readouterr().err
+        assert "Gazebo worker failed (exit 1): gz init crashed" in err
+        assert "unreadable or exceeded limit" not in err
+
+    # When render.capture succeeds and subsequent JSON serialization or --output write fails,
+    # stderr explicitly notes that --render-output was already written.
+    class _OkProc:
+        pid = 1000
+        returncode = 0
+        stdout = None
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    render_png = tmp_path / "shot.png"
+    out_json = tmp_path / "ev.json"
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _OkProc())
+    monkeypatch.setattr(cli, "read_bounded_worker_stdout", lambda *_a, **_kw: b"{}\n")
+    monkeypatch.setattr(cli, "_validate_evidence", lambda *_a: True)
+    monkeypatch.setattr(render, "capture", lambda _out, _dl: "0" * 64)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--output",
+            str(out_json),
+            "--render-output",
+            str(render_png),
+        ],
+    )
+    orig_dumps = cli.json.dumps
+    monkeypatch.setattr(
+        cli.json, "dumps", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("nan"))
+    )
+    assert cli.main() == 2
+    err = capsys.readouterr().err
+    assert f"Note: render output {render_png} was already written." in err
+
+    monkeypatch.setattr(cli.json, "dumps", orig_dumps)
+    monkeypatch.setattr(
+        cli,
+        "write_atomic_bytes",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    assert cli.main() == 2
+    err = capsys.readouterr().err
+    assert f"Note: render output {render_png} was already written." in err
+    monkeypatch.setattr(
+        cli,
+        "write_atomic_bytes",
+        lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("timed out")),
+    )
+    assert cli.main() == 124
+    err = capsys.readouterr().err
+    assert f"Note: render output {render_png} was already written." in err

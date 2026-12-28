@@ -784,10 +784,10 @@ def read_bounded_worker_stdout(
     Returns raw ``bytes`` when ``proc.stdout`` exposes a POSIX file descriptor;
     falls back to sliced ``proc.communicate()`` for non-fd test doubles.
     """
-    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+    if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("max_bytes must be a non-negative integer")
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
-        raise ValueError("timeout_s must be a finite number")  # noqa: TRY004 -- preserve ValueError contract
+    if type(timeout_s) not in (int, float):
+        raise ValueError("timeout_s must be a finite number")
     try:
         timeout_finite = math.isfinite(timeout_s)
     except OverflowError as exc:
@@ -801,7 +801,7 @@ def read_bounded_worker_stdout(
             AttributeError, OSError, ValueError, TypeError, io.UnsupportedOperation
         ):
             raw_fd = stdout_stream.fileno()
-            if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
+            if type(raw_fd) is int and raw_fd >= 0:
                 fd = raw_fd
     proc_args = getattr(proc, "args", label)
     if timeout_s <= 0:
