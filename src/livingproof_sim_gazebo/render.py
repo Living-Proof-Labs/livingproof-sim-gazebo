@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -205,27 +205,25 @@ def capture(output: Path, deadline: float) -> str:
                     previous_handler = prev_handler
                     signal.signal(number, interrupt)
                     previous[number] = previous_handler
-            try:
-                log = (root / "server.log").open(
-                    "w+", encoding="utf-8", errors="replace"
-                )
-            except OSError as exc:
-                raise OSError(
-                    f"cannot prepare temporary render directory: {exc}"
-                ) from exc
-            try:
-                null = Path(os.devnull).open(  # noqa: SIM115 -- entered in with below
-                    "w", encoding="utf-8"
-                )
-            except OSError as exc:
-                with mask_stop_signals(), suppress(OSError):
-                    log.close()
-                raise OSError(f"cannot open null device: {exc}") from exc
-            except BaseException:
-                with mask_stop_signals(), suppress(OSError):
-                    log.close()
-                raise
-            with log, null:
+            with ExitStack() as stack:
+                try:
+                    with mask_stop_signals():
+                        log = stack.enter_context(
+                            (root / "server.log").open(
+                                "w+", encoding="utf-8", errors="replace"
+                            )
+                        )
+                except OSError as exc:
+                    raise OSError(
+                        f"cannot prepare temporary render directory: {exc}"
+                    ) from exc
+                try:
+                    with mask_stop_signals():
+                        null = stack.enter_context(
+                            Path(os.devnull).open("w", encoding="utf-8")
+                        )
+                except OSError as exc:
+                    raise OSError(f"cannot open null device: {exc}") from exc
                 try:
                     _spawn_tracked(
                         lambda newly_blocked: subprocess.Popen(

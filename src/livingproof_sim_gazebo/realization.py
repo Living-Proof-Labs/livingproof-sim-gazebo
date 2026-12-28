@@ -2883,8 +2883,9 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
             pass
         else:
             raise Unsupported(fid, ver, f"traversals in world format {world_format!r}")
-    if not _same_value(world.get("units"), "m"):
-        raise Unsupported(fid, ver, f"units {_safe_repr(world.get('units'))}")
+    units = world.get("units")
+    if not _same_value(units, "m"):
+        raise Unsupported(fid, ver, f"units {_safe_repr(units)}")
     clean_geometries: list[dict] = []
     if world_format == FORMAT_04:
         dimensions = world.get("dimensions")
@@ -3176,10 +3177,17 @@ def _boundaries_problem(value) -> str | None:
         return "boundaries must have one edge per vertex"
     seen_edge_names: set[str] = set()
     for index, edge in enumerate(edges):
+        if not isinstance(edge, dict):
+            return f"boundaries edges[{index}] must have exactly name and kind"
+        raw_keys = list(dict.keys(edge))
+        iter_keys = list(edge)
         if (
-            not isinstance(edge, dict)
-            or len(edge) != 2
-            or any(type(k) is not str or k not in {"name", "kind"} for k in edge)
+            len(raw_keys) != 2
+            or len(iter_keys) != 2
+            or any(type(k) is not str for k in raw_keys)
+            or any(type(k) is not str for k in iter_keys)
+            or set(raw_keys) != {"name", "kind"}
+            or set(iter_keys) != {"name", "kind"}
         ):
             return f"boundaries edges[{index}] must have exactly name and kind"
         try:
@@ -3218,8 +3226,15 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
     for index, item in enumerate(traversals):
         if not isinstance(item, dict):
             return f"traversals[{index}] must be an object"
-        if len(item) != len(TRAVERSAL_KEYS) or any(
-            type(k) is not str or k not in TRAVERSAL_KEYS for k in item
+        raw_keys = list(dict.keys(item))
+        iter_keys = list(item)
+        if (
+            len(raw_keys) != len(TRAVERSAL_KEYS)
+            or len(iter_keys) != len(TRAVERSAL_KEYS)
+            or any(type(k) is not str for k in raw_keys)
+            or any(type(k) is not str for k in iter_keys)
+            or set(raw_keys) != TRAVERSAL_KEYS
+            or set(iter_keys) != TRAVERSAL_KEYS
         ):
             return (
                 f"traversals[{index}] must have exactly "
@@ -4018,7 +4033,7 @@ def _surface_pose_and_normal_at(
                         ),
                     )
                     if (
-                        -gap_tol <= gap <= thickness * abs(sin_t) + _EPS + 1e-12
+                        -gap_tol <= gap <= thickness * abs(sin_t) + _EPS + gap_tol
                         and rel[2] >= -hz - _EPS
                     ):
                         high_z = (

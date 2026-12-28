@@ -7638,3 +7638,122 @@ def test_worker_direct_call_exact_type_guards():
     assert is_valid_entity(1) is True
     for bad_entity in (None, False, True, 0, -1, 1.0, float("nan"), float("inf")):
         assert is_valid_entity(bad_entity) is False
+
+
+def test_encoder_and_recorder_init_mask_stop_signals_during_open_and_cleanup(
+    tmp_path, monkeypatch
+):
+    import contextlib
+    import os
+    import sys
+    from types import SimpleNamespace
+
+    import pytest
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    # 1. Encoder.__init__ masks stop signals around os.open(_dir_fd), os.fdopen, and rollback,
+    #    and closes _partial_fh without calling os.close on the transferred fd.
+    mask_depth = [0]
+    events = []
+    real_mask = screencast.mask_stop_signals
+    real_open = os.open
+    real_fdopen = os.fdopen
+    real_close = os.close
+
+    @contextlib.contextmanager
+    def _track_mask():
+        mask_depth[0] += 1
+        try:
+            with real_mask() as newly:
+                yield newly
+        finally:
+            mask_depth[0] -= 1
+
+    monkeypatch.setattr(screencast, "mask_stop_signals", _track_mask)
+    monkeypatch.setattr(
+        screencast.os,
+        "open",
+        lambda *a, **kw: (
+            events.append(("open", mask_depth[0])),
+            real_open(*a, **kw),
+        )[1],
+    )
+    transferred = []
+
+    def _track_fdopen(fd, *a, **kw):
+        events.append(("fdopen", mask_depth[0]))
+        transferred.append(fd)
+        return real_fdopen(fd, *a, **kw)
+
+    def _track_close(fd):
+        events.append(("close", fd, mask_depth[0]))
+        return real_close(fd)
+
+    monkeypatch.setattr(screencast.os, "fdopen", _track_fdopen)
+    monkeypatch.setattr(screencast.os, "close", _track_close)
+    monkeypatch.setitem(
+        sys.modules,
+        "av",
+        SimpleNamespace(
+            open=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("av fail"))
+        ),
+    )
+    # Trigger failure inside rollback-covered try block (after _partial_fh assignment)
+    # by failing av.open, and also verify open/fdopen happen inside mask_stop_signals.
+    with pytest.raises(RuntimeError, match="PyAV and libvpx"):
+        screencast.Encoder(tmp_path, "masked.webm")
+    assert all(item[1] >= 1 for item in events if item[0] in ("open", "fdopen"))
+    assert all(
+        fd not in transferred
+        for item in events
+        if item[0] == "close"
+        for fd in [item[1]]
+    )
+
+    # Trigger rollback inside the first try block by failing os.fdopen after os.open(_dir_fd).
+    events.clear()
+
+    def _fail_fdopen(_fd, *_a, **_kw):
+        events.append(("fdopen_fail", mask_depth[0]))
+        raise RuntimeError("fdopen boom")
+
+    monkeypatch.setattr(screencast.os, "fdopen", _fail_fdopen)
+    with pytest.raises(RuntimeError, match="fdopen boom"):
+        screencast.Encoder(tmp_path, "rollback.webm")
+    assert ("fdopen_fail", 1) in events
+    assert any(item[0] == "close" and item[2] >= 1 for item in events)
+
+    # 2. ScreencastRecorder.__init__ masks stop signals during except BaseException rollback.
+    rec_mask_depth = [0]
+    rec_events = []
+    real_rw_mask = rw.mask_stop_signals
+
+    @contextlib.contextmanager
+    def _track_rw_mask():
+        rec_mask_depth[0] += 1
+        try:
+            with real_rw_mask() as newly:
+                yield newly
+        finally:
+            rec_mask_depth[0] -= 1
+
+    class _FakeEnc:
+        def abort(self):
+            rec_events.append(("abort", rec_mask_depth[0]))
+
+    monkeypatch.setattr(rw, "mask_stop_signals", _track_rw_mask)
+    monkeypatch.setattr(screencast, "require_encoder", lambda: None)
+    monkeypatch.setattr(screencast, "media_dir", lambda _p: tmp_path)
+    monkeypatch.setattr(screencast, "file_name", lambda _n: "x.webm")
+    monkeypatch.setattr(screencast, "Encoder", lambda *_a, **_kw: _FakeEnc())
+    monkeypatch.setattr(screencast, "CameraFeed", lambda: None)
+    monkeypatch.setattr(screencast, "CameraMover", lambda _w: None)
+    sdf = tmp_path / "w.sdf"
+    sdf.write_text("<sdf/>", encoding="utf-8")
+    with pytest.raises(ValueError, match="period_s"):
+        rw.ScreencastRecorder(
+            sdf, {"media_dir": str(tmp_path), "file_name": "x.webm", "period_s": -1.0}
+        )
+    assert rec_events == [("abort", 1)]

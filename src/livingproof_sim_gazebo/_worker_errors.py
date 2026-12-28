@@ -513,6 +513,22 @@ def signal_process_group(proc: Any, sig: int, *, fallback_kill: bool = False) ->
     return False
 
 
+def strip_split_utf8_prefix(prefix_bytes: bytes, tail_bytes: bytes) -> bytes:
+    """Drop leading continuation bytes of a valid UTF-8 sequence split before tail_bytes."""
+    if not prefix_bytes or not tail_bytes:
+        return tail_bytes
+    max_back = min(3, len(prefix_bytes))
+    for back in range(1, max_back + 1):
+        for rem in range(1, min(4 - back, len(tail_bytes)) + 1):
+            try:
+                decoded = (prefix_bytes[-back:] + tail_bytes[:rem]).decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if len(decoded) == 1:
+                return tail_bytes[rem:]
+    return tail_bytes
+
+
 def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> str:
     """Read at most ``max_bytes`` from the end of regular file ``path`` and return last ``limit`` chars."""
     if type(max_bytes) is not int or type(limit) is not int:
@@ -533,7 +549,10 @@ def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> s
         with fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
-            fh.seek(max(0, size - max_bytes), os.SEEK_SET)
+            start = max(0, size - max_bytes)
+            prefix_start = max(0, start - 3)
+            fh.seek(prefix_start, os.SEEK_SET)
+            prefix = fh.read(start - prefix_start)
             data = fh.read(max_bytes)
     except OSError:
         return ""
@@ -541,6 +560,8 @@ def read_tail_text(path: Path, *, max_bytes: int = 4096, limit: int = 1000) -> s
         if owned:
             with suppress(OSError):
                 os.close(fd)
+    if prefix:
+        data = strip_split_utf8_prefix(prefix, data)
     return data.decode("utf-8", errors="replace")[-limit:]
 
 

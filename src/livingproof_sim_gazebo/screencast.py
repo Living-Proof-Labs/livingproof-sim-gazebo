@@ -420,7 +420,8 @@ class Encoder:
         try:
             if _SUPPORTS_DIR_FD:
                 dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
-                self._dir_fd = os.open(directory, dir_flags)
+                with mask_stop_signals():
+                    self._dir_fd = os.open(directory, dir_flags)
                 dir_st = os.fstat(self._dir_fd)
                 dir_stat = (dir_st.st_dev, dir_st.st_ino)
                 dir_lstat = os.lstat(directory)
@@ -492,25 +493,28 @@ class Encoder:
             self._partial = Path(raw_partial)
             self._partial_stat = (st.st_dev, st.st_ino)
             self._owns_partial = True
-            self._partial_fh = os.fdopen(fd, "w+b")
-            fd = None
+            with mask_stop_signals():
+                self._partial_fh = os.fdopen(fd, "w+b")
+                fd = None
         except BaseException:
-            if fd is not None:
-                with suppress(OSError):
-                    os.close(fd)
-            self._close_partial_fh()
-            if self._owns_partial:
-                with suppress(OSError):
-                    self._unlink_owned_partial()
-            elif partial_name is not None and self._dir_fd is not None:
-                with suppress(OSError):
-                    os.unlink(partial_name, dir_fd=self._dir_fd)
-            elif raw_partial is not None:
-                with suppress(OSError):
-                    if self._directory_matches_pinned():
-                        os.unlink(raw_partial)
-            self._clear_partial()
-            self._close_dir_fd()
+            with mask_stop_signals():
+                if self._partial_fh is not None:
+                    self._close_partial_fh()
+                elif fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
+                if self._owns_partial:
+                    with suppress(OSError):
+                        self._unlink_owned_partial()
+                elif partial_name is not None and self._dir_fd is not None:
+                    with suppress(OSError):
+                        os.unlink(partial_name, dir_fd=self._dir_fd)
+                elif raw_partial is not None:
+                    with suppress(OSError):
+                        if self._directory_matches_pinned():
+                            os.unlink(raw_partial)
+                self._clear_partial()
+                self._close_dir_fd()
             raise
         try:
             self._container = av.open(self._partial_fh, mode="w", format="webm")

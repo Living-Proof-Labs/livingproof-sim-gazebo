@@ -23869,3 +23869,146 @@ def test_validation_single_read_and_lying_dict_subclasses():
     }
     with pytest.raises(realization.Unsupported, match="traversals in world format"):
         realization.supported(world_01_trav, ext_01)
+
+
+def test_units_single_read_iter_bypass_and_symmetric_end_cap_upper_bound():
+    base_world = {
+        "id": "valid-world",
+        "content_version": "0.1.0",
+        "format": "livingproof-world/0.4",
+        "units": "m",
+        "dimensions": {"wall_height": 2.0, "clear_width": 2.0},
+        "geometry": [
+            {
+                "name": "floor",
+                "type": "box",
+                "role": "floor",
+                "centre": [0.0, 0.0, -0.05],
+                "size": [4.0, 4.0, 0.1],
+            }
+        ],
+        "places": [
+            {
+                "name": "s1",
+                "type": "segment",
+                "points": [[-1.0, -0.5, 0.0], [-1.0, 0.5, 0.0]],
+                "reference": [-1.0, 0.0, 0.0],
+            },
+            {
+                "name": "s2",
+                "type": "segment",
+                "points": [[1.0, -0.5, 0.0], [1.0, 0.5, 0.0]],
+                "reference": [1.0, 0.0, 0.0],
+            },
+            {"name": "p1", "type": "pose", "position": [0.0, 0.0, 0.0], "yaw_deg": 0.0},
+            {
+                "name": "r1",
+                "type": "polyline",
+                "points": [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            },
+        ],
+        "boundaries": {
+            "vertices": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            "edges": [
+                {"name": "e0", "kind": "wall"},
+                {"name": "e1", "kind": "wall"},
+                {"name": "e2", "kind": "floor-edge"},
+            ],
+        },
+        "traversals": [
+            {"name": "t1", "from": "s1", "start": "p1", "route": "r1", "finish": "s2"}
+        ],
+    }
+    ext = {
+        **copy.deepcopy(realization.DEFAULT_REALIZATION_SETTINGS),
+        "world_id": "valid-world",
+        "world_version": "0.1.0",
+        "world_format": "livingproof-world/0.4",
+    }
+
+    # 1. world.get("units") is read once so the error names the rejected value.
+    class _FlipGetDict(dict):
+        def __init__(self, data, flips):
+            super().__init__(data)
+            self._flips = {k: list(v) for k, v in flips.items()}
+
+        def get(self, key, default=None):
+            if self._flips.get(key):
+                return self._flips[key].pop(0)
+            return super().get(key, default)
+
+    bad_units = _FlipGetDict(base_world, {"units": ["ft", "m"]})
+    with pytest.raises(realization.Unsupported, match="units 'ft'"):
+        realization.supported(bad_units, ext)
+
+    # 2. Duplicate/hidden __iter__/__len__ keys cannot bypass _boundaries_problem or _traversals_problem.
+    class _DupIterDict(dict):
+        def __init__(self, data, fake_keys):
+            super().__init__(data)
+            self._fake_keys = list(fake_keys)
+
+        def __len__(self):
+            return len(self._fake_keys)
+
+        def __iter__(self):
+            return iter(self._fake_keys)
+
+    class _HideIterDict(dict):
+        def __init__(self, data, hidden):
+            super().__init__(data)
+            self._hidden = hidden
+
+        def __len__(self):
+            return len(dict.keys(self)) - 1
+
+        def __iter__(self):
+            return (k for k in dict.__iter__(self) if k != self._hidden)
+
+    dup_edge = copy.deepcopy(base_world)
+    dup_edge["boundaries"]["edges"][0] = _DupIterDict(
+        {"name": "e0", "kind": "wall", "evil": 123}, ["name", "name"]
+    )
+    with pytest.raises(realization.Unsupported, match="exactly name and kind"):
+        realization.supported(dup_edge, ext)
+
+    hide_edge = copy.deepcopy(base_world)
+    hide_edge["boundaries"]["edges"][0] = _HideIterDict(
+        {"name": "e0", "kind": "wall", "evil": 123}, "evil"
+    )
+    with pytest.raises(realization.Unsupported, match="exactly name and kind"):
+        realization.supported(hide_edge, ext)
+
+    dup_trav = copy.deepcopy(base_world)
+    dup_trav["traversals"][0] = _DupIterDict(
+        {**dup_trav["traversals"][0], "evil": 123}, ["name"] * 5
+    )
+    with pytest.raises(realization.Unsupported, match="must have exactly"):
+        realization.supported(dup_trav, ext)
+
+    hide_trav = copy.deepcopy(base_world)
+    hide_trav["traversals"][0] = _HideIterDict(
+        {**hide_trav["traversals"][0], "evil": 123}, "evil"
+    )
+    with pytest.raises(realization.Unsupported, match="must have exactly"):
+        realization.supported(hide_trav, ext)
+
+    # 3. Exposed high end-cap upper bound scales symmetrically with gap_tol at large offsets.
+    t = math.radians(45.0)
+    cx = 1e12
+    far_ramp = {
+        "name": "thin-far-outer",
+        "type": "box",
+        "role": "ramp",
+        "centre": [cx, 0.0, 5.0],
+        "size": [2.0, 1.0, 0.001],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    high_bottom_x = cx + math.cos(t) + 0.0005 * math.sin(t)
+    hz = 5.0 + math.sin(t) + 0.0005 * math.cos(t)
+    pt_outer = [high_bottom_x, 0.0, hz - 0.0005]
+    snapped_outer, normal_outer = realization._surface_pose_and_normal_at(
+        pt_outer, [far_ramp], 0.1
+    )
+    assert snapped_outer == pytest.approx([high_bottom_x, 0.0, hz], abs=1e-12)
+    assert normal_outer == (0.0, 0.0, 1.0)

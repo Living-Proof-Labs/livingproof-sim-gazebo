@@ -4243,3 +4243,69 @@ def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
     )
     assert cli.main() == 0
     assert out_json.exists()
+
+
+def test_read_tail_text_utf8_split_probe_double_signal_and_render_exit_stack(
+    tmp_path, monkeypatch
+):
+    import signal
+    import sys
+
+    import pytest
+
+    from livingproof_sim_gazebo import cli, render
+    from livingproof_sim_gazebo._worker_errors import read_tail_text
+
+    # 1. read_tail_text strips split UTF-8 continuation bytes when limit == max_bytes.
+    p1 = tmp_path / "tail1.log"
+    p1.write_bytes("é".encode() + b"a" * 1999)
+    t1 = read_tail_text(p1, max_bytes=2000, limit=2000)
+    assert not t1.startswith("\ufffd")
+    assert t1 == "a" * 1999
+
+    p2 = tmp_path / "tail2.log"
+    p2.write_bytes("é".encode() + b"b" * 65535)
+    t2 = read_tail_text(p2, max_bytes=65536, limit=65536)
+    assert not t2.startswith("\ufffd")
+    assert t2 == "b" * 65535
+
+    # 2. _probe_identity does not leak KeyboardInterrupt if SIGTERM arrives during unwinding.
+    installed_sigterm = {}
+    real_signal = signal.signal
+
+    def _capture_signal(sig, handler):
+        prev = real_signal(sig, handler)
+        if sig == signal.SIGTERM and callable(handler):
+            installed_sigterm["fn"] = handler
+        return prev
+
+    def _interrupt_and_sigterm(_timeout):
+        try:
+            raise KeyboardInterrupt(2)
+        finally:
+            if "fn" in installed_sigterm:
+                installed_sigterm["fn"](signal.SIGTERM, None)
+
+    monkeypatch.setattr(cli.signal, "signal", _capture_signal)
+    monkeypatch.setattr(cli, "identity", _interrupt_and_sigterm)
+    monkeypatch.setattr(sys, "argv", ["livingproof-sim-gazebo", "--version"])
+    rc = cli.main()
+    assert rc in (130, 143)
+
+    # 3. render.capture() closes server.log via ExitStack if os.devnull open raises BaseException.
+    opened = []
+    real_path_open = render.Path.open
+
+    def _track_open(self_path, *args, **kwargs):
+        if str(self_path) == render.os.devnull:
+            raise KeyboardInterrupt("null open interrupted")
+        fh = real_path_open(self_path, *args, **kwargs)
+        if self_path.name == "server.log":
+            opened.append(fh)
+        return fh
+
+    monkeypatch.setattr(render.Path, "open", _track_open)
+    with pytest.raises(KeyboardInterrupt, match="null open interrupted"):
+        render.capture(tmp_path / "out.png", float("inf"))
+    assert len(opened) == 1
+    assert opened[0].closed

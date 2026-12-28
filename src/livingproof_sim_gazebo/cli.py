@@ -26,6 +26,7 @@ from livingproof_sim_gazebo._worker_errors import (
     read_tail_text,
     signal_process_group,
     strict_json_loads,
+    strip_split_utf8_prefix,
     write_atomic_bytes,
 )
 from livingproof_sim_gazebo._worker_errors import (
@@ -200,13 +201,15 @@ def main():
 
     def _probe_identity(timeout: float) -> tuple[dict[str, str] | None, int]:
         terminated = False
+        unwinding = False
         prev_sigterm = None
         installed = False
 
         def _handle_sigterm(number, _frame):
             nonlocal terminated
             terminated = True
-            raise KeyboardInterrupt(number)
+            if not unwinding:
+                raise KeyboardInterrupt(number)
 
         try:
             try:
@@ -240,20 +243,9 @@ def main():
                     tail_bytes = raw_bytes[-512:]
                     if len(raw_bytes) > 512:
                         start = len(raw_bytes) - 512
-                        for back in range(1, min(3, start) + 1):
-                            for rem in range(1, min(4 - back, len(tail_bytes)) + 1):
-                                try:
-                                    decoded = raw_bytes[
-                                        start - back : start + rem
-                                    ].decode("utf-8")
-                                except UnicodeDecodeError:
-                                    continue
-                                if len(decoded) == 1:
-                                    tail_bytes = tail_bytes[rem:]
-                                    break
-                            else:
-                                continue
-                            break
+                        tail_bytes = strip_split_utf8_prefix(
+                            raw_bytes[max(0, start - 3) : start], tail_bytes
+                        )
                     stderr_tail = tail_bytes.decode("utf-8", errors="replace").strip()
                 elif isinstance(stderr_raw, str):
                     stderr_tail = stderr_raw[-512:].strip()
@@ -274,8 +266,10 @@ def main():
                 )
                 return None, 2
         except KeyboardInterrupt:
+            unwinding = True
             return None, 143 if terminated else 130
         finally:
+            unwinding = True
             if installed:
                 with mask_stop_signals():
                     signal.signal(signal.SIGTERM, prev_sigterm)
