@@ -23208,6 +23208,127 @@ def test_exposed_high_end_cap_exact_int_corners_and_span_overflow():
         )
         assert beyond_start[2] == pytest.approx(beyond_pt[2] + radius, abs=1e-9)
 
+        # Boundary cases: exact high_z (dz_high == 0.0) and outer cap edge (gap == thickness * abs(sin_t)).
+        edge_pt = [pt[0], pt[1], high_z]
+        edge_pt[axis_idx] = float(ramp["centre"][axis_idx]) + (
+            high_top_along + sign * thickness * abs(sin_t)
+        )
+        edge_start = realization.probe_start(
+            {
+                "geometry": [ramp],
+                "places": [{"name": "p", "type": "pose", "position": edge_pt}],
+            },
+            ext,
+            start="p",
+        )
+        assert edge_start[2] == pytest.approx(high_z + radius, abs=1e-9), rel_path
+        assert (
+            realization.point_box_signed_distance(tuple(edge_start), prim)
+            >= radius - 1e-9
+        ), rel_path
+
+    # Dead zone where in_local_face is True (perpendicular projection hits hx) yet dist > 1e-3.
+    steep_45 = {
+        "name": "s45",
+        "type": "box",
+        "role": "ramp",
+        "centre": [0.0, 0.0, 0.5],
+        "size": [1.0, 1.0, 0.1],
+        "axis": "x",
+        "pitch_deg": 45.0,
+    }
+    for ramp_obj, gap, dz_high in (
+        (
+            next(
+                g
+                for g in json.loads(
+                    (fixtures / "released/ramp-industrial/0.1.0/world.json").read_text(
+                        encoding="utf-8"
+                    )
+                )["geometry"]
+                if realization.is_pitched_ramp(g)
+            ),
+            8.0e-5,
+            0.000999,
+        ),
+        (
+            next(
+                g
+                for g in json.loads(
+                    (fixtures / "ramp-decline.json").read_text(encoding="utf-8")
+                )["geometry"]
+                if realization.is_pitched_ramp(g)
+            ),
+            8.0e-5,
+            0.000999,
+        ),
+        (steep_45, 5.0e-4, 0.001),
+    ):
+        prim = realization.geometry_primitives([ramp_obj])[0]
+        axis_idx = realization._axis_index(ramp_obj)
+        length, _, thickness = (float(v) for v in ramp_obj["size"])
+        theta = math.radians(float(ramp_obj["pitch_deg"]))
+        cos_t, sin_t = math.cos(theta), math.sin(theta)
+        sign = 1.0 if sin_t >= 0.0 else -1.0
+        high_top_along = sign * 0.5 * length * cos_t - 0.5 * thickness * sin_t
+        high_z = (
+            float(ramp_obj["centre"][2])
+            + 0.5 * length * abs(sin_t)
+            + 0.5 * thickness * cos_t
+        )
+        dz_pt = [
+            float(ramp_obj["centre"][0]),
+            float(ramp_obj["centre"][1]),
+            high_z - dz_high,
+        ]
+        dz_pt[axis_idx] = float(ramp_obj["centre"][axis_idx]) + (
+            high_top_along + sign * gap
+        )
+        dz_start = realization.probe_start(
+            {
+                "geometry": [ramp_obj],
+                "places": [{"name": "p", "type": "pose", "position": dz_pt}],
+            },
+            ext,
+            start="p",
+        )
+        assert dz_start[2] == pytest.approx(high_z + radius, abs=1e-9), (
+            ramp_obj["name"],
+            gap,
+            dz_high,
+        )
+        assert (
+            realization.point_box_signed_distance(tuple(dz_start), prim)
+            >= radius - 1e-9
+        ), (ramp_obj["name"], gap, dz_high)
+
+    # Non-exact numeric types in the exact-rational fallback must not raise AssertionError.
+    from decimal import Decimal
+    from fractions import Fraction
+
+    class _SubInt(int):
+        pass
+
+    class _SubFloat(float):
+        pass
+
+    for geom_override in (
+        {"centre": [_SubInt(2**53 + 1), 0, 2], "size": [2, 1, 1]},
+        {"centre": [_SubFloat(1e7), 0, 2], "size": [2, 1, 1]},
+        {"centre": [1e7, 0, 2], "size": [Decimal("1e7"), 1, 1]},
+        {"centre": [1e7, 0, 2], "size": [Fraction(10**7, 1), 1, 1]},
+        {"centre": [1e7, 0, 2], "size": [True, 1, 1]},
+    ):
+        g = {
+            "name": "nonexact",
+            "type": "box",
+            "role": "ramp",
+            "axis": "x",
+            "pitch_deg": 10.0,
+            **geom_override,
+        }
+        assert len(realization.pitched_ramp_corners(g)) == 8
+
     big_ramp = {
         "name": "pi",
         "type": "box",

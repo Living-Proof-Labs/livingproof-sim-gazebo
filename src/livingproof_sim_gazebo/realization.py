@@ -1179,14 +1179,15 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
     )
     c = (float(centre[0]), float(centre[1]), float(centre[2]))
     all_finite = all(math.isfinite(v) for v in (*local_size, *quat, *c))
-    has_large_exact_int = any(
-        type(v) is int and abs(v) > (1 << 53) for v in (*raw_size, *centre)
-    )
 
     def _exact_corners() -> list[tuple[float, float, float]]:
-        corners_exact = _pitched_ramp_corners_exact(
-            local_size_exact, quat, (centre[0], centre[1], centre[2])
+        norm_size = [v if type(v) is int else float(v) for v in local_size_exact]
+        norm_centre = (
+            centre[0] if type(centre[0]) is int else float(centre[0]),
+            centre[1] if type(centre[1]) is int else float(centre[1]),
+            centre[2] if type(centre[2]) is int else float(centre[2]),
         )
+        corners_exact = _pitched_ramp_corners_exact(norm_size, quat, norm_centre)
         assert corners_exact is not None
         return [
             (
@@ -1198,13 +1199,11 @@ def pitched_ramp_corners(geometry: dict) -> list[tuple[float, float, float]]:
         ]
 
     if all_finite and (
-        has_large_exact_int
-        or any(2.0 * (0.5 * v) != v for v in local_size)
+        any(2.0 * (0.5 * v) != v for v in local_size)
         or _has_subnormal((*local_size, *c))
         or any(abs(v) > 1e6 for v in (*local_size, *c))
     ):
         return _exact_corners()
-    axis_idx = _axis_index(geometry)
     hx, hy, hz = (0.5 * v for v in local_size)
     plane_scale = max(abs(hy if axis_idx == 1 else hx), abs(hz))
     corners: list[tuple[float, float, float]] = []
@@ -3904,7 +3903,26 @@ def _surface_pose_and_normal_at(
                         if abs(proj_x) <= hx + _EPS and abs(proj_y) <= hy + _EPS:
                             in_local_face = True
                             vertical_snap_dz = max(0.0, dz_to_top)
-            if not in_local_face:
+            matched_ramp = False
+            if in_local_face:
+                dist = abs(rel[2] - hz)
+                if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
+                    normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
+                    if normal[2] < 0.0:
+                        normal = (-normal[0], -normal[1], -normal[2])
+                        snap_offset = (0.0, 0.0, 0.0)
+                    elif vertical_snap_dz is not None:
+                        snap_offset = (0.0, 0.0, vertical_snap_dz)
+                    else:
+                        lift = max(0.0, hz - rel[2])
+                        snap_offset = (
+                            lift * normal[0],
+                            lift * normal[1],
+                            lift * normal[2],
+                        )
+                    candidates.append((dist, snap_offset, normal))
+                    matched_ramp = True
+            if not matched_ramp:
                 axis_idx = _axis_index(item)
                 cross_idx = 1 - axis_idx
                 length, width, thickness = (float(v) for v in item["size"])
@@ -3933,23 +3951,6 @@ def _surface_pose_and_normal_at(
                                 flat_snap_z = max(flat_snap_z, high_z)
                             elif flat_dist is None or abs(dz_high) < flat_dist:
                                 flat_dist = abs(dz_high)
-                continue
-            dist = abs(rel[2] - hz)
-            if dist <= 1e-3 and _local_z_is_positive(point, centre, quat, rel):
-                normal = _quat_rotate(quat, (0.0, 0.0, 1.0))
-                if normal[2] < 0.0:
-                    normal = (-normal[0], -normal[1], -normal[2])
-                    snap_offset = (0.0, 0.0, 0.0)
-                elif vertical_snap_dz is not None:
-                    snap_offset = (0.0, 0.0, vertical_snap_dz)
-                else:
-                    lift = max(0.0, hz - rel[2])
-                    snap_offset = (
-                        lift * normal[0],
-                        lift * normal[1],
-                        lift * normal[2],
-                    )
-                candidates.append((dist, snap_offset, normal))
         else:
             if item.get("role") not in ("floor", "step", "ramp"):
                 continue

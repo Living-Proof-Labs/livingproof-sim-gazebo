@@ -3473,6 +3473,7 @@ def test_cli_timeout_stderr_worker_hints_and_punctuation(tmp_path, monkeypatch, 
     assert "Gazebo worker failed (exit 1)." in err
     assert ": \n" not in err
     assert "Install Gazebo Harmonic" not in err
+    assert "stderr above" not in err
 
     # Signal termination names the signal.
     monkeypatch.setattr(
@@ -3482,6 +3483,7 @@ def test_cli_timeout_stderr_worker_hints_and_punctuation(tmp_path, monkeypatch, 
     err = capsys.readouterr().err
     assert "Gazebo worker failed (exit -9)." in err
     assert "terminated by signal 9" in err
+    assert "stderr above" not in err
 
     # pre_kill_rc negative signal with stderr text.
     def _popen_sig_pre_kill(_cmd, **kwargs):

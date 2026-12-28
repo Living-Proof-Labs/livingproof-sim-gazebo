@@ -4152,7 +4152,6 @@ def test_install_reuses_validated_world_snapshot():
         return ext
 
     sim_ext = sim_mod.GazeboSimulator()
-    orig_attr = sim_mod.realization.accept
     sim_mod.realization.accept = _spy_accept
     try:
         sim_ext.setup(
@@ -4163,7 +4162,7 @@ def test_install_reuses_validated_world_snapshot():
             }
         )
     finally:
-        sim_mod.realization.accept = orig_attr
+        sim_mod.realization.accept = orig_accept
     returned_ext["ext"]["probe"]["radius"] = 999.0
     assert sim_ext._extension["probe"]["radius"] == sim_ext._radius
     assert sim_ext._extension["probe"]["radius"] != 999.0

@@ -335,10 +335,11 @@ for `axis: "y"`, except when vertical projection onto the top plane within the
 `1e-3 + 1e-12` m tolerance band lands inside that face so rounded poses near a
 pitched ramp's low or high top corner stay matched — snapping downward-rounded
 low corners vertically while leaving upward-rounded high corners unprojected —
-or when the pose lies over a pitched ramp's exposed high end cap within
-`thickness * sin(|pitch_deg|)` past the high top corner and within
-`1e-3 + 1e-12` m of the high top edge height, which snaps straight up to that
-edge height with `+z` normal), and
+or when the pose lies over a pitched ramp's exposed high end cap (within
+`thickness * sin(|pitch_deg|) + 1e-6` m past the high top corner, within
+`width / 2 + 1e-6` m across, and within `1e-3 + 1e-12` m of the high top edge
+height — snapping downward-rounded poses straight up to that edge height with
+`+z` normal while leaving at-or-above poses unprojected with `+z` normal), and
 flat-to-ramp junctions where the point touches a flat top within `1e-6` m or
 is at least as close within `1e-6` m as to the nearest pitched ramp,
 ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops

@@ -472,18 +472,34 @@ def main():
             file=sys.stderr,
         )
         return 124
+
+    def _format_worker_failure(rc: int, stderr_text: str) -> str:
+        detail = f": {stderr_text}" if stderr_text else "."
+        if rc < 0:
+            if stderr_text:
+                hint = (
+                    f"The worker was terminated by signal {-rc}. "
+                    "Check available memory and stderr above, then retry."
+                )
+            else:
+                hint = (
+                    f"The worker was terminated by signal {-rc}. "
+                    "Check available memory and retry."
+                )
+        elif stderr_text:
+            hint = (
+                "Check Gazebo stderr above and verify Gazebo Sim 8 and its "
+                "Python bindings are working, then retry."
+            )
+        else:
+            hint = (
+                "Verify Gazebo Sim 8 and its Python bindings are working, then retry."
+            )
+        return f"Gazebo worker failed (exit {rc}){detail}\n{hint}"
+
     if bad_output_exc is not None:
         if pre_kill_rc:
-            detail = f": {stderr_tail}" if stderr_tail else "."
-            hint = (
-                f"The worker was terminated by signal {-pre_kill_rc}. Check available memory and stderr above, then retry."
-                if pre_kill_rc < 0
-                else "Check Gazebo stderr above and verify Gazebo Sim 8 and its Python bindings are working, then retry."
-            )
-            print(
-                f"Gazebo worker failed (exit {pre_kill_rc}){detail}\n{hint}",
-                file=sys.stderr,
-            )
+            print(_format_worker_failure(pre_kill_rc, stderr_tail), file=sys.stderr)
         else:
             hint = (
                 "Re-run with fewer --steps and retry."
@@ -497,16 +513,7 @@ def main():
             )
         return 2
     if process.returncode:
-        detail = f": {stderr_tail}" if stderr_tail else "."
-        hint = (
-            f"The worker was terminated by signal {-process.returncode}. Check available memory and stderr above, then retry."
-            if process.returncode < 0
-            else "Check Gazebo stderr above and verify Gazebo Sim 8 and its Python bindings are working, then retry."
-        )
-        print(
-            f"Gazebo worker failed (exit {process.returncode}){detail}\n{hint}",
-            file=sys.stderr,
-        )
+        print(_format_worker_failure(process.returncode, stderr_tail), file=sys.stderr)
         return 2
     lines = [line for line in _split_ascii_lines(stdout) if line.strip(" \t")]
     if not lines:
