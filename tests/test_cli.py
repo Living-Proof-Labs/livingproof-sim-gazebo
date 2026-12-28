@@ -3996,6 +3996,20 @@ def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
     assert "TAIL_MARKER" in long_err
     assert "x" * 600 not in long_err
 
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(
+                1, ["gz", "sim", "--version"], output=b"", stderr=b"." * 600
+            )
+        ),
+    )
+    assert cli.main() == 2
+    dot_err = capsys.readouterr().err
+    assert ": ." not in dot_err
+    assert ".." not in dot_err
+
     # 2. Empty or whitespace-only version stdout raises clear ValueError (no IndexError).
     for raw_stdout in (b"", b"   \n"):
         monkeypatch.setattr(
@@ -4070,10 +4084,7 @@ def test_identity_stderr_empty_stdout_render_partition_and_none_signal_handler(
         returncode = 0
 
         def communicate(self, timeout=None):
-            return (
-                b'{"steps": 1, "trajectory": [{"step": 1, "z_m": 1.0}]}\n',
-                b"",
-            )
+            return _valid_evidence_json(1).encode("utf-8"), b""
 
     monkeypatch.setattr(cli.subprocess, "Popen", lambda *_a, **_kw: _OkProc())
     out_json = tmp_path / "out.json"

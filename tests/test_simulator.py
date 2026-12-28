@@ -4386,12 +4386,20 @@ def test_robot_control_falsy_non_mappings_and_mapping_snapshots(
         with pytest.raises(TypeError, match="mapping of actuator targets"):
             sim.run_with_robot({"name": "bad", "steps": 1}, bad_robot)
 
-    # Falsy non-mapping trial command raises TypeError instead of coercing to {}.
+    # Falsy non-mapping trial command is rejected by validate_trial() (and by the
+    # defensive isinstance guard when validate_trial() is bypassed).
     for bad_cmd in (False, 0, "", []):
-        with pytest.raises(TypeError, match="trial 'command' must be a mapping"):
+        with pytest.raises(ContractValidationError):
             sim.run_with_robot(
                 {"name": "bad-cmd", "steps": 1, "command": bad_cmd}, none_robot
             )
+    with monkeypatch.context() as mp:
+        mp.setattr("livingproof_sim_gazebo.simulator.validate_trial", lambda _t: None)
+        for bad_cmd in (False, 0, "", []):
+            with pytest.raises(TypeError, match="trial 'command' must be a mapping"):
+                sim.run_with_robot(
+                    {"name": "bad-cmd", "steps": 1, "command": bad_cmd}, none_robot
+                )
 
     # Mutating Mapping returned from robot.control() cannot bypass validate_targets().
     valid_act = minimal_robot_model["actuators"][0]["name"]
@@ -4403,7 +4411,7 @@ def test_robot_control_falsy_non_mappings_and_mapping_snapshots(
             self._reads = 0
 
         def _active(self):
-            # dict(returned) reads items() once; validate_targets() would read again.
+            # dict(returned) calls __iter__ and __getitem__ once; a second pass sees _second.
             self._reads += 1
             return self._first if self._reads == 1 else self._second
 
@@ -4431,16 +4439,11 @@ def test_robot_control_falsy_non_mappings_and_mapping_snapshots(
     with pytest.raises(ContractValidationError):
         sim.run_with_robot({"name": "flip-bad", "steps": 1}, bad_flip_robot)
 
-    # Mutable Mapping for trial is snapshotted once before validate_trial().
+    # Mutable Mapping for trial is snapshotted via dict(trial) before .get("steps").
     class _FlipTrial(dict):
-        def __init__(self, data):
-            super().__init__(data)
-            self._got = 0
-
         def get(self, key, default=None):
             if key == "steps":
-                self._got += 1
-                return -1 if self._got > 1 else super().get(key, default)
+                return -1
             return super().get(key, default)
 
     assert (

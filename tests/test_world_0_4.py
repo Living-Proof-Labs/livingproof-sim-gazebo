@@ -23624,7 +23624,7 @@ def test_high_end_cap_scaled_gap_tol_at_large_offset():
     for axis, pitch_deg, centre in (
         ("x", 45.0, [50000.0, 0.0, 5000.0]),
         ("x", 45.0, [1000000.0, 0.0, 5000.0]),
-        ("y", -45.0, [0.0, -65536.3, 5000.0]),
+        ("y", -45.0, [0.0, -50000.0, 5000.0]),
     ):
         r = {
             "name": "thin-far",

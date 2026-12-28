@@ -3913,11 +3913,11 @@ def _surface_pose_and_normal_at(
     perpendicular ``1e-3`` m band, that sloped-face snap takes precedence over
     the end-cap branch. Otherwise, poses over a pitched ramp's exposed high end
     cap (at or past the high top corner, from ``-gap_tol`` where ``gap_tol``
-    scales ``1e-12`` m up with ``8 * sys.float_info.epsilon`` times coordinate
-    magnitude for float rounding up to ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m,
-    on or above the ramp's bottom
-    face ``rel[2] >= -hz - 1e-6``, and within ``1e-3 + 1e-12`` m of the
-    high top edge height, matching ``livingproof-worlds``) snap straight up to
+    scales ``1e-12`` m up with ``8 * sys.float_info.epsilon`` times
+    ``max(1.0, |centre[axis]|, |base[axis]|, |high_top_along|)`` for float
+    rounding up to ``thickness * sin(|pitch_deg|) + 1e-6 + 1e-12`` m, on or
+    above the ramp's bottom face ``rel[2] >= -hz - 1e-6``, and within
+    ``1e-3 + 1e-12`` m of the high top edge height, matching ``livingproof-worlds``) snap straight up to
     that edge height with ``+z`` normal when below the edge; poses strictly
     above the edge do not override another pitched ramp's snap and return
     ``(point, +z)`` only when no pitched ramp matches. Tied pitched-ramp seams

@@ -245,8 +245,9 @@ def main():
                     stderr_tail = stderr_raw[-512:].strip()
                 else:
                     stderr_tail = ""
+                stderr_tail = stderr_tail.rstrip(".").strip()
                 if stderr_tail:
-                    detail = f"{detail}: {stderr_tail}".rstrip(".")
+                    detail = f"{detail}: {stderr_tail}"
                 print(
                     f"Gazebo Harmonic is unavailable: {detail}. Install Gazebo Sim 8 and retry.",
                     file=sys.stderr,
