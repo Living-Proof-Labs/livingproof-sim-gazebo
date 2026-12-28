@@ -16830,8 +16830,8 @@ def test_world_worker_transport_isolation_and_run_guards(
             if isinstance(ret, list):
                 ret = ret[min(self.calls - 1, len(ret) - 1)]
             if server_cfg["swallow"]:
-                callbacks["pre"](_Info(3), None)
-                callbacks["post"](_Info(3), None)
+                callbacks["pre"](_Info(2 + self.calls), None)
+                callbacks["post"](_Info(2 + self.calls), None)
             elif ret is not False:
                 for i in range(1, _steps + 1):
                     callbacks["pre"](_Info(i - 1), None)
@@ -20621,3 +20621,383 @@ def test_world_worker_unsubscribe_and_monotonic_iterations(
                 setattr(pkg, attr, prev_attr)
             elif hasattr(pkg, attr):
                 delattr(pkg, attr)
+
+
+def test_reset_main_rejects_partial_drive_and_bad_iterations(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """reset_main() rejects early drive return and non-monotonic phase iterations."""
+    import importlib
+    import sys
+    import types
+
+    import livingproof_sim_gazebo as pkg
+
+    callbacks: dict = {}
+    server_plan: dict = {"before_iters": [1, 2, 3, 4, 5], "drive_iters": [1, 2]}
+
+    class _Vec:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def x(self):
+            return self._xyz[0]
+
+        def y(self):
+            return self._xyz[1]
+
+        def z(self):
+            return self._xyz[2]
+
+    class _Pose:
+        def __init__(self, xyz):
+            self._xyz = xyz
+
+        def pos(self):
+            return _Vec(self._xyz)
+
+    class _Link:
+        def __init__(self, _ent):
+            pass
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def world_pose(self, _ecm):
+            return _Pose((1.25, 0.0, 0.1))
+
+    class _Joint:
+        def __init__(self, _ent):
+            pass
+
+        def set_velocity(self, _ecm, _vel):
+            pass
+
+    class _Model:
+        def __init__(self, _ent):
+            pass
+
+        def link_by_name(self, _ecm, name):
+            return name
+
+        def joint_by_name(self, _ecm, name):
+            return name
+
+    class _World:
+        def __init__(self, _ent):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return name
+
+    class _Info:
+        def __init__(self, iterations, paused=False):
+            self.iterations = iterations
+            self.paused = paused
+
+    class _Server:
+        def run(self, _blocking, steps, _paused):
+            key = "before_iters" if steps == 5 else "drive_iters"
+            for entry in server_plan[key]:
+                it, paused = entry if isinstance(entry, tuple) else (entry, False)
+                if "pre" in callbacks:
+                    callbacks["pre"](_Info(it, paused=paused), None)
+                if "post" in callbacks:
+                    callbacks["post"](_Info(it, paused=paused), None)
+            return True
+
+    class _Fixture:
+        def __init__(self, _sdf):
+            pass
+
+        def on_pre_update(self, cb):
+            callbacks["pre"] = cb
+
+        def on_post_update(self, cb):
+            callbacks["post"] = cb
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server()
+
+    class _Node:
+        def subscribe(self, _msg_type, _topic, _cb):
+            return True
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_msgs = types.ModuleType("gz.msgs10")
+    gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+    gz_contacts.Contacts = object
+    gz_sim8 = types.ModuleType("gz.sim8")
+    gz_sim8.Joint = _Joint
+    gz_sim8.Link = _Link
+    gz_sim8.Model = _Model
+    gz_sim8.TestFixture = _Fixture
+    gz_sim8.World = _World
+    gz_sim8.world_entity = lambda _ecm: 1
+    gz_transport = types.ModuleType("gz.transport13")
+    gz_transport.Node = _Node
+    for name, mod in (
+        ("gz", gz_mod),
+        ("gz.math7", gz_math),
+        ("gz.msgs10", gz_msgs),
+        ("gz.msgs10.contacts_pb2", gz_contacts),
+        ("gz.sim8", gz_sim8),
+        ("gz.transport13", gz_transport),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    prev_mod = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    had_attr = hasattr(pkg, "_world_worker")
+    prev_attr = getattr(pkg, "_world_worker", None)
+    try:
+        worker = importlib.import_module("livingproof_sim_gazebo._world_worker")
+        monkeypatch.setattr(
+            worker,
+            "read_back",
+            lambda *_a, **_kw: {"boxes": {}, "probe": [1.0, 0.0, 0.1]},
+        )
+        sdf_path = tmp_path / "world.sdf"
+        sdf_path.write_text("<sdf/>", encoding="utf-8")
+        scenario = {
+            "models": [],
+            "markers": [],
+            "dt": 0.01,
+            "reset": {"seconds": 0.02, "speed": 0.25},
+        }
+
+        # Happy path: cumulative drive iterations (6, 7) work just like restarted (1, 2).
+        callbacks.clear()
+        server_plan.update({"before_iters": [1, 2, 3, 4, 5], "drive_iters": [6, 7]})
+        worker.reset_main(sdf_path, scenario)
+        assert json.loads(capsys.readouterr().out)["moved_x"] == pytest.approx(0.25)
+
+        # Partial, empty, paused-only, and overrun drives fail when returning True.
+        for bad_drive, match in (
+            ([1], "expected 2 reset drive steps, got 1"),
+            ([], "expected 2 reset drive steps, got 0"),
+            ([(0, True), (0, True)], "expected 2 reset drive steps, got 0"),
+            ([1, 2, 3], "expected 2 reset drive steps, got 3"),
+        ):
+            callbacks.clear()
+            server_plan.update(
+                {"before_iters": [1, 2, 3, 4, 5], "drive_iters": bad_drive}
+            )
+            with pytest.raises(RuntimeError, match=match):
+                worker.reset_main(sdf_path, scenario)
+
+        # Non-monotonic / non-int / invalid cross-phase iterations fail clearly.
+        for phase_key, bad_iters, match in (
+            (
+                "before_iters",
+                [0, 1, 2, 3, 4],
+                "positive integer iteration in before phase",
+            ),
+            (
+                "before_iters",
+                [1, 1, 2, 3, 4],
+                "expected iteration 2 in before phase, got 1",
+            ),
+            (
+                "before_iters",
+                [1, 3, 4, 5, 6],
+                "expected iteration 2 in before phase, got 3",
+            ),
+            (
+                "before_iters",
+                [True, 2, 3, 4, 5],
+                "positive integer iteration in before phase",
+            ),
+            (
+                "before_iters",
+                [1.0, 2, 3, 4, 5],
+                "positive integer iteration in before phase",
+            ),
+            ("drive_iters", [0, 1], "positive integer iteration in drive phase"),
+            ("drive_iters", [1, 1], "expected iteration 2 in drive phase, got 1"),
+            ("drive_iters", [1, 3], "expected iteration 2 in drive phase, got 3"),
+            ("drive_iters", [True, 2], "positive integer iteration in drive phase"),
+            ("drive_iters", [3, 4], "expected iteration 1 or 6 in drive phase, got 3"),
+            (
+                "drive_iters",
+                [100, 101],
+                "expected iteration 1 or 6 in drive phase, got 100",
+            ),
+        ):
+            callbacks.clear()
+            server_plan.update({"before_iters": [1, 2, 3, 4, 5], "drive_iters": [1, 2]})
+            server_plan[phase_key] = bad_iters
+            with pytest.raises(RuntimeError, match=match):
+                worker.reset_main(sdf_path, scenario)
+    finally:
+        if prev_mod is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_mod
+        if had_attr:
+            pkg._world_worker = prev_attr
+        elif hasattr(pkg, "_world_worker"):
+            delattr(pkg, "_world_worker")
+
+
+def test_world_worker_ascii_lines_and_observe_payload_validation(monkeypatch) -> None:
+    """_worker() rejects Unicode line separators and observe() validates worker dicts."""
+
+    class _FakeProc:
+        def __init__(self, stdout: str):
+            self.returncode = 0
+            self._stdout = stdout
+
+        def communicate(self, timeout=None):
+            return self._stdout, ""
+
+    valid = json.dumps({"before": {}, "moved_x": 0.0})
+    for sep in (
+        "\u2028",
+        "\u2029",
+        "\x85",
+        "\x0b",
+        "\x0c",
+        "\x1c",
+        "\x1d",
+        "\x1e",
+        "\r",
+    ):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "Popen",
+            lambda *_a, _s=sep, **_kw: _FakeProc(f"garbage{_s}{valid}\n"),
+        )
+        with pytest.raises(RuntimeError, match="category=world_worker_invalid_json"):
+            realization._worker("<sdf/>", {"models": [], "markers": []})
+    for trailing in ("\x0b", "\x0c"):
+        monkeypatch.setattr(
+            realization.subprocess,
+            "Popen",
+            lambda *_a, _s=trailing, **_kw: _FakeProc(f"{valid}\n{_s}"),
+        )
+        with pytest.raises(RuntimeError, match="category=world_worker_invalid_json"):
+            realization._worker("<sdf/>", {"models": [], "markers": []})
+
+    # Normal CRLF/LF output with trailing blank lines still parses.
+    monkeypatch.setattr(
+        realization.subprocess,
+        "Popen",
+        lambda *_a, **_kw: _FakeProc(f"note\r\n{valid}\r\n  \t \r\n"),
+    )
+    assert realization._worker("<sdf/>", {"models": [], "markers": []}) == {
+        "before": {},
+        "moved_x": 0.0,
+    }
+
+    document, digest = _load_released_04("ramp-ada/0.1.0/world.json")
+    ext = realization.accept(
+        document,
+        sha256=digest,
+        world_id=document["id"],
+        content_version=document["content_version"],
+    )
+    for bad_pair, expected_calls in (
+        (({}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": [], "moved_x": 0.0}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": True}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": math.nan}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": math.inf}, {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": "0.1"}, {"before": {}, "moved_x": 0.0}), 1),
+        (("not-a-dict", {"before": {}, "moved_x": 0.0}), 1),
+        (({"before": {}, "moved_x": 0.1}, {}), 2),
+        (({"before": {}, "moved_x": 0.1}, {"before": "bad"}), 2),
+        (({"before": {}, "moved_x": 0.1}, None), 2),
+    ):
+        replies = list(bad_pair)
+        calls = 0
+
+        def _fake_worker(*_a, _r=replies, **_kw):
+            nonlocal calls
+            calls += 1
+            return _r.pop(0)
+
+        monkeypatch.setattr(realization, "_worker", _fake_worker)
+        with pytest.raises(
+            RuntimeError,
+            match="invalid observe payload.*category=world_worker_invalid_json",
+        ):
+            realization.observe("<sdf/>", document, ext)
+        assert calls == expected_calls
+
+    ok_replies = [
+        {"before": {"boxes": {"floor": {}}}, "moved_x": 0.25},
+        {"before": {"boxes": {"floor": {}}}, "moved_x": 0.0},
+    ]
+    monkeypatch.setattr(realization, "_worker", lambda *_a, **_kw: ok_replies.pop(0))
+    observed = realization.observe("<sdf/>", document, ext)
+    assert observed == {
+        "before": {"boxes": {"floor": {}}},
+        "after": {"boxes": {"floor": {}}},
+        "moved_x": 0.25,
+    }
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    ("ramp-ada/0.1.0/world.json", "stairs-straight/0.1.0/world.json"),
+)
+def test_released_04_ramp_and_stairs_observe_in_gazebo(rel_path: str) -> None:
+    """Exercise realization.observe() and reset_main() on released pitched/stepped worlds."""
+    pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
+    document, digest = _load_released_04(rel_path)
+    ext = realization.accept(
+        document,
+        sha256=digest,
+        world_id=document["id"],
+        content_version=document["content_version"],
+    )
+    start = realization.probe_start(document, ext)
+    sdf = realization.to_sdf(document, ext, probe=start, sha256=digest)
+    observed = realization.observe(sdf, document, ext)
+    assert set(observed) == {"before", "after", "moved_x"}
+    assert math.isfinite(observed["moved_x"])
+    assert observed["moved_x"] > 0.0
+    tol = document["tolerances"]["distance_m"]
+    angle = document["tolerances"]["angle_deg"]
+    before, after = observed["before"], observed["after"]
+    assert before["gravity"] == pytest.approx(ext["physics"]["gravity"])
+    assert after["gravity"] == pytest.approx(ext["physics"]["gravity"])
+    expected_names = {item["name"] for item in document["geometry"]}
+    assert set(before["boxes"]) == expected_names
+    assert set(after["boxes"]) == expected_names
+    for name in expected_names:
+        assert after["boxes"][name]["min"] == pytest.approx(
+            before["boxes"][name]["min"], abs=tol
+        )
+        assert after["boxes"][name]["max"] == pytest.approx(
+            before["boxes"][name]["max"], abs=tol
+        )
+    assert set(before["places"]) == set(after["places"])
+    for marker, xyz, yaw in realization.place_points(document):
+        assert before["places"][marker]["xyz"] == pytest.approx(xyz, abs=tol)
+        assert after["places"][marker]["xyz"] == pytest.approx(xyz, abs=tol)
+        if yaw is not None:
+            assert (
+                abs(math.remainder(before["places"][marker]["yaw_deg"] - yaw, 360.0))
+                <= angle
+            )
+            assert (
+                abs(math.remainder(after["places"][marker]["yaw_deg"] - yaw, 360.0))
+                <= angle
+            )
+            assert (
+                abs(
+                    math.remainder(
+                        after["places"][marker]["yaw_deg"]
+                        - before["places"][marker]["yaw_deg"],
+                        360.0,
+                    )
+                )
+                <= angle
+            )
+    assert after["probe"] == pytest.approx(start, abs=tol)

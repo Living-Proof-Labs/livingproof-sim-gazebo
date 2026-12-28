@@ -36,6 +36,7 @@ from livingproof_sim_gazebo._worker_errors import (
     read_bounded_worker_stdout,
     read_regular_file_text,
     signal_process_group,
+    split_ascii_lines,
     strict_json_loads,
 )
 
@@ -3306,7 +3307,7 @@ def _worker(sdf: str, scenario: dict, timeout: float = 300) -> dict:
             ) from None
     else:
         stdout = raw_stdout
-    lines = stdout.strip().splitlines()
+    lines = [line for line in split_ascii_lines(stdout) if line.strip(" \t")]
     if not lines:
         raise RuntimeError(
             f"Gazebo world worker returned no output "
@@ -3646,7 +3647,21 @@ def observe(sdf: str, world: dict, extension: dict) -> dict:
         "dt": step,
     }
     driven = _worker(sdf, scenario)
+    if (
+        not isinstance(driven, dict)
+        or not isinstance(driven.get("before"), dict)
+        or not _finite_number(driven.get("moved_x"))
+    ):
+        raise RuntimeError(
+            "Gazebo world worker returned invalid observe payload "
+            "(category=world_worker_invalid_json)"
+        )
     reloaded = _worker(sdf, {**scenario, "reset": {"speed": 0.0, "seconds": 0.0}})
+    if not isinstance(reloaded, dict) or not isinstance(reloaded.get("before"), dict):
+        raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+            "Gazebo world worker returned invalid observe payload "
+            "(category=world_worker_invalid_json)"
+        )
     return {
         "before": driven["before"],
         "after": reloaded["before"],

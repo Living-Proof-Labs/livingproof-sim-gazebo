@@ -77,6 +77,9 @@ from livingproof_sim_gazebo._worker_errors import (
     signal_process_group as _signal_process_group,
 )
 from livingproof_sim_gazebo._worker_errors import (
+    split_ascii_lines as _split_ascii_lines,
+)
+from livingproof_sim_gazebo._worker_errors import (
     strict_json_loads as _strict_json_loads,
 )
 
@@ -1500,7 +1503,7 @@ def _worker(sdf: str, periods: int, period_steps: int) -> list[list[float]]:
             ) from None
     else:
         stdout = raw_stdout
-    lines = stdout.strip().splitlines()
+    lines = [line for line in _split_ascii_lines(stdout) if line.strip(" \t")]
     if not lines:
         raise RuntimeError(
             f"Gazebo trial worker returned no output "
