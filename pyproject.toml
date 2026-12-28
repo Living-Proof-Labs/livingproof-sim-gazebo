@@ -7,7 +7,7 @@ name = "livingproof-sim-gazebo"
 dynamic = ["version"]
 description = "Bounded native Gazebo physics evidence"
 readme = "README.md"
-requires-python = ">=3.12,<3.13"
+requires-python = ">=3.15,<3.16"
 license = "Apache-2.0"
 dependencies = [
     "livingproof-common>=1.0.79",
