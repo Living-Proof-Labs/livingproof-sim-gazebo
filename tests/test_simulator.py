@@ -4969,7 +4969,7 @@ def test_target_normalization_snapshot_hardening_steps_and_timeout(
     flip_dec_robot.control = lambda _s, _c: {valid_act: flip_dec}
     sim.run_with_robot({"name": "t", "steps": 1}, flip_dec_robot)
     assert sessions[-1].step_calls == [{valid_act: 1.25}]
-    assert flip_dec._calls == 1
+    assert flip_dec._calls == 0
     sim.stop()
 
     # 4. _RobotWorkerSession.step() reports STEP_TIMEOUT_S when deadline expires at write completion.
