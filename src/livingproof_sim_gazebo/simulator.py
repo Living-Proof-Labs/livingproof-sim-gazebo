@@ -1006,7 +1006,12 @@ class GazeboSimulator:
                                 v = float(Fraction(num, den))
                             except OverflowError:
                                 v = -(10**400) if (num < 0) != (den < 0) else 10**400
-                            except (TypeError, ValueError, ZeroDivisionError):
+                            except (
+                                AttributeError,
+                                TypeError,
+                                ValueError,
+                                ZeroDivisionError,
+                            ):
                                 v = Decimal("NaN")
                         elif (
                             isinstance(v, numbers.Real)
@@ -1105,7 +1110,7 @@ def _snapshot_mappings(value: Any) -> Any:
                     if isinstance(k, str) and type(k) is not str:
                         raise ValueError("mapping keys must be plain strings")
                     snap_k = _walk(k, depth + 1) if isinstance(k, tuple) else k
-                    if isinstance(snap_k, tuple):
+                    if isinstance(snap_k, (tuple, frozenset)):
                         key_stack = [snap_k]
                         while key_stack:
                             cur = key_stack.pop()
@@ -1114,7 +1119,7 @@ def _snapshot_mappings(value: Any) -> Any:
                                     raise ValueError(
                                         "mapping keys must be plain strings"
                                     )
-                                if isinstance(elem, tuple):
+                                if isinstance(elem, (tuple, frozenset)):
                                     key_stack.append(elem)
                     if snap_k in out:
                         raise ValueError("mapping keys collide after snapshotting")
@@ -1496,13 +1501,15 @@ def _validate_media_reference(
         return False
     # Reads raw dict storage (or keys()+__iter__ when both are overridden); runtime
     # _read_media_result() always supplies an exact dict via _strict_json_loads().
-    snapshot = dict(reference)
+    raw_items = list(dict.items(reference))
     if (
-        set(snapshot) != _MEDIA_REF_KEYS
-        or set(dict.keys(reference)) != _MEDIA_REF_KEYS
-        or not all(type(key) is str for key in snapshot)
+        len(raw_items) != len(_MEDIA_REF_KEYS)
+        or not all(type(key) is str for key, _ in raw_items)
+        or {key for key, _ in raw_items} != _MEDIA_REF_KEYS
+        or set(reference) != _MEDIA_REF_KEYS
     ):
         return False
+    snapshot = dict(raw_items)
     role = snapshot["role"]
     path = snapshot["path"]
     media_type = snapshot["media_type"]

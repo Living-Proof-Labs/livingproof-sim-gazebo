@@ -8607,9 +8607,9 @@ def test_diaginertia_sorts_principal_axes_matching_fullinertia(tmp_path):
         xml_tmpl.format(inertia='fullinertia="0.1 0.2 0.3 0 0 0"'),
         sensors=["bq"],
     )
-    assert tr_diag.sensors[0]["local_quat"] == pytest.approx(
-        tr_full.sensors[0]["local_quat"]
-    )
+    expected_axis = [math.sqrt(0.5), 0.0, -math.sqrt(0.5), 0.0]
+    assert tr_full.sensors[0]["local_quat"] == pytest.approx(expected_axis)
+    assert tr_diag.sensors[0]["local_quat"] == pytest.approx(expected_axis)
     # Non-identity inertial orientation composes with the descending principal-axes rotation.
     tr_rot = _translate_xml(
         tmp_path,

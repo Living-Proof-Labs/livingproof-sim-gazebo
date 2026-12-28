@@ -333,13 +333,8 @@ def _raw_get(mapping: dict, key: str, default=None):
 
 
 def _optional_value(mapping: dict, key: str):
-    """Read an optional key, falling back to raw ``dict`` storage if a subclass hides it."""
-    try:
-        return mapping[key]
-    except KeyError:
-        if type(mapping) is not dict and dict.__contains__(mapping, key):
-            return dict.__getitem__(mapping, key)
-        return _MISSING
+    """Read an optional key from raw ``dict`` storage, bypassing subclass overrides."""
+    return dict.get(mapping, key, _MISSING)
 
 
 def _require_document(document) -> dict:
@@ -2868,15 +2863,9 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
     """Validate world/extension and return clean plain copies consumed by to_sdf()."""
     if not isinstance(world, dict):
         raise Unsupported("?", "?", "world must be an object")
-    missing = object()
-    try:
-        raw_id = world["id"]
-    except KeyError:
-        raw_id = missing
-    try:
-        raw_ver = world["content_version"]
-    except KeyError:
-        raw_ver = missing
+    raw_id = _optional_value(world, "id")
+    raw_ver = _optional_value(world, "content_version")
+    missing = _MISSING
     fid = "?" if raw_id is missing else raw_id
     ver = "?" if raw_ver is missing else raw_ver
     if type(fid) is str and _INVALID_XML_10_RE.search(fid):
@@ -3094,10 +3083,9 @@ def _validate_and_snapshot(world: dict, extension: dict) -> tuple[dict, dict]:
             )
         clean_values: dict = {}
         for key in sorted(EXTENSION_KEYS[section]):
-            try:
-                clean_values[key] = values[key]
-            except KeyError:
-                pass
+            val = _optional_value(values, key)
+            if val is not _MISSING:
+                clean_values[key] = val
         for key in REQUIRED[section]:
             if key not in clean_values:
                 raise Unsupported(fid, ver, f"extension field {section}.{key} missing")
@@ -3213,6 +3201,16 @@ def _boundaries_problem(value) -> str | None:
         seen_edge_names.add(edge_name)
         if type(edge_kind) is not str or edge_kind not in BOUNDARY_KINDS:
             return f"boundaries edges[{index}] kind must be one of {BOUNDARY_KINDS}"
+        if type(edge) is not dict:
+            raw_edge_name = dict.get(edge, "name", _MISSING)
+            raw_edge_kind = dict.get(edge, "kind", _MISSING)
+            if type(raw_edge_name) is not str or not raw_edge_name:
+                return f"boundaries edges[{index}] name must be a non-empty string"
+            if raw_edge_name != edge_name and raw_edge_name in seen_edge_names:
+                return f"boundaries edges[{index}] name {raw_edge_name!r} is duplicated"
+            seen_edge_names.add(raw_edge_name)
+            if type(raw_edge_kind) is not str or raw_edge_kind not in BOUNDARY_KINDS:
+                return f"boundaries edges[{index}] kind must be one of {BOUNDARY_KINDS}"
     return None
 
 
@@ -3264,7 +3262,15 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
         if name in seen_names:
             return f"traversals[{index}].name {name!r} is duplicated"
         seen_names.add(name)
+        if type(item) is not dict:
+            raw_name = dict.get(item, "name", _MISSING)
+            if type(raw_name) is not str or not raw_name:
+                return f"traversals[{index}].name must be a non-empty string"
+            if raw_name != name and raw_name in seen_names:
+                return f"traversals[{index}].name {raw_name!r} is duplicated"
+            seen_names.add(raw_name)
         resolved: dict[str, str] = {}
+        raw_resolved: dict[str, str] = {}
         for field in TRAVERSAL_PLACE_FIELDS:
             try:
                 target = item[field]
@@ -3284,7 +3290,24 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
                     f"{expected_type!r}"
                 )
             resolved[field] = target
-        if resolved["from"] == resolved["finish"]:
+            if type(item) is not dict:
+                raw_target = dict.get(item, field, _MISSING)
+                if type(raw_target) is not str or not raw_target:
+                    return f"traversals[{index}].{field} must be a non-empty string"
+                if raw_target not in places:
+                    return f"traversals[{index}].{field} names unknown place {raw_target!r}"
+                if (
+                    type(places[raw_target]) is not str
+                    or places[raw_target] != expected_type
+                ):
+                    return (
+                        f"traversals[{index}].{field} place {raw_target!r} must have "
+                        f"type {expected_type!r}"
+                    )
+                raw_resolved[field] = raw_target
+        if resolved["from"] == resolved["finish"] or (
+            type(item) is not dict and raw_resolved["from"] == raw_resolved["finish"]
+        ):
             return f"traversals[{index}] endpoints 'from' and 'finish' must be distinct"
     return None
 

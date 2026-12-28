@@ -695,6 +695,15 @@ def main():
                     else f"{exc_filename_norm}/"
                 )
             )
+            is_render_sdf_read_error = head_with_sep.startswith(
+                "cannot read models/render.sdf:"
+            ) or (
+                isinstance(exc, OSError)
+                and exc.errno is not None
+                and head_with_sep.startswith(
+                    f"[Errno {exc.errno}] cannot read models/render.sdf:"
+                )
+            )
             if (
                 "omit --render-output for physics-only runs." in head_with_sep
                 and head_with_sep.startswith(
@@ -706,7 +715,7 @@ def main():
                 )
             ):
                 hint = ""
-            elif head_with_sep.startswith("cannot read models/render.sdf:") or (
+            elif is_render_sdf_read_error or (
                 exc_filename is not None
                 and (
                     exc_filename == "models/render.sdf"

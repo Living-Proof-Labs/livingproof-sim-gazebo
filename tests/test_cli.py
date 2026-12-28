@@ -4471,5 +4471,39 @@ def test_render_output_path_substrings_do_not_misroute_hints(
     import pytest
 
     monkeypatch.setattr(render.Path, "read_text", _boom_read)
-    with pytest.raises(OSError, match=r"^\[Errno 13\] cannot read models/render\.sdf:"):
+    with pytest.raises(
+        OSError,
+        match=r"^\[Errno 13\] cannot read models/render\.sdf: Permission denied:",
+    ) as exc_info:
         render.capture(tmp_path / "out.png", 1e18)
+    assert str(exc_info.value).count("[Errno 13]") == 1
+    assert str(exc_info.value).count("render.sdf") == 2
+
+    for err_obj in (
+        OSError(13, "Permission denied"),
+        OSError("plain boom"),
+    ):
+        monkeypatch.setattr(render, "capture", orig_capture)
+
+        def _err_read(self, *args, _e=err_obj, **kwargs):
+            if self.name == "render.sdf":
+                raise _e
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(render.Path, "read_text", _err_read)
+        monkeypatch.setattr(
+            cli.sys,
+            "argv",
+            [
+                "livingproof-sim-gazebo",
+                "--steps",
+                "1",
+                "--render-output",
+                str(tmp_path / "frame.png"),
+            ],
+        )
+        assert cli.main() == 2
+        msg = capsys.readouterr().err
+        assert "Check the installed package files (models/render.sdf)" in msg
+        assert "[Errno None]" not in msg
+        assert msg.count("[Errno 13]") <= 1

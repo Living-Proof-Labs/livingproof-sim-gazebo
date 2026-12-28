@@ -8237,3 +8237,15 @@ def test_screencast_str_subclass_and_signal_cleanup_guards(tmp_path, monkeypatch
     with pytest.raises(KeyboardInterrupt, match="stop mover"):
         rec_int.finish()
     assert closed == ["mover", "feed"]
+
+    # Calling finish() inside an enclosing except block still propagates KeyboardInterrupt.
+    closed.clear()
+    rec_int._done = False
+    rec_int._mover = _IntMover()
+    rec_int._feed = _IntFeed()
+    try:
+        raise RuntimeError("outer error")
+    except RuntimeError:
+        with pytest.raises(KeyboardInterrupt, match="stop mover"):
+            rec_int.finish()
+    assert closed == ["mover", "feed"]

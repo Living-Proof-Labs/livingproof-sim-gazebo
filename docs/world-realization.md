@@ -163,13 +163,14 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
     stepped-ramp float-integrity checks, box/corner overflow guards, `place`
     names that collide with geometry names on `0.1`, `0.3`, and `0.4`, XML 1.0
     invalid characters in world `id`, `content_version`, geometry `name`, and
-    place `name`, empty `geometry` (`[]`), non-finite or non-increasing
-    `region` intervals (`x`, `y`), missing `region.x`/`y` or
-    `segment.reference` (failing with `Unsupported` rather than `KeyError`),
-    empty or duplicate `boundaries` edge names, non-exact primitive subclasses
-    (such as `str` or `int` subclasses), and malformed `traversals` (empty or
-    duplicate names, `from == finish`, and place types) on `0.3` as well as
-    `0.4`.
+    place `name`, empty or duplicate `boundaries` edge names, and non-exact
+    primitive subclasses (such as `str` or `int` subclasses). On `0.1` and
+    `0.3` (where `livingproof-sim-mujoco` omits or defers these checks), Gazebo
+    also rejects empty `geometry` (`[]`), non-finite or non-increasing `region`
+    intervals (`x`, `y`), and missing `region.x`/`y` or `segment.reference`
+    (raising `Unsupported` rather than `KeyError`), and on `0.3` rejects
+    malformed `traversals` (empty or duplicate names, `from == finish`, and
+    place types).
   - Gazebo emits the `<!-- livingproof:world ... -->` provenance comment only
     for `livingproof-world/0.4` (and omits `"sha256"` on direct `to_sdf()` calls
     with `sha256=None`), whereas `livingproof-sim-mujoco` requires `sha256` and

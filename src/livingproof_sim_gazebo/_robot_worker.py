@@ -5165,6 +5165,7 @@ class ScreencastRecorder:
                         return None, found_saved
             return None, None
 
+        unwinding = False
         try:
             latest = None
             saved = None
@@ -5248,7 +5249,7 @@ class ScreencastRecorder:
                         "screencast encoder returned non-object media metadata",
                         category="worker_error:TypeError",
                     )
-                ref_path = reference.get("path")
+                ref_path = dict.get(reference, "path")
                 if type(ref_path) is not str:
                     raise _CategorizedWorkerError(
                         "screencast media metadata path must be a string",
@@ -5296,6 +5297,7 @@ class ScreencastRecorder:
                 _run_teardown()
             return paused_server_started
         except BaseException:
+            unwinding = True
             with mask_stop_signals():
                 _run_teardown()
                 rolled_back: (
@@ -5368,9 +5370,15 @@ class ScreencastRecorder:
         finally:
             try:
                 _run_teardown()
+            except BaseException:
+                unwinding = True
+                raise
             finally:
                 try:
                     self._stop_topic_echo()
+                except BaseException:
+                    unwinding = True
+                    raise
                 finally:
                     close_exc: BaseException | None = None
                     try:
@@ -5391,7 +5399,7 @@ class ScreencastRecorder:
                                 except (KeyboardInterrupt, SystemExit) as exc:
                                     if close_exc is None:
                                         close_exc = exc
-                    if close_exc is not None and sys.exc_info()[0] is None:
+                    if close_exc is not None and not unwinding:
                         raise close_exc
 
     def abort(self) -> None:

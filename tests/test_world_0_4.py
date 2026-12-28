@@ -24301,3 +24301,75 @@ def test_dict_subclass_raw_reads():
             world_id="test-world",
             content_version="0.1.0",
         )
+
+    # SpoofGetItem (returning valid values from __getitem__) cannot mask invalid raw storage.
+    class _SpoofGetItem(dict):
+        def __init__(self, data, spoof):
+            super().__init__(data)
+            self._spoof = dict(spoof)
+
+        def __getitem__(self, key):
+            return self._spoof[key] if key in self._spoof else super().__getitem__(key)
+
+    valid_bounds = {
+        "vertices": [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0]],
+        "edges": [
+            {"name": "e0", "kind": "wall"},
+            {"name": "e1", "kind": "wall"},
+            {"name": "e2", "kind": "wall"},
+        ],
+    }
+    with pytest.raises(realization.Unsupported, match="boundaries"):
+        realization.supported(
+            _SpoofGetItem(
+                {**w04, "boundaries": "INVALID"}, {"boundaries": valid_bounds}
+            ),
+            ext,
+        )
+    w04_sp_dim = copy.deepcopy(w04)
+    w04_sp_dim["dimensions"] = _SpoofGetItem(
+        {"wall_height": 2.0, "clear_width": -1.0}, {"clear_width": 1.0}
+    )
+    with pytest.raises(realization.Unsupported, match="dimensions.clear_width"):
+        realization.supported(w04_sp_dim, ext)
+    w04_sp_z = copy.deepcopy(w04)
+    w04_sp_z["places"][1] = _SpoofGetItem({**w04["places"][1], "z": -999.0}, {"z": 0.0})
+    with pytest.raises(realization.Unsupported, match="z"):
+        realization.supported(w04_sp_z, ext)
+    with pytest.raises(realization.Unsupported, match="extension note"):
+        realization.supported(
+            w04, _SpoofGetItem({**ext, "note": 12345}, {"note": "ok"})
+        )
+    ext_sp_surf = copy.deepcopy(ext)
+    ext_sp_surf["surface"] = _SpoofGetItem(
+        {**ext["surface"], "min_depth": 0.5}, {"min_depth": 0.0}
+    )
+    with pytest.raises(realization.Unsupported, match="min_depth"):
+        realization.supported(w04, ext_sp_surf)
+    with pytest.raises(
+        realization.Unsupported, match="id and content_version must be non-empty"
+    ):
+        realization.supported(
+            _SpoofGetItem({**w04, "id": ""}, {"id": "test-world"}),
+            {**ext, "world_id": ""},
+        )
+    w04_sp_edge = copy.deepcopy(w04)
+    w04_sp_edge["boundaries"] = copy.deepcopy(valid_bounds)
+    w04_sp_edge["boundaries"]["edges"][0] = _SpoofGetItem(
+        {"name": "", "kind": "invalid"}, {"name": "e0", "kind": "wall"}
+    )
+    with pytest.raises(realization.Unsupported, match="boundaries edges\\[0\\]"):
+        realization.supported(w04_sp_edge, ext)
+    w04_sp_trav = copy.deepcopy(w04)
+    w04_sp_trav["traversals"][0] = _SpoofGetItem(
+        {
+            "name": "",
+            "from": "seg1",
+            "start": "s1",
+            "route": "poly1",
+            "finish": "seg1",
+        },
+        {"name": "t1", "finish": "seg2"},
+    )
+    with pytest.raises(realization.Unsupported, match="traversals\\[0\\]"):
+        realization.supported(w04_sp_trav, ext)

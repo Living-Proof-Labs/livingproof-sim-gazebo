@@ -5385,8 +5385,27 @@ def test_numeric_subclass_targets_tuple_keys_and_media_raw_keys(
 
     with pytest.raises(ValueError, match="plain strings"):
         sim_mod._snapshot_mappings({(_StrSub("a"),): 1})
+    with pytest.raises(ValueError, match="plain strings"):
+        sim_mod._snapshot_mappings({((_StrSub("a"),),): 1})
+    with pytest.raises(ValueError, match="plain strings"):
+        sim_mod._snapshot_mappings({frozenset({_StrSub("a")}): 1})
 
-    # 3. _validate_media_reference() rejects extra hidden raw keys.
+    # Uninitialized Fraction subclass created via object.__new__ turns into NaN.
+    seen_targets.clear()
+    uninit_frac = object.__new__(_EvilFrac)
+    robot_uf = type(
+        "_R",
+        (),
+        {
+            "model": lambda self: None,
+            "control": lambda self, _s, _c: {"hip": uninit_frac},
+        },
+    )()
+    with pytest.raises(ContractValidationError, match="stop"):
+        sim._execute_robot(1, {}, robot_uf)
+    assert type(seen_targets[0]["hip"]) is Decimal and seen_targets[0]["hip"].is_nan()
+
+    # 3. _validate_media_reference() rejects extra hidden raw keys and __getitem__/keys spoofing.
     valid_ref = {
         "role": "video",
         "path": "media/clip.webm",
@@ -5409,5 +5428,24 @@ def test_numeric_subclass_targets_tuple_keys_and_media_raw_keys(
 
     assert not sim_mod._validate_media_reference(
         _ExtraRawKeyMediaDict({**valid_ref, "extra": 1}),
+        expected_path="media/clip.webm",
+    )
+
+    class _SpoofMediaDict(dict):
+        def keys(self):
+            return list(valid_ref.keys())
+
+        def __iter__(self):
+            return iter(valid_ref.keys())
+
+        def __getitem__(self, k):
+            return valid_ref[k]
+
+    assert not sim_mod._validate_media_reference(
+        _SpoofMediaDict({_StrSub(k): "BAD" for k in valid_ref}),
+        expected_path="media/clip.webm",
+    )
+    assert not sim_mod._validate_media_reference(
+        _SpoofMediaDict({**valid_ref, "bytes": -999, "path": "../evil"}),
         expected_path="media/clip.webm",
     )
