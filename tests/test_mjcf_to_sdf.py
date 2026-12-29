@@ -8588,39 +8588,97 @@ def test_translate_robot_rejects_str_subclasses_for_robot_model_fields(tmp_path)
             translate_robot(model)
 
 
-def test_diaginertia_sorts_principal_axes_matching_fullinertia(tmp_path):
+def test_inertial_frame_matches_native_mujoco_for_diag_and_full_inertia(tmp_path):
+    """Expected quaternions match native MuJoCo 3.17.0 and 4.2.0 measured framequat."""
+    from livingproof_sim_gazebo._robot_worker import compute_sensor_values
+
     xml_tmpl = (
         '<mujoco><compiler angle="degree"/><worldbody>'
-        '<body name="base"><freejoint/>'
+        '<body name="base"{body_attr}><freejoint/>'
         '<inertial pos="0 0 0" mass="1" {inertia}/>'
         "</body></worldbody>"
         '<sensor><framequat name="bq" objtype="body" objname="base"/></sensor>'
         "</mujoco>"
     )
-    tr_diag = _translate_xml(
-        tmp_path,
-        xml_tmpl.format(inertia='diaginertia="0.1 0.2 0.3"'),
-        sensors=["bq"],
-    )
-    tr_full = _translate_xml(
-        tmp_path,
-        xml_tmpl.format(inertia='fullinertia="0.1 0.2 0.3 0 0 0"'),
-        sensors=["bq"],
-    )
-    expected_axis = [math.sqrt(0.5), 0.0, -math.sqrt(0.5), 0.0]
-    assert tr_full.sensors[0]["local_quat"] == pytest.approx(expected_axis)
-    assert tr_diag.sensors[0]["local_quat"] == pytest.approx(expected_axis)
-    # Non-identity inertial orientation composes with the descending principal-axes rotation.
-    tr_rot = _translate_xml(
-        tmp_path,
-        xml_tmpl.format(inertia='euler="0 0 90" diaginertia="0.1 0.2 0.3"'),
-        sensors=["bq"],
-    )
-    from livingproof_sim_gazebo.mjcf_to_sdf import quat_mul, quat_normalize
+    # diaginertia preserves declared inertial orientation without reordering.
+    diag_cases = [
+        ('diaginertia="0.1 0.2 0.3"', [1.0, 0.0, 0.0, 0.0]),
+        ('diaginertia="0.2 0.3 0.1"', [1.0, 0.0, 0.0, 0.0]),
+        (
+            'euler="0 0 90" diaginertia="0.1 0.2 0.3"',
+            [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)],
+        ),
+        (
+            'euler="10 20 30" diaginertia="0.1 0.2 0.3"',
+            [0.943714, 0.127679, 0.144878, 0.268536],
+        ),
+    ]
+    for inertia, expected in diag_cases:
+        tr = _translate_xml(
+            tmp_path,
+            xml_tmpl.format(body_attr="", inertia=inertia),
+            sensors=["bq"],
+        )
+        assert tr.sensors[0]["local_quat"] == pytest.approx(expected, abs=1e-6)
 
-    rz90 = (math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5))
-    expected = quat_normalize(quat_mul(rz90, tuple(tr_full.sensors[0]["local_quat"])))
-    assert tr_rot.sensors[0]["local_quat"] == pytest.approx(list(expected))
+    # fullinertia diagonalizes with mju_eig3 descending swap-and-negate sign convention.
+    full_cases = [
+        (
+            'fullinertia="0.1 0.2 0.3 0 0 0"',
+            [0.0, math.sqrt(0.5), 0.0, math.sqrt(0.5)],
+        ),
+        ('fullinertia="0.3 0.2 0.1 0 0 0"', [1.0, 0.0, 0.0, 0.0]),
+        (
+            'fullinertia="0.3 0.1 0.2 0 0 0"',
+            [math.sqrt(0.5), math.sqrt(0.5), 0.0, 0.0],
+        ),
+        (
+            'fullinertia="0.2 0.3 0.1 0 0 0"',
+            [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)],
+        ),
+        ('fullinertia="0.1 0.3 0.2 0 0 0"', [0.5, 0.5, 0.5, 0.5]),
+        ('fullinertia="0.2 0.1 0.3 0 0 0"', [0.5, 0.5, -0.5, 0.5]),
+        (
+            'fullinertia="0.2 0.25 0.3 0.02 0.03 0.04"',
+            [0.229850, 0.760667, 0.132704, 0.592405],
+        ),
+    ]
+    for inertia, expected in full_cases:
+        tr = _translate_xml(
+            tmp_path,
+            xml_tmpl.format(body_attr="", inertia=inertia),
+            sensors=["bq"],
+        )
+        assert tr.sensors[0]["local_quat"] == pytest.approx(expected, abs=1e-6)
+
+    # Verify composed framequat through compute_sensor_values on a rotated parent body
+    # (matches native MuJoCo 4.2.0 framequat with <body euler="0 0 45">).
+    rz45 = [math.cos(math.radians(22.5)), 0.0, 0.0, math.sin(math.radians(22.5))]
+    link_state = {
+        "base": {
+            "pos": [0.0, 0.0, 0.0],
+            "quat": rz45,
+            "linvel": [0.0, 0.0, 0.0],
+            "angvel": [0.0, 0.0, 0.0],
+            "linacc": [0.0, 0.0, 0.0],
+        }
+    }
+    for inertia, expected_world in [
+        ('diaginertia="0.1 0.2 0.3"', [0.923880, 0.0, 0.0, 0.382683]),
+        (
+            'fullinertia="0.1 0.2 0.3 0 0 0"',
+            [-0.270598, 0.653281, 0.270598, 0.653281],
+        ),
+    ]:
+        tr = _translate_xml(
+            tmp_path,
+            xml_tmpl.format(body_attr=' euler="0 0 45"', inertia=inertia),
+            sensors=["bq"],
+        )
+        vals = compute_sensor_values(
+            list(tr.sensors), link_state, (0.0, 0.0, -9.81), []
+        )
+        assert vals["bq"] == pytest.approx(expected_world, abs=1e-6)
 
 
 def test_actuator_force_range_order_cutoff_type_and_unsupported_geom_skip(tmp_path):
