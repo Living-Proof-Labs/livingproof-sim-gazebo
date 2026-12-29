@@ -226,7 +226,7 @@ def compute_joint_torques(
             flag = joint.get("actuatorfrclimited", False)
             if not isinstance(flag, bool):
                 raise TypeError(
-                    f"Joint {jname!r} actuatorfrclimited must be a bool, got {flag!r}."
+                    f"Joint {jname!r} actuatorfrclimited must be a bool, got {_safe_repr(flag)}."
                 )
             if not flag:
                 continue
@@ -3893,21 +3893,32 @@ def _capsule_box_contact_depth_exact(
     bquat: tuple[float, float, float, float],
     tol: float,
 ) -> float | None:
-    """Exact rational zonotope MTV for huge or large-coordinate capsules vs OBBs."""
+    """Exact rational capsule-vs-OBB depth for disjoint and intersecting axes."""
     p0_f = (Fraction(float(p0[0])), Fraction(float(p0[1])), Fraction(float(p0[2])))
     p1_f = (Fraction(float(p1[0])), Fraction(float(p1[1])), Fraction(float(p1[2])))
-    bc_f = (Fraction(float(bc[0])), Fraction(float(bc[1])), Fraction(float(bc[2])))
-    hb_f = (
-        Fraction(float(bsize[0])) / 2,
-        Fraction(float(bsize[1])) / 2,
-        Fraction(float(bsize[2])) / 2,
+    bc_vals = (float(bc[0]), float(bc[1]), float(bc[2]))
+    bsize_vals = (float(bsize[0]), float(bsize[1]), float(bsize[2]))
+    bquat_vals = (
+        float(bquat[0]),
+        float(bquat[1]),
+        float(bquat[2]),
+        float(bquat[3]),
     )
     r_f = Fraction(float(radius))
+    excess = _segment_box_excess_fraction(p0_f, p1_f, bc_vals, bsize_vals, bquat_vals)
+    if excess != (Fraction(0), Fraction(0), Fraction(0)):
+        return _radius_minus_excess_depth(r_f, excess, Fraction(tol))
+    bc_f = (Fraction(bc_vals[0]), Fraction(bc_vals[1]), Fraction(bc_vals[2]))
+    hb_f = (
+        Fraction(bsize_vals[0]) / 2,
+        Fraction(bsize_vals[1]) / 2,
+        Fraction(bsize_vals[2]) / 2,
+    )
     q_f = (
-        Fraction(float(bquat[0])),
-        Fraction(float(bquat[1])),
-        Fraction(float(bquat[2])),
-        Fraction(float(bquat[3])),
+        Fraction(bquat_vals[0]),
+        Fraction(bquat_vals[1]),
+        Fraction(bquat_vals[2]),
+        Fraction(bquat_vals[3]),
     )
     return _capsule_box_core_sat_exact(p0_f, p1_f, r_f, bc_f, hb_f, q_f, tol)
 
@@ -4654,8 +4665,8 @@ def _sim_time_seconds(info: Any) -> float | None:
     if sim_time is None:
         return None
     raw = sim_time.total_seconds() if hasattr(sim_time, "total_seconds") else sim_time
-    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+    if type(raw) not in (int, float):
+        raise RuntimeError(
             f"Gazebo simulation time must be a finite number, got {_safe_repr(raw)}"
         )
     try:
@@ -4711,9 +4722,10 @@ def step_control_period(
                 f"targets must be a mapping, got {type(targets).__name__}",
                 category="worker_error:TypeError",
             )
-        if targets:
+        raw_items = list(dict.items(targets))
+        if raw_items:
             validated_targets: dict[str, float] = {}
-            for k, v in targets.items():
+            for k, v in raw_items:
                 if type(k) is not str:
                     raise _CategorizedWorkerError(
                         f"target name must be a string, got {type(k).__name__}",
@@ -4781,14 +4793,8 @@ def step_control_period(
     end_sim_time_s = state.get("sim_time_s")
     if end_sim_time_s is not None:
         if (
-            isinstance(start_sim_time_s, bool)
-            or (
-                start_sim_time_s is not None
-                and not isinstance(start_sim_time_s, (int, float))
-            )
-            or isinstance(end_sim_time_s, bool)
-            or not isinstance(end_sim_time_s, (int, float))
-        ):
+            start_sim_time_s is not None and type(start_sim_time_s) not in (int, float)
+        ) or type(end_sim_time_s) not in (int, float):
             raise RuntimeError(
                 f"Gazebo simulation time did not advance "
                 f"({_safe_repr(start_sim_time_s)} -> {_safe_repr(end_sim_time_s)})"
@@ -4822,7 +4828,6 @@ class ScreencastRecorder:
     """Follow the robot base with the screencast camera and encode due frames."""
 
     def __init__(self, sdf_path: Path, config: dict[str, Any]) -> None:
-
         from livingproof_sim_gazebo import screencast
 
         self._sc = screencast
@@ -4850,16 +4855,15 @@ class ScreencastRecorder:
             self._frames_dir = Path(frames_dir) if frames_dir else None
             raw_period = config["period_s"]
             period_s = None
-            if not isinstance(raw_period, bool) and isinstance(
-                raw_period, (int, float)
-            ):
+            if type(raw_period) in (int, float):
                 with suppress(OverflowError):
                     candidate = float(raw_period)
                     if math.isfinite(candidate) and candidate > 0.0:
                         period_s = candidate
             if period_s is None:
                 raise ValueError(
-                    f"screencast period_s must be finite and positive, got {raw_period!r}"
+                    "screencast period_s must be finite and positive, "
+                    f"got {_safe_repr(raw_period)}"
                 )
             self._period_s = period_s
             self._transport_missed = False
@@ -5243,7 +5247,14 @@ class ScreencastRecorder:
                         "screencast encoder returned non-object media metadata",
                         category="worker_error:TypeError",
                     )
-                ref_path = dict.get(reference, "path")
+                raw_items = list(dict.items(reference))
+                if any(type(k) is not str for k, _ in raw_items):
+                    raise _CategorizedWorkerError(
+                        "screencast media metadata keys must be strings",
+                        category="worker_error:TypeError",
+                    )
+                raw_reference = dict(raw_items)
+                ref_path = raw_reference.get("path")
                 if type(ref_path) is not str:
                     raise _CategorizedWorkerError(
                         "screencast media metadata path must be a string",
@@ -5285,7 +5296,7 @@ class ScreencastRecorder:
                         )
                 write_atomic_bytes(
                     self._result_path,
-                    json.dumps(reference, allow_nan=False).encode("utf-8"),
+                    json.dumps(raw_reference, allow_nan=False).encode("utf-8"),
                 )
                 result_written = True
                 _run_teardown()
@@ -5638,9 +5649,7 @@ def make_post_update(
             if sim_time_s is not None:
                 prev_sim_time_s = state.get("sim_time_s")
                 if prev_sim_time_s is not None:
-                    if isinstance(prev_sim_time_s, bool) or not isinstance(
-                        prev_sim_time_s, (int, float)
-                    ):
+                    if type(prev_sim_time_s) not in (int, float):
                         raise RuntimeError(
                             f"invalid prior simulation time {_safe_repr(prev_sim_time_s)}"
                         )
@@ -5655,7 +5664,7 @@ def make_post_update(
                     if sim_time_s <= prev_time_f:
                         raise RuntimeError(
                             f"Gazebo simulation time did not advance "
-                            f"({prev_sim_time_s!r} -> {sim_time_s!r})"
+                            f"({_safe_repr(prev_sim_time_s)} -> {_safe_repr(sim_time_s)})"
                         )
             if capture:
                 base = link_states[base_body]
@@ -5878,7 +5887,7 @@ def _parse_finite_mapping(
     if not isinstance(raw, dict):
         raise TypeError(f"{key} must be a dict, got {type(raw).__name__}")
     parsed: dict[str, float] = {}
-    for k, v in raw.items():
+    for k, v in dict.items(raw):
         if type(k) is not str:
             raise TypeError(f"{key} key must be a string, got {type(k).__name__}")
         if type(v) not in (int, float):

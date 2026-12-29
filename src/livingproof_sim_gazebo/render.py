@@ -132,21 +132,76 @@ def capture(output: Path, deadline: float) -> str:
     topic = "/world/falling/model/camera/link/camera_link/sensor/camera/image"
     if not (deadline > time.monotonic()):
         raise TimeoutError("Gazebo camera did not produce a frame before the deadline")
+    processes = []
+    spawning = False
+    cleaning_up = False
+    stopped_signal = None
+    max_topic_restarts = 5
+
+    def interrupt(number, _frame):
+        nonlocal cleaning_up, stopped_signal
+        if spawning:
+            if stopped_signal is None:
+                stopped_signal = number
+            return
+        if cleaning_up:
+            return
+        cleaning_up = True
+        raise RenderInterrupted(number)
+
+    def _spawn_tracked(factory, replace_index=None):
+        nonlocal spawning
+        spawning = True
+        try:
+            with mask_stop_signals() as newly_blocked:
+                proc = factory(newly_blocked)
+                if replace_index is None:
+                    processes.append(proc)
+                else:
+                    processes[replace_index] = proc
+        except BaseException:
+            if stopped_signal is not None:
+                raise RenderInterrupted(stopped_signal) from None
+            raise
+        finally:
+            spawning = False
+        if stopped_signal is not None:
+            raise RenderInterrupted(stopped_signal)
+
+    previous = {}
+    tmp_dir = None
     try:
-        tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-render-")
-    except OSError as exc:
-        raise OSError(f"cannot prepare temporary render directory: {exc}") from exc
-    try:
+        with mask_stop_signals():
+            for number in (signal.SIGINT, signal.SIGTERM):
+                prev_handler = signal.getsignal(number)
+                if prev_handler is signal.SIG_IGN or prev_handler is None:
+                    continue
+                previous_handler = prev_handler
+                signal.signal(number, interrupt)
+                previous[number] = previous_handler
+            try:
+                tmp_dir = tempfile.TemporaryDirectory(prefix="gazebo-render-")
+            except OSError as exc:
+                raise OSError(
+                    f"cannot prepare temporary render directory: {exc}"
+                ) from exc
         root = Path(tmp_dir.name)
         frames = root / "frames"
         try:
             frames.mkdir()
+            frames_text = str(frames)
+            frames_text.encode("utf-8")
+            if any(
+                (ord(ch) < 0x20 and ch not in "\t\n\r") or ch in ("\ufffe", "\uffff")
+                for ch in frames_text
+            ):
+                raise ValueError("path contains XML-invalid control characters")
             world = root / "render.sdf"
             world.write_text(
-                template.replace("__FRAME_DIRECTORY__", escape(str(frames))),
+                template.replace("__FRAME_DIRECTORY__", escape(frames_text)),
                 encoding="utf-8",
             )
-        except OSError as exc:
+        except (OSError, UnicodeEncodeError, ValueError) as exc:
             raise OSError(f"cannot prepare temporary render directory: {exc}") from exc
         env = {
             **os.environ,
@@ -167,52 +222,7 @@ def capture(output: Path, deadline: float) -> str:
                 not os.path.isdir(cache_home) or not os.access(cache_home, os.W_OK)
             ):
                 env["XDG_CACHE_HOME"] = str(root)
-        processes = []
-        spawning = False
-        cleaning_up = False
-        stopped_signal = None
-        max_topic_restarts = 5
-
-        def interrupt(number, _frame):
-            nonlocal cleaning_up, stopped_signal
-            if spawning:
-                if stopped_signal is None:
-                    stopped_signal = number
-                return
-            if cleaning_up:
-                return
-            cleaning_up = True
-            raise RenderInterrupted(number)
-
-        def _spawn_tracked(factory, replace_index=None):
-            nonlocal spawning
-            spawning = True
-            try:
-                with mask_stop_signals() as newly_blocked:
-                    proc = factory(newly_blocked)
-                    if replace_index is None:
-                        processes.append(proc)
-                    else:
-                        processes[replace_index] = proc
-            except BaseException:
-                if stopped_signal is not None:
-                    raise RenderInterrupted(stopped_signal) from None
-                raise
-            finally:
-                spawning = False
-            if stopped_signal is not None:
-                raise RenderInterrupted(stopped_signal)
-
-        previous = {}
         try:
-            with mask_stop_signals():
-                for number in (signal.SIGINT, signal.SIGTERM):
-                    prev_handler = signal.getsignal(number)
-                    if prev_handler is signal.SIG_IGN or prev_handler is None:
-                        continue
-                    previous_handler = prev_handler
-                    signal.signal(number, interrupt)
-                    previous[number] = previous_handler
 
             def _close_quietly(fh) -> None:
                 with mask_stop_signals(), suppress(OSError):
@@ -376,9 +386,12 @@ def capture(output: Path, deadline: float) -> str:
                                 ):
                                     process.wait(timeout=5)
         finally:
-            with mask_stop_signals():
-                for number, handler in previous.items():
-                    signal.signal(number, handler)
+            pass
     finally:
-        with mask_stop_signals(), suppress(OSError):
-            tmp_dir.cleanup()
+        cleaning_up = True
+        if tmp_dir is not None:
+            with mask_stop_signals(), suppress(OSError):
+                tmp_dir.cleanup()
+        with mask_stop_signals():
+            for number, handler in previous.items():
+                signal.signal(number, handler)

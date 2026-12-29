@@ -655,6 +655,8 @@ def main():
                                 min(abs(run_speed), 10.0 * (run_target - pos)),
                             )
                         )
+                    if v == 0.0:
+                        v = 0.0
                     vx, vy = (v, 0.0) if coord == "x" else (0.0, v)
             joint_x = _require_entity(
                 probe.joint_by_name(ecm, "probe-x"), "joint", "probe/probe-x"

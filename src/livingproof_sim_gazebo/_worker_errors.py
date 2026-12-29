@@ -689,7 +689,7 @@ def write_atomic_bytes(
         try:
             fd, raw_path = tempfile.mkstemp(
                 dir=target.parent,
-                prefix=f".{target.name}.",
+                prefix=".lp-tmp.",
                 suffix=".tmp",
             )
             tmp_path = Path(raw_path)

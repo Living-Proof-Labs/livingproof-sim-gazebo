@@ -330,7 +330,11 @@ def main():
         for parent in (path.parent, *path.parent.parents):
             try:
                 pst = os.stat(parent)
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
+                if parent == Path("."):
+                    return (
+                        f"{prefix}: current working directory does not exist ({exc})."
+                    )
                 try:
                     lst = os.lstat(parent)
                 except (OSError, ValueError):
@@ -619,7 +623,7 @@ def main():
     if process.returncode:
         print(_format_worker_failure(process.returncode, stderr_tail), file=sys.stderr)
         return 2
-    lines = [line for line in _split_ascii_lines(stdout) if line.strip(" \t")]
+    lines = [line for line in _split_ascii_lines(stdout) if line.strip(" \t\r")]
     if not lines:
         print(
             "Gazebo returned invalid evidence (worker produced no JSON output). "
@@ -677,45 +681,71 @@ def main():
 
             def _norm_path(
                 raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-            ) -> str:
+            ) -> tuple[str, str]:
                 text = os.fsdecode(raw).replace("\\", "/")
-                return _collapse_leading_double_slash(
-                    os.path.normpath(os.path.abspath(text))
+                if os.path.isabs(text):
+                    return (
+                        "abs",
+                        _collapse_leading_double_slash(os.path.normpath(text)),
+                    )
+                try:
+                    full = os.path.abspath(text)
+                except OSError:
+                    return ("rel", os.path.normpath(text))
+                return (
+                    "abs",
+                    _collapse_leading_double_slash(os.path.normpath(full)),
                 )
 
             def _lexical_prefixes(
                 raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-            ) -> set[str]:
+            ) -> set[tuple[str, str]]:
                 text = os.fsdecode(raw).replace("\\", "/")
-                if not os.path.isabs(text):
-                    cwd = os.getcwd().replace("\\", "/")
+                is_abs = os.path.isabs(text)
+                if not is_abs:
+                    try:
+                        cwd = os.getcwd().replace("\\", "/")
+                    except OSError:
+                        parts = [
+                            part for part in text.split("/") if part and part != "."
+                        ]
+                        return {
+                            ("rel", os.path.normpath("/".join(parts[: idx + 1])))
+                            for idx in range(len(parts))
+                        }
                     text = f"{cwd}/{text}"
                 parts = [part for part in text.split("/") if part and part != "."]
                 return {
-                    _collapse_leading_double_slash(
-                        os.path.normpath("/" + "/".join(parts[: idx + 1]))
+                    (
+                        "abs",
+                        _collapse_leading_double_slash(
+                            os.path.normpath("/" + "/".join(parts[: idx + 1]))
+                        ),
                     )
                     for idx in range(len(parts))
                 }
 
+            has_path_filename = isinstance(exc, OSError) and isinstance(
+                exc.filename, (str, bytes, os.PathLike)
+            )
             exc_filename = (
                 os.fsdecode(exc.filename).replace("\\", "/")
-                if isinstance(exc, OSError) and exc.filename is not None
+                if has_path_filename
                 else None
             )
-            exc_filename_norm = (
-                _norm_path(exc.filename)
-                if isinstance(exc, OSError) and exc.filename is not None
-                else None
-            )
+            exc_filename_norm = _norm_path(exc.filename) if has_path_filename else None
             render_output_norm = _norm_path(args.render_output)
             render_output_prefixes = _lexical_prefixes(args.render_output)
             is_render_output_ancestor = exc_filename_norm is not None and (
                 exc_filename_norm in render_output_prefixes
-                or render_output_norm.startswith(
-                    exc_filename_norm
-                    if exc_filename_norm.endswith("/")
-                    else f"{exc_filename_norm}/"
+                or (
+                    exc_filename_norm[0] == render_output_norm[0]
+                    and exc_filename_norm[1] != "."
+                    and render_output_norm[1].startswith(
+                        exc_filename_norm[1]
+                        if exc_filename_norm[1].endswith("/")
+                        else f"{exc_filename_norm[1]}/"
+                    )
                 )
             )
             is_render_sdf_read_error = head_with_sep.startswith(

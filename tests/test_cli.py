@@ -4624,3 +4624,200 @@ def test_render_output_path_substrings_do_not_misroute_hints(
     assert cli.main() == 2
     rel_sib_err = capsys.readouterr().err
     assert "Check the installed package files (models/render.sdf)" in rel_sib_err
+
+
+def test_audit_fixes_fd_filename_enametoolong_tmpdir_signals_and_cr(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+    import signal
+    import time
+
+    import pytest
+
+    from livingproof_sim_gazebo import _worker_errors as we
+    from livingproof_sim_gazebo import cli, render
+
+    # 1. write_atomic_bytes supports valid 255-byte filenames without ENAMETOOLONG.
+    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    long_target = tmp_path / ("a" * min(255, name_max))
+    we.write_atomic_bytes(long_target, b"ok")
+    assert long_target.read_bytes() == b"ok"
+
+    # 2. cli.main() handles integer OSError.filename without raising TypeError.
+    monkeypatch.setattr(
+        cli, "identity", lambda _t=10: {"engine": "Gazebo Sim, version 8.0.0"}
+    )
+
+    class _ValidProc:
+        args = ("_worker",)
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        def communicate(self, timeout=None):
+            return '{"ok": true}\n\r\r\n', ""
+
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *a, **kw: _ValidProc())
+    monkeypatch.setattr(cli, "_validate_evidence", lambda *_a: True)
+    orig_capture = render.capture
+    monkeypatch.setattr(
+        render,
+        "capture",
+        lambda _out, _deadline: (_ for _ in ()).throw(
+            OSError(9, "Bad file descriptor", 7)
+        ),
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        [
+            "livingproof-sim-gazebo",
+            "--steps",
+            "1",
+            "--render-output",
+            str(tmp_path / "fd.png"),
+        ],
+    )
+    assert cli.main() == 2
+    assert "Headless camera capture failed:" in capsys.readouterr().err
+
+    # 3. Trailing \r\r\n after valid JSON is ignored by _split_ascii_lines filter.
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1"],
+    )
+    assert cli.main() == 0
+
+    # 4. Hint routing handles OSError from os.path.abspath()/os.getcwd().
+    orig_getcwd = os.getcwd
+    orig_abspath = os.path.abspath
+
+    def _boom_cwd():
+        raise FileNotFoundError(2, "No such file or directory")
+
+    def _boom_abs(_p):
+        raise FileNotFoundError(2, "No such file or directory")
+
+    def _capture_with_missing_cwd(_out, _deadline):
+        monkeypatch.setattr(os, "getcwd", _boom_cwd)
+        monkeypatch.setattr(os.path, "abspath", _boom_abs)
+        raise FileNotFoundError(2, "No such file or directory", "models/render.sdf")
+
+    monkeypatch.setattr(render, "capture", _capture_with_missing_cwd)
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--render-output", "frame.png"],
+    )
+    assert cli.main() == 2
+    assert (
+        "Check the installed package files (models/render.sdf)"
+        in capsys.readouterr().err
+    )
+    monkeypatch.setattr(os, "getcwd", orig_getcwd)
+    monkeypatch.setattr(os.path, "abspath", orig_abspath)
+    # Missing cwd must not conflate relative --render-output with absolute /models/render.sdf.
+    for rel_ro, abs_fn in (
+        ("models/render.sdf", "/models/render.sdf"),
+        ("models/render.sdf/out.png", "/models/render.sdf"),
+        ("../models/render.sdf", "/models/render.sdf"),
+    ):
+        monkeypatch.setattr(os, "getcwd", orig_getcwd)
+        monkeypatch.setattr(os.path, "abspath", orig_abspath)
+
+        def _cap_abs(_out, _deadline, _fn=abs_fn):
+            monkeypatch.setattr(os, "getcwd", _boom_cwd)
+            monkeypatch.setattr(os.path, "abspath", _boom_abs)
+            raise FileNotFoundError(2, "No such file or directory", _fn)
+
+        monkeypatch.setattr(render, "capture", _cap_abs)
+        monkeypatch.setattr(
+            cli.sys,
+            "argv",
+            ["livingproof-sim-gazebo", "--steps", "1", "--render-output", rel_ro],
+        )
+        assert cli.main() == 2
+        assert (
+            "Check the installed package files (models/render.sdf)"
+            in capsys.readouterr().err
+        )
+    monkeypatch.setattr(os, "getcwd", orig_getcwd)
+    monkeypatch.setattr(os.path, "abspath", orig_abspath)
+    monkeypatch.setattr(render, "capture", orig_capture)
+
+    # 5. _check_output_target fails when relative Path(".") does not exist.
+    orig_stat = os.stat
+
+    def _stat_no_cwd(path, *a, **kw):
+        if os.fspath(path) == ".":
+            raise FileNotFoundError(2, "No such file or directory", ".")
+        return orig_stat(path, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", _stat_no_cwd)
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--output", "out.json"],
+    )
+    assert cli.main() == 2
+    assert "current working directory does not exist" in capsys.readouterr().err
+    monkeypatch.setattr(os, "stat", orig_stat)
+
+    # 6. render.capture wraps lone surrogates / XML-invalid chars in TMPDIR and cleans up tmp_dir.
+    created_dirs = []
+    orig_tempdir = render.tempfile.TemporaryDirectory
+
+    class _SpyTempDir:
+        def __init__(self, prefix=""):
+            self.name = str(tmp_path / f"{prefix}bad\x01name")
+            os.makedirs(self.name, exist_ok=True)
+            created_dirs.append(self.name)
+
+        def cleanup(self):
+            import shutil
+
+            shutil.rmtree(self.name, ignore_errors=True)
+
+    monkeypatch.setattr(render.tempfile, "TemporaryDirectory", _SpyTempDir)
+    with pytest.raises(OSError, match="cannot prepare temporary render directory:"):
+        render.capture(tmp_path / "x.png", time.monotonic() + 5.0)
+    assert created_dirs and not os.path.exists(created_dirs[0])
+
+    class _SurrogateTempDir(_SpyTempDir):
+        def __init__(self, prefix=""):
+            self.real = str(tmp_path / f"{prefix}surr")
+            os.makedirs(self.real, exist_ok=True)
+            self.name = self.real + "\udcff"
+
+        def cleanup(self):
+            import shutil
+
+            # Only self.real exists on disk unless frames/ or render.sdf used self.name.
+            shutil.rmtree(self.real, ignore_errors=True)
+            shutil.rmtree(self.name, ignore_errors=True)
+
+    monkeypatch.setattr(render.tempfile, "TemporaryDirectory", _SurrogateTempDir)
+    with pytest.raises(OSError, match="cannot prepare temporary render directory:"):
+        render.capture(tmp_path / "y.png", time.monotonic() + 5.0)
+
+    # 7. render.capture installs SIGINT/SIGTERM handlers before TemporaryDirectory creation.
+    events = []
+    orig_signal = render.signal.signal
+
+    def _spy_signal(num, handler):
+        if num == signal.SIGTERM and getattr(handler, "__name__", None) == "interrupt":
+            events.append(("signal", num))
+        return orig_signal(num, handler)
+
+    def _spy_mkdtemp(*a, **kw):
+        events.append(("tempdir",))
+        raise OSError("stop after tempdir")
+
+    monkeypatch.setattr(render.signal, "signal", _spy_signal)
+    monkeypatch.setattr(render.tempfile, "TemporaryDirectory", _spy_mkdtemp)
+    with pytest.raises(OSError, match="cannot prepare temporary render directory:"):
+        render.capture(tmp_path / "z.png", time.monotonic() + 5.0)
+    monkeypatch.setattr(render.tempfile, "TemporaryDirectory", orig_tempdir)
+    assert events == [("signal", signal.SIGTERM), ("tempdir",)]

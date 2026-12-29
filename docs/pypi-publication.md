@@ -20,8 +20,8 @@ The shared dispatch action uses the same repository's short-lived job token to
 start `publish-pypi.yml` on protected main without human dispatch. The receiver
 accepts only that bot, independently reauthenticates the sealed Verify attempt
 and sealed Release attempt, checks the GitHub hashes, manifest
-and recorded build provenance, and verifies standalone installations from
-the public registry. Native proof comes from the existing Gazebo release run.
+and recorded build provenance, and verifies standalone installations of
+those archives using dependencies from the public registry. Native proof comes from the existing Gazebo release run.
 Any source installation builds only for validation. The upload job takes only
 the same-run wheel and source artifact ID and verified checksums. The pinned
 shared guard checks those bytes, then the pinned PyPA upload action runs as a
