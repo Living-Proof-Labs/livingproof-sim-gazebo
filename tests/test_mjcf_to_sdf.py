@@ -8621,3 +8621,81 @@ def test_diaginertia_sorts_principal_axes_matching_fullinertia(tmp_path):
     rz90 = (math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5))
     expected = quat_normalize(quat_mul(rz90, tuple(tr_full.sensors[0]["local_quat"])))
     assert tr_rot.sensors[0]["local_quat"] == pytest.approx(list(expected))
+
+
+def test_actuator_force_range_order_cutoff_type_and_unsupported_geom_skip(tmp_path):
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    class _FlipFloat(float):
+        def __float__(self):
+            return 999.0
+
+    class _LyingInt(int):
+        def __float__(self):
+            return 999.0
+
+    motor = {
+        "name": "a",
+        "kind": "motor",
+        "joint": "j",
+        "gear": 1.0,
+        "ctrllimited": True,
+        "ctrlrange": [-10.0, 10.0],
+        "forcelimited": False,
+    }
+    for bad in (_FlipFloat(0.0), _LyingInt(0)):
+        with pytest.raises(ValueError, match="finite target"):
+            rw.compute_actuator_force(motor, bad, 0.0, 0.0)
+    with pytest.raises(ValueError, match="ordered ctrlrange"):
+        rw.compute_actuator_force(
+            {**motor, "ctrlrange": [10**16 + 1, 10**16]}, 0.0, 0.0, 0.0
+        )
+    with pytest.raises(ValueError, match="ordered forcerange"):
+        rw.compute_actuator_force(
+            {
+                **motor,
+                "ctrllimited": False,
+                "forcelimited": True,
+                "forcerange": [10**16 + 1, 10**16],
+            },
+            0.0,
+            0.0,
+            0.0,
+        )
+
+    # rangefinder cutoff rejects int/float subclasses.
+    with pytest.raises(ValueError, match="cutoff"):
+        rw.compute_sensor_values(
+            [
+                {
+                    "name": "rf",
+                    "type": "rangefinder",
+                    "link": "base",
+                    "local_pos": [0.0, 0.0, 0.0],
+                    "local_quat": [1.0, 0.0, 0.0, 0.0],
+                    "cutoff": _LyingInt(1),
+                }
+            ],
+            {
+                "base": {
+                    "pos": [0.0, 0.0, 0.0],
+                    "quat": [1.0, 0.0, 0.0, 0.0],
+                    "linvel": [0.0, 0.0, 0.0],
+                    "angvel": [0.0, 0.0, 0.0],
+                    "linacc": [0.0, 0.0, 0.0],
+                }
+            },
+            (0.0, 0.0, -9.81),
+            [],
+        )
+
+    # Unsupported plane/ellipsoid geoms skip before attribute parsing, matching mesh.
+    tr = _translate_xml(
+        tmp_path,
+        '<mujoco><worldbody><body name="base"><freejoint/>'
+        '<geom name="p" type="plane" size="bad" contype="bad"/>'
+        '<geom name="e" type="ellipsoid" size="1 2 3 4" contype="bad"/>'
+        '<geom name="m" type="mesh" size="bad" contype="bad"/>'
+        "</body></worldbody></mujoco>",
+    )
+    assert tr.colliders == ()

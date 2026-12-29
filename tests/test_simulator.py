@@ -4537,20 +4537,20 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
             }
         )
 
-    # _HidingKeysDict overrides both keys() and __iter__, so dict() drops 'extra'
-    # completely instead of smuggling it into self._robot_model.
+    # _HidingKeysDict overrides both keys() and __iter__; dict.items() reads raw
+    # storage directly so hidden 'extra' is rejected rather than silently dropped.
     hidden_keys_model = _HidingKeysDict(
         {**copy.deepcopy(minimal_robot_model), "extra": "bad"}
     )
-    sim.setup(
-        {
-            "trial": "hidden-keys-rm",
-            "world": copy.deepcopy(world_0_2),
-            "robot": None,
-            "robot_model": hidden_keys_model,
-        }
-    )
-    assert "extra" not in sim._robot_model
+    with pytest.raises(ContractValidationError, match=r"robot_model\.extra"):
+        sim.setup(
+            {
+                "trial": "hidden-keys-rm",
+                "world": copy.deepcopy(world_0_2),
+                "robot": None,
+                "robot_model": hidden_keys_model,
+            }
+        )
 
     # _FlipMapping on robot_model, world, and trial command is snapshotted once.
     flip_model = _FlipMapping(
@@ -5449,3 +5449,207 @@ def test_numeric_subclass_targets_tuple_keys_and_media_raw_keys(
         _SpoofMediaDict({**valid_ref, "bytes": -999, "path": "../evil"}),
         expected_path="media/clip.webm",
     )
+
+
+def test_snapshot_strict_equal_timeout_and_raw_dict_guards(monkeypatch):
+    import numbers
+    from decimal import Decimal
+    from fractions import Fraction
+
+    from livingproof_sim_gazebo import simulator as sim_mod
+
+    class _StrSub(str):
+        pass
+
+    class _HideFS(frozenset):
+        def __iter__(self):
+            return iter(())
+
+    with pytest.raises(ValueError, match="mapping keys must be plain strings"):
+        sim_mod._snapshot_mappings({_HideFS([_StrSub("hidden")]): 1})
+    with pytest.raises(ValueError, match="mapping keys must be plain strings"):
+        sim_mod._snapshot_mappings({(_HideFS([_StrSub("hidden")]),): 1})
+    with pytest.raises(ValueError, match="mapping keys must be plain strings"):
+        sim_mod._snapshot_mappings({frozenset([_HideFS([_StrSub("hidden")])]): 1})
+    plain_fs_map = sim_mod._snapshot_mappings({_HideFS(["ok"]): 1})
+    plain_fs_key = next(iter(plain_fs_map))
+    assert type(plain_fs_key) is frozenset and plain_fs_key == frozenset({"ok"})
+
+    class _HideEqFS(frozenset):
+        def __eq__(self, other):
+            return False
+
+        def __hash__(self):
+            return hash(frozenset(frozenset.__iter__(self)))
+
+    with pytest.raises(ValueError, match="collide after snapshotting"):
+        sim_mod._snapshot_mappings({(_HideEqFS(["a"]),): 1, (frozenset(["a"]),): 2})
+
+    class _HideDict(dict):
+        def keys(self):
+            return ["hip"]
+
+        def __iter__(self):
+            return iter(["hip"])
+
+    snap_hidden = sim_mod._snapshot_mappings(_HideDict({"hip": 1, "extra": 2}))
+    assert snap_hidden == {"hip": 1, "extra": 2}
+    with pytest.raises(ValueError, match="mapping keys must be plain strings"):
+        sim_mod._snapshot_mappings(_HideDict({_StrSub("hip"): "EVIL"}))
+
+    class _HMap(dict):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    class _HList(list):
+        __hash__ = object.__hash__
+
+        def __eq__(self, other):
+            return self is other
+
+    for bad_key in ((_HMap(),), (_HList(),), frozenset([(_HMap(),)])):
+        with pytest.raises(TypeError, match="unhashable"):
+            sim_mod._snapshot_mappings({bad_key: 1})
+
+    class _SubFrac(Fraction):
+        def __eq__(self, other):
+            return True
+
+    class _SubDict(dict):
+        def __eq__(self, other):
+            return True
+
+    class _SubList(list):
+        def __eq__(self, other):
+            return True
+
+    class _SubTuple(tuple):
+        def __eq__(self, other):
+            return True
+
+    assert sim_mod._strict_equal(Fraction(1, 2), Fraction(2, 4))
+    assert not sim_mod._strict_equal(_SubFrac(1, 2), _SubFrac(3, 4))
+    assert not sim_mod._strict_equal(_SubDict(a=1), _SubDict(b=2))
+    assert not sim_mod._strict_equal(_SubList([1]), _SubList([2]))
+    assert not sim_mod._strict_equal(_SubTuple((1,)), _SubTuple((2,)))
+
+    copied_model = sim_mod._copy_robot_model(_HideDict({"hip": 1, "extra": 2}))
+    assert copied_model == {"hip": 1, "extra": 2}
+    spec_out, _, _, _ = sim_mod._world_request(
+        _HideDict(
+            {
+                "hip": 1,
+                "spec": _HideDict({"hip": 1, "id": "w"}),
+                "sha256": "0" * 64,
+            }
+        )
+    )
+    assert spec_out == {"hip": 1, "id": "w"}
+
+    class _BadInt(int):
+        def __float__(self):
+            return 1.0
+
+    class _BadFloat(float):
+        def __float__(self):
+            return 1.0
+
+    with pytest.raises(ValueError, match="timeout_s"):
+        sim_mod._validate_timeout_s(_BadInt(-5))
+    with pytest.raises(ValueError, match="timeout_s"):
+        sim_mod._validate_timeout_s(_BadFloat(-5.0))
+
+    class _FakeStdin:
+        closed = False
+
+        def __init__(self):
+            self.buf = bytearray()
+
+        def fileno(self):
+            return _BadInt(999)
+
+        def write(self, data):
+            self.buf.extend(data)
+
+        def flush(self):
+            pass
+
+    fake_stdin = _FakeStdin()
+    sim_mod._write_stdin_line(fake_stdin, b"ok\n", 1.0)
+    assert fake_stdin.buf == b"ok\n"
+
+    class _NegOverflowReal(numbers.Real):
+        def __float__(self):
+            raise OverflowError
+
+        def __lt__(self, other):
+            return True
+
+        def __le__(self, other):
+            return True
+
+        def __eq__(self, other):
+            return False
+
+        def __add__(self, other):
+            return NotImplemented
+
+        __radd__ = __neg__ = __pos__ = __abs__ = __trunc__ = __floor__ = __ceil__ = (
+            __round__
+        ) = __mul__ = __rmul__ = __truediv__ = __rtruediv__ = __floordiv__ = (
+            __rfloordiv__
+        ) = __mod__ = __rmod__ = __pow__ = __rpow__ = lambda self, *a: NotImplemented
+
+    class _TypeErrReal(_NegOverflowReal):
+        def __float__(self):
+            return "not-a-float"  # type: ignore[return-value]
+
+    captured_targets: list[dict] = []
+
+    class _FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read_observation(self):
+            return {"contacts": [], "sensors": {}, "joints": {}}
+
+        def step(self, targets):
+            captured_targets.append(targets)
+            return {"contacts": [], "sensors": {}, "joints": {}}
+
+    def _capture_validate_targets(targets, _model):
+        captured_targets.append(dict(targets))
+        raise ContractValidationError("captured", key="targets")
+
+    class _FakeRobot:
+        def __init__(self, out):
+            self._out = out
+
+        def control(self, _sensors, _command):
+            return self._out
+
+    sim = sim_mod.GazeboSimulator()
+    sim._robot_model = {"actuators": ["hip"]}
+    sim._period_steps = 1
+    sim._timestep = 0.002
+    monkeypatch.setattr(sim_mod, "_open_robot_session", lambda *_a: _FakeSession())
+    monkeypatch.setattr(sim_mod, "validate_targets", _capture_validate_targets)
+    monkeypatch.setattr(sim_mod, "validate_values", lambda _v: None)
+
+    for out_map, check in [
+        (_HideDict({"hip": 0.5, "extra": float("nan")}), lambda t: "extra" in t),
+        ({"hip": _NegOverflowReal()}, lambda t: t["hip"] == -(10**400)),
+        (
+            {"hip": _TypeErrReal()},
+            lambda t: isinstance(t["hip"], Decimal) and t["hip"].is_nan(),
+        ),
+    ]:
+        captured_targets.clear()
+        with pytest.raises(ContractValidationError, match="captured"):
+            sim._robot_loop("world.sdf", {}, 1, {}, _FakeRobot(out_map))
+        assert captured_targets and check(captured_targets[-1])

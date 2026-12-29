@@ -24373,3 +24373,87 @@ def test_dict_subclass_raw_reads():
     )
     with pytest.raises(realization.Unsupported, match="traversals\\[0\\]"):
         realization.supported(w04_sp_trav, ext)
+
+
+def test_safe_repr_catches_recursion_error_on_deep_containers():
+    deep_dict: dict = {}
+    cur_d = deep_dict
+    for _ in range(10000):
+        nxt: dict = {}
+        cur_d["a"] = nxt
+        cur_d = nxt
+
+    assert realization._safe_repr(deep_dict) == "<dict>"
+    with pytest.raises(realization.SpecMismatch) as exc_info:
+        realization.accept(
+            {
+                "id": deep_dict,
+                "content_version": "0.1.0",
+                "format": "livingproof-world/0.4",
+            },
+            sha256="0" * 64,
+            world_id=deep_dict,
+            content_version="0.1.0",
+        )
+    assert exc_info.value.reason == "invalid_identity"
+    with pytest.raises(realization.Unsupported):
+        realization.supported(
+            {
+                "id": deep_dict,
+                "content_version": "0.1.0",
+                "format": "livingproof-world/9.9",
+            },
+            {},
+        )
+
+    assert realization._safe_repr([deep_dict]) == "[<dict>]"
+    assert realization._safe_repr((deep_dict,)) == "(<dict>,)"
+
+    deep_tuple: object = 1
+    for _ in range(10000):
+        deep_tuple = (deep_tuple,)
+    assert realization._first_unknown_key({deep_tuple: 1}, {"a"}) is deep_tuple
+
+
+def test_distance_helpers_reject_numeric_subclasses_and_preserve_large_ints():
+    from decimal import Decimal
+
+    class _LyingFloat(float):
+        def __float__(self):
+            return 100.0
+
+    class _LyingInt(int):
+        def __float__(self):
+            return 100.0
+
+    class _LyingDec(Decimal):
+        def __float__(self):
+            return 100.0
+
+    box = {"centre": [0, 0, 0], "size": [2, 2, 2]}
+    for bad in (_LyingFloat(2.0), _LyingInt(2), _LyingDec("2.0")):
+        assert math.isnan(realization.point_box_signed_distance([bad, 0, 0], box))
+        assert math.isnan(realization.point_box_distance([bad, 0, 0], box))
+        assert math.isnan(realization.segment_box_distance([bad, 0, 0], [3, 0, 0], box))
+        assert realization.ray_box_distance([bad, 0, 0], [-1, 0, 0], box) is None
+
+    big = 2**53
+    point_box = {"centre": [big, 0, 0], "size": [0, 0, 0]}
+    assert realization.point_box_signed_distance([big + 1, 0, 0], point_box) == 1.0
+    assert realization.point_box_distance([big + 1, 0, 0], point_box) == 1.0
+    assert (
+        realization.segment_box_distance([big + 1, 0, 0], [big + 1, 1, 0], point_box)
+        == 1.0
+    )
+    assert (
+        realization.ray_box_distance(
+            [big + 1, 0, 0], [1, 0, 0], {"centre": [big, 0, 0], "size": [1, 1, 1]}
+        )
+        is None
+    )
+    assert (
+        realization.ray_box_distance(
+            [big + 1, 0, 0], [-1, 0, 0], {"centre": [big, 0, 0], "size": [1, 1, 1]}
+        )
+        == 0.5
+    )

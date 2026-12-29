@@ -1258,7 +1258,7 @@ def _geom_spec(
     """Return (is_collidable, sdf_collision_xml, collider_metadata) for one MJCF geom."""
     attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
     gtype = attrs.get("type", "sphere")
-    if gtype == "mesh":
+    if gtype not in ("sphere", "box", "cylinder", "capsule"):
         return False, "", None
     geom_cls = geom_el.get("class") or active_class
     if (
@@ -1387,8 +1387,6 @@ def _geom_spec(
             f"<length>{length!r}</length></capsule></geometry>"
         )
         params = {"radius": radius, "length": length}
-    else:
-        return False, "", None
     if not all(math.isfinite(v) for v in sizes):
         raise ValueError(
             f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."

@@ -28,15 +28,14 @@ shared guard checks those bytes, then the pinned PyPA upload action runs as a
 direct workflow step using OpenID Connect in the repository's main-only `pypi`
 environment. It does not rebuild or upload anything else.
 
-## Activation prerequisites
+## Publication status
 
-Keep the pull request draft until the Common pin is migrated and a clean
-native wheel/source release can be produced, and the Gazebo Trusted Publisher
-registration is verified on PyPI. The pending registration is not visible to
-a public registry client; it is a review prerequisite, not a runtime flag.
+The `livingproof-common` dependency is migrated to PyPI (`livingproof-common>=1.0.79`
+in `pyproject.toml`), and automated PyPI publication is active via GitHub
+OpenID Connect Trusted Publishing on the main-only `pypi` environment.
 Do not replace or backfill releases through v1.0.24. Their wheel and
-source use the ineligible Common 1.0.0 GitHub URL. After activation the next ordinary
-verified, eligible release enters the automatic path. Shared publishing is
+source use the ineligible Common 1.0.0 GitHub URL. Every ordinary verified,
+eligible release enters the automatic path. Shared publishing is
 tracked in [Collaboration Guidelines #27](https://github.com/Living-Proof-Labs/collaboration-guidelines/issues/27).
 
 ## Retry

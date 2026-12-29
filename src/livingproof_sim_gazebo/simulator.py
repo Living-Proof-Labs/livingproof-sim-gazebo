@@ -116,8 +116,8 @@ CLOSE_WAIT_TIMEOUT_S = (
 
 
 def _validate_timeout_s(timeout_s: float) -> float:
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
-        raise ValueError("timeout_s must be a non-negative finite number")  # noqa: TRY004 -- preserve ValueError contract
+    if type(timeout_s) not in (int, float):
+        raise ValueError("timeout_s must be a non-negative finite number")
     try:
         wait_s = float(timeout_s)
     except OverflowError as exc:
@@ -137,7 +137,7 @@ def _write_stdin_line(stdin: Any, data: bytes, timeout_s: float) -> None:
         AttributeError, OSError, ValueError, TypeError, io.UnsupportedOperation
     ):
         raw_fd = stdin.fileno()
-        if isinstance(raw_fd, int) and not isinstance(raw_fd, bool) and raw_fd >= 0:
+        if type(raw_fd) is int and raw_fd >= 0:
             fd = raw_fd
     if getattr(stdin, "closed", False):
         raise OSError(errno.EBADF, "worker stdin closed")
@@ -962,7 +962,12 @@ class GazeboSimulator:
                             "robot.control() must return a mapping of actuator targets."
                         )
                     targets_raw: dict[str, Any] = {}
-                    for k, v in dict(returned).items():
+                    raw_targets = (
+                        list(dict.items(returned))
+                        if isinstance(returned, dict)
+                        else list(dict(returned).items())
+                    )
+                    for k, v in raw_targets:
                         if type(k) is not str:
                             raise ContractValidationError(
                                 f"actuator target name must be a plain string, got {type(k).__name__}",
@@ -1021,8 +1026,12 @@ class GazeboSimulator:
                             try:
                                 v = float(v)
                             except OverflowError:
-                                v = 10**400
-                            except ValueError:
+                                try:
+                                    is_neg = bool(v < 0)
+                                except (ArithmeticError, TypeError, ValueError):
+                                    is_neg = False
+                                v = -(10**400) if is_neg else 10**400
+                            except (TypeError, ValueError):
                                 v = Decimal("NaN")
                         targets_raw[k] = v
                     validate_targets(targets_raw, self._robot_model)
@@ -1101,20 +1110,31 @@ def _snapshot_mappings(value: Any) -> Any:
                     raise ValueError("cyclic container cannot be snapshotted")
                 return memo[obj_id]
             keepalive.append(item)
-            raw = dict(item)
+            raw_items = (
+                list(dict.items(item))
+                if isinstance(item, dict)
+                else list(dict(item).items())
+            )
             out: dict[Any, Any] = {}
             memo[obj_id] = out
             stack_pos[obj_id] = depth
             try:
-                for k, v in raw.items():
+                for k, v in raw_items:
                     if isinstance(k, str) and type(k) is not str:
                         raise ValueError("mapping keys must be plain strings")
-                    snap_k = _walk(k, depth + 1) if isinstance(k, tuple) else k
+                    snap_k = (
+                        _walk(k, depth + 1) if isinstance(k, (tuple, frozenset)) else k
+                    )
                     if isinstance(snap_k, (tuple, frozenset)):
                         key_stack = [snap_k]
                         while key_stack:
                             cur = key_stack.pop()
-                            for elem in cur:
+                            elems = (
+                                tuple.__iter__(cur)
+                                if isinstance(cur, tuple)
+                                else frozenset.__iter__(cur)
+                            )
+                            for elem in elems:
                                 if isinstance(elem, str) and type(elem) is not str:
                                     raise ValueError(
                                         "mapping keys must be plain strings"
@@ -1183,6 +1203,24 @@ def _snapshot_mappings(value: Any) -> Any:
                 stack_pos.pop(obj_id, None)
             memo[obj_id] = snap
             return snap
+        if isinstance(item, frozenset):
+            obj_id = id(item)
+            if obj_id in memo:
+                return memo[obj_id]
+            if obj_id in stack_pos:
+                raise ValueError("cyclic container cannot be snapshotted")
+            keepalive.append(item)
+            stack_pos[obj_id] = depth
+            active_tuple_positions.append(depth)
+            try:
+                snap_fs = frozenset(
+                    _walk(elem, depth + 1) for elem in frozenset.__iter__(item)
+                )
+            finally:
+                active_tuple_positions.pop()
+                stack_pos.pop(obj_id, None)
+            memo[obj_id] = snap_fs
+            return snap_fs
         if isinstance(item, bytearray):
             return bytearray(bytearray.__getitem__(item, slice(None)))
         if isinstance(item, set):
@@ -1269,7 +1307,11 @@ def _strict_equal(left: Any, right: Any) -> bool:
             if not Decimal.is_finite(left) or not Decimal.is_finite(right):
                 return False
             return Decimal.__eq__(left, right)
-        if isinstance(left, (str, int, float, Decimal)):
+        if t is Fraction:
+            return int.__eq__(left._numerator, right._numerator) and int.__eq__(
+                left._denominator, right._denominator
+            )
+        if isinstance(left, (str, int, float, Decimal, Fraction, Mapping, list, tuple)):
             return False
         return bool(left == right)
     except RecursionError:
@@ -1281,7 +1323,12 @@ def _copy_robot_model(robot_model: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(robot_model, Mapping):
         raise TypeError("robot_model must be a mapping.")
-    copied = copy.deepcopy(dict(robot_model))
+    raw_model = (
+        dict(dict.items(robot_model))
+        if isinstance(robot_model, dict)
+        else dict(robot_model)
+    )
+    copied = copy.deepcopy(raw_model)
     if isinstance(copied.get("actuators"), tuple):
         copied["actuators"] = list(copied["actuators"])
     if isinstance(copied.get("sensors"), tuple):
@@ -1365,7 +1412,11 @@ def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
 
     An id and version alone are refused: this simulator never opens or fetches a world.
     """
-    world_dict = dict(world) if isinstance(world, Mapping) else None
+    world_dict = (
+        dict(dict.items(world))
+        if isinstance(world, dict)
+        else (dict(world) if isinstance(world, Mapping) else None)
+    )
     if world_dict is None or "spec" not in world_dict or "sha256" not in world_dict:
         raise ValueError(
             "setup config 'world' must include the parsed world spec as 'spec' and the "
@@ -1375,7 +1426,9 @@ def _world_request(world: Any) -> tuple[dict[str, Any], str, str, str]:
     spec = world_dict["spec"]
     if not isinstance(spec, Mapping):
         raise TypeError("world 'spec' must be the parsed world document.")
-    spec = copy.deepcopy(dict(spec))
+    spec = copy.deepcopy(
+        dict(dict.items(spec)) if isinstance(spec, dict) else dict(spec)
+    )
     world_id = world_dict.get("id", spec.get("id"))
     world_version = world_dict.get("version", spec.get("content_version"))
     return spec, world_id, world_version, world_dict["sha256"]
@@ -1499,8 +1552,9 @@ def _validate_media_reference(
     """Return True only when reference matches screencast.Encoder.finish() output."""
     if not isinstance(reference, dict):
         return False
-    # Reads raw dict storage (or keys()+__iter__ when both are overridden); runtime
-    # _read_media_result() always supplies an exact dict via _strict_json_loads().
+    # Reads raw dict storage directly via dict.items(); runtime _read_media_result()
+    # always supplies an exact dict via _strict_json_loads(), while set(reference)
+    # also catches overridden __iter__ returning spoofed keys.
     raw_items = list(dict.items(reference))
     if (
         len(raw_items) != len(_MEDIA_REF_KEYS)
