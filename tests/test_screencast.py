@@ -7850,18 +7850,17 @@ def test_sigterm_guard_defers_process_signal_delivered_to_another_thread():
     try:
         assert ready.wait(timeout=5)
         phase = "masked"
-        with pytest.raises(SystemExit) as exc:
-            with rw.mask_stop_signals():
-                send.set()
-                assert sent.wait(timeout=5)
-                deadline = time.monotonic() + 5
-                while (
-                    signal.SIGTERM not in signal.sigpending()
-                    and time.monotonic() < deadline
-                ):
-                    time.sleep(0.001)
-                assert signal.SIGTERM in signal.sigpending()
-                phase = "unmasking"
+        with pytest.raises(SystemExit) as exc, rw.mask_stop_signals():
+            send.set()
+            assert sent.wait(timeout=5)
+            deadline = time.monotonic() + 5
+            while (
+                signal.SIGTERM not in signal.sigpending()
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.001)
+            assert signal.SIGTERM in signal.sigpending()
+            phase = "unmasking"
         assert phase == "unmasking"
         assert exc.value.code == 143
     finally:
