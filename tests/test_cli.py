@@ -4585,3 +4585,42 @@ def test_render_output_path_substrings_do_not_misroute_hints(
     assert cli.main() == 2
     sibling_err = capsys.readouterr().err
     assert "Check the installed package files (models/render.sdf)" in sibling_err
+
+    # Leading // on --render-output or exc.filename still matches the ancestor path.
+    for ro, fn in (
+        ("//models/render.sdf/../frame.png", "//models/render.sdf"),
+        ("/models/render.sdf/../frame.png", "//models/render.sdf"),
+    ):
+        monkeypatch.setattr(
+            render,
+            "capture",
+            lambda _out, _deadline, _fn=fn: (_ for _ in ()).throw(
+                FileExistsError(17, "File exists", _fn)
+            ),
+        )
+        monkeypatch.setattr(
+            cli.sys,
+            "argv",
+            ["livingproof-sim-gazebo", "--steps", "1", "--render-output", ro],
+        )
+        assert cli.main() == 2
+        dbl_err = capsys.readouterr().err
+        assert "Check OGRE2/EGL libraries and --render-output permissions" in dbl_err
+        assert "Check the installed package files (models/render.sdf)" not in dbl_err
+
+    # Relative unrelated models/render.sdf still gets the package-file hint.
+    monkeypatch.setattr(
+        render,
+        "capture",
+        lambda _out, _deadline: (_ for _ in ()).throw(
+            FileNotFoundError(2, "No such file or directory", "models/render.sdf")
+        ),
+    )
+    monkeypatch.setattr(
+        cli.sys,
+        "argv",
+        ["livingproof-sim-gazebo", "--steps", "1", "--render-output", "frame.png"],
+    )
+    assert cli.main() == 2
+    rel_sib_err = capsys.readouterr().err
+    assert "Check the installed package files (models/render.sdf)" in rel_sib_err

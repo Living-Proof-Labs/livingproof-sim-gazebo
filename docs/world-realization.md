@@ -373,14 +373,14 @@ as well as walkable flat boxes whose bottom lies above the point;
 perpendicular to the nearest pitched ramp top face (requiring positive local
 height above the ramp midplane, `rel.z > 0`, evaluated with exact rationals
 near `rel.z == 0` so thin-ramp undersides do not match — note that for pitched
-ramps thinner than `2e-3 * cos(theta)` m, valid `livingproof-world/0.4` poses
-authored within `1e-3` m vertically below the top face sit at `rel.z <= 0` and
-are rejected, leaving the probe unprojected; released ramps use
-`thickness >= 0.02` m) when the pose is closer
+ramps with `thickness <= 2e-3 * cos(theta)` m (with `theta = radians(pitch_deg)`),
+valid `livingproof-world/0.4` poses authored within `1e-3` m vertically below
+the top face can sit at `rel.z <= 0` and be rejected, leaving the probe
+unprojected; released ramps use `thickness >= 0.02` m) when the pose is closer
 to a pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m
 of a walkable flat top, placing the probe tangent to that ramp face — note that
 because walkable flat distance is vertical while pitched-ramp distance is
-perpendicular (`dz * cos(theta)` with `theta = radians(pitch_deg)`), a pose
+perpendicular (`dz * cos(theta)`), a pose
 above a flat-to-ramp seam at height `dz > 1e-6 / (1 - cos(theta))` (or in
 `1e-3 < dz <= 1e-3 / cos(theta)`, where the flat top exits the `1e-3` m band)
 can choose the ramp normal, and whenever `dz < radius * (1 - cos(theta))`,

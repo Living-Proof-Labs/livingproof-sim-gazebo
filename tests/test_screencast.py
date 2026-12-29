@@ -185,6 +185,7 @@ def test_file_name_is_a_plain_webm_name():
     assert surrogate.startswith("bad-name-") and surrogate.endswith(".webm")
     assert surrogate.isascii()
     assert surrogate == screencast.file_name({"name": "bad\ud800name"})
+    assert surrogate != screencast.file_name({"name": "bad\ud801name"})
 
 
 def test_media_dir_must_be_an_existing_directory(tmp_path, av_module):

@@ -670,11 +670,18 @@ def main():
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             head_with_sep, detail = _split_gazebo_log(str(exc))
 
+            def _collapse_leading_double_slash(path: str) -> str:
+                if path.startswith("//") and not path.startswith("///"):
+                    return path[1:]
+                return path
+
             def _norm_path(
                 raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
             ) -> str:
-                text = os.fsdecode(raw)
-                return os.path.normpath(os.path.abspath(text)).replace("\\", "/")
+                text = os.fsdecode(raw).replace("\\", "/")
+                return _collapse_leading_double_slash(
+                    os.path.normpath(os.path.abspath(text))
+                )
 
             def _lexical_prefixes(
                 raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
@@ -685,8 +692,8 @@ def main():
                     text = f"{cwd}/{text}"
                 parts = [part for part in text.split("/") if part and part != "."]
                 return {
-                    os.path.normpath("/" + "/".join(parts[: idx + 1])).replace(
-                        "\\", "/"
+                    _collapse_leading_double_slash(
+                        os.path.normpath("/" + "/".join(parts[: idx + 1]))
                     )
                     for idx in range(len(parts))
                 }
