@@ -21,6 +21,7 @@ import time
 import zlib
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -319,7 +320,7 @@ def classify_png(
         if total - offset < 8:
             return "incomplete"
         length = struct.unpack(">I", frame_bytes[offset : offset + 4])[0]
-        chunk_type = frame_bytes[offset + 4 : offset + 8]
+        chunk_type = bytes(frame_bytes[offset + 4 : offset + 8])
         if length > 0x7FFFFFFF or not all(
             65 <= b <= 90 or 97 <= b <= 122 for b in chunk_type
         ):
@@ -477,12 +478,11 @@ def read_regular_file_text(path: Path, *, max_bytes: int = MAX_JSON_FILE_BYTES) 
 
 def is_valid_entity(entity: Any) -> bool:
     """Return True when ``entity`` is a non-null, non-bool, non-float Gazebo entity handle."""
-    return (
-        entity is not None
-        and not isinstance(entity, (bool, float))
-        and (not isinstance(entity, int) or entity > 0)
-        and bool(entity)
-    )
+    if entity is None or isinstance(entity, (bool, float, Decimal)):
+        return False
+    if isinstance(entity, int):
+        return int.__index__(entity) > 0
+    return bool(entity)
 
 
 def signal_process_group(proc: Any, sig: int, *, fallback_kill: bool = False) -> bool:

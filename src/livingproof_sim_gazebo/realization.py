@@ -903,14 +903,14 @@ _SAFE_REPR_MAX_DEPTH = 4
 
 
 def _safe_repr(value, *, _depth: int = 0, _seen: set[int] | None = None) -> str:
-    """Format ``value`` without hitting Python's integer string-length limit.
+    """Format ``value`` without hitting Python's integer string-length or recursion limits.
 
-    On ``ValueError``, exact ``tuple`` and ``list`` containers are summarized
-    recursively with bounded item count, depth, and cycle markers.
+    On ``ValueError`` or ``RecursionError``, exact ``tuple`` and ``list`` containers
+    are summarized recursively with bounded item count, depth, and cycle markers.
     """
     try:
         return repr(value)
-    except ValueError:
+    except (ValueError, RecursionError):
         if isinstance(value, int):
             return f"<int with {value.bit_length()} bits>"
         if type(value) in (tuple, list) and _depth < _SAFE_REPR_MAX_DEPTH:
@@ -1483,23 +1483,23 @@ def _quat_rotate_rational(
 
 def _point_box_margins_fraction(
     point: tuple[Fraction, Fraction, Fraction],
-    centre: tuple[float, float, float] | list[float],
-    size: tuple[float, float, float] | list[float],
-    quat: tuple[float, float, float, float],
+    centre: tuple[int | float, int | float, int | float] | list[int | float],
+    size: tuple[int | float, int | float, int | float] | list[int | float],
+    quat: tuple[int | float, int | float, int | float, int | float],
 ) -> tuple[Fraction, Fraction, Fraction]:
     rel = (
-        point[0] - Fraction(float(centre[0])),
-        point[1] - Fraction(float(centre[1])),
-        point[2] - Fraction(float(centre[2])),
+        point[0] - Fraction(centre[0]),
+        point[1] - Fraction(centre[1]),
+        point[2] - Fraction(centre[2]),
     )
     if quat != _IDENTITY_QUAT:
-        inv_f = tuple(Fraction(float(v)) for v in _quat_conj(quat))
+        inv_f = tuple(Fraction(v) for v in _quat_conj(quat))
         if inv_f != (Fraction(0), Fraction(0), Fraction(0), Fraction(0)):
             rel = _quat_rotate_rational(inv_f, rel)
     half = (
-        Fraction(float(size[0])) / 2,
-        Fraction(float(size[1])) / 2,
-        Fraction(float(size[2])) / 2,
+        Fraction(size[0]) / 2,
+        Fraction(size[1]) / 2,
+        Fraction(size[2]) / 2,
     )
     return (
         half[0] - abs(rel[0]),
@@ -1509,17 +1509,13 @@ def _point_box_margins_fraction(
 
 
 def _point_box_signed_distance_exact(
-    point: tuple[float, float, float] | list[float],
-    centre: tuple[float, float, float] | list[float],
-    size: tuple[float, float, float] | list[float],
-    quat: tuple[float, float, float, float],
+    point: tuple[int | float, int | float, int | float] | list[int | float],
+    centre: tuple[int | float, int | float, int | float] | list[int | float],
+    size: tuple[int | float, int | float, int | float] | list[int | float],
+    quat: tuple[int | float, int | float, int | float, int | float],
 ) -> float:
     margins = _point_box_margins_fraction(
-        (
-            Fraction(float(point[0])),
-            Fraction(float(point[1])),
-            Fraction(float(point[2])),
-        ),
+        (Fraction(point[0]), Fraction(point[1]), Fraction(point[2])),
         centre,
         size,
         quat,
@@ -1547,36 +1543,40 @@ def _point_box_signed_distance_with_err(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    p_vals = _safe_vec(point, 3)
-    c_vals = _safe_vec(centre, 3)
-    s_vals = _safe_vec(size, 3)
-    q_vals = _safe_vec(quat, 4)
-    if p_vals is None or c_vals is None or s_vals is None or q_vals is None:
+    p_pair = _safe_raw_and_float_vec(point, 3)
+    c_pair = _safe_raw_and_float_vec(centre, 3)
+    s_pair = _safe_raw_and_float_vec(size, 3)
+    q_pair = _safe_raw_and_float_vec(quat, 4)
+    if p_pair is None or c_pair is None or s_pair is None or q_pair is None:
         return (math.nan, 0.0)
-    pf: tuple[float, float, float] = p_vals  # type: ignore[assignment]
-    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
-    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
-    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
+    p_raw, pf = p_pair
+    c_raw, cf = c_pair
+    s_raw, sf = s_pair
+    q_raw, qf_raw = q_pair
     if any(s < 0.0 for s in sf):
         return (math.nan, 0.0)
 
     def _exact() -> tuple[float, float]:
-        d_exact = _point_box_signed_distance_exact(pf, cf, sf, qf_raw)
+        d_exact = _point_box_signed_distance_exact(p_raw, c_raw, s_raw, q_raw)  # type: ignore[arg-type]
         if not math.isfinite(d_exact):
             return (d_exact, 0.0)
         if d_exact != 0.0:
             return (d_exact, 2.0 * math.ulp(d_exact))
         margins = _point_box_margins_fraction(
-            (Fraction(float(pf[0])), Fraction(float(pf[1])), Fraction(float(pf[2]))),
-            cf,
-            sf,
-            qf_raw,
+            (Fraction(p_raw[0]), Fraction(p_raw[1]), Fraction(p_raw[2])),
+            c_raw,  # type: ignore[arg-type]
+            s_raw,  # type: ignore[arg-type]
+            q_raw,  # type: ignore[arg-type]
         )
         if all(m >= 0 for m in margins):
             return (0.0, math.nextafter(0.0, 1.0) if min(margins) > 0 else 0.0)
         return (0.0, math.nextafter(0.0, 1.0))
 
-    qf = _normalize_quat_float(qf_raw)
+    if any(
+        type(v) is int and abs(v) > (1 << 53) for v in (*p_raw, *c_raw, *s_raw, *q_raw)
+    ):
+        return _exact()
+    qf = _normalize_quat_float(qf_raw)  # type: ignore[arg-type]
     if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
         return _exact()
     rel_in = (pf[0] - cf[0], pf[1] - cf[1], pf[2] - cf[2])
@@ -1724,43 +1724,43 @@ def _segment_aabb_distance_exact(
 def _segment_box_excess_fraction(
     p0: tuple[Fraction, Fraction, Fraction],
     p1: tuple[Fraction, Fraction, Fraction],
-    centre: tuple[float, float, float] | list[float],
-    size: tuple[float, float, float] | list[float],
-    quat: tuple[float, float, float, float],
+    centre: tuple[int | float, int | float, int | float] | list[int | float],
+    size: tuple[int | float, int | float, int | float] | list[int | float],
+    quat: tuple[int | float, int | float, int | float, int | float],
 ) -> tuple[Fraction, Fraction, Fraction]:
     a = (
-        p0[0] - Fraction(float(centre[0])),
-        p0[1] - Fraction(float(centre[1])),
-        p0[2] - Fraction(float(centre[2])),
+        p0[0] - Fraction(centre[0]),
+        p0[1] - Fraction(centre[1]),
+        p0[2] - Fraction(centre[2]),
     )
     b = (
-        p1[0] - Fraction(float(centre[0])),
-        p1[1] - Fraction(float(centre[1])),
-        p1[2] - Fraction(float(centre[2])),
+        p1[0] - Fraction(centre[0]),
+        p1[1] - Fraction(centre[1]),
+        p1[2] - Fraction(centre[2]),
     )
     if quat != _IDENTITY_QUAT:
-        inv_f = tuple(Fraction(float(v)) for v in _quat_conj(quat))
+        inv_f = tuple(Fraction(v) for v in _quat_conj(quat))
         if inv_f != (Fraction(0), Fraction(0), Fraction(0), Fraction(0)):
             a = _quat_rotate_rational(inv_f, a)
             b = _quat_rotate_rational(inv_f, b)
     half = (
-        Fraction(float(size[0])) / 2,
-        Fraction(float(size[1])) / 2,
-        Fraction(float(size[2])) / 2,
+        Fraction(size[0]) / 2,
+        Fraction(size[1]) / 2,
+        Fraction(size[2]) / 2,
     )
     return _segment_aabb_excess_exact(a, b, half)
 
 
 def _segment_box_distance_exact(
-    p0: tuple[float, float, float] | list[float],
-    p1: tuple[float, float, float] | list[float],
-    centre: tuple[float, float, float] | list[float],
-    size: tuple[float, float, float] | list[float],
-    quat: tuple[float, float, float, float],
+    p0: tuple[int | float, int | float, int | float] | list[int | float],
+    p1: tuple[int | float, int | float, int | float] | list[int | float],
+    centre: tuple[int | float, int | float, int | float] | list[int | float],
+    size: tuple[int | float, int | float, int | float] | list[int | float],
+    quat: tuple[int | float, int | float, int | float, int | float],
 ) -> float:
     best_e = _segment_box_excess_fraction(
-        (Fraction(float(p0[0])), Fraction(float(p0[1])), Fraction(float(p0[2]))),
-        (Fraction(float(p1[0])), Fraction(float(p1[1])), Fraction(float(p1[2]))),
+        (Fraction(p0[0]), Fraction(p0[1]), Fraction(p0[2])),
+        (Fraction(p1[0]), Fraction(p1[1]), Fraction(p1[2])),
         centre,
         size,
         quat,
@@ -1780,45 +1780,50 @@ def _segment_box_distance_with_err(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    p0_vals = _safe_vec(p0, 3)
-    p1_vals = _safe_vec(p1, 3)
-    c_vals = _safe_vec(centre, 3)
-    s_vals = _safe_vec(size, 3)
-    q_vals = _safe_vec(quat, 4)
+    p0_pair = _safe_raw_and_float_vec(p0, 3)
+    p1_pair = _safe_raw_and_float_vec(p1, 3)
+    c_pair = _safe_raw_and_float_vec(centre, 3)
+    s_pair = _safe_raw_and_float_vec(size, 3)
+    q_pair = _safe_raw_and_float_vec(quat, 4)
     if (
-        p0_vals is None
-        or p1_vals is None
-        or c_vals is None
-        or s_vals is None
-        or q_vals is None
+        p0_pair is None
+        or p1_pair is None
+        or c_pair is None
+        or s_pair is None
+        or q_pair is None
     ):
         return (math.nan, 0.0)
-    p0f: tuple[float, float, float] = p0_vals  # type: ignore[assignment]
-    p1f: tuple[float, float, float] = p1_vals  # type: ignore[assignment]
-    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
-    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
-    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
+    p0_raw, p0f = p0_pair
+    p1_raw, p1f = p1_pair
+    c_raw, cf = c_pair
+    s_raw, sf = s_pair
+    q_raw, qf_raw = q_pair
     if any(s < 0.0 for s in sf):
         return (math.nan, 0.0)
 
     def _exact() -> tuple[float, float]:
-        d_exact = _segment_box_distance_exact(p0f, p1f, cf, sf, qf_raw)
+        d_exact = _segment_box_distance_exact(p0_raw, p1_raw, c_raw, s_raw, q_raw)  # type: ignore[arg-type]
         if not math.isfinite(d_exact):
             return (d_exact, 0.0)
         if d_exact > 0.0:
             return (d_exact, 2.0 * math.ulp(d_exact))
         best_e = _segment_box_excess_fraction(
-            (Fraction(float(p0f[0])), Fraction(float(p0f[1])), Fraction(float(p0f[2]))),
-            (Fraction(float(p1f[0])), Fraction(float(p1f[1])), Fraction(float(p1f[2]))),
-            cf,
-            sf,
-            qf_raw,
+            (Fraction(p0_raw[0]), Fraction(p0_raw[1]), Fraction(p0_raw[2])),
+            (Fraction(p1_raw[0]), Fraction(p1_raw[1]), Fraction(p1_raw[2])),
+            c_raw,  # type: ignore[arg-type]
+            s_raw,  # type: ignore[arg-type]
+            q_raw,  # type: ignore[arg-type]
         )
         if any(e > 0 for e in best_e):
             return (0.0, math.nextafter(0.0, 1.0))
         return (0.0, 0.0)
 
-    qf = _normalize_quat_float(qf_raw)
+    if any(
+        type(v) is int and abs(v) > (1 << 53)
+        for v in (*p0_raw, *p1_raw, *c_raw, *s_raw, *q_raw)
+    ):
+        return _exact()
+    qf = _normalize_quat_float(qf_raw)  # type: ignore[arg-type]
     if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
         return _exact()
     a_in = (p0f[0] - cf[0], p0f[1] - cf[1], p0f[2] - cf[2])
@@ -2000,9 +2005,9 @@ def segment_box_distance(
 def _ray_box_distance_fraction(
     origin: tuple[Fraction, Fraction, Fraction],
     direction: tuple[Fraction, Fraction, Fraction],
-    centre: tuple[float, float, float],
-    size: tuple[float, float, float],
-    quat: tuple[float, float, float, float],
+    centre: tuple[int | float, int | float, int | float],
+    size: tuple[int | float, int | float, int | float],
+    quat: tuple[int | float, int | float, int | float, int | float],
 ) -> Fraction | None:
     rel_o = (
         origin[0] - Fraction(centre[0]),
@@ -2042,11 +2047,11 @@ def _ray_box_distance_fraction(
 
 
 def _ray_box_distance_exact(
-    origin: tuple[float, float, float],
-    direction: tuple[float, float, float],
-    centre: tuple[float, float, float],
-    size: tuple[float, float, float],
-    quat: tuple[float, float, float, float],
+    origin: tuple[int | float, int | float, int | float],
+    direction: tuple[int | float, int | float, int | float],
+    centre: tuple[int | float, int | float, int | float],
+    size: tuple[int | float, int | float, int | float],
+    quat: tuple[int | float, int | float, int | float, int | float],
 ) -> float | None:
     hit_f = _ray_box_distance_fraction(
         (Fraction(origin[0]), Fraction(origin[1]), Fraction(origin[2])),
@@ -2073,31 +2078,40 @@ def ray_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    o_vals = _safe_vec(origin, 3)
-    d_vals = _safe_vec(direction, 3)
-    c_vals = _safe_vec(centre, 3)
-    s_vals = _safe_vec(size, 3)
-    q_vals = _safe_vec(quat, 4)
+    o_pair = _safe_raw_and_float_vec(origin, 3)
+    d_pair = _safe_raw_and_float_vec(direction, 3)
+    c_pair = _safe_raw_and_float_vec(centre, 3)
+    s_pair = _safe_raw_and_float_vec(size, 3)
+    q_pair = _safe_raw_and_float_vec(quat, 4)
     if (
-        o_vals is None
-        or d_vals is None
-        or c_vals is None
-        or s_vals is None
-        or q_vals is None
+        o_pair is None
+        or d_pair is None
+        or c_pair is None
+        or s_pair is None
+        or q_pair is None
     ):
         return None
-    of: tuple[float, float, float] = o_vals  # type: ignore[assignment]
-    df: tuple[float, float, float] = d_vals  # type: ignore[assignment]
-    cf: tuple[float, float, float] = c_vals  # type: ignore[assignment]
-    sf: tuple[float, float, float] = s_vals  # type: ignore[assignment]
-    qf_raw: tuple[float, float, float, float] = q_vals  # type: ignore[assignment]
+    o_raw, of = o_pair
+    d_raw, df = d_pair
+    c_raw, cf = c_pair
+    s_raw, sf = s_pair
+    q_raw, qf_raw = q_pair
     if any(s < 0.0 for s in sf):
         return None
     if all(d == 0.0 for d in df):
         return None
-    qf = _normalize_quat_float(qf_raw)
+
+    def _exact() -> float | None:
+        return _ray_box_distance_exact(o_raw, d_raw, c_raw, s_raw, q_raw)  # type: ignore[arg-type]
+
+    if any(
+        type(v) is int and abs(v) > (1 << 53)
+        for v in (*o_raw, *d_raw, *c_raw, *s_raw, *q_raw)
+    ):
+        return _exact()
+    qf = _normalize_quat_float(qf_raw)  # type: ignore[arg-type]
     if qf == _IDENTITY_QUAT and any(v != 0.0 for v in qf_raw[1:]):
-        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        return _exact()
     rel_o_in = (of[0] - cf[0], of[1] - cf[1], of[2] - cf[2])
     rel_o = rel_o_in
     rel_d = df
@@ -2107,11 +2121,11 @@ def ray_box_distance(
         or max(abs(v) for v in (*rel_o_in, *half)) > 1e6
         or any(2.0 * half[i] != sf[i] for i in range(3))
     ):
-        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        return _exact()
     if qf != _IDENTITY_QUAT:
         inv = _quat_conj(qf)
-        rel_o = _quat_rotate(inv, rel_o_in)
-        rel_d = _quat_rotate(inv, df)
+        rel_o = _quat_rotate(inv, rel_o_in)  # type: ignore[arg-type]
+        rel_d = _quat_rotate(inv, df)  # type: ignore[arg-type]
     if (
         not all(math.isfinite(v) for v in (*rel_o, *rel_d))
         or all(d == 0.0 for d in rel_d)
@@ -2123,7 +2137,7 @@ def ray_box_distance(
             )
         )
     ):
-        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        return _exact()
     o_sub_errs = (
         abs(_two_sum_err(of[0], -cf[0])),
         abs(_two_sum_err(of[1], -cf[1])),
@@ -2131,7 +2145,7 @@ def ray_box_distance(
     )
     if qf != _IDENTITY_QUAT:
         if not all(math.isfinite(v) for v in o_sub_errs):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         o_mag = max(abs(v) for v in (*rel_o_in, *rel_o))
         d_mag = max(abs(v) for v in (*df, *rel_d))
         o_err_base = 2.0 * max(o_sub_errs) + 64.0 * _FLOAT64_EPS * o_mag
@@ -2140,7 +2154,7 @@ def ray_box_distance(
         d_errs = (d_err_base, d_err_base, d_err_base)
     else:
         if not all(math.isfinite(v) for v in o_sub_errs):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         o_errs = o_sub_errs
         d_errs = (0.0, 0.0, 0.0)
     tmin = -math.inf
@@ -2157,31 +2171,31 @@ def ray_box_distance(
         o_err_hi = o_errs[i] + abs(_two_sum_err(hi, -o))
         d_err = d_errs[i]
         if not (math.isfinite(o_err_lo) and math.isfinite(o_err_hi)):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         if d == 0.0:
             zero_d_axes.append((o, lo, hi, o_err_lo, o_err_hi, d_err))
             continue
         if d_err > 0.0 and (abs(d) <= d_err or d_err > 1e-10 * abs(d)):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         num_lo = lo - o
         num_hi = hi - o
         if not (math.isfinite(num_lo) and math.isfinite(num_hi)):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         if (o_err_lo > 0.0 and abs(num_lo) <= o_err_lo) or (
             o_err_hi > 0.0 and abs(num_hi) <= o_err_hi
         ):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         t1 = num_lo / d
         t2 = num_hi / d
         if not (math.isfinite(t1) and math.isfinite(t2)):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         denom = abs(d) - d_err
         if not math.isfinite(denom) or denom <= 0.0:
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         e1 = (o_err_lo + abs(t1) * d_err) / denom + (math.ulp(t1) if t1 != 0.0 else 0.0)
         e2 = (o_err_hi + abs(t2) * d_err) / denom + (math.ulp(t2) if t2 != 0.0 else 0.0)
         if not (math.isfinite(e1) and math.isfinite(e2)):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         if t1 > t2:
             t1, t2 = t2, t1
             e1, e2 = e2, e1
@@ -2190,7 +2204,7 @@ def ray_box_distance(
         lo2 = math.nextafter(t2 - e2, -math.inf) if e2 > 0.0 else t2
         hi2 = math.nextafter(t2 + e2, math.inf) if e2 > 0.0 else t2
         if not all(math.isfinite(v) for v in (lo1, hi1, lo2, hi2)):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         tmin = max(tmin, t1)
         tmin_lo = max(tmin_lo, lo1)
         tmin_hi = max(tmin_hi, hi1)
@@ -2199,33 +2213,33 @@ def ray_box_distance(
     if tmin_lo > tmax_hi:
         return None
     if tmin_hi >= tmax_lo:
-        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        return _exact()
     if tmax_hi < 0.0:
         return None
     if tmax_lo <= 0.0 <= tmax_hi:
-        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        return _exact()
     for o, lo, hi, o_err_lo, o_err_hi, d_err in zero_d_axes:
         drift = tmax_hi * d_err
         if not math.isfinite(drift):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         err_lo = o_err_lo + drift
         err_hi = o_err_hi + drift
         if not (math.isfinite(err_lo) and math.isfinite(err_hi)):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
         if o < lo:
             if err_lo > 0.0 and lo - o <= err_lo:
-                return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+                return _exact()
             return None
         if o > hi:
             if err_hi > 0.0 and o - hi <= err_hi:
-                return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+                return _exact()
             return None
         if (err_lo > 0.0 and o - lo <= err_lo) or (err_hi > 0.0 and hi - o <= err_hi):
-            return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+            return _exact()
     if tmin_lo < tmin_hi and tmin_lo <= 0.0 <= tmin_hi:
-        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        return _exact()
     if tmin_hi > 0.0 and (tmin_hi - tmin_lo) > 1e-10 * tmin_hi:
-        return _ray_box_distance_exact(of, df, cf, sf, qf_raw)
+        return _exact()
     hit = max(0.0, tmin)
     return hit if math.isfinite(hit) else None
 

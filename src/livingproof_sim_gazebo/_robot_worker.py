@@ -88,8 +88,8 @@ def _cross(
 
 
 def _float_or_value_error(value: Any, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{label}, got {value!r}.")  # noqa: TRY004 -- preserve ValueError contract
+    if type(value) not in (int, float):
+        raise ValueError(f"{label}, got {value!r}.")
     try:
         return float(value)
     except OverflowError as exc:
@@ -143,9 +143,9 @@ def compute_actuator_force(
         c_hi = _float_or_value_error(
             c_hi_raw, f"Actuator {aname!r} requires finite ordered ctrlrange"
         )
-        if not (math.isfinite(c_lo) and math.isfinite(c_hi) and c_lo <= c_hi):
+        if not (math.isfinite(c_lo) and math.isfinite(c_hi) and c_lo_raw <= c_hi_raw):
             raise ValueError(
-                f"Actuator {aname!r} requires finite ordered ctrlrange, got {(c_lo, c_hi)!r}."
+                f"Actuator {aname!r} requires finite ordered ctrlrange, got {(c_lo_raw, c_hi_raw)!r}."
             )
         u = max(c_lo, min(c_hi, u))
     if kind == "motor":
@@ -185,9 +185,9 @@ def compute_actuator_force(
         f_hi = _float_or_value_error(
             f_hi_raw, f"Actuator {aname!r} requires finite ordered forcerange"
         )
-        if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo <= f_hi):
+        if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo_raw <= f_hi_raw):
             raise ValueError(
-                f"Actuator {aname!r} requires finite ordered forcerange, got {(f_lo, f_hi)!r}."
+                f"Actuator {aname!r} requires finite ordered forcerange, got {(f_lo_raw, f_hi_raw)!r}."
             )
         force = max(f_lo, min(f_hi, force))
     force = gear * force
@@ -1502,11 +1502,7 @@ def compute_sensor_values(
         elif stype == "rangefinder":
             cutoff = spec.get("cutoff")
             if cutoff is not None:
-                cutoff_f = (
-                    _safe_float(cutoff)
-                    if isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
-                    else None
-                )
+                cutoff_f = _safe_float(cutoff) if type(cutoff) in (int, float) else None
                 if cutoff_f is None:
                     raise ValueError(
                         f"Rangefinder sensor {spec['name']!r} requires finite numeric "
@@ -6098,13 +6094,15 @@ def main() -> None:
         if meta.get("screencast"):
             import threading
 
-            if (
-                threading.current_thread() is threading.main_thread()
-                and signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN
-            ):
-                _terminate, _ignore_sigterm = _make_sigterm_guard()
-                prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
-                installed_sigterm = True
+            if threading.current_thread() is threading.main_thread():
+                current_sigterm = signal.getsignal(signal.SIGTERM)
+                if (
+                    current_sigterm is not signal.SIG_IGN
+                    and current_sigterm is not None
+                ):
+                    _terminate, _ignore_sigterm = _make_sigterm_guard()
+                    prev_sigterm = signal.signal(signal.SIGTERM, _terminate)
+                    installed_sigterm = True
             try:
                 cast = ScreencastRecorder(sdf_path, meta["screencast"])
                 cast._on_teardown = _ignore_sigterm
@@ -6131,6 +6129,7 @@ def main() -> None:
                     with suppress(BaseException):
                         cast.abort()
                 raise
+        cleaned_up = False
         try:
             stopped_cleanly = run_command_loop(
                 sys.stdin.buffer,
@@ -6140,43 +6139,41 @@ def main() -> None:
                 period_steps,
                 cast,
             )
-        except BaseException:
-            if installed_sigterm:
-                _ignore_sigterm()
             if cast is not None:
-                with suppress(BaseException):
-                    cast.abort()
-            raise
-        if cast is not None:
-            if stopped_cleanly:
-                try:
-                    _finish_with_screencast(cast, fixture.server())
-                except Exception as exc:
+                if stopped_cleanly:
+                    try:
+                        _finish_with_screencast(cast, fixture.server())
+                    except Exception as exc:
+                        if installed_sigterm:
+                            _ignore_sigterm()
+                        cleaned_up = True
+                        with suppress(BaseException):
+                            cast.abort()
+                        _report_local_stderr(
+                            f"screencast finish error: {type(exc).__name__}: {exc}"
+                        )
+                        category = (
+                            exc.category
+                            if isinstance(exc, _CategorizedWorkerError)
+                            else worker_exception_category("worker_error", exc)
+                        )
+                        _emit_worker_error(sys.stdout, category)
+                        raise SystemExit(1) from exc
+                    cleaned_up = True
+                else:
                     if installed_sigterm:
                         _ignore_sigterm()
-                    with suppress(BaseException):
+                    cleaned_up = True
+                    with suppress(Exception):
                         cast.abort()
-                    _report_local_stderr(
-                        f"screencast finish error: {type(exc).__name__}: {exc}"
-                    )
-                    category = (
-                        exc.category
-                        if isinstance(exc, _CategorizedWorkerError)
-                        else worker_exception_category("worker_error", exc)
-                    )
-                    _emit_worker_error(sys.stdout, category)
-                    raise SystemExit(1) from exc
-                except BaseException:
-                    if installed_sigterm:
-                        _ignore_sigterm()
-                    with suppress(BaseException):
-                        cast.abort()
-                    raise
-            else:
+        except BaseException:
+            if not cleaned_up:
                 if installed_sigterm:
                     _ignore_sigterm()
-                with suppress(Exception):
-                    cast.abort()
+                if cast is not None:
+                    with suppress(BaseException):
+                        cast.abort()
+            raise
     finally:
         if installed_sigterm and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)

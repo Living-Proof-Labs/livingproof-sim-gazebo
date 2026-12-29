@@ -8249,3 +8249,181 @@ def test_screencast_str_subclass_and_signal_cleanup_guards(tmp_path, monkeypatch
         with pytest.raises(KeyboardInterrupt, match="stop mover"):
             rec_int.finish()
     assert closed == ["mover", "feed"]
+
+
+def test_robot_worker_main_sigterm_window_none_handler_and_worker_error_guards(
+    tmp_path, monkeypatch
+):
+    import json
+    import signal
+    import struct
+    import sys
+    import zlib
+    from decimal import Decimal
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import _worker_errors as we
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable")
+
+    def _chunk(ctype: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+    png_bytes = (
+        we.PNG_SIGNATURE
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+        + we.PNG_IEND
+    )
+
+    # 1. classify_png handles bytearray without TypeError.
+    assert we.classify_png(bytearray(png_bytes)) == "valid"
+
+    # 2. is_valid_entity rejects Decimal("NaN") and int subclasses overriding __gt__.
+    class _EvilInt(int):
+        def __gt__(self, _other):
+            return True
+
+    assert not we.is_valid_entity(Decimal("NaN"))
+    assert not we.is_valid_entity(_EvilInt(-1))
+    assert we.is_valid_entity(1)
+
+    # 3. _robot_worker.main aborts screencast if SIGTERM arrives right after
+    # run_command_loop() returns, for both stopped_cleanly=False and True.
+    import types
+
+    sdf = tmp_path / "world.sdf"
+    sdf.write_text("<sdf/>", encoding="utf-8")
+    meta = tmp_path / "meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "model_name": "r",
+                "base_body": "base",
+                "joints": [],
+                "actuators": [],
+                "sensors": [],
+                "colliders": [],
+                "geometry": [],
+                "gravity": [0.0, 0.0, -9.81],
+                "period_steps": 1,
+                "initial_joint_positions": {},
+                "screencast": {
+                    "media_dir": str(tmp_path),
+                    "file_name": "clip.webm",
+                    "period_s": 0.02,
+                    "result_path": str(tmp_path / "media.json"),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _Fixture:
+        def __init__(self, _path):
+            pass
+
+        def on_pre_update(self, _cb):
+            pass
+
+        def on_post_update(self, _cb):
+            pass
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return object()
+
+    gz_mod = types.ModuleType("gz")
+    gz_math = types.ModuleType("gz.math7")
+    gz_sim = types.ModuleType("gz.sim8")
+    gz_sim.Joint = object
+    gz_sim.Link = object
+    gz_sim.Model = object
+    gz_sim.TestFixture = _Fixture
+    gz_sim.World = object
+    gz_sim.world_entity = lambda _ecm: 1
+    monkeypatch.setitem(sys.modules, "gz", gz_mod)
+    monkeypatch.setitem(sys.modules, "gz.math7", gz_math)
+    monkeypatch.setitem(sys.modules, "gz.sim8", gz_sim)
+    monkeypatch.setattr(rw, "configure_transport_env", lambda: None)
+    monkeypatch.setattr(rw, "emit_step0_snapshot", lambda *_a, **_kw: None)
+
+    target_line = None
+    for idx, line in enumerate(
+        Path(rw.__file__).read_text(encoding="utf-8").splitlines(), start=1
+    ):
+        if line == "            if cast is not None:" and idx > 6100:
+            target_line = idx
+            break
+    assert target_line is not None
+
+    for stopped_cleanly in (False, True):
+        events: list[str] = []
+
+        class _FakeCast:
+            def __init__(self, *_a, _events=events, **_kw):
+                self._on_teardown = lambda: None
+                self._events = _events
+
+            def abort(self):
+                self._events.append("abort")
+
+        monkeypatch.setattr(rw, "ScreencastRecorder", _FakeCast)
+        monkeypatch.setattr(
+            rw,
+            "run_command_loop",
+            lambda *_a, _sc=stopped_cleanly, **_kw: _sc,
+        )
+        monkeypatch.setattr(
+            rw,
+            "_finish_with_screencast",
+            lambda *_a, _events=events, **_kw: _events.append("finish"),
+        )
+        monkeypatch.setattr(rw.sys, "argv", ["_robot_worker", str(sdf), str(meta)])
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        fired = False
+
+        def _tracer(frame, event, _arg, _line=target_line):
+            nonlocal fired
+            if (
+                event == "line"
+                and not fired
+                and frame.f_code.co_name == "main"
+                and frame.f_code.co_filename == rw.__file__
+                and frame.f_lineno == _line
+            ):
+                fired = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            with pytest.raises(SystemExit) as exc_info:
+                rw.main()
+        finally:
+            sys.settrace(None)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+        assert exc_info.value.code == 143
+        assert events == ["abort"]
+
+    # 4. _robot_worker.main does not overwrite SIGTERM when getsignal() returns None.
+    signal_calls: list[object] = []
+    monkeypatch.setattr(
+        rw,
+        "ScreencastRecorder",
+        lambda *_a, **_kw: type(
+            "_C", (), {"_on_teardown": lambda self: None, "abort": lambda self: None}
+        )(),
+    )
+    monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: False)
+    monkeypatch.setattr(rw.sys, "argv", ["_robot_worker", str(sdf), str(meta)])
+    monkeypatch.setattr(signal, "getsignal", lambda _sig: None)
+    monkeypatch.setattr(
+        signal, "signal", lambda sig, handler: signal_calls.append((sig, handler))
+    )
+    rw.main()
+    assert signal_calls == []
