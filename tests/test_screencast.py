@@ -7816,6 +7816,61 @@ def test_encoder_and_recorder_init_mask_stop_signals_during_open_and_cleanup(
     assert rec_events == [("abort", 1)]
 
 
+def test_sigterm_guard_defers_process_signal_delivered_to_another_thread():
+    import os
+    import signal
+    import threading
+    import time
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    if not hasattr(signal, "pthread_sigmask"):
+        pytest.skip("POSIX thread signal masks required")
+
+    ready = threading.Event()
+    send = threading.Event()
+    sent = threading.Event()
+    done = threading.Event()
+
+    def _sender():
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+        ready.set()
+        if send.wait(timeout=5):
+            # Keep a real process-directed signal, with an unblocked thread
+            # available even while the Python main thread masks it.
+            os.kill(os.getpid(), signal.SIGTERM)
+            sent.set()
+            done.wait(timeout=5)
+
+    sender = threading.Thread(target=_sender)
+    previous = signal.getsignal(signal.SIGTERM)
+    terminate, ignore = rw._make_sigterm_guard()
+    signal.signal(signal.SIGTERM, terminate)
+    sender.start()
+    try:
+        assert ready.wait(timeout=5)
+        phase = "masked"
+        with pytest.raises(SystemExit) as exc:
+            with rw.mask_stop_signals():
+                send.set()
+                assert sent.wait(timeout=5)
+                deadline = time.monotonic() + 5
+                while (
+                    signal.SIGTERM not in signal.sigpending()
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.001)
+                assert signal.SIGTERM in signal.sigpending()
+                phase = "unmasking"
+        assert phase == "unmasking"
+        assert exc.value.code == 143
+    finally:
+        ignore()
+        done.set()
+        sender.join(timeout=6)
+        signal.signal(signal.SIGTERM, previous)
+
+
 def test_encoder_cleanup_and_robot_finish_teardown_mask_stop_signals(
     tmp_path, monkeypatch
 ):
