@@ -178,6 +178,8 @@ def add_camera(
     sdf = sdf.replace(marker, WORLD_PLUGINS + "\n" + marker, 1)
     camera = CAMERA_SDF
     if save_dir is not None:
+        if type(save_dir) is not str:
+            raise TypeError(f"save_dir must be a str, got {type(save_dir).__name__}")
         if any(
             (ord(ch) < 0x20 and ch not in "\t\n\r") or ch in ("\ufffe", "\uffff")
             for ch in save_dir

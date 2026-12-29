@@ -681,28 +681,46 @@ def main():
 
             def _norm_path(
                 raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-            ) -> str:
+            ) -> tuple[str, str]:
                 text = os.fsdecode(raw).replace("\\", "/")
+                if os.path.isabs(text):
+                    return (
+                        "abs",
+                        _collapse_leading_double_slash(os.path.normpath(text)),
+                    )
                 try:
                     full = os.path.abspath(text)
                 except OSError:
-                    full = text if os.path.isabs(text) else f"/{text}"
-                return _collapse_leading_double_slash(os.path.normpath(full))
+                    return ("rel", os.path.normpath(text))
+                return (
+                    "abs",
+                    _collapse_leading_double_slash(os.path.normpath(full)),
+                )
 
             def _lexical_prefixes(
                 raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-            ) -> set[str]:
+            ) -> set[tuple[str, str]]:
                 text = os.fsdecode(raw).replace("\\", "/")
-                if not os.path.isabs(text):
+                is_abs = os.path.isabs(text)
+                if not is_abs:
                     try:
                         cwd = os.getcwd().replace("\\", "/")
                     except OSError:
-                        cwd = ""
+                        parts = [
+                            part for part in text.split("/") if part and part != "."
+                        ]
+                        return {
+                            ("rel", os.path.normpath("/".join(parts[: idx + 1])))
+                            for idx in range(len(parts))
+                        }
                     text = f"{cwd}/{text}"
                 parts = [part for part in text.split("/") if part and part != "."]
                 return {
-                    _collapse_leading_double_slash(
-                        os.path.normpath("/" + "/".join(parts[: idx + 1]))
+                    (
+                        "abs",
+                        _collapse_leading_double_slash(
+                            os.path.normpath("/" + "/".join(parts[: idx + 1]))
+                        ),
                     )
                     for idx in range(len(parts))
                 }
@@ -720,10 +738,14 @@ def main():
             render_output_prefixes = _lexical_prefixes(args.render_output)
             is_render_output_ancestor = exc_filename_norm is not None and (
                 exc_filename_norm in render_output_prefixes
-                or render_output_norm.startswith(
-                    exc_filename_norm
-                    if exc_filename_norm.endswith("/")
-                    else f"{exc_filename_norm}/"
+                or (
+                    exc_filename_norm[0] == render_output_norm[0]
+                    and exc_filename_norm[1] != "."
+                    and render_output_norm[1].startswith(
+                        exc_filename_norm[1]
+                        if exc_filename_norm[1].endswith("/")
+                        else f"{exc_filename_norm[1]}/"
+                    )
                 )
             )
             is_render_sdf_read_error = head_with_sep.startswith(

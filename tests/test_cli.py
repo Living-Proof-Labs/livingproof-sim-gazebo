@@ -4718,6 +4718,33 @@ def test_audit_fixes_fd_filename_enametoolong_tmpdir_signals_and_cr(
     )
     monkeypatch.setattr(os, "getcwd", orig_getcwd)
     monkeypatch.setattr(os.path, "abspath", orig_abspath)
+    # Missing cwd must not conflate relative --render-output with absolute /models/render.sdf.
+    for rel_ro, abs_fn in (
+        ("models/render.sdf", "/models/render.sdf"),
+        ("models/render.sdf/out.png", "/models/render.sdf"),
+        ("../models/render.sdf", "/models/render.sdf"),
+    ):
+        monkeypatch.setattr(os, "getcwd", orig_getcwd)
+        monkeypatch.setattr(os.path, "abspath", orig_abspath)
+
+        def _cap_abs(_out, _deadline, _fn=abs_fn):
+            monkeypatch.setattr(os, "getcwd", _boom_cwd)
+            monkeypatch.setattr(os.path, "abspath", _boom_abs)
+            raise FileNotFoundError(2, "No such file or directory", _fn)
+
+        monkeypatch.setattr(render, "capture", _cap_abs)
+        monkeypatch.setattr(
+            cli.sys,
+            "argv",
+            ["livingproof-sim-gazebo", "--steps", "1", "--render-output", rel_ro],
+        )
+        assert cli.main() == 2
+        assert (
+            "Check the installed package files (models/render.sdf)"
+            in capsys.readouterr().err
+        )
+    monkeypatch.setattr(os, "getcwd", orig_getcwd)
+    monkeypatch.setattr(os.path, "abspath", orig_abspath)
     monkeypatch.setattr(render, "capture", orig_capture)
 
     # 5. _check_output_target fails when relative Path(".") does not exist.
@@ -4767,7 +4794,9 @@ def test_audit_fixes_fd_filename_enametoolong_tmpdir_signals_and_cr(
         def cleanup(self):
             import shutil
 
+            # Only self.real exists on disk unless frames/ or render.sdf used self.name.
             shutil.rmtree(self.real, ignore_errors=True)
+            shutil.rmtree(self.name, ignore_errors=True)
 
     monkeypatch.setattr(render.tempfile, "TemporaryDirectory", _SurrogateTempDir)
     with pytest.raises(OSError, match="cannot prepare temporary render directory:"):
@@ -4778,7 +4807,7 @@ def test_audit_fixes_fd_filename_enametoolong_tmpdir_signals_and_cr(
     orig_signal = render.signal.signal
 
     def _spy_signal(num, handler):
-        if num == signal.SIGTERM and handler is not orig_signal:
+        if num == signal.SIGTERM and getattr(handler, "__name__", None) == "interrupt":
             events.append(("signal", num))
         return orig_signal(num, handler)
 
@@ -4791,4 +4820,4 @@ def test_audit_fixes_fd_filename_enametoolong_tmpdir_signals_and_cr(
     with pytest.raises(OSError, match="cannot prepare temporary render directory:"):
         render.capture(tmp_path / "z.png", time.monotonic() + 5.0)
     monkeypatch.setattr(render.tempfile, "TemporaryDirectory", orig_tempdir)
-    assert events and events[0][0] == "signal" and ("tempdir",) in events
+    assert events == [("signal", signal.SIGTERM), ("tempdir",)]

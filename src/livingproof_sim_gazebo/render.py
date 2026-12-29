@@ -388,6 +388,7 @@ def capture(output: Path, deadline: float) -> str:
         finally:
             pass
     finally:
+        cleaning_up = True
         if tmp_dir is not None:
             with mask_stop_signals(), suppress(OSError):
                 tmp_dir.cleanup()

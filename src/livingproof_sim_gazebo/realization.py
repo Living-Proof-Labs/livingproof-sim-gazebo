@@ -3668,11 +3668,13 @@ def sdf_check(path: Path) -> dict:
     stripped_lines = [line.strip(" \t") for line in all_lines]
     has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
     has_error = any(
-        part == "[Err]"
-        or part.startswith("[Err]")
-        and (len(part) == 5 or part[5] in " \t:[(")
-        or re.match(
-            r"(?i)(?:error|invalid)(?:$|[\s:\[\]().\-_]|code\b)",
+        re.match(
+            r"(?i)(?:\[(?:err|error)\](?:$|[\s:\[(.])"
+            r"|(?:err|errors?|invalid)(?:$|[\s:\[\],=/]"
+            r"|\.(?:$|[\s:\[\](])"
+            r"|code(?:\b|\d)"
+            r"|-\d+"
+            r"|\(\d))",
             part,
         )
         is not None

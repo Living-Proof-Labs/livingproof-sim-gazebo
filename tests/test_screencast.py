@@ -8672,6 +8672,28 @@ def test_audit_fixes_save_dir_xml_targets_reference_and_exact_types(
         "path": "good.webm"
     }
 
+    class _SpoofKey(str):
+        def __eq__(self, other):
+            return other == "path" or super().__eq__(other)
+
+        def __hash__(self):
+            return hash("path")
+
+    rec._done = False
+    rec._encoder.finish = lambda: {_SpoofKey("evil"): "good.webm"}
+    with pytest.raises(rw._CategorizedWorkerError, match="keys must be strings"):
+        rec.finish()
+
+    class _BadSaveDir(str):
+        def __iter__(self):
+            return iter("/tmp/ok")
+
+        def encode(self, *a, **kw):
+            return b"/tmp/ok"
+
+    with pytest.raises(TypeError, match="save_dir must be a str"):
+        screencast.add_camera(base_sdf, save_dir=_BadSaveDir("/tmp/bad\x01dir"))
+
     # 8. make_post_update rejects int subclass prior sim_time_s and handles huge ints safely.
     post_state = {
         "iterations": 0,

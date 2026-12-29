@@ -18401,12 +18401,9 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
             mp.setattr(
                 subprocess,
                 "Popen",
-                lambda *_a,
-                _c=calls,
-                _e=cleanup_exc,
-                _log=closed,
-                _w=wait_calls,
-                **_kw: (_make_cleanup_popen(_c, _e, _log, _w)),
+                lambda *_a, _c=calls, _e=cleanup_exc, _log=closed, _w=wait_calls, **_kw: (
+                    _make_cleanup_popen(_c, _e, _log, _w)
+                ),
             )
             with pytest.raises(RuntimeError, match="category=world_worker_timeout"):
                 realization._worker("<sdf/>", {"models": [], "markers": []})
@@ -24512,18 +24509,30 @@ def test_audit_fixes_capsule_exact_sdf_check_and_neg_zero(tmp_path, monkeypatch)
     )
     assert got_exact == pytest.approx(0.1425881278473608, rel=1e-12)
 
-    # 2. sdf_check detects [Err], uppercase ERROR:/INVALID:, NUL separators, and ErrorCode/Error-.
+    # 2. sdf_check detects [Err]/[ERR]/[Error], Errors:, uppercase ERROR:/INVALID:,
+    #    NUL separators, ErrorCode/ErrorCode1, Error-1, Error(1), and punctuation separators,
+    #    while leaving benign prose/identifiers passing.
     sdf_file = tmp_path / "w.sdf"
     sdf_file.write_text("<sdf version='1.9'/>", encoding="utf-8")
     for stderr in (
         "[Err] [parser.cc:12] bad\n",
         "[Err]\n",
+        "[Err]. bad\n",
+        "[ERR] bad\n",
+        "[Error] bad\n",
+        "Err: bad\n",
+        "Errors: 1\n",
         "ERROR: bad\n",
         "INVALID: bad\n",
         "Error\x00bad\n",
         "Invalid\x00bad\n",
         "ErrorCode 1: failed\n",
+        "ErrorCode1: failed\n",
         "Error-1: failed\n",
+        "Error, bad\n",
+        "Error=1\n",
+        "Error/warn: bad\n",
+        "Invalid, bad\n",
     ):
         monkeypatch.setattr(
             subprocess,
@@ -24533,17 +24542,27 @@ def test_audit_fixes_capsule_exact_sdf_check_and_neg_zero(tmp_path, monkeypatch)
             ),
         )
         assert realization.sdf_check(sdf_file)["status"] == "FAIL", repr(stderr)
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess(
-            ["gz", "sdf", "-k"], 0, "Valid.\n", "Invalidity note ignored\n"
-        ),
-    )
-    assert realization.sdf_check(sdf_file)["status"] == "PASS"
+    for benign in (
+        "Invalidity note ignored\n",
+        "error-free\n",
+        "Error-free run\n",
+        "invalid_count=0\n",
+        "error_count: 0\n",
+        "error(s): none\n",
+        "error.xml\n",
+        "invalid-world.sdf: Valid\n",
+        "invalid_world.sdf\n",
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_a, _err=benign, **_kw: subprocess.CompletedProcess(
+                ["gz", "sdf", "-k"], 0, "Valid.\n", _err
+            ),
+        )
+        assert realization.sdf_check(sdf_file)["status"] == "PASS", repr(benign)
 
-    # 3. _world_worker.reset_main raises when probe/ball world_pose returns None mid-drive.
-    #    _world_worker.main emits +0.0 (never -0.0) when speed == 0.0 and target < pos.
+    # 3. _world_worker.main emits +0.0 (never -0.0) when speed == 0.0 (target < pos or target=None).
 
     class _Vec3:
         def __init__(self, x, y, z):
@@ -24610,7 +24629,7 @@ def test_audit_fixes_capsule_exact_sdf_check_and_neg_zero(tmp_path, monkeypatch)
         def joint_by_name(self, _ecm, name):
             return 3 if name == "probe-x" else 4
 
-    pose_state = {"ball_calls": 0, "none_after": 4, "x": 2.0}
+    pose_state = {"x": 2.0}
     recorded_vel: list[float] = []
 
     class _Link:
@@ -24628,9 +24647,6 @@ def test_audit_fixes_capsule_exact_sdf_check_and_neg_zero(tmp_path, monkeypatch)
 
         def world_pose(self, _ecm):
             if self._ent == 10:
-                pose_state["ball_calls"] += 1
-                if pose_state["ball_calls"] > pose_state["none_after"]:
-                    return None
                 return _Pose(pose_state["x"])
             return _Pose(0.0)
 
@@ -24720,23 +24736,21 @@ def test_audit_fixes_capsule_exact_sdf_check_and_neg_zero(tmp_path, monkeypatch)
         monkeypatch.setattr(ww, "TestFixture", _TestFixture)
         monkeypatch.setattr(ww, "Node", _FakeNode)
 
-        pose_state["ball_calls"] = 0
-        pose_state["none_after"] = 100
-        pose_state["x"] = 2.0
-        recorded_vel.clear()
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "_world_worker",
-                str(sdf_file),
-                '{"models":["floor"],"markers":[],"dt":0.001,"stride":1,"run":{"name":"r","settle":0.001,"seconds":0.001,"axis":"x","speed":0.0,"target":1.0}}',
-            ],
-        )
-        ww.main()
-        assert recorded_vel
-        for v in recorded_vel:
-            assert not (v == 0.0 and math.copysign(1.0, v) < 0.0)
+        for scenario_json in (
+            '{"models":["floor"],"markers":[],"dt":0.001,"stride":1,"run":{"name":"r","settle":0.001,"seconds":0.001,"axis":"x","speed":0.0,"target":1.0}}',
+            '{"models":["floor"],"markers":[],"dt":0.001,"stride":1,"run":{"name":"r","settle":0.001,"seconds":0.001,"axis":"x","speed":-0.0}}',
+        ):
+            pose_state["x"] = 2.0
+            recorded_vel.clear()
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                ["_world_worker", str(sdf_file), scenario_json],
+            )
+            ww.main()
+            assert recorded_vel
+            for v in recorded_vel:
+                assert not (v == 0.0 and math.copysign(1.0, v) < 0.0)
     finally:
         if prev_worker is None:
             sys.modules.pop("livingproof_sim_gazebo._world_worker", None)

@@ -4666,7 +4666,7 @@ def _sim_time_seconds(info: Any) -> float | None:
         return None
     raw = sim_time.total_seconds() if hasattr(sim_time, "total_seconds") else sim_time
     if type(raw) not in (int, float):
-        raise RuntimeError(  # noqa: TRY004 -- preserve worker RuntimeError contract
+        raise RuntimeError(
             f"Gazebo simulation time must be a finite number, got {_safe_repr(raw)}"
         )
     try:
@@ -5247,7 +5247,13 @@ class ScreencastRecorder:
                         "screencast encoder returned non-object media metadata",
                         category="worker_error:TypeError",
                     )
-                raw_reference = dict(dict.items(reference))
+                raw_items = list(dict.items(reference))
+                if any(type(k) is not str for k, _ in raw_items):
+                    raise _CategorizedWorkerError(
+                        "screencast media metadata keys must be strings",
+                        category="worker_error:TypeError",
+                    )
+                raw_reference = dict(raw_items)
                 ref_path = raw_reference.get("path")
                 if type(ref_path) is not str:
                     raise _CategorizedWorkerError(
