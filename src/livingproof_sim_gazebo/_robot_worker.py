@@ -89,15 +89,11 @@ def _cross(
 
 def _float_or_value_error(value: Any, label: str) -> float:
     if type(value) not in (int, float):
-        raise ValueError(f"{label}, got {value!r}.")
+        raise ValueError(f"{label}, got {_safe_repr(value)}.")
     try:
         return float(value)
     except OverflowError as exc:
-        try:
-            rendered = repr(value)
-        except ValueError:
-            rendered = f"<{type(value).__name__} too large>"
-        raise ValueError(f"{label}, got {rendered}.") from exc
+        raise ValueError(f"{label}, got {_safe_repr(value)}.") from exc
 
 
 def compute_actuator_force(
@@ -145,7 +141,8 @@ def compute_actuator_force(
         )
         if not (math.isfinite(c_lo) and math.isfinite(c_hi) and c_lo_raw <= c_hi_raw):
             raise ValueError(
-                f"Actuator {aname!r} requires finite ordered ctrlrange, got {(c_lo_raw, c_hi_raw)!r}."
+                f"Actuator {aname!r} requires finite ordered ctrlrange, "
+                f"got {_safe_repr((c_lo_raw, c_hi_raw))}."
             )
         u = max(c_lo, min(c_hi, u))
     if kind == "motor":
@@ -187,7 +184,8 @@ def compute_actuator_force(
         )
         if not (math.isfinite(f_lo) and math.isfinite(f_hi) and f_lo_raw <= f_hi_raw):
             raise ValueError(
-                f"Actuator {aname!r} requires finite ordered forcerange, got {(f_lo_raw, f_hi_raw)!r}."
+                f"Actuator {aname!r} requires finite ordered forcerange, "
+                f"got {_safe_repr((f_lo_raw, f_hi_raw))}."
             )
         force = max(f_lo, min(f_hi, force))
     force = gear * force
@@ -6090,6 +6088,7 @@ def main() -> None:
     installed_sigterm = False
     _ignore_sigterm = lambda: None
     cast = None
+    cleaned_up = False
     try:
         if meta.get("screencast"):
             import threading
@@ -6129,7 +6128,6 @@ def main() -> None:
                     with suppress(BaseException):
                         cast.abort()
                 raise
-        cleaned_up = False
         try:
             stopped_cleanly = run_command_loop(
                 sys.stdin.buffer,
@@ -6146,9 +6144,9 @@ def main() -> None:
                     except Exception as exc:
                         if installed_sigterm:
                             _ignore_sigterm()
-                        cleaned_up = True
                         with suppress(BaseException):
                             cast.abort()
+                        cleaned_up = True
                         _report_local_stderr(
                             f"screencast finish error: {type(exc).__name__}: {exc}"
                         )
@@ -6163,9 +6161,9 @@ def main() -> None:
                 else:
                     if installed_sigterm:
                         _ignore_sigterm()
-                    cleaned_up = True
-                    with suppress(Exception):
+                    with suppress(BaseException):
                         cast.abort()
+                    cleaned_up = True
         except BaseException:
             if not cleaned_up:
                 if installed_sigterm:

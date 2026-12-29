@@ -1122,9 +1122,9 @@ def _snapshot_mappings(value: Any) -> Any:
                 for k, v in raw_items:
                     if isinstance(k, str) and type(k) is not str:
                         raise ValueError("mapping keys must be plain strings")
-                    snap_k = _walk(k, depth + 1) if isinstance(k, tuple) else k
-                    if isinstance(snap_k, frozenset) and type(snap_k) is not frozenset:
-                        snap_k = frozenset(frozenset.__iter__(snap_k))
+                    snap_k = (
+                        _walk(k, depth + 1) if isinstance(k, (tuple, frozenset)) else k
+                    )
                     if isinstance(snap_k, (tuple, frozenset)):
                         key_stack = [snap_k]
                         while key_stack:
@@ -1209,6 +1209,29 @@ def _snapshot_mappings(value: Any) -> Any:
                 stack_pos.pop(obj_id, None)
             memo[obj_id] = snap
             return snap
+        if isinstance(item, frozenset):
+            obj_id = id(item)
+            if obj_id in memo:
+                return memo[obj_id]
+            if obj_id in stack_pos:
+                raise ValueError("cyclic container cannot be snapshotted")
+            keepalive.append(item)
+            stack_pos[obj_id] = depth
+            active_tuple_positions.append(depth)
+            try:
+                try:
+                    snap_fs = frozenset(
+                        _walk(elem, depth + 1) for elem in frozenset.__iter__(item)
+                    )
+                except TypeError as exc:
+                    raise ValueError(
+                        "frozenset element is not hashable after snapshotting"
+                    ) from exc
+            finally:
+                active_tuple_positions.pop()
+                stack_pos.pop(obj_id, None)
+            memo[obj_id] = snap_fs
+            return snap_fs
         if isinstance(item, bytearray):
             return bytearray(bytearray.__getitem__(item, slice(None)))
         if isinstance(item, set):

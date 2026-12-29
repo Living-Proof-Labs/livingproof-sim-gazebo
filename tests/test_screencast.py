@@ -8410,6 +8410,77 @@ def test_robot_worker_main_sigterm_window_none_handler_and_worker_error_guards(
         assert exc_info.value.code == 143
         assert events == ["abort"]
 
+    # 3b. SIGTERM arriving inside the else branch (before _ignore_sigterm) aborts once.
+    else_line = None
+    lines = Path(rw.__file__).read_text(encoding="utf-8").splitlines()
+    for idx, line in enumerate(lines, start=1):
+        if line == "                else:" and idx > target_line:
+            else_line = idx + 1
+            break
+    assert else_line is not None
+    else_events: list[str] = []
+
+    class _ElseCast:
+        def __init__(self, *_a, **_kw):
+            self._on_teardown = lambda: None
+
+        def abort(self):
+            else_events.append("abort")
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _ElseCast)
+    monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: False)
+    monkeypatch.setattr(rw.sys, "argv", ["_robot_worker", str(sdf), str(meta)])
+    orig_sigterm = signal.getsignal(signal.SIGTERM)
+    fired = False
+
+    def _else_tracer(frame, event, _arg, _line=else_line):
+        nonlocal fired
+        if (
+            event == "line"
+            and not fired
+            and frame.f_code.co_name == "main"
+            and frame.f_code.co_filename == rw.__file__
+            and frame.f_lineno == _line
+        ):
+            fired = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return _else_tracer
+
+    sys.settrace(_else_tracer)
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            rw.main()
+    finally:
+        sys.settrace(None)
+        signal.signal(signal.SIGTERM, orig_sigterm)
+    assert exc_info.value.code == 143
+    assert else_events == ["abort"]
+
+    # 3c. KeyboardInterrupt during _report_local_stderr after finish failure aborts once.
+    err_events: list[str] = []
+
+    class _ErrCast:
+        def __init__(self, *_a, **_kw):
+            self._on_teardown = lambda: None
+
+        def abort(self):
+            err_events.append("abort")
+
+    def _boom_finish(*_a, **_kw):
+        raise RuntimeError("finish boom")
+
+    def _ki_stderr(*_a, **_kw):
+        raise KeyboardInterrupt("stop stderr")
+
+    monkeypatch.setattr(rw, "ScreencastRecorder", _ErrCast)
+    monkeypatch.setattr(rw, "run_command_loop", lambda *_a, **_kw: True)
+    monkeypatch.setattr(rw, "_finish_with_screencast", _boom_finish)
+    monkeypatch.setattr(rw, "_report_local_stderr", _ki_stderr)
+    monkeypatch.setattr(rw.sys, "argv", ["_robot_worker", str(sdf), str(meta)])
+    with pytest.raises(KeyboardInterrupt, match="stop stderr"):
+        rw.main()
+    assert err_events == ["abort"]
+
     # 4. _robot_worker.main does not overwrite SIGTERM when getsignal() returns None.
     signal_calls: list[object] = []
     monkeypatch.setattr(

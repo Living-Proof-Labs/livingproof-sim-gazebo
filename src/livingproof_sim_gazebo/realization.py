@@ -912,7 +912,7 @@ def _safe_repr(value, *, _depth: int = 0, _seen: set[int] | None = None) -> str:
         return repr(value)
     except (ValueError, RecursionError):
         if isinstance(value, int):
-            return f"<int with {value.bit_length()} bits>"
+            return f"<int with {int.bit_length(value)} bits>"
         if type(value) in (tuple, list) and _depth < _SAFE_REPR_MAX_DEPTH:
             seen = set() if _seen is None else _seen
             obj_id = id(value)

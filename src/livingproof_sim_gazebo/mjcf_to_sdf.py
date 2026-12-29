@@ -1387,8 +1387,6 @@ def _geom_spec(
             f"<length>{length!r}</length></capsule></geometry>"
         )
         params = {"radius": radius, "length": length}
-    else:
-        return False, "", None
     if not all(math.isfinite(v) for v in sizes):
         raise ValueError(
             f"MJCF {gtype} geom {name!r} requires at most 3 finite size values, got {sizes!r}."

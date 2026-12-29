@@ -5467,9 +5467,23 @@ def test_snapshot_strict_equal_timeout_and_raw_dict_guards(monkeypatch):
 
     with pytest.raises(ValueError, match="mapping keys must be plain strings"):
         sim_mod._snapshot_mappings({_HideFS([_StrSub("hidden")]): 1})
+    with pytest.raises(ValueError, match="mapping keys must be plain strings"):
+        sim_mod._snapshot_mappings({(_HideFS([_StrSub("hidden")]),): 1})
+    with pytest.raises(ValueError, match="mapping keys must be plain strings"):
+        sim_mod._snapshot_mappings({frozenset([_HideFS([_StrSub("hidden")])]): 1})
     plain_fs_map = sim_mod._snapshot_mappings({_HideFS(["ok"]): 1})
     plain_fs_key = next(iter(plain_fs_map))
     assert type(plain_fs_key) is frozenset and plain_fs_key == frozenset({"ok"})
+
+    class _HideEqFS(frozenset):
+        def __eq__(self, other):
+            return False
+
+        def __hash__(self):
+            return hash(frozenset(frozenset.__iter__(self)))
+
+    with pytest.raises(ValueError, match="collide after snapshotting"):
+        sim_mod._snapshot_mappings({(_HideEqFS(["a"]),): 1, (frozenset(["a"]),): 2})
 
     class _HideDict(dict):
         def keys(self):
@@ -5495,7 +5509,7 @@ def test_snapshot_strict_equal_timeout_and_raw_dict_guards(monkeypatch):
         def __eq__(self, other):
             return self is other
 
-    for bad_key in ((_HMap(),), (_HList(),)):
+    for bad_key in ((_HMap(),), (_HList(),), frozenset([(_HMap(),)])):
         with pytest.raises(ValueError, match="not hashable after snapshotting"):
             sim_mod._snapshot_mappings({bad_key: 1})
 

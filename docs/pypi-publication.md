@@ -28,7 +28,7 @@ shared guard checks those bytes, then the pinned PyPA upload action runs as a
 direct workflow step using OpenID Connect in the repository's main-only `pypi`
 environment. It does not rebuild or upload anything else.
 
-## Activation prerequisites
+## Publication status
 
 The `livingproof-common` dependency is migrated to PyPI (`livingproof-common>=1.0.79`
 in `pyproject.toml`), and automated PyPI publication is active via GitHub
