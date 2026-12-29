@@ -14,6 +14,7 @@ import math
 import os
 import signal
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Iterable, Sequence
@@ -5908,6 +5909,16 @@ def _make_sigterm_guard() -> tuple[Any, Any]:
 
     def _terminate(number: int, _frame: Any) -> None:
         if tearing_down:
+            return
+        # A process-directed signal can be delivered to another native thread
+        # even while the Python main thread masks it. Python still invokes
+        # this handler on the main thread. Requeue it specifically to that
+        # thread so the mask defers termination until the protected section
+        # exits, rather than interrupting atomic publication or cleanup.
+        if hasattr(signal, "pthread_sigmask") and number in signal.pthread_sigmask(
+            signal.SIG_BLOCK, []
+        ):
+            signal.pthread_kill(threading.get_ident(), number)
             return
         raise SystemExit(128 + number)
 
