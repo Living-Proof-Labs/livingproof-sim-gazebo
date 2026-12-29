@@ -10,7 +10,8 @@ The test is a physical engine check, not a robot capability PASS. Native engine 
 [Gazebo verification runs](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/workflows/verify.yml)
 provide the actual pass/fail status and 14-day evidence artifacts for each revision.
 This manual does not embed or claim fresh native test outcomes. No measured line
-coverage report is generated. See [Version and source](version.md) to identify the
+coverage report is generated. See [PyPI publication](pypi-publication.md) for
+automated registry publication and [Version and source](version.md) to identify the
 documentation revision separately from package releases and test results.
 
 ## Development versions

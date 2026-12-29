@@ -15,7 +15,9 @@ nav:
   - Reference:
       - Commands: command.md
       - Tasks: tasks.md
-  - Distribution and verification: verification.md
+  - Distribution and verification:
+      - Verification: verification.md
+      - PyPI publication: pypi-publication.md
   - Contribute: contribute.md
   - Version and source: version.md
   - Help / report an issue: https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues

@@ -1190,7 +1190,8 @@ def _inertial_sdf(
                 f"MJCF inertial fullinertia must satisfy the triangle inequality, got "
                 f"{(ixx, iyy, izz, ixy, ixz, iyz)!r}."
             )
-        # In MuJoCo, fullinertia is expressed in the body frame and ignores inertial orientation attrs.
+        # Express fullinertia in the body frame and clear inertial orientation attrs
+        # (upstream MuJoCo rejects combining fullinertia with them; retained here for compatibility).
         quat = (1.0, 0.0, 0.0, 0.0)
     else:
         ixx = iyy = izz = max(1e-6, mass * 1e-3)

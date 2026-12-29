@@ -181,6 +181,11 @@ def test_file_name_is_a_plain_webm_name():
     assert screencast.file_name({"name": "walk"}) == "walk.webm"
     odd = screencast.file_name({"name": "../walk hallway"})
     assert "/" not in odd and odd.endswith(".webm")
+    surrogate = screencast.file_name({"name": "bad\ud800name"})
+    assert surrogate.startswith("bad-name-") and surrogate.endswith(".webm")
+    assert surrogate.isascii()
+    assert surrogate == screencast.file_name({"name": "bad\ud800name"})
+    assert surrogate != screencast.file_name({"name": "bad\ud801name"})
 
 
 def test_media_dir_must_be_an_existing_directory(tmp_path, av_module):
@@ -7405,11 +7410,30 @@ def test_media_dir_nul_and_add_camera_start_validation():
         (_FloatSub(0.0), 0.0, 0.0),
         _MutStart([0.0, 1.0]),
         _MutStart([0.0, 1.0, 2.0, 3.0]),
+        (10**5000, 0.0, 0.0),
     ):
         with pytest.raises(
             ValueError, match="screencast camera start must be 3 finite numbers"
         ):
             sc_mod.add_camera(base_sdf, start=bad_start)
+
+    with pytest.raises(
+        ValueError, match="screencast output name must be a plain filename"
+    ):
+        sc_mod._validate_output_name(10**5000)
+
+    class _BadReprPath:
+        def __fspath__(self):
+            return "/definitely-missing-media-dir-for-test"
+
+        def __repr__(self):
+            raise ValueError("repr boom")
+
+    with pytest.raises(
+        ValueError,
+        match=r"setup config 'media_dir' <_BadReprPath> is not a directory\.",
+    ):
+        sc_mod.media_dir(_BadReprPath())
 
     ok_sdf = sc_mod.add_camera(base_sdf, start=(0.0, 1.0, 0.5))
     assert "screencast_camera" in ok_sdf
