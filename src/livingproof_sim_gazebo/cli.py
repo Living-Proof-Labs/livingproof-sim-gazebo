@@ -676,6 +676,21 @@ def main():
                 text = os.fsdecode(raw)
                 return os.path.normpath(os.path.abspath(text)).replace("\\", "/")
 
+            def _lexical_prefixes(
+                raw: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            ) -> set[str]:
+                text = os.fsdecode(raw).replace("\\", "/")
+                if not os.path.isabs(text):
+                    cwd = os.getcwd().replace("\\", "/")
+                    text = f"{cwd}/{text}"
+                parts = [part for part in text.split("/") if part and part != "."]
+                return {
+                    os.path.normpath("/" + "/".join(parts[: idx + 1])).replace(
+                        "\\", "/"
+                    )
+                    for idx in range(len(parts))
+                }
+
             exc_filename = (
                 os.fsdecode(exc.filename).replace("\\", "/")
                 if isinstance(exc, OSError) and exc.filename is not None
@@ -687,9 +702,10 @@ def main():
                 else None
             )
             render_output_norm = _norm_path(args.render_output)
-            is_render_output_ancestor = (
-                exc_filename_norm is not None
-                and render_output_norm.startswith(
+            render_output_prefixes = _lexical_prefixes(args.render_output)
+            is_render_output_ancestor = exc_filename_norm is not None and (
+                exc_filename_norm in render_output_prefixes
+                or render_output_norm.startswith(
                     exc_filename_norm
                     if exc_filename_norm.endswith("/")
                     else f"{exc_filename_norm}/"

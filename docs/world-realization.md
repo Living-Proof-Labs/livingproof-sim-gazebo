@@ -372,7 +372,11 @@ ignoring non-walkable `wall`, `threshold`, `coaming`, and `obstacle` tops
 as well as walkable flat boxes whose bottom lies above the point;
 perpendicular to the nearest pitched ramp top face (requiring positive local
 height above the ramp midplane, `rel.z > 0`, evaluated with exact rationals
-near `rel.z == 0` so thin-ramp undersides do not match) when the pose is closer
+near `rel.z == 0` so thin-ramp undersides do not match — note that for pitched
+ramps thinner than `2e-3 * cos(theta)` m, valid `livingproof-world/0.4` poses
+authored within `1e-3` m vertically below the top face sit at `rel.z <= 0` and
+are rejected, leaving the probe unprojected; released ramps use
+`thickness >= 0.02` m) when the pose is closer
 to a pitched ramp by more than `1e-6` m and neither inside nor within `1e-6` m
 of a walkable flat top, placing the probe tangent to that ramp face — note that
 because walkable flat distance is vertical while pitched-ramp distance is

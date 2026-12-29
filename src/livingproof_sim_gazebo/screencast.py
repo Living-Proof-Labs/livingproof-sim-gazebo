@@ -133,7 +133,9 @@ def media_dir(raw: Any) -> Path | None:
         raise ValueError("setup config 'media_dir' must not contain NUL bytes.")
     path = Path(raw_path)
     if not path.is_dir():
-        raise ValueError(f"setup config 'media_dir' {raw!r} is not a directory.")
+        raise ValueError(
+            f"setup config 'media_dir' {_safe_repr(raw)} is not a directory."
+        )
     require_encoder()
     return path
 
@@ -144,7 +146,9 @@ def file_name(trial: Any) -> str:
     if _SAFE_NAME.fullmatch(name):
         return f"{name}.webm"
     stem = _UNSAFE_RUN.sub("-", name)[:_STEM_CHARS].strip("._-") or "trial"
-    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(name.encode("utf-8", errors="surrogatepass")).hexdigest()[
+        :8
+    ]
     return f"{stem}-{digest}.webm"
 
 
@@ -206,7 +210,7 @@ def add_camera(
                     coords.append(fv)
         if not valid_start:
             raise ValueError(
-                f"screencast camera start must be 3 finite numbers, got {start!r}"
+                f"screencast camera start must be 3 finite numbers, got {_safe_repr(start)}"
             )
         pose = tracking_pose((coords[0], coords[1], coords[2]))
         x, y, z, qw, qx, qy, qz = pose
@@ -283,13 +287,13 @@ def _validate_output_name(name: str, *, max_bytes: int | None = None) -> str:
         or os.path.isabs(name)
     ):
         raise ValueError(
-            f"screencast output name must be a plain filename, got {name!r}"
+            f"screencast output name must be a plain filename, got {_safe_repr(name)}"
         )
     try:
         encoded = name.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError(
-            f"screencast output name must be valid UTF-8, got {name!r}"
+            f"screencast output name must be valid UTF-8, got {_safe_repr(name)}"
         ) from exc
     if max_bytes is not None and len(encoded) > max_bytes:
         raise ValueError(
