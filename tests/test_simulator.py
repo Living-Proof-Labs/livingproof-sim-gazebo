@@ -4537,20 +4537,20 @@ def test_nested_mapping_snapshots_and_direct_call_guards(
             }
         )
 
-    # _HidingKeysDict overrides both keys() and __iter__, so dict() drops 'extra'
-    # completely instead of smuggling it into self._robot_model.
+    # _HidingKeysDict overrides both keys() and __iter__; dict.items() reads raw
+    # storage directly so hidden 'extra' is rejected rather than silently dropped.
     hidden_keys_model = _HidingKeysDict(
         {**copy.deepcopy(minimal_robot_model), "extra": "bad"}
     )
-    sim.setup(
-        {
-            "trial": "hidden-keys-rm",
-            "world": copy.deepcopy(world_0_2),
-            "robot": None,
-            "robot_model": hidden_keys_model,
-        }
-    )
-    assert "extra" not in sim._robot_model
+    with pytest.raises(ContractValidationError, match=r"robot_model\.extra"):
+        sim.setup(
+            {
+                "trial": "hidden-keys-rm",
+                "world": copy.deepcopy(world_0_2),
+                "robot": None,
+                "robot_model": hidden_keys_model,
+            }
+        )
 
     # _FlipMapping on robot_model, world, and trial command is snapshotted once.
     flip_model = _FlipMapping(
@@ -5510,7 +5510,7 @@ def test_snapshot_strict_equal_timeout_and_raw_dict_guards(monkeypatch):
             return self is other
 
     for bad_key in ((_HMap(),), (_HList(),), frozenset([(_HMap(),)])):
-        with pytest.raises(ValueError, match="not hashable after snapshotting"):
+        with pytest.raises(TypeError, match="unhashable"):
             sim_mod._snapshot_mappings({bad_key: 1})
 
     class _SubFrac(Fraction):

@@ -6144,9 +6144,11 @@ def main() -> None:
                     except Exception as exc:
                         if installed_sigterm:
                             _ignore_sigterm()
-                        with suppress(BaseException):
-                            cast.abort()
-                        cleaned_up = True
+                        try:
+                            with suppress(BaseException):
+                                cast.abort()
+                        finally:
+                            cleaned_up = True
                         _report_local_stderr(
                             f"screencast finish error: {type(exc).__name__}: {exc}"
                         )
@@ -6161,9 +6163,11 @@ def main() -> None:
                 else:
                     if installed_sigterm:
                         _ignore_sigterm()
-                    with suppress(BaseException):
-                        cast.abort()
-                    cleaned_up = True
+                    try:
+                        with suppress(Exception):
+                            cast.abort()
+                    finally:
+                        cleaned_up = True
         except BaseException:
             if not cleaned_up:
                 if installed_sigterm:

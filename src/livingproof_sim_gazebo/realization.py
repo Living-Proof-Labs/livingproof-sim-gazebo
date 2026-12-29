@@ -1449,6 +1449,40 @@ def _safe_raw_and_float_vec(
     return tuple(raw_out), tuple(float_out)
 
 
+def _safe_distance_raw_and_float_vec(
+    value: object, length: int
+) -> tuple[tuple[int | float, ...], tuple[float, ...]] | None:
+    """Return raw exact ``int``/``float`` values (parsing plain ``str``) and finite floats.
+
+    Rejects ``bool`` and subclasses of ``int``, ``float``, ``Decimal``, and ``str``,
+    while preserving plain numeric-string inputs accepted by ``ray_box_distance``.
+    """
+    if not isinstance(value, Sequence) or isinstance(
+        value, (str, UserString, bytes, bytearray, memoryview, range)
+    ):
+        return None
+    try:
+        if len(value) != length:
+            return None
+    except OverflowError:
+        return None
+    raw_out: list[int | float] = []
+    float_out: list[float] = []
+    for v in value:
+        if len(raw_out) == length:
+            return None
+        if type(v) not in (int, float, str):
+            return None
+        fval = _safe_float(v)
+        if fval is None:
+            return None
+        raw_out.append(v if type(v) in (int, float) else fval)
+        float_out.append(fval)
+    if len(raw_out) != length:
+        return None
+    return tuple(raw_out), tuple(float_out)
+
+
 def point_box_distance(
     point: tuple[float, float, float] | list[float], box: dict
 ) -> float:
@@ -1543,10 +1577,10 @@ def _point_box_signed_distance_with_err(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    p_pair = _safe_raw_and_float_vec(point, 3)
-    c_pair = _safe_raw_and_float_vec(centre, 3)
-    s_pair = _safe_raw_and_float_vec(size, 3)
-    q_pair = _safe_raw_and_float_vec(quat, 4)
+    p_pair = _safe_distance_raw_and_float_vec(point, 3)
+    c_pair = _safe_distance_raw_and_float_vec(centre, 3)
+    s_pair = _safe_distance_raw_and_float_vec(size, 3)
+    q_pair = _safe_distance_raw_and_float_vec(quat, 4)
     if p_pair is None or c_pair is None or s_pair is None or q_pair is None:
         return (math.nan, 0.0)
     p_raw, pf = p_pair
@@ -1780,11 +1814,11 @@ def _segment_box_distance_with_err(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    p0_pair = _safe_raw_and_float_vec(p0, 3)
-    p1_pair = _safe_raw_and_float_vec(p1, 3)
-    c_pair = _safe_raw_and_float_vec(centre, 3)
-    s_pair = _safe_raw_and_float_vec(size, 3)
-    q_pair = _safe_raw_and_float_vec(quat, 4)
+    p0_pair = _safe_distance_raw_and_float_vec(p0, 3)
+    p1_pair = _safe_distance_raw_and_float_vec(p1, 3)
+    c_pair = _safe_distance_raw_and_float_vec(centre, 3)
+    s_pair = _safe_distance_raw_and_float_vec(size, 3)
+    q_pair = _safe_distance_raw_and_float_vec(quat, 4)
     if (
         p0_pair is None
         or p1_pair is None
@@ -2078,11 +2112,11 @@ def ray_box_distance(
     centre = box["centre"]
     size = box["size"]
     quat = box.get("quat", _IDENTITY_QUAT)
-    o_pair = _safe_raw_and_float_vec(origin, 3)
-    d_pair = _safe_raw_and_float_vec(direction, 3)
-    c_pair = _safe_raw_and_float_vec(centre, 3)
-    s_pair = _safe_raw_and_float_vec(size, 3)
-    q_pair = _safe_raw_and_float_vec(quat, 4)
+    o_pair = _safe_distance_raw_and_float_vec(origin, 3)
+    d_pair = _safe_distance_raw_and_float_vec(direction, 3)
+    c_pair = _safe_distance_raw_and_float_vec(centre, 3)
+    s_pair = _safe_distance_raw_and_float_vec(size, 3)
+    q_pair = _safe_distance_raw_and_float_vec(quat, 4)
     if (
         o_pair is None
         or d_pair is None

@@ -1141,13 +1141,7 @@ def _snapshot_mappings(value: Any) -> Any:
                                     )
                                 if isinstance(elem, (tuple, frozenset)):
                                     key_stack.append(elem)
-                    try:
-                        collides = snap_k in out
-                    except TypeError as exc:
-                        raise ValueError(
-                            "mapping key is not hashable after snapshotting"
-                        ) from exc
-                    if collides:
+                    if snap_k in out:
                         raise ValueError("mapping keys collide after snapshotting")
                     out[snap_k] = _walk(v, depth + 1)
             finally:
@@ -1219,14 +1213,9 @@ def _snapshot_mappings(value: Any) -> Any:
             stack_pos[obj_id] = depth
             active_tuple_positions.append(depth)
             try:
-                try:
-                    snap_fs = frozenset(
-                        _walk(elem, depth + 1) for elem in frozenset.__iter__(item)
-                    )
-                except TypeError as exc:
-                    raise ValueError(
-                        "frozenset element is not hashable after snapshotting"
-                    ) from exc
+                snap_fs = frozenset(
+                    _walk(elem, depth + 1) for elem in frozenset.__iter__(item)
+                )
             finally:
                 active_tuple_positions.pop()
                 stack_pos.pop(obj_id, None)
