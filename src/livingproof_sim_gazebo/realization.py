@@ -3277,9 +3277,9 @@ def _traversals_problem(world: dict, *, places_items: list | None = None) -> str
     places: dict[str, object] = {}
     for place in raw_places:
         if isinstance(place, dict):
-            pname = place.get("name")
+            pname = _raw_get(place, "name")
             if type(pname) is str:
-                places[pname] = place.get("type")
+                places[pname] = _raw_get(place, "type")
     seen_names: set[str] = set()
     for index, item in enumerate(traversals):
         if not isinstance(item, dict):
@@ -3668,29 +3668,18 @@ def sdf_check(path: Path) -> dict:
     stripped_lines = [line.strip(" \t") for line in all_lines]
     has_valid = any(line in ("Valid", "Valid.") for line in stripped_lines)
     has_error = any(
-        part in ("Invalid", "Invalid.", "Error", "Error.")
-        or part.startswith(
-            (
-                "Error:",
-                "Error [",
-                "Error[",
-                "Error(",
-                "Error. ",
-                "Error.\t",
-                "Error ",
-                "Error\t",
-                "Invalid:",
-                "Invalid [",
-                "Invalid[",
-                "Invalid(",
-                "Invalid. ",
-                "Invalid.\t",
-                "Invalid ",
-                "Invalid\t",
-            )
+        part == "[Err]"
+        or part.startswith("[Err]")
+        and (len(part) == 5 or part[5] in " \t:[(")
+        or re.match(
+            r"(?i)(?:error|invalid)(?:$|[\s:\[\]().\-_]|code\b)",
+            part,
         )
+        is not None
         for line in all_lines
-        for part in (segment.strip(" \t") for segment in re.split(r"[\r\v\f]", line))
+        for part in (
+            segment.strip(" \t") for segment in re.split(r"[\r\v\f\x00]", line)
+        )
     )
     raw_text = done.stdout + done.stderr
     text = raw_text.strip(" \t\r\n")

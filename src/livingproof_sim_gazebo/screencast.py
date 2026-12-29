@@ -178,6 +178,15 @@ def add_camera(
     sdf = sdf.replace(marker, WORLD_PLUGINS + "\n" + marker, 1)
     camera = CAMERA_SDF
     if save_dir is not None:
+        if any(
+            (ord(ch) < 0x20 and ch not in "\t\n\r") or ch in ("\ufffe", "\uffff")
+            for ch in save_dir
+        ):
+            raise ValueError("save_dir contains XML-invalid control characters")
+        try:
+            save_dir.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"save_dir is not valid UTF-8: {exc}") from exc
         # Also write each rendered frame as PNG. If Gazebo Transport delivers no
         # image to the worker, the recorder reads these files instead.
         save = '<save enabled="true"><path>' + xml_escape(save_dir) + "</path></save>"

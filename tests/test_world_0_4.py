@@ -18401,9 +18401,12 @@ def test_realization_loader_identity_file_and_worker_cleanup(monkeypatch, tmp_pa
             mp.setattr(
                 subprocess,
                 "Popen",
-                lambda *_a, _c=calls, _e=cleanup_exc, _log=closed, _w=wait_calls, **_kw: (
-                    _make_cleanup_popen(_c, _e, _log, _w)
-                ),
+                lambda *_a,
+                _c=calls,
+                _e=cleanup_exc,
+                _log=closed,
+                _w=wait_calls,
+                **_kw: (_make_cleanup_popen(_c, _e, _log, _w)),
             )
             with pytest.raises(RuntimeError, match="category=world_worker_timeout"):
                 realization._worker("<sdf/>", {"models": [], "markers": []})
@@ -24095,16 +24098,19 @@ def test_first_unknown_key_checks_raw_dict_keys_and_direct_split_reads():
         == "secret"
     )
 
-    # _traversals_problem() direct call reads place["name"] once.
-    class _LyingNamePlace(dict):
+    # _traversals_problem() direct calls read raw dict storage for place name and type.
+    class _LyingPlace(dict):
         def get(self, key, default=None):
             if key == "name":
                 return "s1"
+            if key == "type":
+                return "segment"
             return super().get(key, default)
 
     direct_world = {
         "places": [
-            _LyingNamePlace({"type": "pose"}),
+            _LyingPlace({"name": "real", "type": "pose"}),
+            _LyingPlace({"name": "s1", "type": "pose"}),
             {"name": "s2", "type": "pose"},
         ],
         "traversals": [
@@ -24119,6 +24125,18 @@ def test_first_unknown_key_checks_raw_dict_keys_and_direct_split_reads():
     }
     problem = realization._traversals_problem(direct_world)
     assert problem == "traversals[0].from place 's1' must have type 'segment'"
+    # Overridden .get("name") cannot alias a missing place name either.
+    direct_world_missing = {
+        "places": [
+            _LyingPlace({"name": "other", "type": "segment"}),
+            {"name": "s2", "type": "pose"},
+        ],
+        "traversals": direct_world["traversals"],
+    }
+    assert (
+        realization._traversals_problem(direct_world_missing)
+        == "traversals[0].from names unknown place 's1'"
+    )
 
     # _surface_pose_and_normal_at() reads point and centre once before _local_z_is_positive().
     class _FlipSeq:
@@ -24457,3 +24475,270 @@ def test_distance_helpers_reject_numeric_subclasses_and_preserve_large_ints():
         )
         == 0.5
     )
+
+
+def test_audit_fixes_capsule_exact_sdf_check_and_neg_zero(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+
+    # 1. _capsule_box_contact_depth_exact matches exact disjoint distance and rejects false positives.
+    assert (
+        rw._capsule_box_contact_depth_exact(
+            (1.15, 1.15, 1.15),
+            (1.15, 1.15, 1.15),
+            1.0,
+            (0.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0),
+            (1.0, 0.0, 0.0, 0.0),
+            1e-6,
+        )
+        is None
+    )
+    p0 = (-1.421957596382263, 0.40353629413128617, 2.2744319432255558)
+    p1 = (-3.2097227255551064, -0.2841115462556221, 2.5966408357350503)
+    bc = (-0.9037484071657182, 1.3642746340434257, 1.9136916091491116)
+    bs = (1.6393221612125275, 0.5107242554461123, 0.335566225641504)
+    qb = (
+        0.3166838818166839,
+        0.6428106367064796,
+        -0.697023229455275,
+        0.025776383265807588,
+    )
+    got_exact = rw._capsule_box_contact_depth_exact(
+        p0, p1, 0.46030359105418345, bc, bs, qb, 1e-6
+    )
+    assert got_exact == pytest.approx(0.1425881278473608, rel=1e-12)
+
+    # 2. sdf_check detects [Err], uppercase ERROR:/INVALID:, NUL separators, and ErrorCode/Error-.
+    sdf_file = tmp_path / "w.sdf"
+    sdf_file.write_text("<sdf version='1.9'/>", encoding="utf-8")
+    for stderr in (
+        "[Err] [parser.cc:12] bad\n",
+        "[Err]\n",
+        "ERROR: bad\n",
+        "INVALID: bad\n",
+        "Error\x00bad\n",
+        "Invalid\x00bad\n",
+        "ErrorCode 1: failed\n",
+        "Error-1: failed\n",
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda *_a, _err=stderr, **_kw: subprocess.CompletedProcess(
+                ["gz", "sdf", "-k"], 0, "Valid.\n", _err
+            ),
+        )
+        assert realization.sdf_check(sdf_file)["status"] == "FAIL", repr(stderr)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            ["gz", "sdf", "-k"], 0, "Valid.\n", "Invalidity note ignored\n"
+        ),
+    )
+    assert realization.sdf_check(sdf_file)["status"] == "PASS"
+
+    # 3. _world_worker.reset_main raises when probe/ball world_pose returns None mid-drive.
+    #    _world_worker.main emits +0.0 (never -0.0) when speed == 0.0 and target < pos.
+
+    class _Vec3:
+        def __init__(self, x, y, z):
+            self._v = (x, y, z)
+
+        def x(self):
+            return self._v[0]
+
+        def y(self):
+            return self._v[1]
+
+        def z(self):
+            return self._v[2]
+
+    class _Quat:
+        def w(self):
+            return 1.0
+
+        def x(self):
+            return 0.0
+
+        def y(self):
+            return 0.0
+
+        def z(self):
+            return 0.0
+
+    class _Pose:
+        def __init__(self, x, y=0.0, z=0.0):
+            self._p = _Vec3(x, y, z)
+
+        def pos(self):
+            return self._p
+
+        def rot(self):
+            return _Quat()
+
+    class _Box:
+        def min(self):
+            return _Vec3(-1.0, -1.0, -0.5)
+
+        def max(self):
+            return _Vec3(1.0, 1.0, 0.0)
+
+    class _World:
+        def __init__(self, _e):
+            pass
+
+        def model_by_name(self, _ecm, name):
+            return {"probe": 1, "floor": 2, "places": 3}.get(name, 0)
+
+        def gravity(self, _ecm):
+            return _Vec3(0.0, 0.0, -9.81)
+
+    class _Model:
+        def __init__(self, ent):
+            self._ent = ent
+
+        def link_by_name(self, _ecm, name):
+            if self._ent == 1 and name == "ball":
+                return 10
+            return 20
+
+        def joint_by_name(self, _ecm, name):
+            return 3 if name == "probe-x" else 4
+
+    pose_state = {"ball_calls": 0, "none_after": 4, "x": 2.0}
+    recorded_vel: list[float] = []
+
+    class _Link:
+        def __init__(self, ent):
+            self._ent = ent
+
+        def enable_bounding_box_checks(self, _ecm, _flag):
+            pass
+
+        def enable_velocity_checks(self, _ecm, _flag):
+            pass
+
+        def axis_aligned_box(self, _ecm):
+            return _Box()
+
+        def world_pose(self, _ecm):
+            if self._ent == 10:
+                pose_state["ball_calls"] += 1
+                if pose_state["ball_calls"] > pose_state["none_after"]:
+                    return None
+                return _Pose(pose_state["x"])
+            return _Pose(0.0)
+
+        def world_linear_velocity(self, _ecm):
+            return _Vec3(0.0, 0.0, 0.0)
+
+    class _FakeNode:
+        def subscribe(self, _cls, _topic, _cb):
+            return True
+
+        def unsubscribe(self, _topic):
+            pass
+
+    class _Joint:
+        def __init__(self, _e):
+            pass
+
+        def set_velocity(self, _ecm, vals):
+            recorded_vel.extend(vals)
+
+    class _Server:
+        def __init__(self, pre_cb, post_cb):
+            self._pre = pre_cb
+            self._post = post_cb
+            self._iter = 0
+
+        def run(self, _pause, steps, _blocking):
+            for _ in range(steps):
+                self._iter += 1
+                info = types.SimpleNamespace(iterations=self._iter)
+                for fn in self._pre:
+                    fn(info, None)
+                for fn in self._post:
+                    fn(info, None)
+            return True
+
+    class _TestFixture:
+        def __init__(self, _path):
+            self._pre = []
+            self._post = []
+
+        def on_pre_update(self, fn):
+            self._pre.append(fn)
+
+        def on_post_update(self, fn):
+            self._post.append(fn)
+
+        def finalize(self):
+            pass
+
+        def server(self):
+            return _Server(self._pre, self._post)
+
+    prev_worker = sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+    if "gz.sim8" not in sys.modules:
+        gz_mod = types.ModuleType("gz")
+        gz_math = types.ModuleType("gz.math7")
+        gz_msgs = types.ModuleType("gz.msgs10")
+        gz_contacts = types.ModuleType("gz.msgs10.contacts_pb2")
+        gz_contacts.Contacts = object
+        gz_sim = types.ModuleType("gz.sim8")
+        gz_sim.world_entity = lambda _ecm: 1
+        gz_sim.World = _World
+        gz_sim.Model = _Model
+        gz_sim.Link = _Link
+        gz_sim.Joint = _Joint
+        gz_sim.TestFixture = _TestFixture
+        gz_transport = types.ModuleType("gz.transport13")
+        gz_transport.Node = _FakeNode
+        for name, mod in (
+            ("gz", gz_mod),
+            ("gz.math7", gz_math),
+            ("gz.msgs10", gz_msgs),
+            ("gz.msgs10.contacts_pb2", gz_contacts),
+            ("gz.sim8", gz_sim),
+            ("gz.transport13", gz_transport),
+        ):
+            monkeypatch.setitem(sys.modules, name, mod)
+    try:
+        from livingproof_sim_gazebo import _world_worker as ww
+
+        monkeypatch.setattr(ww, "world_entity", lambda _ecm: 1)
+        monkeypatch.setattr(ww, "World", _World)
+        monkeypatch.setattr(ww, "Model", _Model)
+        monkeypatch.setattr(ww, "Link", _Link)
+        monkeypatch.setattr(ww, "Joint", _Joint)
+        monkeypatch.setattr(ww, "TestFixture", _TestFixture)
+        monkeypatch.setattr(ww, "Node", _FakeNode)
+
+        pose_state["ball_calls"] = 0
+        pose_state["none_after"] = 100
+        pose_state["x"] = 2.0
+        recorded_vel.clear()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "_world_worker",
+                str(sdf_file),
+                '{"models":["floor"],"markers":[],"dt":0.001,"stride":1,"run":{"name":"r","settle":0.001,"seconds":0.001,"axis":"x","speed":0.0,"target":1.0}}',
+            ],
+        )
+        ww.main()
+        assert recorded_vel
+        for v in recorded_vel:
+            assert not (v == 0.0 and math.copysign(1.0, v) < 0.0)
+    finally:
+        if prev_worker is None:
+            sys.modules.pop("livingproof_sim_gazebo._world_worker", None)
+        else:
+            sys.modules["livingproof_sim_gazebo._world_worker"] = prev_worker

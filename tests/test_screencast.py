@@ -8522,3 +8522,182 @@ def test_robot_worker_main_sigterm_window_none_handler_and_worker_error_guards(
     )
     rw.main()
     assert signal_calls == []
+
+
+def test_audit_fixes_save_dir_xml_targets_reference_and_exact_types(
+    tmp_path, monkeypatch
+):
+    import json
+    import types
+
+    from livingproof_sim_gazebo import _robot_worker as rw
+    from livingproof_sim_gazebo import screencast
+
+    # 1. add_camera rejects XML-illegal control characters and lone surrogates in save_dir.
+    base_sdf = (
+        "<sdf version='1.9'><world name='w'>\n"
+        '    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>\n'
+        "</world></sdf>"
+    )
+    for bad_dir in ("/tmp/bad\x01dir", "/tmp/bad\x0bdir", "/tmp/bad\udcffdir"):
+        with pytest.raises(ValueError):
+            screencast.add_camera(base_sdf, save_dir=bad_dir)
+
+    # 2. step_control_period reads raw dict.items(targets), preserving held targets on empty
+    #    dicts and rejecting subclass .items() bypasses.
+    class _SpoofTargets(dict):
+        def items(self):
+            return []
+
+    class _DummyServer:
+        def run(self, *_a):
+            return True
+
+    state = {"iterations": 0, "targets": {"m": 1.0}}
+    with pytest.raises(rw._CategorizedWorkerError):
+        rw.step_control_period(
+            _DummyServer(), state, 1, _SpoofTargets({"m": float("nan")})
+        )
+    assert state["targets"] == {"m": 1.0}
+
+    # 3. _sim_time_seconds and step_control_period reject int subclasses.
+    class _IntSub(int):
+        def __float__(self):
+            return 1.0
+
+    with pytest.raises(RuntimeError, match="finite number"):
+        rw._sim_time_seconds(types.SimpleNamespace(sim_time=_IntSub(10**400)))
+
+    state_bad_time = {
+        "iterations": 0,
+        "sim_time_s": _IntSub(10**400),
+        "targets": {},
+    }
+
+    class _AdvServer:
+        def run(self, *_a):
+            state_bad_time["iterations"] = 1
+            state_bad_time["step_updates"] = 1
+            return True
+
+    with pytest.raises(RuntimeError, match="simulation time did not advance"):
+        rw.step_control_period(_AdvServer(), state_bad_time, 1, {})
+
+    # 4. _parse_finite_mapping uses raw dict.items(raw).
+    class _SpoofMeta(dict):
+        def items(self):
+            return [("ok", 1.0)]
+
+    with pytest.raises(ValueError, match="finite"):
+        rw._parse_finite_mapping({"m": _SpoofMeta({"bad": float("nan")})}, "m")
+
+    # 5. compute_joint_torques formats huge invalid actuatorfrclimited safely.
+    with pytest.raises(TypeError, match="actuatorfrclimited must be a bool"):
+        rw.compute_joint_torques(
+            [],
+            {},
+            {},
+            [{"name": "j", "actuatorfrclimited": 10**5000}],
+        )
+
+    # 6. ScreencastRecorder.__init__ rejects int subclasses and huge ints safely.
+    monkeypatch.setattr(
+        screencast, "CameraFeed", lambda: types.SimpleNamespace(close=lambda: None)
+    )
+    monkeypatch.setattr(
+        screencast,
+        "CameraMover",
+        lambda _w: types.SimpleNamespace(close=lambda: None),
+    )
+
+    class _FakeEncoder:
+        def __init__(self, *_a, **_kw):
+            self.name = "vid.webm"
+
+        def abort(self):
+            pass
+
+    monkeypatch.setattr(screencast, "Encoder", _FakeEncoder)
+    sdf_path = tmp_path / "w.sdf"
+    sdf_path.write_text("<sdf version='1.9'><world name='w'/></sdf>", encoding="utf-8")
+    for bad_period in (_IntSub(10**400), 10**5000):
+        with pytest.raises(ValueError, match="period_s must be finite and positive"):
+            rw.ScreencastRecorder(
+                str(sdf_path),
+                {
+                    "media_dir": str(tmp_path),
+                    "file_name": "vid.webm",
+                    "period_s": bad_period,
+                    "result_path": str(tmp_path / "media.json"),
+                },
+            )
+
+    # 7. ScreencastRecorder.finish snapshots raw dict storage before validating/serializing.
+    class _SpoofRef(dict):
+        def items(self):
+            return [("path", "evil.webm"), ("extra", 999)]
+
+        def __iter__(self):
+            return iter(["path", "extra"])
+
+    rec = object.__new__(rw.ScreencastRecorder)
+    rec._done = False
+    rec._started = True
+    rec._finished = False
+    rec._closed = False
+    rec._feed = None
+    rec._mover = None
+    rec._frames_dir = None
+    rec._result_path = tmp_path / "media.json"
+    rec._on_teardown = lambda: None
+    rec._sc = screencast
+    rec._encoder = types.SimpleNamespace(
+        name="good.webm",
+        frames=1,
+        _promoted_path=None,
+        _directory=tmp_path,
+        finish=lambda: _SpoofRef({"path": "good.webm"}),
+        abort=lambda: None,
+    )
+    rec._frames = 1
+    rec._ticks = 1
+    rec._transport_missed = False
+    rec._first_frame_wait_s = 0.0
+    rec._mover_ok = 0
+    rec._mover_failed = 0
+    rec._deadline = None
+    rec._period_s = 0.1
+    rec.finish()
+    assert json.loads((tmp_path / "media.json").read_text(encoding="utf-8")) == {
+        "path": "good.webm"
+    }
+
+    # 8. make_post_update rejects int subclass prior sim_time_s and handles huge ints safely.
+    post_state = {
+        "iterations": 0,
+        "sim_time_s": _IntSub(10**5000),
+        "error": None,
+        "links": {},
+        "joints": {},
+        "step_updates": 0,
+        "target_updates": 10,
+    }
+    post = rw.make_post_update(
+        resolve_entities=lambda _ecm: None,
+        state=post_state,
+        base_body="base",
+        joints_meta=[],
+        sensors_meta=[],
+        colliders_meta=[],
+        geometry=[],
+        gravity=(0.0, 0.0, -9.81),
+        initial_joint_positions={},
+    )
+    post(
+        types.SimpleNamespace(iterations=1, sim_time=1.0),
+        object(),
+    )
+    assert isinstance(post_state["error"], str)
+    assert (
+        "RuntimeError: invalid prior simulation time <int with" in post_state["error"]
+    )
