@@ -96,11 +96,11 @@ wheels = [
 
 [[package]]
 name = "livingproof-common"
-version = "1.2.40"
+version = "1.2.41"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/51/74/3ab0430de08a3955121c201fa3213fd78d898911cf07327df7e0002d01f9/livingproof_common-1.2.40.tar.gz", hash = "sha256:3e8a494df0c0dcfbef46e90b0be051df4cacff530fa71b86d9e0de28a4c1ab9e", size = 157420, upload-time = "2026-12-28T02:25:05.248Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/67/c9/ba58b6856c9e407922d0987226b85a53c3836529fe7d551b3a437b88606f/livingproof_common-1.2.41.tar.gz", hash = "sha256:1d38ef05c464e65f6be6acfbe70ae15804c4514c5625552e1585cf33cb70f596", size = 157418, upload-time = "2026-12-29T02:19:30.178Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/00/4a/bdf16178b1a82d8d6ba27a5b18e1ae365dce40c5af3854394412f32d48f3/livingproof_common-1.2.40-py3-none-any.whl", hash = "sha256:9480c894f29e2812bcc08d955e4f79e72f6e12d52cf4fb9ec9f140f71caf6f40", size = 10214, upload-time = "2026-12-28T02:25:04.035Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/f9/e360e87ae1977c66a8b04c12fd82b0b17d20d508a78aad54e500d037b47f/livingproof_common-1.2.41-py3-none-any.whl", hash = "sha256:facb69dd01b5d5949fee5a2382289db846b82dc23de0eca2bf6ba504edd1c0cd", size = 10213, upload-time = "2026-12-29T02:19:29.185Z" },
 ]
 
 [[package]]
@@ -119,16 +119,16 @@ wheels = [
 
 [[package]]
 name = "livingproof-sim"
-version = "5.1.33"
+version = "5.1.34"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
     { name = "jsonschema" },
     { name = "livingproof-robot" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/04/1b/c18f7e703d9ee0e361eefd6ab854cc0bca58fa89554474473634f9ed4c69/livingproof_sim-5.1.33.tar.gz", hash = "sha256:6d46a743e222833b33597b621a3a319ee8b4d6c98ca402e8442d0a5905603a41", size = 85913, upload-time = "2026-12-28T00:51:26.054Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/03/1703dcc5c79372897fd3f4ab99bbe04fe052c12f45cd90b09aa590249dfa/livingproof_sim-5.1.34.tar.gz", hash = "sha256:4d9970c2b049ef7482d6bb962792ba70b0816baf07ebd2e7171f238b6e3a098b", size = 85909, upload-time = "2026-12-29T00:58:01.153Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cf/36/4d5b1f2945c1295be8098d6da7db2c8090f71dba9ab920e8cb48ba681180/livingproof_sim-5.1.33-py3-none-any.whl", hash = "sha256:eecc64d688e77c6eeabe6f98fb7afe2d5a06bcf3251354284245b5430c99a343", size = 20331, upload-time = "2026-12-28T00:51:25.064Z" },
+    { url = "https://files.pythonhosted.org/packages/24/ca/055413020edc0b5abc52c0e641ec0d621ac9866c09b2ff507359c803142d/livingproof_sim-5.1.34-py3-none-any.whl", hash = "sha256:9b6f02a0e4b00329e046449428d229db59683cb3f056113d894e96b2b7bd22e7", size = 20330, upload-time = "2026-12-29T00:58:00.071Z" },
 ]
 
 [[package]]
