@@ -40,7 +40,7 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 DISPATCH_DIR_RE = re.compile(r"^[1-9][0-9]*-[1-9][0-9]*$")
 IMAGE_REF_RE = re.compile(
-    r"^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$"
+    r"^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}\Z"
 )
 MAX_PRIOR_DISPATCHES = 19
 MAX_PRIOR_FILES = 5000
@@ -471,16 +471,18 @@ def _provenance_name(doc: Mapping[str, Any], field: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _provenance_image(doc: Mapping[str, Any]) -> tuple[str, str]:
+def _provenance_image(doc: Mapping[str, Any]) -> tuple[str, str, str]:
     provenance = doc.get("provenance")
     if not isinstance(provenance, Mapping):
-        return "", ""
+        return "", "", ""
     image = provenance.get("image")
     if not isinstance(image, Mapping):
-        return "", ""
+        return "", "", ""
+    version = image.get("version")
     ref = image.get("ref")
     digest = image.get("digest")
     return (
+        version if isinstance(version, str) else "",
         ref if isinstance(ref, str) else "",
         digest if isinstance(digest, str) else "",
     )
@@ -497,19 +499,25 @@ def record_lane(
     verdict: str,
     job_url: str,
     output_dir: Path,
-    expected_image_ref: str = "",
+    expected_image_ref: str | None = None,
 ) -> dict[str, Any]:
     """Build and write an explicit per-lane outcome record."""
     if robot not in ROBOTS:
         raise ScenarioPreviewError(f"Unknown robot {robot!r}.")
     if not SAFE_NAME_RE.fullmatch(scenario):
         raise ScenarioPreviewError(f"Invalid scenario identifier {scenario!r}.")
-    expected_image = expected_image_ref.strip()
-    if expected_image and not IMAGE_REF_RE.fullmatch(expected_image):
-        raise ScenarioPreviewError(
-            f"Expected image ref must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> "
-            f"reference, got {expected_image!r}."
-        )
+    expected_image: str | None = None
+    expected_version = ""
+    expected_digest = ""
+    if expected_image_ref is not None:
+        expected_image = expected_image_ref.strip()
+        if not IMAGE_REF_RE.fullmatch(expected_image):
+            raise ScenarioPreviewError(
+                f"Expected image ref must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> "
+                f"reference, got {expected_image!r}."
+            )
+        ref_without_digest, expected_digest = expected_image.rsplit("@", 1)
+        expected_version = ref_without_digest.rsplit(":", 1)[1]
     simulator_name = ""
     recorded_robot = ""
     resolved_verdict = verdict.strip()
@@ -536,8 +544,9 @@ def record_lane(
             if isinstance(doc_verdict, str) and doc_verdict:
                 resolved_verdict = doc_verdict
             trial_outcome = _trial_outcome_from_run(run_path, doc)
-            recorded_image_ref, recorded_image_digest = _provenance_image(doc)
-            expected_digest = expected_image.rsplit("@", 1)[1] if expected_image else ""
+            recorded_image_version, recorded_image_ref, recorded_image_digest = (
+                _provenance_image(doc)
+            )
             if simulator_name != "gazebo":
                 status = "error"
                 reason = (
@@ -550,16 +559,26 @@ def record_lane(
                     f"Expected provenance.robot.name == {robot!r}, "
                     f"got {recorded_robot!r}."
                 )
-            elif expected_image and (
-                recorded_image_ref != expected_image
+            elif expected_image is not None and (
+                recorded_image_version != expected_version
+                or recorded_image_ref != expected_image
                 or recorded_image_digest != expected_digest
             ):
                 status = "error"
                 reason = (
-                    f"Expected provenance.image ref={expected_image!r} "
-                    f"digest={expected_digest!r}, got "
+                    f"Expected provenance.image version={expected_version!r} "
+                    f"ref={expected_image!r} digest={expected_digest!r}, got "
+                    f"version={recorded_image_version!r} "
                     f"ref={recorded_image_ref!r} digest={recorded_image_digest!r}."
                 )
+                if trial_outcome == "ERROR" or verify_outcome == "failure":
+                    reason += (
+                        f" Trial execution also failed "
+                        f"(verify_outcome={verify_outcome or 'unknown'}, "
+                        f"trial_outcome={trial_outcome or 'unknown'}); inspect the lane log."
+                    )
+                if not resolved_verdict:
+                    resolved_verdict = "ERROR"
             elif trial_outcome == "ERROR" or verify_outcome == "failure":
                 status = "error"
                 reason = (
@@ -1531,7 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
     lane_cmd.add_argument("--run-id", default="")
     lane_cmd.add_argument("--run-json", default="")
     lane_cmd.add_argument("--verdict", default="")
-    lane_cmd.add_argument("--expected-image-ref", default="")
+    lane_cmd.add_argument("--expected-image-ref", default=None)
     lane_cmd.add_argument("--job-url", default="")
     lane_cmd.add_argument("--output-dir", type=Path, required=True)
 

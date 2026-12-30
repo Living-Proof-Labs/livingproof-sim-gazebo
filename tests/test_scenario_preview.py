@@ -839,10 +839,12 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     )
     overlay_step = next(s for s in verify["steps"] if s.get("id") == "image")
     assert overlay_step["with"]["env"].strip() == (
-        "LIVINGPROOF_IMAGE_REF=${{ needs.plan.outputs.image_ref }}"
+        "LIVINGPROOF_IMAGE_REF=${{ steps.base-image.outputs.image }}"
     )
-    assert "LIVINGPROOF_IMAGE_REF" in overlay_step["with"]["post-install"]
-    assert "@sha256:" in overlay_step["with"]["post-install"]
+    assert (
+        r"grep -Eq '^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$'"
+        in overlay_step["with"]["post-install"]
+    )
     step = next(s for s in verify["steps"] if s.get("id") == "verify")
     assert step["continue-on-error"] is True
     assert step["with"]["sim"] == "gazebo"
@@ -855,9 +857,9 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert record_step["if"] == "${{ !cancelled() }}"
     assert (
         record_step["env"]["EXPECTED_IMAGE_REF"]
-        == "${{ needs.plan.outputs.image_ref }}"
+        == "${{ steps.base-image.outputs.image }}"
     )
-    assert '--expected-image-ref "$EXPECTED_IMAGE_REF"' in record_step["run"]
+    assert '--expected-image-ref="$EXPECTED_IMAGE_REF"' in record_step["run"]
     assert "RUN_URL" in record_step["env"]
     assert "JOB_URL" not in record_step["env"]
     report = wf["jobs"]["report"]
@@ -1177,129 +1179,151 @@ def test_record_lane_checks_expected_image_ref_and_digest(tmp_path):
     expected_ref = f"ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24@{digest}"
     other_ref = f"ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24@{other_digest}"
 
-    def _write_run(name: str, image: dict[str, str] | None) -> Path:
+    def _write_run(
+        name: str, image: object, *, include_image: bool = True, verdict: str = "PASS"
+    ) -> Path:
         provenance: dict[str, object] = {
             "simulator": {"name": "gazebo"},
             "robot": {"name": "g1"},
         }
-        if image is not None:
+        if include_image:
             provenance["image"] = image
+        doc: dict[str, object] = {"provenance": provenance}
+        if verdict:
+            doc["verdict"] = verdict
         path = tmp_path / f"{name}.json"
-        path.write_text(
-            json.dumps({"verdict": "PASS", "provenance": provenance}),
-            encoding="utf-8",
-        )
+        path.write_text(json.dumps(doc), encoding="utf-8")
         return path
+
+    def _call(
+        tag: str,
+        run_path: Path,
+        *,
+        expected: str | None = expected_ref,
+        verify_outcome: str = "success",
+        verdict: str = "PASS",
+    ) -> dict[str, object]:
+        return sp.record_lane(
+            robot="g1",
+            scenario="walk-hallway",
+            world="hallway-open@0.2.0",
+            verify_outcome=verify_outcome,
+            run_id=f"run-{tag}",
+            run_json=str(run_path),
+            verdict=verdict,
+            job_url="https://example.invalid/run/1",
+            output_dir=tmp_path / f"lanes-{tag}",
+            expected_image_ref=expected,
+        )
 
     good = _write_run(
         "good", {"version": "17.9.24", "ref": expected_ref, "digest": digest}
     )
-    ok = sp.record_lane(
-        robot="g1",
-        scenario="walk-hallway",
-        world="hallway-open@0.2.0",
-        verify_outcome="success",
-        run_id="run-ok",
-        run_json=str(good),
-        verdict="PASS",
-        job_url="https://example.invalid/run/1",
-        output_dir=tmp_path / "lanes",
-        expected_image_ref=expected_ref,
-    )
+    ok = _call("ok", good, expected=f"  {expected_ref}  ")
     assert ok["status"] == "recorded"
     assert ok["reason"] == ""
 
     no_digest = _write_run("no-digest", {"version": "17.9.24"})
-    missing = sp.record_lane(
-        robot="g1",
-        scenario="walk-hallway",
-        world="hallway-open@0.2.0",
-        verify_outcome="success",
-        run_id="run-missing",
-        run_json=str(no_digest),
-        verdict="PASS",
-        job_url="https://example.invalid/run/1",
-        output_dir=tmp_path / "lanes",
-        expected_image_ref=expected_ref,
-    )
+    missing = _call("missing", no_digest)
     assert missing["status"] == "error"
-    assert "provenance.image" in missing["reason"]
-    assert expected_ref in missing["reason"]
-    assert digest in missing["reason"]
+    assert "provenance.image" in str(missing["reason"])
+    assert expected_ref in str(missing["reason"])
+    assert digest in str(missing["reason"])
+
+    for label, img, include in (
+        ("absent", None, False),
+        ("none", None, True),
+        ("string", "17.9.24", True),
+        ("list", [expected_ref], True),
+        ("non-string-fields", {"version": 17, "ref": 123, "digest": None}, True),
+        (
+            "missing-version",
+            {"ref": expected_ref, "digest": digest},
+            True,
+        ),
+        (
+            "wrong-version",
+            {"version": "17.9.23", "ref": expected_ref, "digest": digest},
+            True,
+        ),
+        (
+            "uppercase-digest",
+            {
+                "version": "17.9.24",
+                "ref": expected_ref,
+                "digest": "sha256:" + "A" * 64,
+            },
+            True,
+        ),
+    ):
+        rec = _call(label, _write_run(label, img, include_image=include))
+        assert rec["status"] == "error", label
+        assert "provenance.image" in str(rec["reason"]), label
 
     wrong_digest = _write_run(
         "wrong-digest",
         {"version": "17.9.24", "ref": expected_ref, "digest": other_digest},
     )
-    bad_digest = sp.record_lane(
-        robot="g1",
-        scenario="walk-hallway",
-        world="hallway-open@0.2.0",
-        verify_outcome="success",
-        run_id="run-bad-digest",
-        run_json=str(wrong_digest),
-        verdict="PASS",
-        job_url="https://example.invalid/run/1",
-        output_dir=tmp_path / "lanes",
-        expected_image_ref=expected_ref,
-    )
+    bad_digest = _call("bad-digest", wrong_digest)
     assert bad_digest["status"] == "error"
-    assert other_digest in bad_digest["reason"]
+    assert other_digest in str(bad_digest["reason"])
 
     wrong_ref = _write_run(
         "wrong-ref", {"version": "17.9.24", "ref": other_ref, "digest": other_digest}
     )
-    bad_ref = sp.record_lane(
-        robot="g1",
-        scenario="walk-hallway",
-        world="hallway-open@0.2.0",
-        verify_outcome="success",
-        run_id="run-bad-ref",
-        run_json=str(wrong_ref),
-        verdict="PASS",
-        job_url="https://example.invalid/run/1",
-        output_dir=tmp_path / "lanes",
-        expected_image_ref=expected_ref,
-    )
+    bad_ref = _call("bad-ref", wrong_ref)
     assert bad_ref["status"] == "error"
-    assert other_ref in bad_ref["reason"]
+    assert other_ref in str(bad_ref["reason"])
 
-    with pytest.raises(sp.ScenarioPreviewError, match="digest-pinned"):
-        sp.record_lane(
-            robot="g1",
-            scenario="walk-hallway",
-            world="hallway-open@0.2.0",
-            verify_outcome="success",
-            run_id="run-ok",
-            run_json=str(good),
-            verdict="PASS",
-            job_url="https://example.invalid/run/1",
-            output_dir=tmp_path / "lanes",
-            expected_image_ref="ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24",
-        )
+    no_verdict_fail = _write_run("no-verdict-fail", {"version": "17.9.24"}, verdict="")
+    combined = _call(
+        "combined",
+        no_verdict_fail,
+        verify_outcome="failure",
+        verdict="",
+    )
+    assert combined["status"] == "error"
+    assert combined["verdict"] == "ERROR"
+    assert "provenance.image" in str(combined["reason"])
+    assert "Trial execution also failed" in str(combined["reason"])
+    assert "verify_outcome=failure" in str(combined["reason"])
 
+    assert _call("omitted", no_digest, expected=None)["status"] == "recorded"
+
+    for invalid_ref in (
+        "",
+        "   ",
+        "ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24",
+        f"ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24@sha256:{'A' * 64}",
+        f"ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24@sha256:{'a' * 63}",
+    ):
+        with pytest.raises(sp.ScenarioPreviewError, match="digest-pinned"):
+            _call("invalid", good, expected=invalid_ref)
+
+    cli_base = [
+        "record-lane",
+        "--robot",
+        "g1",
+        "--scenario",
+        "walk-hallway",
+        "--world",
+        "hallway-open@0.2.0",
+        "--verify-outcome",
+        "success",
+        "--run-id",
+        "run-cli",
+        "--verdict",
+        "PASS",
+        "--job-url",
+        "https://example.invalid/run/1",
+    ]
     assert (
         sp.main(
             [
-                "record-lane",
-                "--robot",
-                "g1",
-                "--scenario",
-                "walk-hallway",
-                "--world",
-                "hallway-open@0.2.0",
-                "--verify-outcome",
-                "success",
-                "--run-id",
-                "run-ok",
+                *cli_base,
                 "--run-json",
                 str(good),
-                "--verdict",
-                "PASS",
-                "--expected-image-ref",
-                expected_ref,
-                "--job-url",
-                "https://example.invalid/run/1",
+                f"--expected-image-ref={expected_ref}",
                 "--output-dir",
                 str(tmp_path / "cli-ok"),
             ]
@@ -1309,28 +1333,27 @@ def test_record_lane_checks_expected_image_ref_and_digest(tmp_path):
     assert (
         sp.main(
             [
-                "record-lane",
-                "--robot",
-                "g1",
-                "--scenario",
-                "walk-hallway",
-                "--world",
-                "hallway-open@0.2.0",
-                "--verify-outcome",
-                "success",
-                "--run-id",
-                "run-missing",
+                *cli_base,
                 "--run-json",
                 str(no_digest),
-                "--verdict",
-                "PASS",
-                "--expected-image-ref",
-                expected_ref,
-                "--job-url",
-                "https://example.invalid/run/1",
+                f"--expected-image-ref={expected_ref}",
                 "--output-dir",
                 str(tmp_path / "cli-bad"),
             ]
         )
         == 1
     )
+    for blank in ("", "   "):
+        assert (
+            sp.main(
+                [
+                    *cli_base,
+                    "--run-json",
+                    str(good),
+                    f"--expected-image-ref={blank}",
+                    "--output-dir",
+                    str(tmp_path / "cli-blank"),
+                ]
+            )
+            == 1
+        )

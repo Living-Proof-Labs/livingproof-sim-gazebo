@@ -208,9 +208,9 @@ jobs:
           # provenance.image.ref and provenance.image.digest even though image_cli_shim.sh
           # runs the locally committed overlay tag (which has no @sha256 digest).
           env: |
-            LIVINGPROOF_IMAGE_REF=${{ needs.plan.outputs.image_ref }}
+            LIVINGPROOF_IMAGE_REF=${{ steps.base-image.outputs.image }}
           post-install: |
-            case "${LIVINGPROOF_IMAGE_REF:-}" in *@sha256:*) ;; *) echo "LIVINGPROOF_IMAGE_REF must include @sha256 digest" >&2; exit 1 ;; esac
+            printf '%s\n' "${LIVINGPROOF_IMAGE_REF:-}" | grep -Eq '^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$' || { echo "LIVINGPROOF_IMAGE_REF must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> reference" >&2; exit 1; }
             sed -i 's/^include-system-site-packages = .*/include-system-site-packages = true/' /opt/livingproof/pyvenv.cfg
             grep -q '^include-system-site-packages = true$' /opt/livingproof/pyvenv.cfg
             /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import ControlledSimulator, load_sim; sim = load_sim('gazebo'); print('protobuf', google.protobuf.__version__); assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(sim).__name__ == 'GazeboSimulator'; assert isinstance(sim, ControlledSimulator)"
@@ -275,7 +275,7 @@ jobs:
           RUN_ID: ${{ steps.verify.outputs.run_id }}
           RUN_JSON: ${{ steps.verify.outputs.run_json }}
           VERDICT: ${{ steps.verify.outputs.verdict }}
-          EXPECTED_IMAGE_REF: ${{ needs.plan.outputs.image_ref }}
+          EXPECTED_IMAGE_REF: ${{ steps.base-image.outputs.image }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -287,7 +287,7 @@ jobs:
             --run-id "$RUN_ID" \
             --run-json "$RUN_JSON" \
             --verdict "$VERDICT" \
-            --expected-image-ref "$EXPECTED_IMAGE_REF" \
+            --expected-image-ref="$EXPECTED_IMAGE_REF" \
             --job-url "$RUN_URL" \
             --output-dir "$RUNNER_TEMP/gazebo-lane"
 
