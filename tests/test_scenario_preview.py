@@ -842,7 +842,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         "LIVINGPROOF_IMAGE_REF=${{ steps.base-image.outputs.image }}"
     )
     assert (
-        r"grep -Eq '^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$'"
+        r"LC_ALL=C grep -Eq '^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$'"
         in overlay_step["with"]["post-install"]
     )
     step = next(s for s in verify["steps"] if s.get("id") == "verify")
@@ -857,7 +857,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert record_step["if"] == "${{ !cancelled() }}"
     assert (
         record_step["env"]["EXPECTED_IMAGE_REF"]
-        == "${{ steps.base-image.outputs.image }}"
+        == "${{ steps.base-image.outputs.image || needs.plan.outputs.image_ref }}"
     )
     assert '--expected-image-ref="$EXPECTED_IMAGE_REF"' in record_step["run"]
     assert "RUN_URL" in record_step["env"]
