@@ -1217,7 +1217,7 @@ def render_summary(
         index_url = f"{base}/scenarios/"
         lines.extend(
             [
-                f"- Main scenario report index (published after this run succeeds): {index_url}",
+                f"- Main scenario report index (published after this run completes with valid accounting): {index_url}",
                 f"- This dispatch report: {index_url}{dirname}/",
             ]
         )
@@ -1233,7 +1233,7 @@ def render_summary(
         index_url = f"{base}/pr/{pr_number}/scenarios/"
         lines.extend(
             [
-                f"- PR preview index (published after this run succeeds): {index_url}",
+                f"- PR preview index (published after this run completes with valid accounting): {index_url}",
                 f"- This dispatch report: {index_url}{dirname}/",
                 "",
             ]

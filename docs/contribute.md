@@ -18,7 +18,7 @@ bounded navigation exception to dependency pinning.
 ## Build
 
 Run `task setup` on a Docker host or in the prepared development container.
-Save [`brand.css` from the pinned Docs Theme release](https://github.com/Living-Proof-Labs/living-proof-labs.github.io/blob/v2.9.7/brand/docs/brand.css)
+Save [`brand.css` from the pinned Docs Theme release](https://github.com/Living-Proof-Labs/living-proof-labs.github.io/blob/v2.11.0/brand/docs/brand.css)
 as `artifacts/docs-brand.css`, then run `task docs`. CI stages the same stylesheet automatically.
 
 The `tooling` development environment uses the digest-pinned multi-arch `ghcr.io/living-proof-labs/livingproof-gazebo` image so `tools/install-gazebo-apt.sh` skips `snapshot.ubuntu.com` downloads when the image marker matches `tools/ubuntu-snapshot.pin` and the architecture and `gz.math7`/`gz.sim8` import cleanly, and falls back to installing the locked Ubuntu packages from that dated snapshot on any marker mismatch or missing binding (without `--allow-downgrades`). Refresh `docker/gazebo/` in `Living-Proof-Labs/livingproof` after a snapshot bump to restore the zero-download fast path. That pin, `compose.yaml` (`packaging`), and the lock headers must agree on `DEVELOPMENT_IMAGE`. A scheduled workflow may propose a bump as a draft pull request; it is the second writer for snapshot IDs and never writes to `main`. `task docs:reference` refreshes the actual command and Task references;
@@ -46,12 +46,16 @@ packages and uploads `pr-preview-site` (`pr-preview.tar`). Manual, non-blocking 
 scenario runs (`scenarios.yml`, `workflow_dispatch` only) execute packaged Unitree G1,
 Unitree Go1, and Booster T1 scenarios with `sim: gazebo` and upload `pr-preview-reports`.
 `manual-previews.yml` listens to completed `verify.yml` `pull_request` runs and
-successful `scenarios.yml` `workflow_dispatch` runs from the same repository, checks out
-and builds the latest published release manual as the root site, and overlays open pull
-request previews at `pr/<number>/`, matching pull request scenario reports at
-`pr/<number>/scenarios/` (only when that pull request also has an active `pr/<number>/`
-preview for the same head commit), and default-branch scenario reports at `scenarios/`
-via `publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.9.7`).
+completed (`success` or `failure`, never `cancelled` or `timed_out`) `scenarios.yml`
+`workflow_dispatch` runs from the same repository, checks out and builds the latest
+published release manual as the root site, and overlays open pull request previews at
+`pr/<number>/`, matching pull request scenario reports at `pr/<number>/scenarios/`
+(only when that pull request also has an active `pr/<number>/` preview for the same
+head commit), and default-branch scenario reports at `scenarios/` via
+`publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.11.0`, with
+`overlay-allow-partial: 'true'` so partial overlays publish only after lane accounting
+and recorded manifests are independently verified). `scenarios.yml` assembles recorded
+results through `report-action` `v1.11.1` (`results-dir` + `rebuild-index: 'true'`).
 `release.yml` uses the same overlay configuration so subsequent release deploys re-apply
 the latest unexpired default-branch `scenarios.yml` artifact (and open pull request
 previews and scenario overlays). Within a single commit SHA and branch, `scenarios.yml`
