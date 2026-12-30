@@ -204,7 +204,13 @@ jobs:
           step: prepare-image
           base-image: ${{ steps.base-image.outputs.image }}
           wheel-dir: ${{ runner.temp }}/gazebo-wheel
+          # Persist the digest-pinned base image ref so livingproof-verifier records
+          # provenance.image.ref and provenance.image.digest even though image_cli_shim.sh
+          # runs the locally committed overlay tag (which has no @sha256 digest).
+          env: |
+            LIVINGPROOF_IMAGE_REF=${{ needs.plan.outputs.image_ref }}
           post-install: |
+            case "${LIVINGPROOF_IMAGE_REF:-}" in *@sha256:*) ;; *) echo "LIVINGPROOF_IMAGE_REF must include @sha256 digest" >&2; exit 1 ;; esac
             sed -i 's/^include-system-site-packages = .*/include-system-site-packages = true/' /opt/livingproof/pyvenv.cfg
             grep -q '^include-system-site-packages = true$' /opt/livingproof/pyvenv.cfg
             /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import ControlledSimulator, load_sim; sim = load_sim('gazebo'); print('protobuf', google.protobuf.__version__); assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(sim).__name__ == 'GazeboSimulator'; assert isinstance(sim, ControlledSimulator)"
@@ -269,6 +275,7 @@ jobs:
           RUN_ID: ${{ steps.verify.outputs.run_id }}
           RUN_JSON: ${{ steps.verify.outputs.run_json }}
           VERDICT: ${{ steps.verify.outputs.verdict }}
+          EXPECTED_IMAGE_REF: ${{ needs.plan.outputs.image_ref }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -280,6 +287,7 @@ jobs:
             --run-id "$RUN_ID" \
             --run-json "$RUN_JSON" \
             --verdict "$VERDICT" \
+            --expected-image-ref "$EXPECTED_IMAGE_REF" \
             --job-url "$RUN_URL" \
             --output-dir "$RUNNER_TEMP/gazebo-lane"
 

@@ -39,6 +39,9 @@ VERSION_RE = re.compile(r"^[^\s@\x00-\x1f\x7f]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 DISPATCH_DIR_RE = re.compile(r"^[1-9][0-9]*-[1-9][0-9]*$")
+IMAGE_REF_RE = re.compile(
+    r"^ghcr\.io/[a-z0-9._/-]+:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$"
+)
 MAX_PRIOR_DISPATCHES = 19
 MAX_PRIOR_FILES = 5000
 MAX_PRIOR_BYTES = 250 * 1024 * 1024
@@ -468,6 +471,21 @@ def _provenance_name(doc: Mapping[str, Any], field: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _provenance_image(doc: Mapping[str, Any]) -> tuple[str, str]:
+    provenance = doc.get("provenance")
+    if not isinstance(provenance, Mapping):
+        return "", ""
+    image = provenance.get("image")
+    if not isinstance(image, Mapping):
+        return "", ""
+    ref = image.get("ref")
+    digest = image.get("digest")
+    return (
+        ref if isinstance(ref, str) else "",
+        digest if isinstance(digest, str) else "",
+    )
+
+
 def record_lane(
     *,
     robot: str,
@@ -479,12 +497,19 @@ def record_lane(
     verdict: str,
     job_url: str,
     output_dir: Path,
+    expected_image_ref: str = "",
 ) -> dict[str, Any]:
     """Build and write an explicit per-lane outcome record."""
     if robot not in ROBOTS:
         raise ScenarioPreviewError(f"Unknown robot {robot!r}.")
     if not SAFE_NAME_RE.fullmatch(scenario):
         raise ScenarioPreviewError(f"Invalid scenario identifier {scenario!r}.")
+    expected_image = expected_image_ref.strip()
+    if expected_image and not IMAGE_REF_RE.fullmatch(expected_image):
+        raise ScenarioPreviewError(
+            f"Expected image ref must be a digest-pinned ghcr.io/<repo>:<x.y.z>@sha256:<64-hex> "
+            f"reference, got {expected_image!r}."
+        )
     simulator_name = ""
     recorded_robot = ""
     resolved_verdict = verdict.strip()
@@ -511,6 +536,8 @@ def record_lane(
             if isinstance(doc_verdict, str) and doc_verdict:
                 resolved_verdict = doc_verdict
             trial_outcome = _trial_outcome_from_run(run_path, doc)
+            recorded_image_ref, recorded_image_digest = _provenance_image(doc)
+            expected_digest = expected_image.rsplit("@", 1)[1] if expected_image else ""
             if simulator_name != "gazebo":
                 status = "error"
                 reason = (
@@ -522,6 +549,16 @@ def record_lane(
                 reason = (
                     f"Expected provenance.robot.name == {robot!r}, "
                     f"got {recorded_robot!r}."
+                )
+            elif expected_image and (
+                recorded_image_ref != expected_image
+                or recorded_image_digest != expected_digest
+            ):
+                status = "error"
+                reason = (
+                    f"Expected provenance.image ref={expected_image!r} "
+                    f"digest={expected_digest!r}, got "
+                    f"ref={recorded_image_ref!r} digest={recorded_image_digest!r}."
                 )
             elif trial_outcome == "ERROR" or verify_outcome == "failure":
                 status = "error"
@@ -1494,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
     lane_cmd.add_argument("--run-id", default="")
     lane_cmd.add_argument("--run-json", default="")
     lane_cmd.add_argument("--verdict", default="")
+    lane_cmd.add_argument("--expected-image-ref", default="")
     lane_cmd.add_argument("--job-url", default="")
     lane_cmd.add_argument("--output-dir", type=Path, required=True)
 
@@ -1564,6 +1602,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_id=args.run_id,
                 run_json=args.run_json,
                 verdict=args.verdict,
+                expected_image_ref=args.expected_image_ref,
                 job_url=args.job_url,
                 output_dir=args.output_dir,
             )

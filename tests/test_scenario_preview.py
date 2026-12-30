@@ -837,6 +837,12 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         "(startsWith(matrix.scenario, 'walk-ramp-') || "
         "startsWith(matrix.scenario, 'hold-ramp-')) && 45 || 30 }}"
     )
+    overlay_step = next(s for s in verify["steps"] if s.get("id") == "image")
+    assert overlay_step["with"]["env"].strip() == (
+        "LIVINGPROOF_IMAGE_REF=${{ needs.plan.outputs.image_ref }}"
+    )
+    assert "LIVINGPROOF_IMAGE_REF" in overlay_step["with"]["post-install"]
+    assert "@sha256:" in overlay_step["with"]["post-install"]
     step = next(s for s in verify["steps"] if s.get("id") == "verify")
     assert step["continue-on-error"] is True
     assert step["with"]["sim"] == "gazebo"
@@ -847,6 +853,11 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         s for s in verify["steps"] if s.get("name") == "Record lane outcome"
     )
     assert record_step["if"] == "${{ !cancelled() }}"
+    assert (
+        record_step["env"]["EXPECTED_IMAGE_REF"]
+        == "${{ needs.plan.outputs.image_ref }}"
+    )
+    assert '--expected-image-ref "$EXPECTED_IMAGE_REF"' in record_step["run"]
     assert "RUN_URL" in record_step["env"]
     assert "JOB_URL" not in record_step["env"]
     report = wf["jobs"]["report"]
@@ -1158,3 +1169,168 @@ def test_reconcile_all_missing_no_fabricated_grade(tmp_path):
         sp.reconcile_lanes(plan * 2, [], tmp_path / "runs")
     with pytest.raises(sp.ScenarioPreviewError, match="synthetic lane receipt"):
         sp.reconcile_lanes(plan, rows, tmp_path / "runs")
+
+
+def test_record_lane_checks_expected_image_ref_and_digest(tmp_path):
+    digest = "sha256:" + "a" * 64
+    other_digest = "sha256:" + "b" * 64
+    expected_ref = f"ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24@{digest}"
+    other_ref = f"ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24@{other_digest}"
+
+    def _write_run(name: str, image: dict[str, str] | None) -> Path:
+        provenance: dict[str, object] = {
+            "simulator": {"name": "gazebo"},
+            "robot": {"name": "g1"},
+        }
+        if image is not None:
+            provenance["image"] = image
+        path = tmp_path / f"{name}.json"
+        path.write_text(
+            json.dumps({"verdict": "PASS", "provenance": provenance}),
+            encoding="utf-8",
+        )
+        return path
+
+    good = _write_run(
+        "good", {"version": "17.9.24", "ref": expected_ref, "digest": digest}
+    )
+    ok = sp.record_lane(
+        robot="g1",
+        scenario="walk-hallway",
+        world="hallway-open@0.2.0",
+        verify_outcome="success",
+        run_id="run-ok",
+        run_json=str(good),
+        verdict="PASS",
+        job_url="https://example.invalid/run/1",
+        output_dir=tmp_path / "lanes",
+        expected_image_ref=expected_ref,
+    )
+    assert ok["status"] == "recorded"
+    assert ok["reason"] == ""
+
+    no_digest = _write_run("no-digest", {"version": "17.9.24"})
+    missing = sp.record_lane(
+        robot="g1",
+        scenario="walk-hallway",
+        world="hallway-open@0.2.0",
+        verify_outcome="success",
+        run_id="run-missing",
+        run_json=str(no_digest),
+        verdict="PASS",
+        job_url="https://example.invalid/run/1",
+        output_dir=tmp_path / "lanes",
+        expected_image_ref=expected_ref,
+    )
+    assert missing["status"] == "error"
+    assert "provenance.image" in missing["reason"]
+    assert expected_ref in missing["reason"]
+    assert digest in missing["reason"]
+
+    wrong_digest = _write_run(
+        "wrong-digest",
+        {"version": "17.9.24", "ref": expected_ref, "digest": other_digest},
+    )
+    bad_digest = sp.record_lane(
+        robot="g1",
+        scenario="walk-hallway",
+        world="hallway-open@0.2.0",
+        verify_outcome="success",
+        run_id="run-bad-digest",
+        run_json=str(wrong_digest),
+        verdict="PASS",
+        job_url="https://example.invalid/run/1",
+        output_dir=tmp_path / "lanes",
+        expected_image_ref=expected_ref,
+    )
+    assert bad_digest["status"] == "error"
+    assert other_digest in bad_digest["reason"]
+
+    wrong_ref = _write_run(
+        "wrong-ref", {"version": "17.9.24", "ref": other_ref, "digest": other_digest}
+    )
+    bad_ref = sp.record_lane(
+        robot="g1",
+        scenario="walk-hallway",
+        world="hallway-open@0.2.0",
+        verify_outcome="success",
+        run_id="run-bad-ref",
+        run_json=str(wrong_ref),
+        verdict="PASS",
+        job_url="https://example.invalid/run/1",
+        output_dir=tmp_path / "lanes",
+        expected_image_ref=expected_ref,
+    )
+    assert bad_ref["status"] == "error"
+    assert other_ref in bad_ref["reason"]
+
+    with pytest.raises(sp.ScenarioPreviewError, match="digest-pinned"):
+        sp.record_lane(
+            robot="g1",
+            scenario="walk-hallway",
+            world="hallway-open@0.2.0",
+            verify_outcome="success",
+            run_id="run-ok",
+            run_json=str(good),
+            verdict="PASS",
+            job_url="https://example.invalid/run/1",
+            output_dir=tmp_path / "lanes",
+            expected_image_ref="ghcr.io/living-proof-labs/livingproof-gazebo:17.9.24",
+        )
+
+    assert (
+        sp.main(
+            [
+                "record-lane",
+                "--robot",
+                "g1",
+                "--scenario",
+                "walk-hallway",
+                "--world",
+                "hallway-open@0.2.0",
+                "--verify-outcome",
+                "success",
+                "--run-id",
+                "run-ok",
+                "--run-json",
+                str(good),
+                "--verdict",
+                "PASS",
+                "--expected-image-ref",
+                expected_ref,
+                "--job-url",
+                "https://example.invalid/run/1",
+                "--output-dir",
+                str(tmp_path / "cli-ok"),
+            ]
+        )
+        == 0
+    )
+    assert (
+        sp.main(
+            [
+                "record-lane",
+                "--robot",
+                "g1",
+                "--scenario",
+                "walk-hallway",
+                "--world",
+                "hallway-open@0.2.0",
+                "--verify-outcome",
+                "success",
+                "--run-id",
+                "run-missing",
+                "--run-json",
+                str(no_digest),
+                "--verdict",
+                "PASS",
+                "--expected-image-ref",
+                expected_ref,
+                "--job-url",
+                "https://example.invalid/run/1",
+                "--output-dir",
+                str(tmp_path / "cli-bad"),
+            ]
+        )
+        == 1
+    )
