@@ -9,6 +9,8 @@ import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 from livingproof_sim_gazebo import realization
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -71,10 +73,26 @@ def test_tall_doorway_jambs_are_translucent_and_low_obstacles_stay_opaque():
     document, root = _sdf(DOORWAY)
     jambs = [g["name"] for g in document["geometry"] if g["role"] == "obstacle"]
     assert jambs == ["jamb-left", "jamb-right"]
+    walls = [
+        _visual(root, g["name"]) for g in document["geometry"] if g["role"] == "wall"
+    ]
+    assert walls
     for name in jambs:
         visual = _visual(root, name)
-        assert _alpha(visual) == 0.45
-        assert _transparency(visual) == 0.55
+        # Jambs stay see-through, but are more visible than the walls.
+        assert 0.0 < _transparency(visual) < 1.0
+        assert _alpha(visual) < 1.0
+        for wall in walls:
+            assert _transparency(visual) < _transparency(wall)
+            assert _alpha(visual) > _alpha(wall)
+        assert _alpha(visual) == pytest.approx(0.65)
+        assert _transparency(visual) == pytest.approx(0.35)
+        for channel in ("diffuse", "ambient"):
+            assert visual.find(f"material/{channel}").text.split()[:3] == [
+                "0.80",
+                "0.30",
+                "0.45",
+            ]
 
     document, root = _sdf(LOW_OBSTACLES)
     low = [g["name"] for g in document["geometry"] if g["role"] == "obstacle"]

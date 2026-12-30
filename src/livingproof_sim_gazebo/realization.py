@@ -123,9 +123,10 @@ ROLE_COLOURS = {
 }
 # Tall doorway jambs use the obstacle role and are full wall height, so from the
 # diagonal tracking camera they hide the robot like an opaque wall would. Their
-# visual (never their collision) uses the translucent wall alpha instead.
+# visual (never their collision) is translucent, but denser than the walls so the
+# maroon jambs still mark the doorway.
 TALL_OBSTACLE_MIN_HEIGHT = 1.0
-TALL_OBSTACLE_COLOUR = "0.80 0.30 0.45 0.45"
+TALL_OBSTACLE_COLOUR = "0.80 0.30 0.45 0.65"
 # Allowlist for *.gazebo.json. ZERO_ONLY keys would move the collision boundary.
 EXTENSION_KEYS = {
     "": {
