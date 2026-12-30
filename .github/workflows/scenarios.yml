@@ -300,6 +300,7 @@ jobs:
           python-version: '3.12.16'
 
       - name: Download lane status records
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: gazebo-lane-${{ github.run_id }}-${{ github.run_attempt }}-*
@@ -351,7 +352,7 @@ jobs:
       - name: Require complete lane accounting
         shell: bash
         env:
-          EXPECTED_LANES: ${{ needs.plan.outputs.lane_count }}
+          EXPECTED_LANES: ${{ needs.plan.outputs.lanes }}
           DOWNLOAD_RESULTS_OUTCOME: ${{ steps.download-results.outcome }}
         run: |
           set -euo pipefail
@@ -362,35 +363,22 @@ jobs:
           sys.path.insert(0, "tools")
           import scenario_preview
 
-          expected = int(os.environ["EXPECTED_LANES"])
+          import json
+
           runner_temp = Path(os.environ["RUNNER_TEMP"])
-          lanes = scenario_preview.load_lanes(runner_temp / "gazebo-lanes-raw")
-          if len(lanes) != expected:
-              raise SystemExit(f"Expected {expected} lane record(s), found {len(lanes)}.")
-          keys = [(lane["robot"], lane["scenario"]) for lane in lanes]
-          if len(set(keys)) != len(keys):
-              raise SystemExit(f"Duplicate lane record(s) detected: {keys}")
-          expected_runs = sorted({lane["run_id"] for lane in lanes if lane["run_id"]})
-          if expected_runs and os.environ["DOWNLOAD_RESULTS_OUTCOME"] == "failure":
-              raise SystemExit(
-                  f"download-results failed while {len(expected_runs)} run(s) were recorded: "
-                  f"{', '.join(expected_runs)}"
-              )
-          merged_runs = runner_temp / "gazebo-results-merged" / "runs"
-          missing = [
-              run_id
-              for run_id in expected_runs
-              if not (merged_runs / run_id / "run.json").is_file()
-          ]
-          if missing:
-              raise SystemExit(
-                  f"Merged results missing {len(missing)} recorded run(s): "
-                  f"{', '.join(missing)}"
-              )
-          print(
-              f"Verified complete accounting for {len(lanes)} lane(s) "
-              f"and {len(expected_runs)} merged run(s)."
+          lanes = scenario_preview.reconcile_lanes(
+              json.loads(os.environ["EXPECTED_LANES"]),
+              scenario_preview.load_lanes(runner_temp / "gazebo-lanes-raw"),
+              runner_temp / "gazebo-results-merged" / "runs",
+              download_failed=os.environ["DOWNLOAD_RESULTS_OUTCOME"] == "failure",
           )
+          reconciled = runner_temp / "gazebo-lanes-reconciled"
+          reconciled.mkdir()
+          for lane in lanes:
+              dest = reconciled / f"{lane['robot']}-{lane['scenario']}.json"
+              dest.write_text(json.dumps(lane), encoding="utf-8")
+          missing = sum(lane["status"] == "missing" for lane in lanes)
+          print(f"Accounted for {len(lanes)} planned lanes; {missing} missing.")
           PY
 
       - name: Assemble non-colliding scenario report overlay
@@ -424,7 +412,7 @@ jobs:
             --robot-filter="$INPUT_ROBOT" \
             --scenario-filter="$INPUT_SCENARIO" \
             --report-dir "$RUNNER_TEMP/scenario-report" \
-            --lanes-dir "$RUNNER_TEMP/gazebo-lanes-raw" \
+            --lanes-dir "$RUNNER_TEMP/gazebo-lanes-reconciled" \
             --output-dir "$RUNNER_TEMP/pr-preview-reports" \
             --pr-number "$PR_NUMBER" \
             --run-url "$RUN_URL" \
@@ -441,7 +429,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Fail if any lane hit a setup or provenance error
+      - name: Fail if any lane is unrecorded or hit a setup or provenance error
         shell: bash
         run: |
           set -euo pipefail
@@ -452,9 +440,9 @@ jobs:
           sys.path.insert(0, "tools")
           import scenario_preview
 
-          lanes = scenario_preview.load_lanes(Path(os.environ["RUNNER_TEMP"]) / "gazebo-lanes-raw")
-          errors = [lane for lane in lanes if lane["status"] == "error"]
+          lanes = scenario_preview.load_lanes(Path(os.environ["RUNNER_TEMP"]) / "gazebo-lanes-reconciled")
+          errors = [lane for lane in lanes if lane["status"] != "recorded"]
           if errors:
               details = "; ".join(f"{l['robot']}/{l['scenario']}: {l['reason']}" for l in errors)
-              raise SystemExit(f"Scenario lane tooling/provenance error(s): {details}")
+              raise SystemExit(f"Scenario lane missing/tooling/provenance error(s): {details}")
           PY

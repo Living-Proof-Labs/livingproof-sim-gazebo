@@ -933,3 +933,105 @@ def test_scenarios_default_image_supports_robot_scenarios_entry_points():
     # 17.8.5 is the first livingproof-gazebo image bundling livingproof.robot_scenarios
     # for g1 (5.2.1), go1 (4.3.0), and t1 (4.2.0).
     assert version >= (17, 8, 5), version
+
+
+def test_reconcile_exact_plan_with_one_missing(tmp_path):
+    planned = [
+        {"robot": "g1", "scenario": f"walk-{i}", "world": "world@1.0.0"}
+        for i in range(60)
+    ]
+    runs = tmp_path / "runs"
+    rows = []
+    for i, lane in enumerate(planned):
+        run_id = f"run-{i}"
+        path = runs / run_id
+        path.mkdir(parents=True)
+        (path / "run.json").write_text("{}", encoding="utf-8")
+        rows.append(
+            {
+                **lane,
+                "status": "recorded",
+                "simulator": "gazebo",
+                "recorded_robot": "g1",
+                "run_id": run_id,
+                "verdict": "PASS",
+                "reason": "",
+                "job_url": "",
+            }
+        )
+    expected = sorted(rows, key=lambda row: (row["robot"], row["scenario"]))
+    assert sp.reconcile_lanes(planned, rows, runs) == expected
+    (runs / "run-59" / "run.json").unlink()
+    partial = sp.reconcile_lanes(planned, rows[:-1], runs)
+    assert len(partial) == 60
+    missing = [row for row in partial if row["status"] == "missing"]
+    assert len(missing) == 1
+    assert missing[0]["scenario"] == "walk-59"
+    assert missing[0]["run_id"] == missing[0]["verdict"] == ""
+    assert "unverified" in missing[0]["reason"]
+    assert all(row in partial for row in rows[:-1])
+    rendered = sp.render_preview_index("owner/repo", SHA, [{"lanes": partial}])
+    assert "NOT RECORDED" in rendered and "walk-59" in rendered
+
+    reconciled = tmp_path / "reconciled"
+    reconciled.mkdir()
+    report = tmp_path / "report"
+    report.mkdir()
+    (report / "index.html").write_text("<html>existing report</html>")
+    entries = []
+    for lane in partial:
+        (reconciled / f"{lane['scenario']}.json").write_text(json.dumps(lane))
+        if lane["run_id"]:
+            rid = lane["run_id"]
+            manifest = f"runs/{rid}/run.json"
+            (report / manifest).parent.mkdir(parents=True)
+            (report / manifest).write_text(
+                json.dumps(
+                    {
+                        "id": rid,
+                        "verdict": lane["verdict"],
+                        "provenance": {
+                            "simulator": {"name": "gazebo"},
+                            "robot": {"name": lane["robot"]},
+                        },
+                    }
+                )
+            )
+            entries.append({"id": rid, "manifest": manifest})
+    (report / "index.json").write_text(json.dumps({"runs": entries}))
+    output = tmp_path / "overlay"
+    sp.assemble_preview(
+        repo="owner/repo",
+        workflow="scenarios.yml",
+        artifact_name="pr-preview-reports",
+        head_sha=SHA,
+        run_id="123",
+        run_attempt="1",
+        report_dir=report,
+        lanes_dir=reconciled,
+        output_dir=output,
+        verify_result="cancelled",
+    )
+    assert json.loads((output / "123-1" / "lanes.json").read_text()) == partial
+    assert len(json.loads((output / "123-1" / "index.json").read_text())["runs"]) == 59
+    assert "existing report" in (output / "123-1" / "index.html").read_text()
+
+    with pytest.raises(sp.ScenarioPreviewError, match="Duplicate lane record"):
+        sp.reconcile_lanes(planned, rows[:-1] + [rows[0]], runs)
+    with pytest.raises(sp.ScenarioPreviewError, match="Unexpected lane or world"):
+        sp.reconcile_lanes(planned, [{**rows[0], "world": "wrong"}], runs)
+    with pytest.raises(sp.ScenarioPreviewError, match="Merged result mismatch"):
+        sp.reconcile_lanes(planned, rows, runs)
+    with pytest.raises(sp.ScenarioPreviewError, match="download failed"):
+        sp.reconcile_lanes(planned, rows[:-1], runs, download_failed=True)
+
+
+def test_reconcile_all_missing_no_fabricated_grade(tmp_path):
+    plan = [{"robot": "go1", "scenario": "walk-hallway", "world": "world@1"}]
+    rows = sp.reconcile_lanes(plan, [], tmp_path / "runs")
+    assert rows[0]["status"] == "missing"
+    assert rows[0]["verdict"] == rows[0]["run_id"] == ""
+    with pytest.raises(sp.ScenarioPreviewError, match="Duplicate planned lane"):
+        sp.reconcile_lanes(plan * 2, [], tmp_path / "runs")
+    with pytest.raises(sp.ScenarioPreviewError, match="synthetic lane receipt"):
+        sp.reconcile_lanes(plan, rows, tmp_path / "runs")

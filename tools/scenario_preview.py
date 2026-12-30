@@ -45,7 +45,7 @@ MAX_PRIOR_BYTES = 250 * 1024 * 1024
 MAX_RUNS_JSON_BYTES = 5 * 1024 * 1024
 PAGE_SIZE = 100
 MAX_PAGES = 10
-LANE_STATUSES = ("recorded", "error")
+LANE_STATUSES = ("recorded", "error", "missing")
 
 
 class ScenarioPreviewError(RuntimeError):
@@ -577,7 +577,11 @@ def load_lanes(lanes_dir: Path | None) -> list[dict[str, Any]]:
     for path in sorted(lanes_dir.rglob("*.json")):
         if not path.is_file():
             continue
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        loaded = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
         if not isinstance(loaded, dict):
             raise ScenarioPreviewError(f"Lane record {path} must be a JSON object.")
         status = loaded.get("status")
@@ -585,6 +589,20 @@ def load_lanes(lanes_dir: Path | None) -> list[dict[str, Any]]:
             raise ScenarioPreviewError(
                 f"Lane record {path} has invalid status {status!r}."
             )
+        for field in (
+            "robot",
+            "scenario",
+            "world",
+            "status",
+            "simulator",
+            "recorded_robot",
+            "run_id",
+            "verdict",
+            "reason",
+            "job_url",
+        ):
+            if not isinstance(loaded.get(field), str):
+                raise ScenarioPreviewError(f"Lane record {path} has invalid {field}.")
         rows.append(
             {
                 "robot": str(loaded.get("robot") or ""),
@@ -594,13 +612,94 @@ def load_lanes(lanes_dir: Path | None) -> list[dict[str, Any]]:
                 "simulator": str(loaded.get("simulator") or ""),
                 "recorded_robot": str(loaded.get("recorded_robot") or ""),
                 "run_id": str(loaded.get("run_id") or ""),
-                "verdict": str(loaded.get("verdict") or "UNKNOWN"),
+                "verdict": str(
+                    loaded.get("verdict") or ("" if status == "missing" else "UNKNOWN")
+                ),
                 "reason": str(loaded.get("reason") or ""),
                 "job_url": str(loaded.get("job_url") or ""),
             }
         )
     rows.sort(key=lambda item: (item["robot"], item["scenario"]))
     return rows
+
+
+def reconcile_lanes(
+    planned: list[dict[str, Any]],
+    lanes: list[dict[str, Any]],
+    merged_runs: Path,
+    *,
+    download_failed: bool = False,
+) -> list[dict[str, Any]]:
+    """Account for exactly the planned lanes without inventing run results."""
+    expected: dict[tuple[str, str], str] = {}
+    if not isinstance(planned, list) or not planned:
+        raise ScenarioPreviewError("Expected a nonempty planned lane list.")
+    for entry in planned:
+        if (
+            not isinstance(entry, dict)
+            or entry.get("robot") not in ROBOTS
+            or not isinstance(entry.get("scenario"), str)
+            or not SAFE_NAME_RE.fullmatch(entry["scenario"])
+            or not isinstance(entry.get("world"), str)
+        ):
+            raise ScenarioPreviewError(f"Malformed planned lane: {entry!r}")
+        key = (entry["robot"], entry["scenario"])
+        if key in expected:
+            raise ScenarioPreviewError(f"Duplicate planned lane {key!r}.")
+        expected[key] = entry["world"]
+
+    observed: dict[tuple[str, str], dict[str, Any]] = {}
+    run_ids: set[str] = set()
+    for lane in lanes:
+        key = (lane["robot"], lane["scenario"])
+        if key not in expected or lane["world"] != expected[key]:
+            raise ScenarioPreviewError(f"Unexpected lane or world {key!r}.")
+        if key in observed:
+            raise ScenarioPreviewError(f"Duplicate lane record {key!r}.")
+        if lane["status"] == "missing":
+            raise ScenarioPreviewError(f"Unexpected synthetic lane receipt {key!r}.")
+        run_id = lane["run_id"]
+        if lane["status"] == "recorded" and (
+            not run_id
+            or lane["simulator"] != "gazebo"
+            or lane["recorded_robot"] != key[0]
+        ):
+            raise ScenarioPreviewError(
+                f"Recorded lane lacks valid run provenance: {key!r}."
+            )
+        if run_id:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run_id):
+                raise ScenarioPreviewError(f"Unsafe run id {run_id!r}.")
+            if run_id in run_ids:
+                raise ScenarioPreviewError(f"Duplicate lane run id {run_id!r}.")
+            run_ids.add(run_id)
+        observed[key] = lane
+
+    if run_ids and download_failed:
+        raise ScenarioPreviewError("Results download failed for recorded runs.")
+    actual = {path.parent.name for path in merged_runs.glob("*/run.json")}
+    if actual != run_ids:
+        raise ScenarioPreviewError(
+            f"Merged result mismatch: missing {sorted(run_ids - actual)}, "
+            f"unexpected {sorted(actual - run_ids)}."
+        )
+
+    for key, world in expected.items():
+        if key not in observed:
+            robot, scenario = key
+            observed[key] = {
+                "robot": robot,
+                "scenario": scenario,
+                "world": world,
+                "status": "missing",
+                "simulator": "",
+                "recorded_robot": "",
+                "run_id": "",
+                "verdict": "",
+                "reason": "No lane receipt; completion and verdict are unverified.",
+                "job_url": "",
+            }
+    return [observed[key] for key in sorted(observed)]
 
 
 def _validate_zip_member(name: str, target_root: Path, *, is_dir: bool) -> Path:
@@ -951,7 +1050,7 @@ def _render_unrecorded_report(
         robot = html.escape(lane["robot"])
         scenario = html.escape(lane["scenario"])
         world = html.escape(lane["world"])
-        verdict = html.escape(lane["verdict"])
+        verdict = html.escape(lane["verdict"] or "NOT RECORDED")
         reason = html.escape(lane["reason"] or "No recorded run.")
         items.append(
             f"<li><code>{robot}</code> / <code>{scenario}</code> "
@@ -1013,7 +1112,7 @@ def render_preview_index(
                 scenario = html.escape(str(lane.get("scenario") or ""))
                 world = html.escape(str(lane.get("world") or ""))
                 sim = html.escape(str(lane.get("simulator") or "—"))
-                verdict = html.escape(str(lane.get("verdict") or "UNKNOWN"))
+                verdict = html.escape(str(lane.get("verdict") or "NOT RECORDED"))
                 reason = str(lane.get("reason") or "")
                 suffix = f" &mdash; {html.escape(reason)}" if reason else ""
                 world_bit = f" (<code>{world}</code>)" if world else ""
@@ -1162,7 +1261,7 @@ def render_summary(
             lines.append(
                 f"| {_md_code_cell(lane['robot'])} | {_md_code_cell(lane['scenario'])} | "
                 f"{_md_code_cell(lane['world'])} | {_md_code_cell(lane['simulator'] or '—')} | "
-                f"{_md_code_cell(lane['status'])} | {_md_code_cell(lane['verdict'])} | "
+                f"{_md_code_cell(lane['status'])} | {_md_code_cell(lane['verdict'] or 'NOT RECORDED')} | "
                 f"{_md_code_cell(detail)} |"
             )
     else:
