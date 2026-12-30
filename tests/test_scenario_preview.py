@@ -873,7 +873,11 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         report_assemble["uses"]
         == "Living-Proof-Labs/report-action@6d6fa9e91196ab461478bd907c1e0307e38fc2c3"
     )
-    assert report_assemble["with"] == {
+    report_inputs = dict(report_assemble["with"])
+    reporter_version = report_inputs.pop("reporter-version", "")
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", reporter_version)
+    assert tuple(int(x) for x in reporter_version.split(".")) >= (5, 16, 12)
+    assert report_inputs == {
         "results-dir": "${{ runner.temp }}/gazebo-results-merged",
         "rebuild-index": "true",
         "output": "${{ runner.temp }}/scenario-report",

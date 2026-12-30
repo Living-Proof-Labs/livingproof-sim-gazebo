@@ -368,6 +368,8 @@ jobs:
           rebuild-index: 'true'
           output: ${{ runner.temp }}/scenario-report
           image: ${{ steps.report-image.outputs.image }}
+          # Install the fixed reporter independently of the cached image (#420).
+          reporter-version: '5.16.12'
 
       - name: Require complete lane accounting
         shell: bash
