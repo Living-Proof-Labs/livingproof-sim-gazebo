@@ -806,6 +806,15 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         "image-ref",
     }
     assert wf["permissions"] == {"contents": "read"}
+    for job_name in ("plan", "verify", "report"):
+        checkout = next(
+            s
+            for s in wf["jobs"][job_name]["steps"]
+            if str(s.get("uses", "")).startswith("actions/checkout@")
+        )
+        assert checkout["with"]["persist-credentials"] is False
+        assert checkout["with"]["fetch-depth"] == 0
+        assert checkout["with"]["fetch-tags"] is True
     verify = wf["jobs"]["verify"]
     assert verify["strategy"]["fail-fast"] is False
     assert verify["timeout-minutes"] == (

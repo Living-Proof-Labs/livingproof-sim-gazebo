@@ -56,6 +56,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -155,6 +156,7 @@ jobs:
           ref: ${{ needs.plan.outputs.source_sha }}
           persist-credentials: false
           fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
@@ -164,8 +166,17 @@ jobs:
 
       - name: Build and checksum the Gazebo simulator wheel
         shell: bash
+        env:
+          SOURCE_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          exact_tag="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+          if [ -n "$exact_tag" ]; then
+            echo "Building wheel from exact tag: $exact_tag"
+          elif [ -n "$DEFAULT_BRANCH" ] && [ "$SOURCE_REF" = "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::notice::Commit $(git rev-parse HEAD) has no release tag yet; wheel provenance will record a .dev version until Gazebo release tags it."
+          fi
           uv build --wheel --out-dir "$RUNNER_TEMP/gazebo-wheel"
           (cd "$RUNNER_TEMP/gazebo-wheel" && sha256sum *.whl > SHA256SUMS)
           sha256sum "$RUNNER_TEMP/gazebo-wheel"/*.whl
@@ -296,6 +307,8 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.source_sha }}
           persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
