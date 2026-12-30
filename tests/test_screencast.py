@@ -155,17 +155,29 @@ def test_add_camera_adds_rendering_systems_and_a_tracking_camera():
         screencast.HEIGHT,
     )
     pose = [float(v) for v in camera.find("pose").text.split()]
-    # Behind the robot along -x, above it, inside a 1.5 m hallway.
-    assert pose[0] < -2.5
-    assert pose[1] == pytest.approx(0.0, abs=1e-6)
-    assert pose[2] > 0.25
+    # Diagonal MuJoCo-style view: behind and to the -y side of the robot, above it.
+    horizontal = 3.5 * math.cos(math.radians(20.0)) / math.sqrt(2.0)
+    assert pose[0] == pytest.approx(-2.5 + horizontal, abs=1e-5)
+    assert pose[1] == pytest.approx(-horizontal, abs=1e-5)
+    assert pose[2] == pytest.approx(0.25 + 3.5 * math.sin(math.radians(20.0)), abs=1e-5)
+
+
+def _forward(qw, qx, qy, qz):
+    """Camera forward axis (+x of its frame) rotated by the quaternion."""
+    return (
+        1 - 2 * (qy * qy + qz * qz),
+        2 * (qx * qy + qw * qz),
+        2 * (qx * qz - qw * qy),
+    )
 
 
 def test_tracking_pose_looks_at_the_target_from_behind():
     target = (1.0, 0.5, 0.6)
     x, y, z, qw, qx, qy, qz = screencast.tracking_pose(target)
-    assert x < target[0]
-    assert y == pytest.approx(target[1])
+    # Diagonal view from the +x/-y side, as in MuJoCo (azimuth 135 deg).
+    assert x > target[0]
+    assert y < target[1]
+    assert x - target[0] == pytest.approx(target[1] - y)
     assert z > target[2]
     # Camera forward axis is +x of its frame, rotated by the quaternion.
     fx = 1 - 2 * (qy * qy + qz * qz)
@@ -8776,4 +8788,32 @@ def test_audit_fixes_save_dir_xml_targets_reference_and_exact_types(
     assert isinstance(post_state["error"], str)
     assert (
         "RuntimeError: invalid prior simulation time <int with" in post_state["error"]
+    )
+
+
+def test_default_tracking_camera_matches_the_mujoco_diagonal_view():
+    """Distance 3.5 m, azimuth 135 deg and elevation -20 deg, as in MuJoCo (#407)."""
+    target = (1.0, 2.0, 0.5)
+    x, y, z, qw, qx, qy, qz = screencast.tracking_pose(target)
+    dx, dy, dz = x - target[0], y - target[1], z - target[2]
+    assert math.sqrt(dx * dx + dy * dy + dz * dz) == pytest.approx(3.5, abs=1e-9)
+    # MuJoCo places the camera opposite its viewing direction; azimuth 135 deg
+    # puts it on the +x, -y diagonal, elevation -20 deg puts it above.
+    assert math.degrees(math.atan2(-dy, -dx)) == pytest.approx(135.0, abs=1e-6)
+    assert math.degrees(math.asin(-dz / 3.5)) == pytest.approx(-20.0, abs=1e-6)
+    fx, fy, fz = _forward(qw, qx, qy, qz)
+    assert (fx, fy, fz) == pytest.approx((-dx / 3.5, -dy / 3.5, -dz / 3.5), abs=1e-9)
+    # The same defaults frame the initial camera pose written into the world SDF.
+    sdf = (
+        '<sdf version="1.9">\n  <world name="w">\n'
+        '    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>\n'
+        "  </world>\n</sdf>\n"
+    )
+    camera = ET.fromstring(screencast.add_camera(sdf, target)).find(
+        f".//model[@name='{screencast.CAMERA_MODEL}']"
+    )
+    pose = [float(v) for v in camera.find("pose").text.split()]
+    assert pose[:3] == pytest.approx([x, y, z], abs=1e-5)
+    assert pose[3:] == pytest.approx(
+        [0.0, math.radians(20.0), math.radians(135.0)], abs=1e-5
     )

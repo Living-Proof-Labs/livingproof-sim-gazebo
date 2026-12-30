@@ -121,6 +121,11 @@ ROLE_COLOURS = {
     "step": "0.30 0.55 0.82 1",
     "ramp": "0.18 0.66 0.60 1",
 }
+# Tall doorway jambs use the obstacle role and are full wall height, so from the
+# diagonal tracking camera they hide the robot like an opaque wall would. Their
+# visual (never their collision) uses the translucent wall alpha instead.
+TALL_OBSTACLE_MIN_HEIGHT = 1.0
+TALL_OBSTACLE_COLOUR = "0.80 0.30 0.45 0.45"
 # Allowlist for *.gazebo.json. ZERO_ONLY keys would move the collision boundary.
 EXTENSION_KEYS = {
     "": {
@@ -861,6 +866,36 @@ def accept(
     ):
         received = _identity(world_id, content_version, received["format"])
     raise SpecMismatch(expected, received, reason=reason, root=root)
+
+
+def _visual_colour(geometry: dict) -> str:
+    """Visual RGBA for a world geometry element (rendering only)."""
+    if geometry["role"] == "obstacle":
+        size = geometry.get("size")
+        try:
+            height = float(size[2])
+        except (TypeError, ValueError, IndexError):
+            height = 0.0
+        if height >= TALL_OBSTACLE_MIN_HEIGHT:
+            return TALL_OBSTACLE_COLOUR
+    return ROLE_COLOURS[geometry["role"]]
+
+
+def _visual_material(colour: str) -> str:
+    """SDF material for an RGBA string, plus the visual <transparency> OGRE2 honours.
+
+    OGRE2 does not treat the alpha channel of <diffuse>/<ambient> as opacity; the
+    SDF <transparency> element of the visual (0 = opaque, 1 = fully transparent)
+    is what makes a visual translucent in rendered frames.
+    """
+    xml = f"<material><diffuse>{colour}</diffuse><ambient>{colour}</ambient></material>"
+    try:
+        alpha = float(colour.split()[3])
+    except (IndexError, ValueError):
+        alpha = 1.0
+    if alpha < 1.0:
+        xml += f"<transparency>{round(1.0 - alpha, 6)!r}</transparency>"
+    return xml
 
 
 def translate(
@@ -3510,7 +3545,7 @@ def _to_sdf_validated(
         ),
     ]
     for geometry in clean_world["geometry"]:
-        colour = ROLE_COLOURS[geometry["role"]]
+        colour = _visual_colour(geometry)
         if is_pitched_ramp(geometry):
             local_size, rpy, _ = pitched_ramp_box(geometry)
             box = f"<geometry><box><size>{_v(local_size)}</size></box></geometry>"
@@ -3518,8 +3553,7 @@ def _to_sdf_validated(
                 f"    <model name={quoteattr(geometry['name'])}><static>true</static>"
                 f'<pose>{_pose_rpy(geometry["centre"], rpy)}</pose><link name="link">'
                 f'<collision name="collision">{box}{surface}</collision>'
-                f'<visual name="visual">{box}<material><diffuse>'
-                f"{colour}</diffuse><ambient>{colour}</ambient></material></visual>"
+                f'<visual name="visual">{box}' + _visual_material(colour) + "</visual>"
                 "</link></model>"
             )
         elif is_stepped_ramp(geometry):
@@ -3534,8 +3568,7 @@ def _to_sdf_validated(
                     f"<collision name={cname}><pose>{_pose(offset)}</pose>"
                     f"{box}{surface}</collision>"
                     f"<visual name={vname}><pose>{_pose(offset)}</pose>"
-                    f"{box}<material><diffuse>{colour}</diffuse>"
-                    f"<ambient>{colour}</ambient></material></visual>"
+                    f"{box}" + _visual_material(colour) + "</visual>"
                 )
             out.append(
                 f"    <model name={quoteattr(geometry['name'])}><static>true</static>"
@@ -3549,9 +3582,7 @@ def _to_sdf_validated(
                 f"    <model name={quoteattr(geometry['name'])}><static>true</static>"
                 f'<pose>{_pose(geometry["centre"])}</pose><link name="link">'
                 f'<collision name="collision">{box}{surface}</collision>'
-                f'<visual name="visual">{box}<material><diffuse>'
-                f"{colour}</diffuse>"
-                f"<ambient>{colour}</ambient></material></visual>"
+                f'<visual name="visual">{box}' + _visual_material(colour) + "</visual>"
                 "</link></model>"
             )
     out.append('    <model name="places"><static>true</static>')
