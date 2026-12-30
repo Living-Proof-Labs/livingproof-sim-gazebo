@@ -88,9 +88,10 @@ CAMERA_SDF = (
     f"<image><width>{WIDTH}</width><height>{HEIGHT}</height><format>R8G8B8</format></image>"
     "<clip><near>0.05</near><far>100</far></clip></camera></sensor></link></model>"
 )
-# Fixed-azimuth tracking view (distance, azimuth and elevation); values differ from MuJoCo.
-TRACK_DISTANCE = 1.8
-TRACK_AZIMUTH_DEG = 0.0
+# Fixed-azimuth tracking view (distance, azimuth and elevation), matching the
+# diagonal MuJoCo tracking camera (livingproof-sim-mujoco screencast defaults).
+TRACK_DISTANCE = 3.5
+TRACK_AZIMUTH_DEG = 135.0
 TRACK_ELEVATION_DEG = -20.0
 FRAME_WAIT_S = 5.0
 """Longest wait for the renderer to deliver the frame of the current simulation time."""
