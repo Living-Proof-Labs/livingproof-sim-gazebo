@@ -117,7 +117,11 @@ Supported `0.4` additions (kept strictly rejected on `0.1` and `0.3` specs):
   the `livingproof-sim` `values.schema.json` contract. Contacts are computed
   analytically from world poses and the spec using a `1e-6` m tolerance with
   `depth` clamped to `>= 0.0` (whereas `livingproof-sim-mujoco` reports solver
-  contacts with signed `-contact.dist`). In probe mode, Gazebo emits only
+  contacts with signed `-contact.dist` with world `contact.margin` pinned to
+  `0`; because `livingproof-evaluator-scenario` skips only `depth < 0`, a
+  near-miss within `1e-6` m reported at `depth: 0.0` is recorded as a contact
+  hit (`FAIL` under `fail_when: "not-empty"`, while `greater-than-limit` still
+  returns `PASS` for limits `>= 0.0`)). In probe mode, Gazebo emits only
   `base_pose` and `contacts` (omitting `sensors` and `joints`, whereas
   `livingproof-sim-mujoco` also emits empty `"sensors": {}` and
   `"joints": {}`), and places the
