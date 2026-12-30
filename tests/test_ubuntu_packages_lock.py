@@ -306,3 +306,42 @@ def test_recorded_arm64_osrf_only_pins_have_digests():
     _check_digest_coverage(
         _recorded_osrf_index(TARGETS[1][4], LOCK_ARM64), {}, LOCK_ARM64
     )
+
+
+@pytest.mark.parametrize("arch,lock", [(t[0], t[1]) for t in TARGETS])
+def test_security_update_families_are_coherent_and_not_downgraded(arch, lock):
+    # The verified 17.9.26 Gazebo tooling image already contains these
+    # versions. Installing the previous snapshot's exact older pins failed.
+    # Match the signed image build while allowing newer coherent versions.
+    import shutil
+    import subprocess
+
+    if shutil.which("dpkg") is None:
+        pytest.skip("dpkg is required to compare Debian package versions")
+    families = {
+        "1.20.1-6ubuntu2.13": (
+            "krb5-multidev",
+            "libgssrpc4t64",
+            "libkadm5clnt-mit12",
+            "libkadm5srv-mit12",
+            "libkdb5-10t64",
+            "libkrb5-dev",
+        ),
+        "1.17.6-1ubuntu4.12": ("libheif-dev", "libheif-plugin-aomdec", "libheif1"),
+        "8.5.0-2ubuntu10.18": (
+            "curl",
+            "libcurl3t64-gnutls",
+            "libcurl4t64",
+            "libcurl4-openssl-dev",
+        ),
+        "0.99.beta20-4ubuntu0.3": ("libcaca0",),
+    }
+    pins = dict(_pins(lock))
+    for minimum, packages in families.items():
+        versions = {pins[name] for name in packages}
+        assert len(versions) == 1, (arch, packages, versions)
+        version = next(iter(versions))
+        result = subprocess.run(
+            ["dpkg", "--compare-versions", version, "ge", minimum], check=False
+        )
+        assert result.returncode == 0, (arch, packages, version, minimum)
