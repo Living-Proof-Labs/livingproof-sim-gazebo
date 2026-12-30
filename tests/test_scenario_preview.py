@@ -806,7 +806,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         "image-ref",
     }
     assert wf["permissions"] == {"contents": "read"}
-    for job_name in ("plan", "verify", "report"):
+    for job_name in ("plan", "verify"):
         checkout = next(
             s
             for s in wf["jobs"][job_name]["steps"]
@@ -815,7 +815,22 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         assert checkout["with"]["persist-credentials"] is False
         assert checkout["with"]["fetch-depth"] == 0
         assert checkout["with"]["fetch-tags"] is True
+    plan_source = next(
+        s for s in wf["jobs"]["plan"]["steps"] if s.get("id") == "source"
+    )
+    assert plan_source["env"]["SOURCE_REF"] == "${{ github.ref }}"
+    assert (
+        plan_source["env"]["DEFAULT_BRANCH"]
+        == "${{ github.event.repository.default_branch }}"
+    )
+    assert "--match 'v[0-9]*.[0-9]*.[0-9]*'" in plan_source["run"]
     verify = wf["jobs"]["verify"]
+    wheel_step = next(
+        s
+        for s in verify["steps"]
+        if s.get("name") == "Build and checksum the Gazebo simulator wheel"
+    )
+    assert "--match 'v[0-9]*.[0-9]*.[0-9]*'" in wheel_step["run"]
     assert verify["strategy"]["fail-fast"] is False
     assert verify["timeout-minutes"] == (
         "${{ matrix.robot == 'g1' && "
