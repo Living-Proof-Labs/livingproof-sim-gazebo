@@ -354,20 +354,12 @@ jobs:
 
       - name: Assemble static report from recorded results
         if: steps.merge.outputs.count != '0'
-        shell: bash
-        env:
-          IMAGE: ${{ steps.report-image.outputs.image }}
-        run: |
-          set -euo pipefail
-          merged="$RUNNER_TEMP/gazebo-results-merged"
-          report="$RUNNER_TEMP/scenario-report"
-          mkdir -p "$report"
-          docker run --rm --entrypoint bash \
-            --user "$(id -u):$(id -g)" \
-            -e HOME=/tmp \
-            -v "$RUNNER_TEMP:$RUNNER_TEMP" \
-            "$IMAGE" \
-            -c 'set -euo pipefail; /opt/livingproof/bin/livingproof results index rebuild --store "$1"; /opt/livingproof/bin/livingproof report assemble --results-dir "$1" --output "$2"' _ "$merged" "$report"
+        uses: Living-Proof-Labs/report-action@72e4b00338e2511f01f79009e513ae18406efd90 # v1.11.0
+        with:
+          results-dir: ${{ runner.temp }}/gazebo-results-merged
+          rebuild-index: 'true'
+          output: ${{ runner.temp }}/scenario-report
+          image: ${{ steps.report-image.outputs.image }}
 
       - name: Require complete lane accounting
         shell: bash

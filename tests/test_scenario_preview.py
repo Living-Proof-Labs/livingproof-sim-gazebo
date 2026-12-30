@@ -850,6 +850,26 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert "RUN_URL" in record_step["env"]
     assert "JOB_URL" not in record_step["env"]
     report = wf["jobs"]["report"]
+    report_assemble = next(
+        s
+        for s in report["steps"]
+        if s.get("name") == "Assemble static report from recorded results"
+    )
+    assert (
+        report_assemble["if"] == "steps.merge.outputs.count != '0'"
+    )
+    assert (
+        report_assemble["uses"]
+        == "Living-Proof-Labs/report-action@72e4b00338e2511f01f79009e513ae18406efd90"
+    )
+    assert report_assemble["with"] == {
+        "results-dir": "${{ runner.temp }}/gazebo-results-merged",
+        "rebuild-index": "true",
+        "output": "${{ runner.temp }}/scenario-report",
+        "image": "${{ steps.report-image.outputs.image }}",
+    }
+    assert "results index rebuild" not in text
+    assert "report assemble" not in text
     accounting = next(
         s
         for s in report["steps"]
@@ -883,6 +903,11 @@ def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action()
         "Gazebo verification",
         "Gazebo scenario verification",
     ]
+    job_if = mp["jobs"]["publish-previews"]["if"]
+    assert "github.event.workflow_run.path == '.github/workflows/scenarios.yml'" in job_if
+    assert "github.event.workflow_run.conclusion == 'success'" in job_if
+    assert "github.event.workflow_run.conclusion == 'failure'" in job_if
+    assert "cancelled" not in job_if and "timed_out" not in job_if
     mp_steps = mp["jobs"]["publish-previews"]["steps"]
     setup_idx = next(
         i
@@ -906,6 +931,7 @@ def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action()
     assert mp_assemble["with"]["overlay-artifact"] == "pr-preview-reports"
     assert mp_assemble["with"]["overlay-subdir"] == "scenarios"
     assert mp_assemble["with"]["overlay-default-branch"] == "true"
+    assert mp_assemble["with"]["overlay-allow-partial"] == "true"
     missing_message = mp_assemble["with"]["overlay-missing-message"]
     assert isinstance(missing_message, str) and missing_message
     assert missing_message == missing_message.strip()
@@ -949,6 +975,7 @@ def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action()
     assert rel_assemble["with"]["overlay-artifact"] == "pr-preview-reports"
     assert rel_assemble["with"]["overlay-subdir"] == "scenarios"
     assert rel_assemble["with"]["overlay-default-branch"] == "true"
+    assert rel_assemble["with"]["overlay-allow-partial"] == "true"
     assert rel_assemble["with"]["overlay-missing-message"] == missing_message
 
 

@@ -46,12 +46,16 @@ packages and uploads `pr-preview-site` (`pr-preview.tar`). Manual, non-blocking 
 scenario runs (`scenarios.yml`, `workflow_dispatch` only) execute packaged Unitree G1,
 Unitree Go1, and Booster T1 scenarios with `sim: gazebo` and upload `pr-preview-reports`.
 `manual-previews.yml` listens to completed `verify.yml` `pull_request` runs and
-successful `scenarios.yml` `workflow_dispatch` runs from the same repository, checks out
-and builds the latest published release manual as the root site, and overlays open pull
-request previews at `pr/<number>/`, matching pull request scenario reports at
-`pr/<number>/scenarios/` (only when that pull request also has an active `pr/<number>/`
-preview for the same head commit), and default-branch scenario reports at `scenarios/`
-via `publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.9.7`).
+completed (`success` or `failure`, never `cancelled` or `timed_out`) `scenarios.yml`
+`workflow_dispatch` runs from the same repository, checks out and builds the latest
+published release manual as the root site, and overlays open pull request previews at
+`pr/<number>/`, matching pull request scenario reports at `pr/<number>/scenarios/`
+(only when that pull request also has an active `pr/<number>/` preview for the same
+head commit), and default-branch scenario reports at `scenarios/` via
+`publish-pr-previews` (pinned to `living-proof-labs.github.io` `v2.11.0`, with
+`overlay-allow-partial: 'true'` so partial overlays publish only after lane accounting
+and recorded manifests are independently verified). `scenarios.yml` assembles recorded
+results through `report-action` `v1.11.0` (`results-dir` + `rebuild-index: 'true'`).
 `release.yml` uses the same overlay configuration so subsequent release deploys re-apply
 the latest unexpired default-branch `scenarios.yml` artifact (and open pull request
 previews and scenario overlays). Within a single commit SHA and branch, `scenarios.yml`

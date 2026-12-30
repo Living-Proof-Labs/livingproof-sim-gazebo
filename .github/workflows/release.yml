@@ -239,7 +239,7 @@ jobs:
           tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
           test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@05bf8df31bf9a999aa0a72944fe9f7c33650cf68 # v2.9.8
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@29320e52986dbdea51db144dc312be1d42825ce8 # v2.11.0
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -247,6 +247,7 @@ jobs:
           overlay-artifact: pr-preview-reports
           overlay-subdir: scenarios
           overlay-default-branch: 'true'
+          overlay-allow-partial: 'true'
           overlay-missing-message: Scenario verification reports are not published for this revision yet. Run the manual scenarios.yml workflow to populate them.
           output-dir: ${{ runner.temp }}/combined-site
           artifact-name: github-pages-${{ github.run_attempt }}
