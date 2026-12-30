@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import sys
+import warnings
 import xml.etree.ElementTree as ET
 from collections import UserString
 from collections.abc import Sequence
@@ -1658,6 +1659,275 @@ def _find_body(root: ET.Element, name: str) -> ET.Element | None:
     return body
 
 
+_VISUAL_SLOT = "<!--LIVINGPROOF_VISUAL_SLOT-->"
+_DEFAULT_GEOM_RGBA = (0.5, 0.5, 0.5, 1.0)
+
+
+def _rgba_values(raw: str | None) -> tuple[float, float, float, float] | None:
+    """Parse an MJCF rgba string; return None when absent or malformed."""
+    if raw is None:
+        return None
+    try:
+        vals = _floats(raw)
+    except (OverflowError, ValueError):
+        return None
+    if len(vals) == 3:
+        vals = [*vals, 1.0]
+    if len(vals) != 4 or not all(math.isfinite(v) for v in vals):
+        return None
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
+def _material_rgba(
+    root: ET.Element,
+    defaults: dict[str, dict[str, dict[str, str]]],
+) -> dict[str, tuple[float, float, float, float]]:
+    """Map MJCF <material> names to rgba, honouring material default classes."""
+    materials: dict[str, tuple[float, float, float, float]] = {}
+    for asset_el in root.findall("asset"):
+        for mat_el in asset_el.findall("material"):
+            try:
+                attrs = _merged_attrs(mat_el, "material", defaults, "")
+            except ValueError:
+                attrs = dict(mat_el.attrib)
+            name = attrs.get("name")
+            if not name:
+                continue
+            rgba = _rgba_values(attrs.get("rgba"))
+            materials[name] = rgba if rgba is not None else _DEFAULT_GEOM_RGBA
+    return materials
+
+
+def _geom_rgba(
+    attrs: dict[str, str],
+    materials: dict[str, tuple[float, float, float, float]],
+) -> tuple[float, float, float, float]:
+    """MuJoCo geom colour: explicit rgba, else the material rgba, else 0.5 grey."""
+    rgba = _rgba_values(attrs.get("rgba"))
+    if rgba is not None:
+        return rgba
+    material = attrs.get("material")
+    if material and material in materials:
+        return materials[material]
+    return _DEFAULT_GEOM_RGBA
+
+
+def _material_sdf(rgba: tuple[float, float, float, float]) -> str:
+    colour = " ".join(repr(float(v)) for v in rgba)
+    xml = (
+        f"<material><ambient>{colour}</ambient><diffuse>{colour}</diffuse>"
+        f"<specular>0.1 0.1 0.1 1</specular>"
+    )
+    if rgba[3] < 1.0:
+        xml += f"<transparency>{max(0.0, 1.0 - rgba[3])!r}</transparency>"
+    return xml + "</material>"
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _mesh_assets(
+    root: ET.Element,
+    defaults: dict[str, dict[str, dict[str, str]]],
+    model_dir: Path,
+    meshdir: str | None,
+) -> dict[str, dict[str, Any]]:
+    """Map MJCF mesh names to resolved file paths and scales.
+
+    MuJoCo names an unnamed <mesh> after its file name without directories or
+    extension. Relative mesh files resolve against compiler meshdir (itself
+    relative to the main model directory) and otherwise the model directory.
+    """
+    assets: dict[str, dict[str, Any]] = {}
+    base = model_dir
+    if meshdir:
+        md = Path(meshdir)
+        base = md if md.is_absolute() else model_dir / md
+    for asset_el in root.findall("asset"):
+        for mesh_el in asset_el.findall("mesh"):
+            try:
+                attrs = _merged_attrs(mesh_el, "mesh", defaults, "")
+            except ValueError:
+                attrs = dict(mesh_el.attrib)
+            file_attr = attrs.get("file")
+            name = attrs.get("name")
+            if not name and file_attr:
+                name = Path(file_attr.replace("\\", "/")).stem
+            if not name or name in assets:
+                continue
+            path: Path | None = None
+            if file_attr:
+                raw = file_attr.removeprefix("file://")
+                candidate = Path(raw)
+                if candidate.is_absolute():
+                    path = candidate
+                else:
+                    # Some models (Playground Go1) write mesh files relative to
+                    # the model directory while also declaring a compiler
+                    # meshdir, so try the model directory first and fall back
+                    # to meshdir.
+                    path = model_dir / candidate
+                    if base != model_dir and not _is_file(path):
+                        alt = base / candidate
+                        if _is_file(alt):
+                            path = alt
+            scale = (1.0, 1.0, 1.0)
+            scale_raw = attrs.get("scale")
+            if scale_raw is not None:
+                try:
+                    vals = _floats(scale_raw)
+                except (OverflowError, ValueError):
+                    vals = []
+                if len(vals) == 1:
+                    vals = vals * 3
+                if len(vals) == 3 and all(math.isfinite(v) and v != 0.0 for v in vals):
+                    scale = (vals[0], vals[1], vals[2])
+            assets[name] = {"file": file_attr, "path": path, "scale": scale}
+    return assets
+
+
+def _is_visual_geom(
+    geom_el: ET.Element, attrs: dict[str, str], active_class: str
+) -> bool:
+    """MJCF visual geoms: class 'visual' (directly or inherited) or geom group 2."""
+    cls = geom_el.get("class") or active_class
+    if cls == "visual":
+        return True
+    return attrs.get("group", "").strip(_XML_WS) == "2"
+
+
+def _visual_mesh_problem(
+    attrs: dict[str, str], meshes: dict[str, dict[str, Any]]
+) -> str | None:
+    """Return a diagnostic when a visual mesh geom cannot be resolved, else None."""
+    mesh_name = attrs.get("mesh")
+    if not mesh_name:
+        return "visual mesh geom does not name a mesh"
+    asset = meshes.get(mesh_name)
+    if asset is None:
+        return f"mesh {mesh_name!r} is not declared in <asset>"
+    path = asset["path"]
+    if path is None:
+        return f"mesh {mesh_name!r} has no file (vertex data only)"
+    try:
+        ok = path.is_file()
+    except OSError:
+        ok = False
+    if not ok:
+        return f"mesh {mesh_name!r} file not found: {path}"
+    return None
+
+
+def _scan_visual_geoms(
+    base_el: ET.Element,
+    base_inherited_class: str,
+    defaults: dict[str, dict[str, dict[str, str]]],
+    meshes: dict[str, dict[str, Any]],
+) -> tuple[int, list[str]]:
+    """Count MJCF visual geoms in the robot subtree and list mesh problems."""
+    count = 0
+    problems: list[str] = []
+    stack: list[tuple[ET.Element, str]] = [(base_el, base_inherited_class)]
+    while stack:
+        body_el, inherited = stack.pop()
+        active = body_el.get("childclass") or inherited
+        for geom_el in body_el.findall("geom"):
+            try:
+                attrs = _merged_attrs(geom_el, "geom", defaults, active)
+            except ValueError:
+                continue
+            if not _is_visual_geom(geom_el, attrs, active):
+                continue
+            count += 1
+            gtype = attrs.get("type", "sphere")
+            if gtype == "mesh" or (attrs.get("mesh") and "type" not in attrs):
+                problem = _visual_mesh_problem(attrs, meshes)
+                if problem is not None:
+                    label = attrs.get("name") or body_el.get("name") or "?"
+                    problems.append(f"{label}: {problem}")
+        for child in body_el.findall("body"):
+            stack.append((child, active))
+    return count, problems
+
+
+def _visual_geom_xml(
+    geom_el: ET.Element,
+    attrs: dict[str, str],
+    visual_name: str,
+    angle_deg: bool,
+    eulerseq: str,
+    meshes: dict[str, dict[str, Any]],
+    materials: dict[str, tuple[float, float, float, float]],
+) -> str | None:
+    """Build one SDF <visual> for an MJCF visual geom (mesh or primitive)."""
+    gtype = attrs.get("type", "sphere")
+    if attrs.get("mesh") and "type" not in attrs:
+        gtype = "mesh"
+    try:
+        if "fromto" in attrs and gtype in ("capsule", "cylinder"):
+            pos, quat, length = _fromto_pose(
+                attrs["fromto"], f"MJCF {gtype} geom {visual_name!r}"
+            )
+            sizes = _floats(attrs.get("size"))
+            radius = sizes[0] if sizes else 0.0
+        else:
+            pos_l = _floats(attrs.get("pos"), 3) if "pos" in attrs else [0.0, 0.0, 0.0]
+            pos = (pos_l[0], pos_l[1], pos_l[2])
+            quat = _quat_from_attrs(attrs, angle_deg, eulerseq)
+            sizes = _floats(attrs.get("size")) if "size" in attrs else []
+            radius = sizes[0] if sizes else 0.0
+            length = (2.0 * sizes[1]) if len(sizes) >= 2 else 0.0
+    except (OverflowError, ValueError, IndexError):
+        return None
+    if not all(math.isfinite(v) for v in (*pos, *quat)):
+        return None
+
+    if gtype == "mesh":
+        asset = meshes.get(attrs.get("mesh") or "")
+        if asset is None or asset["path"] is None:
+            return None
+        uri = asset["path"].resolve().as_uri()
+        scale = " ".join(repr(float(v)) for v in asset["scale"])
+        geometry = (
+            f"<geometry><mesh><uri>{xml_escape(uri)}</uri>"
+            f"<scale>{scale}</scale></mesh></geometry>"
+        )
+    elif gtype == "sphere":
+        if not (math.isfinite(radius) and radius > 0.0):
+            return None
+        geometry = f"<geometry><sphere><radius>{radius!r}</radius></sphere></geometry>"
+    elif gtype == "box":
+        if len(sizes) < 3:
+            return None
+        sx, sy, sz = 2.0 * sizes[0], 2.0 * sizes[1], 2.0 * sizes[2]
+        if not all(math.isfinite(v) and v > 0.0 for v in (sx, sy, sz)):
+            return None
+        geometry = f"<geometry><box><size>{sx!r} {sy!r} {sz!r}</size></box></geometry>"
+    elif gtype in ("cylinder", "capsule"):
+        if not (
+            math.isfinite(radius)
+            and radius > 0.0
+            and math.isfinite(length)
+            and length > 0.0
+        ):
+            return None
+        geometry = (
+            f"<geometry><{gtype}><radius>{radius!r}</radius>"
+            f"<length>{length!r}</length></{gtype}></geometry>"
+        )
+    else:
+        return None
+    return (
+        f"<visual name={quoteattr(visual_name)}>"
+        f"<pose>{_pose_str(pos, quat)}</pose>{geometry}"
+        f"{_material_sdf(_geom_rgba(attrs, materials))}</visual>"
+    )
+
+
 def translate_robot(
     robot_model: dict[str, Any],
     *,
@@ -2323,13 +2593,44 @@ def translate_robot(
                     s_start = vis_xml.index("<surface>")
                     s_end = vis_xml.index("</surface>") + len("</surface>")
                     vis_xml = vis_xml[:s_start] + vis_xml[s_end:]
+                vis_xml = vis_xml.replace(
+                    "</visual>",
+                    f"{_material_sdf(_geom_rgba(g_attrs, material_rgba))}</visual>",
+                    1,
+                )
                 visual_parts.append(vis_xml)
+
+        source_visual_parts: list[str] = []
+        for vidx, geom_el in enumerate(body_el.findall("geom")):
+            try:
+                v_attrs = _merged_attrs(geom_el, "geom", defaults, active_class)
+            except ValueError:
+                continue
+            if not _is_visual_geom(geom_el, v_attrs, active_class):
+                continue
+            vname = v_attrs.get("name") or f"{name}_visual_{vidx}"
+            while vname in used_visual_names:
+                vname = f"{vname}_visual"
+            vis = _visual_geom_xml(
+                geom_el,
+                v_attrs,
+                vname,
+                angle_deg,
+                eulerseq,
+                mesh_assets,
+                material_rgba,
+            )
+            if vis is not None:
+                used_visual_names.add(vname)
+                source_visual_parts.append(vis)
+        fallback_visual_parts[name] = list(visual_parts)
+        source_visual_parts_by_link[name] = source_visual_parts
 
         link_xml = (
             f"      <link name={quoteattr(name)}>"
             f"<pose>{_pose_str(body_pos, body_quat)}</pose>"
             f"{_inertial_sdf(body_el, angle_deg, eulerseq, pose=(inertial_pos, inertial_quat))}"
-            f"{''.join(collision_parts)}{''.join(visual_parts)}"
+            f"{''.join(collision_parts)}{_VISUAL_SLOT}"
             "</link>"
         )
         links_xml.append(link_xml)
@@ -2583,6 +2884,29 @@ def translate_robot(
             (sub_body, name, body_pos, body_quat, active_class, False)
             for sub_body in reversed(body_el.findall("body"))
         ]
+
+    mesh_assets = _mesh_assets(
+        root,
+        defaults,
+        resolved_model_path.parent,
+        compiler_attrs.get("meshdir"),
+    )
+    material_rgba = _material_rgba(root, defaults)
+    visual_geom_count, visual_mesh_problems = _scan_visual_geoms(
+        base_el, base_inherited_class, defaults, mesh_assets
+    )
+    use_source_visuals = visual_geom_count > 0 and not visual_mesh_problems
+    if visual_mesh_problems:
+        warnings.warn(
+            "MJCF visual meshes could not be resolved for "
+            f"{model_path}; rendering the primitive collision shapes instead: "
+            + "; ".join(visual_mesh_problems),
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    fallback_visual_parts: dict[str, list[str]] = {}
+    source_visual_parts_by_link: dict[str, list[str]] = {}
+    used_visual_names: set[str] = set()
 
     body_stack: list[
         tuple[
@@ -3239,6 +3563,14 @@ def translate_robot(
             f'      <joint name={quoteattr(sdf_world_joint)} type="fixed">'
             f"<parent>world</parent><child>{xml_escape(base_name)}</child></joint>"
         )
+
+    for idx, link_xml in enumerate(links_xml):
+        lname = ET.fromstring(link_xml).get("name") or ""
+        if use_source_visuals:
+            chosen = source_visual_parts_by_link.get(lname, [])
+        else:
+            chosen = fallback_visual_parts.get(lname, [])
+        links_xml[idx] = link_xml.replace(_VISUAL_SLOT, "".join(chosen), 1)
 
     model_sdf = (
         f"    <model name={quoteattr(ROBOT_MODEL_NAME)}>\n"
