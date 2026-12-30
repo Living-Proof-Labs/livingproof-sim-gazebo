@@ -49,6 +49,7 @@ def test_corner_0_3_0_builds_expected_geometry_and_places():
         model for model in world.findall("model") if model.attrib["name"] == "places"
     )
     links = {link.attrib["name"] for link in places_model.findall("link")}
+    assert "<!-- livingproof:world" not in sdf
     for expected in (
         "end-west",
         "end-north",
@@ -148,15 +149,28 @@ def _config(start: str | None = None):
 
 
 def test_simulator_sets_up_hallway_corner_0_3_0_with_start_places():
-    for start in (None, "spawn-west", "spawn-north"):
+    expected = {
+        None: ([-2.5, 0.0, 0.1], "floor-first"),
+        "spawn-west": ([-2.5, 0.0, 0.1], "floor-first"),
+        "spawn-north": ([0.0, 2.5, 0.1], "floor-second"),
+    }
+    for start, (expected_pos, expected_floor) in expected.items():
         simulator = GazeboSimulator()
         simulator.setup(_config(start=start))
         (obs0,) = simulator.run({"name": "probe", "steps": 0})
         assert obs0.step == 0
         assert obs0.time_s == 0.0
+        assert obs0.values["base_pose"]["position"] == pytest.approx(expected_pos)
+        assert obs0.values["base_pose"]["quaternion"] == [1.0, 0.0, 0.0, 0.0]
+        assert len(obs0.values["contacts"]) == 1
+        contact = obs0.values["contacts"][0]
+        assert contact["geom_a"] == expected_floor
+        assert contact["geom_b"] == "probe"
+        assert contact["depth"] == pytest.approx(0.0, abs=1e-12)
 
 
 def test_simulator_steps_hallway_corner_0_3_0_in_gazebo(tmp_path):
+    import math
     import shutil
 
     pytest.importorskip("gz.sim8", reason="Gazebo Python bindings are not installed")
@@ -172,4 +186,19 @@ def test_simulator_steps_hallway_corner_0_3_0_in_gazebo(tmp_path):
     simulator.setup(_config(start="spawn-west"))
     samples = simulator.run({"name": "probe", "steps": 5})
     simulator.stop()
-    assert len(samples) == 6
+    assert [sample.step for sample in samples] == [0, 1, 2, 3, 4, 5]
+    assert all(
+        samples[i].time_s < samples[i + 1].time_s for i in range(len(samples) - 1)
+    )
+    assert samples[0].values["base_pose"]["position"] == pytest.approx([-2.5, 0.0, 0.1])
+    assert samples[0].values["contacts"] == [
+        {
+            "geom_a": "floor-first",
+            "geom_b": "probe",
+            "depth": pytest.approx(0.0, abs=1e-12),
+        }
+    ]
+    for sample in samples:
+        pos = sample.values["base_pose"]["position"]
+        assert len(pos) == 3 and all(math.isfinite(coord) for coord in pos)
+        assert all(contact["depth"] >= 0.0 for contact in sample.values["contacts"])
