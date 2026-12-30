@@ -354,7 +354,7 @@ jobs:
 
       - name: Assemble static report from recorded results
         if: steps.merge.outputs.count != '0'
-        uses: Living-Proof-Labs/report-action@72e4b00338e2511f01f79009e513ae18406efd90 # v1.11.0
+        uses: Living-Proof-Labs/report-action@6d6fa9e91196ab461478bd907c1e0307e38fc2c3 # v1.11.1
         with:
           results-dir: ${{ runner.temp }}/gazebo-results-merged
           rebuild-index: 'true'
