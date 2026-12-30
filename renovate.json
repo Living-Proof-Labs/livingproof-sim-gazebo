@@ -66,5 +66,20 @@
       ],
       "allowedVersions": "/^v?3\\.12(?:\\.[0-9]+)?$/"
     }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Keep the reporter installed by the scenarios report job up to date independently of the image.",
+      "managerFilePatterns": [
+        "/^\\.github\\/workflows\\/scenarios\\.yml$/"
+      ],
+      "matchStrings": [
+        "reporter-version: '(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)'"
+      ],
+      "depNameTemplate": "livingproof-reporter",
+      "datasourceTemplate": "pypi",
+      "versioningTemplate": "python"
+    }
   ]
 }
