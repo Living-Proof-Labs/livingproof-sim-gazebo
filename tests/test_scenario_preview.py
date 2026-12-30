@@ -808,7 +808,13 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert wf["permissions"] == {"contents": "read"}
     verify = wf["jobs"]["verify"]
     assert verify["strategy"]["fail-fast"] is False
+    assert verify["timeout-minutes"] == (
+        "${{ matrix.robot == 'g1' && "
+        "(startsWith(matrix.scenario, 'walk-ramp-') || "
+        "startsWith(matrix.scenario, 'hold-ramp-')) && 45 || 30 }}"
+    )
     step = next(s for s in verify["steps"] if s.get("id") == "verify")
+    assert step["continue-on-error"] is True
     assert step["with"]["sim"] == "gazebo"
     assert step["with"]["robot"] == "${{ matrix.robot }}"
     assert "scenarios/scenario-evaluator.json" in step["with"]["evaluators"]
@@ -816,6 +822,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     record_step = next(
         s for s in verify["steps"] if s.get("name") == "Record lane outcome"
     )
+    assert record_step["if"] == "${{ !cancelled() }}"
     assert "RUN_URL" in record_step["env"]
     assert "JOB_URL" not in record_step["env"]
     report = wf["jobs"]["report"]

@@ -140,7 +140,9 @@ jobs:
     name: Verify (${{ matrix.robot }} / ${{ matrix.scenario }})
     needs: plan
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # G1 ramp lanes have recorded runs taking over 28 minutes inside verify alone.
+    # Give only these lanes additional runner headroom; scenario limits remain unchanged.
+    timeout-minutes: ${{ matrix.robot == 'g1' && (startsWith(matrix.scenario, 'walk-ramp-') || startsWith(matrix.scenario, 'hold-ramp-')) && 45 || 30 }}
     permissions:
       contents: read
     strategy:
