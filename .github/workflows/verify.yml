@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     container:
-      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.9.33@sha256:d0b5adedf1471726f55a6bc3cf0f0b70a5c4955a21a3bd074d962783ebd6bbe0
+      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.9.37@sha256:689887dbc804935ddb8ac33254e6c113251a4a23842c70458f219cfa51a11f32
       options: --user 0
       env:
         LIVINGPROOF_TOOLING: '1'
@@ -38,7 +38,7 @@ jobs:
       - run: task setup
         timeout-minutes: 10
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@9134867a005009d3e222af7819d2f437d55e8757 # v2.13.0
+        uses: Living-Proof-Labs/living-proof-labs.github.io@856253386a6bb337bca892f25aa7b76d5c54e6a5 # v2.13.1
         with:
           destination: artifacts/docs-brand.css
       - run: task verify
@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 55
     container:
-      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.9.33@sha256:d0b5adedf1471726f55a6bc3cf0f0b70a5c4955a21a3bd074d962783ebd6bbe0
+      image: ghcr.io/living-proof-labs/livingproof-gazebo:17.9.37@sha256:689887dbc804935ddb8ac33254e6c113251a4a23842c70458f219cfa51a11f32
       options: --user 0
       env:
         LIVINGPROOF_TOOLING: '1'
@@ -155,7 +155,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@9134867a005009d3e222af7819d2f437d55e8757 # v2.13.0
+        uses: Living-Proof-Labs/living-proof-labs.github.io@856253386a6bb337bca892f25aa7b76d5c54e6a5 # v2.13.1
         with:
           destination: artifacts/docs-brand.css
       - name: Verify development container without Docker inside
