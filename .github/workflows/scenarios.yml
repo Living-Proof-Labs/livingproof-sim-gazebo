@@ -369,6 +369,16 @@ jobs:
           output: ${{ runner.temp }}/scenario-report
           image: ${{ steps.report-image.outputs.image }}
 
+      - name: Upload scenario viewer for versioned release reports
+        if: steps.merge.outputs.count != '0'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gazebo-scenario-viewer
+          path: ${{ runner.temp }}/scenario-report
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Require complete lane accounting
         shell: bash
         env:
