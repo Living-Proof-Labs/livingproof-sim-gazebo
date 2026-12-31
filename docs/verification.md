@@ -39,3 +39,17 @@ versions and the 950 MB site size guard. Ordinary release deployments, pull
 request previews, and dispatches on non-release commits preserve the published
 versioned reports directory without mislabeling older runs as tested against
 newer releases.
+
+The first versioned release report published with carry-forward and
+`preserve-previous` enabled is
+[v2.10.0](https://docs.livingprooflabs.com/livingproof-sim-gazebo/reports/2.10.0/index.html)
+(published by unfiltered
+[scenarios run 52985631885](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/52985631885)
+and
+[manual preview run 52988656598](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/52988656598),
+`gazebo-scenario-viewer`: 168,670,963 bytes, `github-pages-1`: 337,713,728 bytes
+including the rolling `/scenarios/` overlay, up from pre-seed
+[Gazebo release run 52983872310](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/52983872310)
+at 1,260,531 bytes). At roughly 169 MB per uncompressed version alongside the
+rolling overlay, the 950 MB guard retains fewer than 10 versions unless a
+follow-up enables `compress-evidence`.
