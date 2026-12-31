@@ -40,16 +40,19 @@ request previews, and dispatches on non-release commits preserve the published
 versioned reports directory without mislabeling older runs as tested against
 newer releases.
 
-The first versioned release report published with carry-forward and
-`preserve-previous` enabled is
-[v2.10.0](https://docs.livingprooflabs.com/livingproof-sim-gazebo/reports/2.10.0/index.html)
-(published by unfiltered
-[scenarios run 52985631885](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/52985631885)
-and
-[manual preview run 52988656598](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/52988656598),
-`gazebo-scenario-viewer`: 168,670,963 bytes, `github-pages-1`: 337,713,728 bytes
-including the rolling `/scenarios/` overlay, up from pre-seed
-[Gazebo release run 52983872310](https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/actions/runs/52983872310)
-at 1,260,531 bytes). At roughly 169 MB per uncompressed version alongside the
-rolling overlay, the 950 MB guard retains fewer than 10 versions unless a
-follow-up enables `compress-evidence`.
+The published
+[v2.10.1 report](https://docs.livingprooflabs.com/livingproof-sim-gazebo/reports/2.10.1/index.html)
+replaced the earlier v2.10.0 report because the two uncompressed reports together
+exceeded the 950 MB site limit. The
+[list of published versions](https://docs.livingprooflabs.com/livingproof-sim-gazebo/reports/)
+shows which reports are currently available.
+
+New versions compress trial data. After the rolling `/scenarios/` overlay and pull
+request previews are added, the publisher checks the combined site against the
+same 950 MB limit. If the combined site is too large, it compresses overlays before pruning older
+unprotected versions. Retained versioned reports remain byte-for-byte unchanged.
+Compression does not change the decoded report content. The publish log names
+every pruned version with the reason and the sizes.
+
+The [report pruning demonstration](report-pruning-demo/index.html) shows the logs
+for retention-count, site-size, and overlay pruning using small fictional reports.
