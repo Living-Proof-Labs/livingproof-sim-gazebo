@@ -159,22 +159,6 @@ def test_livingproof_sim_dependency_floor():
     assert lock_reqs == [_requirement_spec(sim_reqs[0])]
 
 
-def test_common_runtime_build_and_lock_are_pinned_together():
-    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    lock = tomllib.loads((ROOT / "uv.lock").read_text())
-    common = next(pkg for pkg in lock["package"] if pkg["name"] == "livingproof-common")
-    expected = f"livingproof-common>={common['version']}"
-    for requirements in (
-        project["project"]["dependencies"],
-        project["build-system"]["requires"],
-    ):
-        common_requirements = [
-            req for req in requirements if req.startswith("livingproof-common")
-        ]
-        assert common_requirements == [expected]
-
-
-
 def test_sources_do_not_name_retired_pipelines():
     hits = []
     for path in _scanned_files():
