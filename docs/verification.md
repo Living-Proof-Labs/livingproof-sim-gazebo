@@ -25,14 +25,17 @@ is for unavailable version metadata, not the normal untagged Git build.
 
 ## Versioned reports
 
-Default-branch `scenarios.yml` dispatches whose `head_sha` matches the latest
-published release commit publish the assembled Gazebo scenario viewer at
+Default-branch `scenarios.yml` dispatches that succeed (`conclusion == 'success'`)
+and whose `head_sha` matches the latest published release commit publish the
+assembled Gazebo scenario viewer at
 [Reports by version](https://docs.livingprooflabs.com/livingproof-sim-gazebo/reports/),
 with stable per-version links (while retained) at
 `/livingproof-sim-gazebo/reports/<version>/index.html#run=<uuid>` alongside the
-rolling `/livingproof-sim-gazebo/scenarios/` overlay. Earlier versions are
-carried forward from the live site using the default retention limit of 10
-unprotected versions and the 950 MB site size guard. Ordinary release
-deployments, pull request previews, and dispatches on non-release commits
-preserve the published versioned reports directory without mislabeling older
-runs as tested against newer releases.
+rolling `/livingproof-sim-gazebo/scenarios/` overlay. Dispatch an unfiltered
+run on the release commit to publish the complete scenario set; filtered
+dispatches overwrite that version directory. Earlier versions are carried
+forward from the live site using the default retention limit of 10 unprotected
+versions and the 950 MB site size guard. Ordinary release deployments, pull
+request previews, and dispatches on non-release commits preserve the published
+versioned reports directory without mislabeling older runs as tested against
+newer releases.
