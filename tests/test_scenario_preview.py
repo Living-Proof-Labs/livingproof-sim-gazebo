@@ -873,11 +873,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         report_assemble["uses"]
         == "Living-Proof-Labs/report-action@6d6fa9e91196ab461478bd907c1e0307e38fc2c3"
     )
-    report_inputs = dict(report_assemble["with"])
-    reporter_version = report_inputs.pop("reporter-version", "")
-    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", reporter_version)
-    assert tuple(int(x) for x in reporter_version.split(".")) >= (5, 16, 12)
-    assert report_inputs == {
+    assert report_assemble["with"] == {
         "results-dir": "${{ runner.temp }}/gazebo-results-merged",
         "rebuild-index": "true",
         "output": "${{ runner.temp }}/scenario-report",
@@ -1073,6 +1069,30 @@ def test_scenarios_default_image_supports_robot_scenarios_entry_points():
     # 17.8.5 is the first livingproof-gazebo image bundling livingproof.robot_scenarios
     # for g1 (5.2.1), go1 (4.3.0), and t1 (4.2.0).
     assert version >= (17, 8, 5), version
+
+
+def test_scenarios_report_uses_reporter_bundled_in_default_image():
+    wf = _load_yaml(".github/workflows/scenarios.yml")
+    assert wf["env"]["DEFAULT_IMAGE_REF"] == (
+        "ghcr.io/living-proof-labs/livingproof-gazebo:17.9.33"
+        "@sha256:d0b5adedf1471726f55a6bc3cf0f0b70a5c4955a21a3bd074d962783ebd6bbe0"
+    )
+    steps = wf["jobs"]["report"]["steps"]
+    image = next(s for s in steps if s.get("id") == "report-image")
+    assert image["with"]["image-ref"] == "${{ needs.plan.outputs.image_ref }}"
+    assemble = next(
+        s
+        for s in steps
+        if s.get("name") == "Assemble static report from recorded results"
+    )
+    assert assemble["with"]["image"] == "${{ steps.report-image.outputs.image }}"
+    # 17.9.33 carries livingproof-reporter 5.17.0; do not install another reporter.
+    assert "reporter-version" not in assemble["with"]
+    renovate = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
+    assert not any(
+        manager.get("depNameTemplate") == "livingproof-reporter"
+        for manager in renovate.get("customManagers", [])
+    )
 
 
 def test_reconcile_exact_plan_with_one_missing(tmp_path):

@@ -36,7 +36,7 @@ permissions:
 env:
   # Multi-arch (linux/amd64 and linux/arm64) livingproof-gazebo image (>= 17.8.5 ships
   # livingproof.robot_scenarios entry points for g1, go1, and t1).
-  DEFAULT_IMAGE_REF: ghcr.io/living-proof-labs/livingproof-gazebo:17.8.6@sha256:3c04d854bd83d5cf773b109f9f1d56c481345c94ba72ac6f7d83081154c9cb54
+  DEFAULT_IMAGE_REF: ghcr.io/living-proof-labs/livingproof-gazebo:17.9.33@sha256:d0b5adedf1471726f55a6bc3cf0f0b70a5c4955a21a3bd074d962783ebd6bbe0
 
 jobs:
   plan:
@@ -368,8 +368,6 @@ jobs:
           rebuild-index: 'true'
           output: ${{ runner.temp }}/scenario-report
           image: ${{ steps.report-image.outputs.image }}
-          # Install the fixed reporter independently of the cached image (#420).
-          reporter-version: '5.16.12'
 
       - name: Require complete lane accounting
         shell: bash
