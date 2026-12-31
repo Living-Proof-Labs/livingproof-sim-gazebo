@@ -98,7 +98,7 @@ jobs:
 
       - name: Pull the selected livingproof-gazebo image
         id: base-image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@7bbd0777213c7333b5edc29666403b8e17eab721 # v17.9.33
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@3d2d028d9c0c33eba488dcec636a975c88d7c4e2 # v17.9.34
         with:
           step: load-image
           image-ref: ${{ steps.choose-image.outputs.image-ref }}
@@ -190,7 +190,7 @@ jobs:
 
       - name: Pull the selected livingproof-gazebo image
         id: base-image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@7bbd0777213c7333b5edc29666403b8e17eab721 # v17.9.33
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@3d2d028d9c0c33eba488dcec636a975c88d7c4e2 # v17.9.34
         with:
           step: load-image
           image-ref: ${{ needs.plan.outputs.image_ref }}
@@ -199,7 +199,7 @@ jobs:
       # keeps precedence over Ubuntu's python3-protobuf=3.21.12 while exposing gz.math7 and gz.sim8.
       - name: Overlay the Gazebo simulator wheel onto the image
         id: image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@7bbd0777213c7333b5edc29666403b8e17eab721 # v17.9.33
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@3d2d028d9c0c33eba488dcec636a975c88d7c4e2 # v17.9.34
         with:
           step: prepare-image
           base-image: ${{ steps.base-image.outputs.image }}
@@ -216,14 +216,14 @@ jobs:
             /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import ControlledSimulator, load_sim; sim = load_sim('gazebo'); print('protobuf', google.protobuf.__version__); assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(sim).__name__ == 'GazeboSimulator'; assert isinstance(sim, ControlledSimulator)"
 
       - name: Put the image command first on PATH
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@7bbd0777213c7333b5edc29666403b8e17eab721 # v17.9.33
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@3d2d028d9c0c33eba488dcec636a975c88d7c4e2 # v17.9.34
         with:
           step: setup-shim
           image: ${{ steps.image.outputs.image }}
 
       - name: Require gazebo simulator in the prepared image
         id: descriptor
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@7bbd0777213c7333b5edc29666403b8e17eab721 # v17.9.33
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@3d2d028d9c0c33eba488dcec636a975c88d7c4e2 # v17.9.34
         with:
           step: check-image
           image: ${{ steps.image.outputs.image }}
@@ -355,7 +355,7 @@ jobs:
       - name: Pull the selected livingproof-gazebo image for report assembly
         if: steps.merge.outputs.count != '0'
         id: report-image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@7bbd0777213c7333b5edc29666403b8e17eab721 # v17.9.33
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@3d2d028d9c0c33eba488dcec636a975c88d7c4e2 # v17.9.34
         with:
           step: load-image
           image-ref: ${{ needs.plan.outputs.image_ref }}
