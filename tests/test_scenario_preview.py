@@ -871,7 +871,7 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     assert report_assemble["if"] == "steps.merge.outputs.count != '0'"
     assert (
         report_assemble["uses"]
-        == "Living-Proof-Labs/report-action@8bd5b5bf79a805428958d18b1650336489341a07"
+        == "Living-Proof-Labs/report-action@12e58eda1eb62c47336e296b4c6dfa59eed28f59"
     )
     assert report_assemble["with"] == {
         "results-dir": "${{ runner.temp }}/gazebo-results-merged",

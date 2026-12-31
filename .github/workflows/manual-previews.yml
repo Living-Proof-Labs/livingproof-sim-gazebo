@@ -121,33 +121,34 @@ jobs:
 
       - name: Publish versioned release reports
         if: steps.release.outputs.has-release == 'true' && steps.download-report.outcome == 'success'
-        uses: Living-Proof-Labs/report-action@8bd5b5bf79a805428958d18b1650336489341a07 # v1.13.0
+        uses: Living-Proof-Labs/report-action@12e58eda1eb62c47336e296b4c6dfa59eed28f59 # v1.13.1
         with:
           viewer-dir: ${{ runner.temp }}/gazebo-release-viewer
           report-version: ${{ steps.release.outputs.version }}
           previous-site: https://docs.livingprooflabs.com/livingproof-sim-gazebo/
+          compress-trial-data: 'true'
           output: ${{ github.workspace }}/artifacts/manual/reports
           upload-artifact: 'false'
           image: ghcr.io/living-proof-labs/livingproof:17.9.36@sha256:4f11954dba220fd7c687505776359d7bf507995265c1e865d1965ee2182c21a8
-          reporter-version: '5.23.0'
+          reporter-version: '5.24.0'
           results-version: '4.11.3'
 
       - name: Preserve published versioned reports
         if: steps.release.outputs.has-release == 'true' && steps.download-report.outcome != 'success'
-        uses: Living-Proof-Labs/report-action@8bd5b5bf79a805428958d18b1650336489341a07 # v1.13.0
+        uses: Living-Proof-Labs/report-action@12e58eda1eb62c47336e296b4c6dfa59eed28f59 # v1.13.1
         with:
           preserve-previous: 'true'
           previous-site: https://docs.livingprooflabs.com/livingproof-sim-gazebo/
           output: ${{ github.workspace }}/artifacts/manual/reports
           upload-artifact: 'false'
           image: ghcr.io/living-proof-labs/livingproof:17.9.36@sha256:4f11954dba220fd7c687505776359d7bf507995265c1e865d1965ee2182c21a8
-          reporter-version: '5.23.0'
+          reporter-version: '5.24.0'
           results-version: '4.11.3'
 
       - name: Assemble open PR previews and scenario overlay over latest release
         id: assemble
         if: steps.release.outputs.has-release == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@856253386a6bb337bca892f25aa7b76d5c54e6a5 # v2.13.1
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@804a7e16ac458d5003abd7231dd1b29f16463624 # v2.14.0
         with:
           main-dir: artifacts/manual
           preview-workflow: verify.yml
@@ -156,6 +157,9 @@ jobs:
           overlay-subdir: scenarios
           overlay-default-branch: 'true'
           overlay-allow-partial: 'true'
+          size-guard-reporter-version: '5.24.0'
+          max-site-size-mb: '950'
+          size-guard-compress-trial-data: 'true'
           overlay-missing-message: Scenario verification reports are not published for this revision yet. Run the manual scenarios.yml workflow to populate them.
           output-dir: ${{ runner.temp }}/combined-site
           artifact-name: github-pages-${{ github.run_attempt }}
