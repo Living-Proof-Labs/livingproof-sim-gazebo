@@ -63,7 +63,7 @@ def test_versioned_reports_publish_and_preserve_previous() -> None:
             step["with"]["output"] == "${{ github.workspace }}/artifacts/manual/reports"
         )
         assert step["with"]["upload-artifact"] == "false"
-        assert step["with"]["reporter-version"] == "5.24.0"
+        assert step["with"]["reporter-version"] == "5.25.1"
         assert step["with"]["results-version"] == "4.11.3"
     assemble_preview = next(s for s in previews_steps if s.get("id") == "assemble")
     assert assemble_preview["with"]["overlay-subdir"] == "scenarios"
@@ -90,7 +90,7 @@ def test_versioned_reports_publish_and_preserve_previous() -> None:
         == "${{ runner.temp }}/release-manual/reports"
     )
     assert preserve_release["with"]["upload-artifact"] == "false"
-    assert preserve_release["with"]["reporter-version"] == "5.24.0"
+    assert preserve_release["with"]["reporter-version"] == "5.25.1"
     assert preserve_release["with"]["results-version"] == "4.11.3"
     assemble_release = next(
         s for s in release_steps if s.get("name") == "Assemble open PR previews"

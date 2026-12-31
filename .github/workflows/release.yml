@@ -239,14 +239,14 @@ jobs:
           tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
           test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Preserve published versioned reports
-        uses: Living-Proof-Labs/report-action@12e58eda1eb62c47336e296b4c6dfa59eed28f59 # v1.13.1
+        uses: Living-Proof-Labs/report-action@db4e37476ccc4b8ddfa0f73531909c0ff878831f # v1.13.3
         with:
           preserve-previous: 'true'
           previous-site: https://docs.livingprooflabs.com/livingproof-sim-gazebo/
           output: ${{ runner.temp }}/release-manual/reports
           upload-artifact: 'false'
           image: ghcr.io/living-proof-labs/livingproof:17.9.36@sha256:4f11954dba220fd7c687505776359d7bf507995265c1e865d1965ee2182c21a8
-          reporter-version: '5.24.0'
+          reporter-version: '5.25.1'
           results-version: '4.11.3'
       - name: Assemble open PR previews
         uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@804a7e16ac458d5003abd7231dd1b29f16463624 # v2.14.0
@@ -258,7 +258,7 @@ jobs:
           overlay-subdir: scenarios
           overlay-default-branch: 'true'
           overlay-allow-partial: 'true'
-          size-guard-reporter-version: '5.24.0'
+          size-guard-reporter-version: '5.25.1'
           max-site-size-mb: '950'
           size-guard-compress-trial-data: 'true'
           overlay-missing-message: Scenario verification reports are not published for this revision yet. Run the manual scenarios.yml workflow to populate them.

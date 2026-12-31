@@ -49,8 +49,8 @@ shows which reports are currently available.
 
 New versions compress trial data. After the rolling `/scenarios/` overlay and pull
 request previews are added, the publisher checks the combined site against the
-same 950 MB limit. If the combined site is too large, it compresses overlays and,
-if necessary, carried reports before pruning older unprotected versions.
+same 950 MB limit. If the combined site is too large, it compresses overlays before pruning older
+unprotected versions. Retained versioned reports remain byte-for-byte unchanged.
 Compression does not change the decoded report content. The publish log names
 every pruned version with the reason and the sizes.
 
