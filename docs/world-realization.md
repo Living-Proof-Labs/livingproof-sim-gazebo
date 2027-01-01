@@ -36,12 +36,13 @@ be the document's `id` and `content_version`.
 | hallway-open 0.1.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.1.0.gazebo.json` |
 | hallway-open 0.2.0 (`livingproof-world/0.1`) | `realizations/hallway-open-0.2.0.gazebo.json` |
 | hallway-corner 0.3.0 (`livingproof-world/0.3`) | `realizations/hallway-corner-0.3.0.gazebo.json` |
+| hallway-corner 0.4.0 (`livingproof-world/0.3`) | `realizations/hallway-corner-0.4.0.gazebo.json` |
 | Any `livingproof-world/0.4` spec (including `livingproof-worlds` `v2.5.0`: `hallway-open` `0.3.0`–`0.8.0`, `stairs-straight` `0.1.0`, `ramp-ada` `0.1.0`, `ramp-industrial` `0.1.0`, `floor-uneven` `0.1.0`) | `default_realization()` (`DEFAULT_REALIZATION_SETTINGS`) unless overridden by an explicit `*.gazebo.json` |
 
 hallway-open 0.2.0 adds `boundaries`, the region a runner ends a trial at. The
 simulator never ends a trial, so `boundaries` is checked for shape (at least 3
 floor-plane vertices, one edge per vertex, each with a unique non-empty `name`
-and a `kind` of `wall` or `floor-edge`) and builds nothing. A malformed
+and a `kind` of `wall`, `floor-edge` or `finish-line`) and builds nothing. A malformed
 `boundaries` is `UNSUPPORTED`. Geometry and places are unchanged, so both
 versions build the same SDF.
 
