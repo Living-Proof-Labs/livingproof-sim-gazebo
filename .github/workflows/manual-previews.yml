@@ -129,9 +129,7 @@ jobs:
           compress-trial-data: 'true'
           output: ${{ github.workspace }}/artifacts/manual/reports
           upload-artifact: 'false'
-          image: ghcr.io/living-proof-labs/livingproof:17.9.36@sha256:4f11954dba220fd7c687505776359d7bf507995265c1e865d1965ee2182c21a8
-          reporter-version: '5.25.1'
-          results-version: '4.11.3'
+          image: ghcr.io/living-proof-labs/livingproof:17.9.38@sha256:aa55fafd0a217513e0d0e2b043611c279a13d8b15f6c41deebf5c7069b00e36d
 
       - name: Preserve published versioned reports
         if: steps.release.outputs.has-release == 'true' && steps.download-report.outcome != 'success'
@@ -141,9 +139,7 @@ jobs:
           previous-site: https://docs.livingprooflabs.com/livingproof-sim-gazebo/
           output: ${{ github.workspace }}/artifacts/manual/reports
           upload-artifact: 'false'
-          image: ghcr.io/living-proof-labs/livingproof:17.9.36@sha256:4f11954dba220fd7c687505776359d7bf507995265c1e865d1965ee2182c21a8
-          reporter-version: '5.25.1'
-          results-version: '4.11.3'
+          image: ghcr.io/living-proof-labs/livingproof:17.9.38@sha256:aa55fafd0a217513e0d0e2b043611c279a13d8b15f6c41deebf5c7069b00e36d
 
       - name: Assemble open PR previews and scenario overlay over latest release
         id: assemble
