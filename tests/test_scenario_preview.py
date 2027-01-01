@@ -910,9 +910,14 @@ def _eval_manual_previews_if(
     path: str,
     event: str,
     conclusion: str,
+    check_result: str = "skipped",
+    publish: str = "",
 ) -> bool:
     py_expr = (
-        expr.replace("&&", " and ")
+        expr.replace("!cancelled()", "True")
+        .replace("needs.check-cancelled-overlay.result", repr(check_result))
+        .replace("needs.check-cancelled-overlay.outputs.publish", repr(publish))
+        .replace("&&", " and ")
         .replace("||", " or ")
         .replace("github.event.workflow_run.head_repository.full_name", repr(head_repo))
         .replace("github.event.workflow_run.path", repr(path))
@@ -1055,6 +1060,157 @@ def test_manual_previews_verify_and_release_use_the_same_pinned_overlay_action()
     assert rel_assemble["with"]["overlay-default-branch"] == "true"
     assert rel_assemble["with"]["overlay-allow-partial"] == "true"
     assert rel_assemble["with"]["overlay-missing-message"] == missing_message
+
+
+@pytest.mark.parametrize(
+    ("conclusion", "artifacts", "expected"),
+    [
+        ("success", [], True),
+        ("failure", [], True),
+        (
+            "cancelled",
+            [
+                {
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "workflow_run": {"id": 55},
+                }
+            ],
+            True,
+        ),
+        ("cancelled", [], False),
+        (
+            "cancelled",
+            [
+                {
+                    "name": "pr-preview-reports",
+                    "expired": True,
+                    "workflow_run": {"id": 55},
+                }
+            ],
+            False,
+        ),
+        (
+            "cancelled",
+            [
+                {
+                    "name": "gazebo-scenario-viewer",
+                    "expired": False,
+                    "workflow_run": {"id": 55},
+                }
+            ],
+            False,
+        ),
+        (
+            "cancelled",
+            [
+                {
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "workflow_run": {"id": 54},
+                }
+            ],
+            False,
+        ),
+        (
+            "timed_out",
+            [
+                {
+                    "name": "pr-preview-reports",
+                    "expired": False,
+                    "workflow_run": {"id": 55},
+                }
+            ],
+            False,
+        ),
+        ("skipped", [], False),
+    ],
+)
+def test_preview_decision_for_cancelled_runs_requires_partial_overlay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    conclusion: str,
+    artifacts: list[dict],
+    expected: bool,
+) -> None:
+    repo = "Living-Proof-Labs/livingproof-sim-gazebo"
+    calls: list[str] = []
+
+    def get_json(url: str) -> dict:
+        calls.append(url)
+        assert f"/repos/{repo}/actions/runs/55/artifacts?name=pr-preview-reports" in url
+        return {"artifacts": artifacts}
+
+    monkeypatch.setattr(sp, "make_client", lambda token: (get_json, lambda url: b""))
+    jobs = _load_yaml(".github/workflows/manual-previews.yml")["jobs"]
+    values = {
+        "head_repo": repo,
+        "path": ".github/workflows/scenarios.yml",
+        "event": "workflow_dispatch",
+        "conclusion": conclusion,
+    }
+    check_result = "skipped"
+    publish = ""
+    gate = jobs.get("check-cancelled-overlay")
+    if gate is not None:
+        assert jobs["publish-previews"]["needs"] == "check-cancelled-overlay"
+        if _eval_manual_previews_if(gate["if"], repo=repo, **values):
+            output = tmp_path / "output"
+            assert (
+                sp.main(
+                    [
+                        "preview-decision",
+                        "--repo",
+                        repo,
+                        "--run-id",
+                        "55",
+                        "--conclusion",
+                        conclusion,
+                        "--github-output",
+                        str(output),
+                    ]
+                )
+                == 0
+            )
+            check_result = "success"
+            publish = dict(
+                line.split("=", 1) for line in output.read_text().splitlines()
+            )["publish"]
+    assert bool(calls) == (conclusion == "cancelled")
+    assert (
+        sp.should_publish_scenario_preview(repo, "55", conclusion, get_json) is expected
+    )
+    assert (
+        _eval_manual_previews_if(
+            jobs["publish-previews"]["if"],
+            repo=repo,
+            check_result=check_result,
+            publish=publish,
+            **values,
+        )
+        is expected
+    )
+    if conclusion == "cancelled":
+        fork = {**values, "head_repo": "fork/repo"}
+        if gate is not None:
+            assert not _eval_manual_previews_if(gate["if"], repo=repo, **fork)
+        assert not _eval_manual_previews_if(
+            jobs["publish-previews"]["if"],
+            repo=repo,
+            check_result="success",
+            publish="true",
+            **fork,
+        )
+
+
+def test_preview_decision_does_not_publish_when_artifact_lookup_fails() -> None:
+    def get_json(url: str) -> dict:
+        raise sp.ScenarioPreviewError("artifact lookup failed")
+
+    with pytest.raises(sp.ScenarioPreviewError, match="artifact lookup failed"):
+        sp.should_publish_scenario_preview(
+            "Living-Proof-Labs/livingproof-sim-gazebo", "55", "cancelled", get_json
+        )
 
 
 def test_scenarios_default_image_supports_robot_scenarios_entry_points():

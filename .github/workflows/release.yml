@@ -247,7 +247,7 @@ jobs:
           upload-artifact: 'false'
           image: ghcr.io/living-proof-labs/livingproof:17.9.39@sha256:b121121f1bec7bff111e8ca6fe28f76e4da9f4f77b2090c8d7a12212b8200de3
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@e598840887dbfa37acac9847efea57172f0b4c72 # v2.14.3
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@9ec927982199e18a75d35d9b7a2ae49053577095 # v2.14.6
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -256,6 +256,7 @@ jobs:
           overlay-subdir: scenarios
           overlay-default-branch: 'true'
           overlay-allow-partial: 'true'
+          overlay-allow-cancelled: 'true'
           size-guard-reporter-version: '5.25.1'
           max-site-size-mb: '950'
           size-guard-compress-trial-data: 'true'

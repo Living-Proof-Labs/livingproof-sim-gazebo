@@ -13,8 +13,49 @@ permissions:
   contents: read
 
 jobs:
-  publish-previews:
+  check-cancelled-overlay:
+    name: Check cancelled run for partial overlay
     if: >-
+      github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.path == '.github/workflows/scenarios.yml' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      publish: ${{ steps.decision.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12.16'
+
+      - name: Decide whether to publish cancelled scenario preview
+        id: decision
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -euo pipefail
+          python3 tools/scenario_preview.py preview-decision \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$RUN_ID" \
+            --conclusion "$CONCLUSION" \
+            --github-output "$GITHUB_OUTPUT"
+
+  publish-previews:
+    needs: check-cancelled-overlay
+    if: >-
+      !cancelled() &&
       github.repository == 'Living-Proof-Labs/livingproof-sim-gazebo' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       ((github.event.workflow_run.path == '.github/workflows/verify.yml' &&
@@ -22,7 +63,10 @@ jobs:
        (github.event.workflow_run.path == '.github/workflows/scenarios.yml' &&
         github.event.workflow_run.event == 'workflow_dispatch' &&
         (github.event.workflow_run.conclusion == 'success' ||
-         github.event.workflow_run.conclusion == 'failure')))
+         github.event.workflow_run.conclusion == 'failure' ||
+         (github.event.workflow_run.conclusion == 'cancelled' &&
+          needs.check-cancelled-overlay.result == 'success' &&
+          needs.check-cancelled-overlay.outputs.publish == 'true'))))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -144,7 +188,7 @@ jobs:
       - name: Assemble open PR previews and scenario overlay over latest release
         id: assemble
         if: steps.release.outputs.has-release == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@e598840887dbfa37acac9847efea57172f0b4c72 # v2.14.3
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@9ec927982199e18a75d35d9b7a2ae49053577095 # v2.14.6
         with:
           main-dir: artifacts/manual
           preview-workflow: verify.yml
@@ -153,6 +197,7 @@ jobs:
           overlay-subdir: scenarios
           overlay-default-branch: 'true'
           overlay-allow-partial: 'true'
+          overlay-allow-cancelled: 'true'
           size-guard-reporter-version: '5.25.1'
           max-site-size-mb: '950'
           size-guard-compress-trial-data: 'true'
