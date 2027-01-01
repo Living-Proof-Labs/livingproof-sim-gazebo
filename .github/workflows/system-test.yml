@@ -123,7 +123,7 @@ jobs:
 
       - name: Run verify-action with the gazebo simulator and robot
         id: verify
-        uses: Living-Proof-Labs/verify-action@b4c650de20f615e566fa9422fb3e15a0e525d59a # v2.0.29
+        uses: Living-Proof-Labs/verify-action@9d66f8aa627b06c34231fdcc9626b6608f4884df # v2.0.30
         with:
           commit: ${{ github.event.pull_request.head.sha || github.sha }}
           config: system-test/config.json
@@ -136,7 +136,7 @@ jobs:
       - name: Save the verification results
         id: results
         if: ${{ !cancelled() && steps.verify.outputs.run_id != '' }}
-        uses: Living-Proof-Labs/livingproof-results-github-actions@a9ce24f5ecc2ee7902aaf9cc8b2f444235ecd23b # v4.8.18
+        uses: Living-Proof-Labs/livingproof-results-github-actions@878794caacbdb861f4720c16455a4a349e17c54f # v4.9.0
         with:
           source: ${{ runner.temp }}/livingproof-results
           run-id: ${{ steps.verify.outputs.run_id }}
@@ -145,7 +145,7 @@ jobs:
       - name: Assemble and upload the single Gazebo system-test report
         id: report
         if: ${{ !cancelled() && steps.results.outputs.artifact-id != '' }}
-        uses: Living-Proof-Labs/report-action@db4e37476ccc4b8ddfa0f73531909c0ff878831f # v1.13.3
+        uses: Living-Proof-Labs/report-action@cbcce6008aefadd93dd467b5d13ced9c967aaf75 # v1.14.0
         with:
           target: ${{ github.repository }}#${{ steps.results.outputs.artifact-id }}
           output: ${{ runner.temp }}/livingproof-report

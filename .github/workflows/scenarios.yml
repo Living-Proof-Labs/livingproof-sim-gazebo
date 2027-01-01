@@ -285,7 +285,7 @@ jobs:
       - name: Run verify-action with the gazebo simulator
         id: verify
         continue-on-error: true
-        uses: Living-Proof-Labs/verify-action@b4c650de20f615e566fa9422fb3e15a0e525d59a # v2.0.29
+        uses: Living-Proof-Labs/verify-action@9d66f8aa627b06c34231fdcc9626b6608f4884df # v2.0.30
         with:
           config: ${{ runner.temp }}/scenario-config/${{ matrix.robot }}-${{ matrix.scenario }}.json
           evaluators: system-test/evaluator.json scenarios/scenario-evaluator.json
@@ -393,7 +393,7 @@ jobs:
 
       - name: Assemble static report from recorded results
         if: steps.merge.outputs.count != '0'
-        uses: Living-Proof-Labs/report-action@db4e37476ccc4b8ddfa0f73531909c0ff878831f # v1.13.3
+        uses: Living-Proof-Labs/report-action@cbcce6008aefadd93dd467b5d13ced9c967aaf75 # v1.14.0
         with:
           results-dir: ${{ runner.temp }}/gazebo-results-merged
           rebuild-index: 'true'
