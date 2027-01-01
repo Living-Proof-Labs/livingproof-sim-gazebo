@@ -301,6 +301,50 @@ def select_lanes(
     return lanes
 
 
+def apply_lane_timeout(
+    lanes: list[dict[str, Any]],
+    *,
+    event_name: str,
+    timeout: str = "",
+    lane: str = "",
+) -> list[dict[str, Any]]:
+    """Lower one selected lane's job timeout for a manual dispatch only."""
+    result = [dict(entry) for entry in lanes]
+    if event_name != "workflow_dispatch":
+        return result
+    timeout = timeout.strip()
+    lane = lane.strip()
+    if not timeout and not lane:
+        return result
+    if not timeout or not lane:
+        raise ScenarioPreviewError(
+            "Set both lane-timeout-minutes and lane-timeout-lane, or leave both blank."
+        )
+    if not POS_INT_RE.fullmatch(timeout):
+        raise ScenarioPreviewError(
+            "lane-timeout-minutes must be a positive whole number of minutes."
+        )
+    minutes = int(timeout)
+    for entry in result:
+        if f"{entry['robot']}/{entry['scenario']}" != lane:
+            continue
+        default = (
+            45
+            if entry["robot"] == "g1"
+            and entry["scenario"].startswith(("walk-ramp-", "hold-ramp-"))
+            else 30
+        )
+        if minutes > default:
+            raise ScenarioPreviewError(
+                f"lane-timeout-minutes cannot exceed the default {default} minutes for {lane}."
+            )
+        entry["timeout_minutes"] = minutes
+        return result
+    raise ScenarioPreviewError(
+        f"lane-timeout-lane {lane!r} is not one of the selected lanes. Use robot/scenario."
+    )
+
+
 def prepare_gazebo_config(
     robot: str, scenario_id: str, config: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -1568,6 +1612,16 @@ def main(argv: list[str] | None = None) -> int:
     select_cmd.add_argument("--scenario", default="")
     select_cmd.add_argument("--github-output", type=Path, default=None)
 
+    timeout_cmd = sub.add_parser(
+        "lane-timeout",
+        help="Build the lane matrix with an optional manual timeout override",
+    )
+    timeout_cmd.add_argument("--lanes", required=True)
+    timeout_cmd.add_argument("--event-name", required=True)
+    timeout_cmd.add_argument("--timeout", default="")
+    timeout_cmd.add_argument("--lane", default="")
+    timeout_cmd.add_argument("--github-output", type=Path, default=None)
+
     write_cmd = sub.add_parser(
         "write-config", help="Export one packaged robot scenario config to JSON"
     )
@@ -1639,6 +1693,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "select-lanes":
             lanes = select_lanes(args.robot, args.scenario)
             _write_github_output(args.github_output, {"lanes": json.dumps(lanes)})
+            return 0
+
+        if args.command == "lane-timeout":
+            matrix = apply_lane_timeout(
+                json.loads(args.lanes),
+                event_name=args.event_name,
+                timeout=args.timeout,
+                lane=args.lane,
+            )
+            _write_github_output(args.github_output, {"matrix": json.dumps(matrix)})
             return 0
 
         if args.command == "write-config":

@@ -6,8 +6,10 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import re
 import stat
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -790,6 +792,140 @@ def test_render_validates_https_run_urls():
     )
 
 
+@pytest.mark.parametrize(
+    ("event", "timeout", "lane", "expected"),
+    [
+        ("workflow_dispatch", "", "", [45, 45, 30, 30]),
+        ("workflow_dispatch", "1", "g1/walk-ramp-ada-incline", [1, 45, 30, 30]),
+        ("workflow_dispatch", "2", "go1/walk-hallway", [45, 45, 2, 30]),
+        ("push", "1", "g1/walk-ramp-ada-incline", [45, 45, 30, 30]),
+        ("pull_request", "1", "g1/walk-ramp-ada-incline", [45, 45, 30, 30]),
+        ("schedule", "1", "g1/walk-ramp-ada-incline", [45, 45, 30, 30]),
+    ],
+)
+def test_manual_lane_timeout_changes_only_selected_lane(
+    tmp_path: Path, event: str, timeout: str, lane: str, expected: list[int]
+) -> None:
+    wf = _load_yaml(".github/workflows/scenarios.yml")
+    inputs = _events(wf)["workflow_dispatch"]["inputs"]
+    assert inputs["lane-timeout-minutes"]["default"] == ""
+    assert inputs["lane-timeout-lane"]["default"] == ""
+    lanes = [
+        {"robot": "g1", "scenario": "walk-ramp-ada-incline", "world": "ramp"},
+        {"robot": "g1", "scenario": "hold-ramp-industrial-slope", "world": "ramp"},
+        {"robot": "go1", "scenario": "walk-hallway", "world": "hallway"},
+        {"robot": "t1", "scenario": "walk-ramp-ada-incline", "world": "ramp"},
+    ]
+
+    def evaluate(expression: str, values: dict) -> object:
+        for name in sorted(values, key=len, reverse=True):
+            expression = expression.replace(name, repr(values[name]))
+        expression = (
+            expression.strip()[3:-2]
+            .replace("&&", " and ")
+            .replace("||", " or ")
+            .replace("fromJSON", "from_json")
+        )
+        return eval(
+            expression,
+            {
+                "__builtins__": {},
+                "from_json": json.loads,
+                "startsWith": lambda value, prefix: value.startswith(prefix),
+            },
+        )
+
+    plan = wf["jobs"]["plan"]
+    steps = [s for s in plan["steps"] if s.get("id") == "lane-timeout"]
+    matrix_output = ""
+    if steps:
+        step = steps[0]
+        if evaluate(
+            step["if"],
+            {
+                "github.event_name": event,
+                "inputs['lane-timeout-minutes']": timeout,
+                "inputs['lane-timeout-lane']": lane,
+            },
+        ):
+            output = tmp_path / "output"
+            env = {
+                **os.environ,
+                "LANES": json.dumps(lanes),
+                "LANE_TIMEOUT_MINUTES": timeout,
+                "LANE_TIMEOUT_LANE": lane,
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_OUTPUT": str(output),
+            }
+            subprocess.run(
+                ["bash", "-c", step["run"]],
+                cwd=ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            matrix_output = dict(
+                line.split("=", 1) for line in output.read_text().splitlines()
+            )["matrix"]
+
+    verify = wf["jobs"]["verify"]
+    matrix = evaluate(
+        verify["strategy"]["matrix"]["include"],
+        {
+            "needs.plan.outputs.matrix": matrix_output,
+            "needs.plan.outputs.lanes": json.dumps(lanes),
+        },
+    )
+    assert isinstance(matrix, list)
+    actual = [
+        evaluate(
+            verify["timeout-minutes"],
+            {
+                "github.event_name": event,
+                "matrix.timeout_minutes": entry.get("timeout_minutes"),
+                "matrix.robot": entry["robot"],
+                "matrix.scenario": entry["scenario"],
+            },
+        )
+        for entry in matrix
+    ]
+    assert actual == expected
+    assert [
+        {key: value for key, value in entry.items() if key != "timeout_minutes"}
+        for entry in matrix
+    ] == lanes
+    assert plan["outputs"]["lanes"] == "${{ steps.select.outputs.lanes }}"
+    assert (
+        sp.apply_lane_timeout(lanes, event_name=event, timeout=timeout, lane=lane)
+        == matrix
+    )
+
+
+@pytest.mark.parametrize(
+    ("timeout", "lane"),
+    [
+        ("1", ""),
+        ("", "g1/walk-ramp-ada-incline"),
+        ("0", "g1/walk-ramp-ada-incline"),
+        ("-1", "g1/walk-ramp-ada-incline"),
+        ("1.5", "g1/walk-ramp-ada-incline"),
+        ("46", "g1/walk-ramp-ada-incline"),
+        ("31", "go1/walk-hallway"),
+        ("1", "t1/walk-hallway"),
+    ],
+)
+def test_manual_lane_timeout_rejects_invalid_overrides(timeout: str, lane: str) -> None:
+    lanes = [
+        {"robot": "g1", "scenario": "walk-ramp-ada-incline", "world": "ramp"},
+        {"robot": "go1", "scenario": "walk-hallway", "world": "hallway"},
+    ]
+    with pytest.raises(sp.ScenarioPreviewError):
+        sp.apply_lane_timeout(
+            lanes, event_name="workflow_dispatch", timeout=timeout, lane=lane
+        )
+
+
 def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     text = (ROOT / ".github" / "workflows" / "scenarios.yml").read_text(
         encoding="utf-8"
@@ -804,6 +940,8 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
         "robot",
         "scenario",
         "image-ref",
+        "lane-timeout-minutes",
+        "lane-timeout-lane",
     }
     assert wf["permissions"] == {"contents": "read"}
     for job_name in ("plan", "verify"):
@@ -832,11 +970,6 @@ def test_scenarios_workflow_is_manual_pinned_and_uses_gazebo():
     )
     assert "--match 'v[0-9]*.[0-9]*.[0-9]*'" in wheel_step["run"]
     assert verify["strategy"]["fail-fast"] is False
-    assert verify["timeout-minutes"] == (
-        "${{ matrix.robot == 'g1' && "
-        "(startsWith(matrix.scenario, 'walk-ramp-') || "
-        "startsWith(matrix.scenario, 'hold-ramp-')) && 45 || 30 }}"
-    )
     overlay_step = next(s for s in verify["steps"] if s.get("id") == "image")
     assert overlay_step["with"]["env"].strip() == (
         "LIVINGPROOF_IMAGE_REF=${{ steps.base-image.outputs.image }}"

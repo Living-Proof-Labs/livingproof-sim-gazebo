@@ -26,6 +26,17 @@ on:
         type: string
         default: ''
 
+      lane-timeout-minutes:
+        description: Optional lower job timeout in minutes for lane-timeout-lane in this run only (leave blank for defaults)
+        required: false
+        type: string
+        default: ''
+      lane-timeout-lane:
+        description: Lane to apply lane-timeout-minutes to, as robot/scenario (for example g1/walk-ramp-ada-incline)
+        required: false
+        type: string
+        default: ''
+
 concurrency:
   group: gazebo-scenarios-${{ github.ref }}
   cancel-in-progress: false
@@ -48,6 +59,7 @@ jobs:
     outputs:
       lanes: ${{ steps.select.outputs.lanes }}
       lane_count: ${{ steps.select.outputs.lane_count }}
+      matrix: ${{ steps.lane-timeout.outputs.matrix }}
       source_sha: ${{ steps.source.outputs.sha }}
       image_ref: ${{ steps.choose-image.outputs.image-ref }}
       pr_number: ${{ steps.pr.outputs.pr_number }}
@@ -134,6 +146,25 @@ jobs:
           echo "lane_count=$count" >> "$GITHUB_OUTPUT"
           echo "Selected $count lane(s): $lanes_json"
 
+      - name: Set optional lane timeout for this manual run
+        id: lane-timeout
+        if: >-
+          ${{ github.event_name == 'workflow_dispatch' &&
+          (inputs['lane-timeout-minutes'] != '' || inputs['lane-timeout-lane'] != '') }}
+        shell: bash
+        env:
+          LANES: ${{ steps.select.outputs.lanes }}
+          LANE_TIMEOUT_MINUTES: ${{ inputs['lane-timeout-minutes'] }}
+          LANE_TIMEOUT_LANE: ${{ inputs['lane-timeout-lane'] }}
+        run: |
+          set -euo pipefail
+          python3 tools/scenario_preview.py lane-timeout \
+            --lanes="$LANES" \
+            --event-name="$GITHUB_EVENT_NAME" \
+            --timeout="$LANE_TIMEOUT_MINUTES" \
+            --lane="$LANE_TIMEOUT_LANE" \
+            --github-output "$GITHUB_OUTPUT"
+
       - name: Look up open same-repository PR for preview link
         id: pr
         shell: bash
@@ -153,13 +184,13 @@ jobs:
     runs-on: ubuntu-24.04
     # G1 ramp lanes have recorded runs taking over 28 minutes inside verify alone.
     # Give only these lanes additional runner headroom; scenario limits remain unchanged.
-    timeout-minutes: ${{ matrix.robot == 'g1' && (startsWith(matrix.scenario, 'walk-ramp-') || startsWith(matrix.scenario, 'hold-ramp-')) && 45 || 30 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && matrix.timeout_minutes || matrix.robot == 'g1' && (startsWith(matrix.scenario, 'walk-ramp-') || startsWith(matrix.scenario, 'hold-ramp-')) && 45 || 30 }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.lanes) }}
+        include: ${{ fromJSON(needs.plan.outputs.matrix || needs.plan.outputs.lanes) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
