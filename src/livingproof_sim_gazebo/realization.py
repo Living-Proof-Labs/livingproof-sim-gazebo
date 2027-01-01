@@ -111,7 +111,7 @@ WORLD_04_DIMENSIONS_KEYS = {
     "wall_thickness",
     "floor_thickness",
 }
-BOUNDARY_KINDS = ("wall", "floor-edge")
+BOUNDARY_KINDS = ("wall", "floor-edge", "finish-line")
 ROLE_COLOURS = {
     "floor": "0.80 0.82 0.85 1",
     "wall": "0.45 0.50 0.58 0.45",

@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Supported corner finish lines build the extended floor without adding obstacles."""
+
+import copy
+import hashlib
+import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from livingproof_sim_gazebo import realization
+
+
+def _old():
+    path = Path(__file__).parent / "fixtures/worlds/hallway-corner/0.3.0/world.json"
+    return json.loads(path.read_text())
+
+
+def _new():
+    document = _old()
+    document["content_version"] = "0.4.0"
+    document["specification"]["document_revision"] = "0.6.0"
+    document["specification"]["world_contract_revision"] = "0.6.0"
+    geometry = {item["name"]: item for item in document["geometry"]}
+    west, north = geometry["floor-first"], geometry["floor-second"]
+    west["centre"][0] -= 0.5
+    west["size"][0] += 1.0
+    north["centre"][1] += 0.5
+    north["size"][1] += 1.0
+    for edge in document["boundaries"]["edges"]:
+        if edge["name"] in {"end-west", "end-north"}:
+            edge["kind"] = "finish-line"
+    return document
+
+
+def _translate(document):
+    digest = hashlib.sha256(json.dumps(document).encode()).hexdigest()
+    return ET.fromstring(
+        realization.translate(
+            document,
+            sha256=digest,
+            world_id=document["id"],
+            content_version=document["content_version"],
+        )
+    )
+
+
+def _collision_extent(root, name, axis):
+    model = next(m for m in root.findall("./world/model") if m.attrib["name"] == name)
+    collision = model.find("./link/collision")
+    assert collision is not None
+    size = [float(x) for x in collision.findtext("./geometry/box/size").split()]
+    position = [float(x) for x in model.findtext("pose", "0 0 0 0 0 0").split()]
+    local = [float(x) for x in collision.findtext("pose", "0 0 0 0 0 0").split()]
+    centre = position[axis] + local[axis]
+    return centre - size[axis] / 2, centre + size[axis] / 2
+
+
+def test_extended_corner_supports_both_finish_lines():
+    old = _translate(_old())
+    new = _translate(_new())
+
+    assert _collision_extent(old, "floor-first", 0)[0] == pytest.approx(-3.0)
+    assert _collision_extent(old, "floor-second", 1)[1] == pytest.approx(3.0)
+    assert _collision_extent(new, "floor-first", 0)[0] == pytest.approx(-4.0)
+    assert _collision_extent(new, "floor-second", 1)[1] == pytest.approx(4.0)
+
+    def walls(root):
+        return {
+            m.attrib["name"]: ET.tostring(m)
+            for m in root.findall("./world/model")
+            if m.attrib["name"].startswith("wall-")
+        }
+
+    assert walls(new) == walls(old)
+    assert {m.attrib["name"] for m in new.findall("./world/model")} == {
+        m.attrib["name"] for m in old.findall("./world/model")
+    }
+    assert ET.tostring(new.find("./world/physics")) == ET.tostring(
+        old.find("./world/physics")
+    )
+
+
+@pytest.mark.parametrize("version", ["old", "new"])
+def test_finish_line_is_metadata_and_unknown_boundaries_are_rejected(version):
+    document = _old() if version == "old" else _new()
+    marked = copy.deepcopy(document)
+    baseline = copy.deepcopy(document)
+    for edge in marked["boundaries"]["edges"]:
+        if edge["name"] in {"end-west", "end-north"}:
+            edge["kind"] = "finish-line"
+    for edge in baseline["boundaries"]["edges"]:
+        if edge["name"] in {"end-west", "end-north"}:
+            edge["kind"] = "floor-edge"
+
+    def geometry(root):
+        return [
+            (m.attrib["name"], [ET.tostring(c) for c in m.findall("./link/collision")])
+            for m in root.findall("./world/model")
+        ]
+
+    assert geometry(_translate(marked)) == geometry(_translate(baseline))
+
+    marked["boundaries"]["edges"][2]["kind"] = "unknown-boundary"
+    with pytest.raises(realization.Unsupported):
+        _translate(marked)
