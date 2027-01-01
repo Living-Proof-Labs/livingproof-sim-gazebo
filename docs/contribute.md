@@ -46,7 +46,7 @@ packages and uploads `pr-preview-site` (`pr-preview.tar`). Manual, non-blocking 
 scenario runs (`scenarios.yml`, `workflow_dispatch` only) execute packaged Unitree G1,
 Unitree Go1, and Booster T1 scenarios with `sim: gazebo` and upload `pr-preview-reports`.
 `manual-previews.yml` listens to completed `verify.yml` `pull_request` runs and
-completed (`success` or `failure`, never `cancelled` or `timed_out`) `scenarios.yml`
+completed (`success` or `failure`, or `cancelled` when that run has an unexpired `pr-preview-reports` artifact; never `timed_out`) `scenarios.yml`
 `workflow_dispatch` runs from the same repository, checks out and builds the latest
 published release manual as the root site, and overlays open pull request previews at
 `pr/<number>/`, matching pull request scenario reports at `pr/<number>/scenarios/`

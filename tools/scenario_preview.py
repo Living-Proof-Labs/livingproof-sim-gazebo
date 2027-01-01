@@ -339,6 +339,39 @@ def _paginate(
     raise ScenarioPreviewError(f"Too many pages returned from {url}.")
 
 
+def should_publish_scenario_preview(
+    repo: str,
+    run_id: str,
+    conclusion: str,
+    get_json: Callable[[str], Any],
+) -> bool:
+    """Publish successful or failed scenario runs, and cancelled runs with an overlay."""
+    if conclusion in {"success", "failure"}:
+        return True
+    if conclusion != "cancelled":
+        return False
+    if not POS_INT_RE.fullmatch(run_id):
+        raise ScenarioPreviewError(f"Invalid workflow run ID {run_id!r}.")
+    artifacts = _paginate(
+        get_json,
+        f"{API}/repos/{repo}/actions/runs/{run_id}/artifacts?name=pr-preview-reports",
+        "artifacts",
+    )
+    for artifact in artifacts:
+        if not isinstance(artifact, Mapping):
+            continue
+        if (
+            artifact.get("name") != "pr-preview-reports"
+            or artifact.get("expired") is not False
+        ):
+            continue
+        workflow_run = artifact.get("workflow_run")
+        if isinstance(workflow_run, Mapping) and str(workflow_run.get("id")) != run_id:
+            continue
+        return True
+    return False
+
+
 def find_open_pr_number(
     repo: str, head_sha: str, get_json: Callable[[str], Any]
 ) -> int | None:
@@ -1561,6 +1594,19 @@ def main(argv: list[str] | None = None) -> int:
     pr_cmd.add_argument("--head-sha", required=True)
     pr_cmd.add_argument("--github-output", type=Path, default=None)
 
+    decision_cmd = sub.add_parser(
+        "preview-decision",
+        help="Decide whether a completed scenario run should publish a preview",
+    )
+    decision_cmd.add_argument("--repo", required=True)
+    decision_cmd.add_argument("--run-id", required=True)
+    decision_cmd.add_argument(
+        "--conclusion",
+        default=None,
+        help="Workflow conclusion; read from the run when omitted",
+    )
+    decision_cmd.add_argument("--github-output", type=Path, default=None)
+
     merge_cmd = sub.add_parser("merge-results", help="Merge per-lane runs/ folders")
     merge_cmd.add_argument("--raw-dir", type=Path, required=True)
     merge_cmd.add_argument("--merged-dir", type=Path, required=True)
@@ -1643,6 +1689,28 @@ def main(argv: list[str] | None = None) -> int:
                         file=sys.stderr,
                     )
             _write_github_output(args.github_output, {"pr_number": pr_number})
+            return 0
+
+        if args.command == "preview-decision":
+            token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
+            get_json, _ = make_client(token)
+            conclusion = args.conclusion
+            if conclusion is None:
+                if not POS_INT_RE.fullmatch(args.run_id):
+                    raise ScenarioPreviewError(
+                        f"Invalid workflow run ID {args.run_id!r}."
+                    )
+                run = get_json(f"{API}/repos/{args.repo}/actions/runs/{args.run_id}")
+                conclusion = str(run.get("conclusion") or "")
+            publish = should_publish_scenario_preview(
+                args.repo, args.run_id, conclusion, get_json
+            )
+            value = "true" if publish else "false"
+            _write_github_output(args.github_output, {"publish": value})
+            if args.github_output is not None:
+                print(
+                    f"Scenario run {args.run_id} ({conclusion}): publish preview = {value}."
+                )
             return 0
 
         if args.command == "merge-results":
