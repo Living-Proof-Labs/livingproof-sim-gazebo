@@ -84,7 +84,7 @@ jobs:
           path: dist/
           retention-days: 14
       - name: Publish and verify the tested release assets
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@3bc9d0680b766ca4dcf22a4394c5b06e2d382523 # v10.0.69
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@92c35784402a5c025c1e0c9686d3013629bfc316 # v10.0.70
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           asset-policy: strict
@@ -128,7 +128,7 @@ jobs:
       - run: task setup
         timeout-minutes: 25
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@26b79d9301517f9a047a3029e3ef38a2f06c9245 # v2.14.2
+        uses: Living-Proof-Labs/living-proof-labs.github.io@e598840887dbfa37acac9847efea57172f0b4c72 # v2.14.3
         with:
           destination: artifacts/docs-brand.css
       - run: task docs -- --release artifacts/manual-release.json
@@ -249,7 +249,7 @@ jobs:
           reporter-version: '5.25.1'
           results-version: '4.11.3'
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@26b79d9301517f9a047a3029e3ef38a2f06c9245 # v2.14.2
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@e598840887dbfa37acac9847efea57172f0b4c72 # v2.14.3
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -305,6 +305,6 @@ jobs:
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@26b79d9301517f9a047a3029e3ef38a2f06c9245 # v2.14.2
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@e598840887dbfa37acac9847efea57172f0b4c72 # v2.14.3
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
