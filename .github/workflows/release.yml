@@ -27,7 +27,7 @@ jobs:
       github.event.workflow_run.head_sha == github.sha
     permissions:
       contents: write
-    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@152d2cbde41acbd49cb4469a2830e9db57a64bf7 # v1.5.38
+    uses: Living-Proof-Labs/release-action/.github/workflows/semantic-release.yml@dda765ceae1c638c816b567e04368553ae97025e # v1.5.40
     with:
       draft-release: true
   assemble:
@@ -84,7 +84,7 @@ jobs:
           path: dist/
           retention-days: 14
       - name: Publish and verify the tested release assets
-        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@f932f0e1ec59336231c1f64815eaf4db9daf884f # v10.0.71
+        uses: Living-Proof-Labs/collaboration-guidelines/.github/actions/publish-draft-release@3c430d7afe9214eea5fe1cd062aa2827b322af2f # v10.0.73
         with:
           tag: ${{ needs.release.outputs.git-tag }}
           asset-policy: strict
@@ -128,7 +128,7 @@ jobs:
       - run: task setup
         timeout-minutes: 25
       - name: Stage shared docs theme
-        uses: Living-Proof-Labs/living-proof-labs.github.io@06340f28edfc6f942a9fc1c914748e2560208f28 # v2.14.7
+        uses: Living-Proof-Labs/living-proof-labs.github.io@73f28fce7e2a25136e23e77d37195fd2be701d61 # v2.14.10
         with:
           destination: artifacts/docs-brand.css
       - run: task docs -- --release artifacts/manual-release.json
@@ -239,15 +239,15 @@ jobs:
           tar -xf "${{ steps.pages-id-first.outcome == 'success' && steps.pages-id-first.outputs.download-path || steps.pages-id-retry.outputs.download-path }}/${{ needs.build-manual.outputs.artifact-name }}/artifact.tar" -C "${{ runner.temp }}/release-manual"
           test -f "${{ runner.temp }}/release-manual/index.html"
       - name: Preserve published versioned reports
-        uses: Living-Proof-Labs/report-action@cbcce6008aefadd93dd467b5d13ced9c967aaf75 # v1.14.0
+        uses: Living-Proof-Labs/report-action@bee93e61ff1f8eb0a525e8a2f519211911741d9e # v1.14.4
         with:
           preserve-previous: 'true'
           previous-site: https://docs.livingprooflabs.com/livingproof-sim-gazebo/
           output: ${{ runner.temp }}/release-manual/reports
           upload-artifact: 'false'
-          image: ghcr.io/living-proof-labs/livingproof:17.9.39@sha256:b121121f1bec7bff111e8ca6fe28f76e4da9f4f77b2090c8d7a12212b8200de3
+          image: ghcr.io/living-proof-labs/livingproof:18.0.3@sha256:4174ae4d52b06fba438f2a8becb9c81cf33b7106bd7e5bafae0c4f2b2f07394c
       - name: Assemble open PR previews
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@06340f28edfc6f942a9fc1c914748e2560208f28 # v2.14.7
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@73f28fce7e2a25136e23e77d37195fd2be701d61 # v2.14.10
         with:
           main-dir: ${{ runner.temp }}/release-manual
           preview-workflow: verify.yml
@@ -304,6 +304,6 @@ jobs:
       - name: Deploy manual
         if: steps.freshness.outputs.current == 'true'
         id: deployment
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@06340f28edfc6f942a9fc1c914748e2560208f28 # v2.14.7
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@73f28fce7e2a25136e23e77d37195fd2be701d61 # v2.14.10
         with:
           artifact_name: github-pages-${{ github.run_attempt }}

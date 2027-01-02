@@ -110,7 +110,7 @@ jobs:
 
       - name: Pull the selected livingproof-gazebo image
         id: base-image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@9d497fffe6d0947873bfd20b4cfe8200e7b862d4 # v17.9.39
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@84e77a4f4ad584a53e17d3439e43ebcbb2f2ea17 # v18.0.3
         with:
           step: load-image
           image-ref: ${{ steps.choose-image.outputs.image-ref }}
@@ -221,7 +221,7 @@ jobs:
 
       - name: Pull the selected livingproof-gazebo image
         id: base-image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@9d497fffe6d0947873bfd20b4cfe8200e7b862d4 # v17.9.39
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@84e77a4f4ad584a53e17d3439e43ebcbb2f2ea17 # v18.0.3
         with:
           step: load-image
           image-ref: ${{ needs.plan.outputs.image_ref }}
@@ -230,7 +230,7 @@ jobs:
       # keeps precedence over Ubuntu's python3-protobuf=3.21.12 while exposing gz.math7 and gz.sim8.
       - name: Overlay the Gazebo simulator wheel onto the image
         id: image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@9d497fffe6d0947873bfd20b4cfe8200e7b862d4 # v17.9.39
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@84e77a4f4ad584a53e17d3439e43ebcbb2f2ea17 # v18.0.3
         with:
           step: prepare-image
           base-image: ${{ steps.base-image.outputs.image }}
@@ -247,14 +247,14 @@ jobs:
             /opt/livingproof/bin/python -c "import google.protobuf, gz.math7, gz.sim8; from livingproof_sim import ControlledSimulator, load_sim; sim = load_sim('gazebo'); print('protobuf', google.protobuf.__version__); assert not google.protobuf.__version__.startswith('3.'), google.protobuf.__version__; assert type(sim).__name__ == 'GazeboSimulator'; assert isinstance(sim, ControlledSimulator)"
 
       - name: Put the image command first on PATH
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@9d497fffe6d0947873bfd20b4cfe8200e7b862d4 # v17.9.39
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@84e77a4f4ad584a53e17d3439e43ebcbb2f2ea17 # v18.0.3
         with:
           step: setup-shim
           image: ${{ steps.image.outputs.image }}
 
       - name: Require gazebo simulator in the prepared image
         id: descriptor
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@9d497fffe6d0947873bfd20b4cfe8200e7b862d4 # v17.9.39
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@84e77a4f4ad584a53e17d3439e43ebcbb2f2ea17 # v18.0.3
         with:
           step: check-image
           image: ${{ steps.image.outputs.image }}
@@ -285,7 +285,7 @@ jobs:
       - name: Run verify-action with the gazebo simulator
         id: verify
         continue-on-error: true
-        uses: Living-Proof-Labs/verify-action@9d66f8aa627b06c34231fdcc9626b6608f4884df # v2.0.30
+        uses: Living-Proof-Labs/verify-action@d6d98f324c04b8140450b6108727eb0de084af8d # v2.0.32
         with:
           config: ${{ runner.temp }}/scenario-config/${{ matrix.robot }}-${{ matrix.scenario }}.json
           evaluators: system-test/evaluator.json scenarios/scenario-evaluator.json
@@ -386,14 +386,14 @@ jobs:
       - name: Pull the selected livingproof-gazebo image for report assembly
         if: steps.merge.outputs.count != '0'
         id: report-image
-        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@9d497fffe6d0947873bfd20b4cfe8200e7b862d4 # v17.9.39
+        uses: Living-Proof-Labs/livingproof/.github/actions/system-test@84e77a4f4ad584a53e17d3439e43ebcbb2f2ea17 # v18.0.3
         with:
           step: load-image
           image-ref: ${{ needs.plan.outputs.image_ref }}
 
       - name: Assemble static report from recorded results
         if: steps.merge.outputs.count != '0'
-        uses: Living-Proof-Labs/report-action@cbcce6008aefadd93dd467b5d13ced9c967aaf75 # v1.14.0
+        uses: Living-Proof-Labs/report-action@bee93e61ff1f8eb0a525e8a2f519211911741d9e # v1.14.4
         with:
           results-dir: ${{ runner.temp }}/gazebo-results-merged
           rebuild-index: 'true'
