@@ -24,9 +24,7 @@ jobs:
         with:
           persist-credentials: true
       - name: Regenerate the lock at the latest 24 hours-old midnight snapshot
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_HOST: github.com
+        id: regenerate
         run: |
           set -euo pipefail
           if [[ ${GITHUB_REF} != refs/heads/main ]]; then
@@ -44,27 +42,75 @@ jobs:
           bash tools/regenerate-ubuntu-lock.sh "$ID" --arch arm64 --write --refresh
           if git diff --quiet -- tools/ubuntu-packages.lock tools/ubuntu-packages-arm64.lock tools/ubuntu-snapshot.pin; then
             echo "No lock or snapshot changes for $ID"
+            printf '### Apt snapshot bump check\n\nNo lock or snapshot changes for `%s`.\n' "$ID" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "changed=false" >> "${GITHUB_OUTPUT:-/dev/null}"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "apt-snapshot/${ID}"
-          git add tools/ubuntu-packages.lock tools/ubuntu-packages-arm64.lock tools/ubuntu-snapshot.pin
-          git commit -m "$(cat <<MSG
+          BRANCH="apt-snapshot/${ID}"
+          remote_ref=""
+          ls_status=0
+          remote_ref="$(git ls-remote --exit-code --heads origin "refs/heads/${BRANCH}")" || ls_status=$?
+          if [[ ${ls_status} -eq 0 ]]; then
+            commit_sha="$(printf '%s\n' "${remote_ref}" | awk 'NR==1 {print $1}')"
+            if [[ -z ${commit_sha} ]]; then
+              echo "Expected commit SHA for existing branch ${BRANCH}" >&2
+              exit 1
+            fi
+            branch_status="existing"
+            echo "Branch ${BRANCH} already exists on origin at ${commit_sha}; leaving it untouched."
+          elif [[ ${ls_status} -eq 2 ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -B "${BRANCH}"
+            git add tools/ubuntu-packages.lock tools/ubuntu-packages-arm64.lock tools/ubuntu-snapshot.pin
+            git commit -m "$(cat <<MSG
           chore(deps): bump Ubuntu apt snapshot to ${ID}
 
           This workflow is the second writer for apt snapshot bumps. Mend-hosted
           Renovate remains the updater for other dependencies.
           MSG
           )"
-          git push -q origin "HEAD:apt-snapshot/${ID}"
-          if gh pr view "apt-snapshot/${ID}" --json number --jq .number >/dev/null 2>&1; then
-            echo "A pull request for apt-snapshot/${ID} already exists"
+            commit_sha="$(git rev-parse HEAD)"
+            git push -q origin "HEAD:apt-snapshot/${ID}"
+            branch_status="pushed"
+          else
+            echo "Failed to inspect remote branch ${BRANCH} (exit ${ls_status})" >&2
+            exit "${ls_status}"
+          fi
+          {
+            echo "changed=true"
+            echo "snapshot_id=${ID}"
+            echo "branch=${BRANCH}"
+            echo "commit_sha=${commit_sha}"
+            echo "branch_status=${branch_status}"
+          } >> "${GITHUB_OUTPUT:-/dev/null}"
+      - name: Open draft pull request or report pushed branch
+        if: steps.regenerate.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+          SNAPSHOT_ID: ${{ steps.regenerate.outputs.snapshot_id }}
+          BRANCH: ${{ steps.regenerate.outputs.branch }}
+          COMMIT_SHA: ${{ steps.regenerate.outputs.commit_sha }}
+          BRANCH_STATUS: ${{ steps.regenerate.outputs.branch_status }}
+        run: |
+          set -euo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          repo_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          run_url="${repo_url}/actions/runs/${GITHUB_RUN_ID}"
+          pr_url=""
+          if pr_url="$(gh pr view "${BRANCH}" --repo "${GITHUB_REPOSITORY}" --json url --jq .url 2>/dev/null)" && [[ -n ${pr_url} ]]; then
+            echo "A pull request for ${BRANCH} already exists: ${pr_url}"
+            {
+              echo "### Apt snapshot bump pull request already exists"
+              echo ""
+              echo "- Snapshot ID: \`${SNAPSHOT_ID}\`"
+              echo "- Branch: [\`${BRANCH}\`](${repo_url}/tree/${BRANCH})"
+              echo "- Pull request: ${pr_url}"
+            } >> "${summary}"
             exit 0
           fi
-          gh pr create --draft --base main --head "apt-snapshot/${ID}" \
-            --title "chore(deps): bump Ubuntu apt snapshot to ${ID}" \
-            --body "$(cat <<BODY
+          pr_body="$(cat <<BODY
           This workflow is the second writer for apt snapshot bumps. Mend-hosted Renovate remains the updater for other dependencies.
 
           The proposed ID is the latest \`00:00:00Z\` snapshot at least 24 hours old. The lock was regenerated from that snapshot with \`--no-install-recommends\`. OSRF pins stay on the live index, with sha256 values recorded next to them.
@@ -74,3 +120,60 @@ jobs:
           Note: pull requests opened with \`GITHUB_TOKEN\` may not start Actions until they are approved. An updater GitHub App, as used for the docs-brand second writer, would start CI automatically if one is later authorized for this repository.
           BODY
           )"
+          pr_output=""
+          pr_status=0
+          pr_output="$(gh pr create --repo "${GITHUB_REPOSITORY}" --draft --base main --head "${BRANCH}" \
+            --title "chore(deps): bump Ubuntu apt snapshot to ${SNAPSHOT_ID}" \
+            --body "${pr_body}" 2>&1)" || pr_status=$?
+          if [[ ${pr_status} -eq 0 ]]; then
+            printf '%s\n' "${pr_output}"
+            {
+              echo "### Apt snapshot bump draft pull request opened"
+              echo ""
+              echo "- Snapshot ID: \`${SNAPSHOT_ID}\`"
+              echo "- Branch: [\`${BRANCH}\`](${repo_url}/tree/${BRANCH})"
+              echo "- Commit: [\`${COMMIT_SHA}\`](${repo_url}/commit/${COMMIT_SHA})"
+              echo "- Pull request: ${pr_output}"
+            } >> "${summary}"
+            exit 0
+          fi
+          if [[ ${pr_output} == *"GitHub Actions is not permitted to create or approve pull requests"* ]]; then
+            echo "::warning title=Draft pull request not created::Branch ${BRANCH} (${BRANCH_STATUS}) at ${COMMIT_SHA} has no pull request because GITHUB_TOKEN is not permitted to create or approve pull requests."
+            printf '%s\n' "${pr_output}"
+            {
+              if [[ ${BRANCH_STATUS} == existing ]]; then
+                echo "### Apt snapshot bump branch already exists (draft pull request pending)"
+              else
+                echo "### Apt snapshot bump pushed (draft pull request pending)"
+              fi
+              echo ""
+              echo "- Snapshot ID: \`${SNAPSHOT_ID}\`"
+              echo "- Branch: [\`${BRANCH}\`](${repo_url}/tree/${BRANCH})"
+              echo "- Commit: [\`${COMMIT_SHA}\`](${repo_url}/commit/${COMMIT_SHA})"
+              echo "- New pull request link: ${repo_url}/pull/new/${BRANCH}"
+              echo "- Reason: \`GITHUB_TOKEN\` is not permitted to create or approve pull requests (\`createPullRequest\`). No repository permissions were changed."
+              echo ""
+              echo "Open the draft pull request with a token that is allowed to create pull requests:"
+              echo ""
+              echo '```bash'
+              echo "gh pr create --repo ${GITHUB_REPOSITORY} --draft --base main --head ${BRANCH} \\"
+              echo "  --title \"chore(deps): bump Ubuntu apt snapshot to ${SNAPSHOT_ID}\" \\"
+              echo "  --body \"Proposed by ${run_url} (second writer for Ubuntu apt snapshot bumps).\""
+              echo '```'
+            } >> "${summary}"
+            exit 0
+          fi
+          printf '%s\n' "${pr_output}" >&2
+          {
+            echo "### Apt snapshot bump failed to open draft pull request"
+            echo ""
+            echo "- Snapshot ID: \`${SNAPSHOT_ID}\`"
+            echo "- Branch: [\`${BRANCH}\`](${repo_url}/tree/${BRANCH})"
+            echo "- Commit: [\`${COMMIT_SHA}\`](${repo_url}/commit/${COMMIT_SHA})"
+            echo "- Exit status: \`${pr_status}\`"
+            echo ""
+            echo '~~~~text'
+            printf '%s\n' "${pr_output}"
+            echo '~~~~'
+          } >> "${summary}"
+          exit "${pr_status}"
