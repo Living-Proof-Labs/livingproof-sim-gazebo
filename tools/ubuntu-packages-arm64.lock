@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Ubuntu snapshot: 20261229T000000Z
+# Ubuntu snapshot: 20270101T000000Z
 # Architecture: arm64
 # Base image: ubuntu:24.04 (ghcr.io/living-proof-labs/livingproof:17.1.1-development@sha256:37048004b51a4688020e0e9865d1be513102e97043ef87580bdc80c45529018e)
 # OSRF exception: Gazebo packages from the live OSRF repository resolve by package name because that repository removes old versions. Ubuntu snapshot pins stay exact. A sha256 field marks an OSRF line. https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/issues/103
@@ -128,6 +128,7 @@ libglu1-mesa-dev=9.0.2-1.1build1
 libglx-dev=1.7.0-1build1
 libgme0=0.6.3-7build1
 libgsm1=1.0.22-1build1
+libgssapi-krb5-2=1.20.1-6ubuntu2.13
 libgssrpc4t64=1.20.1-6ubuntu2.13
 libgts-dev=0.7.6+darcs121130-5.2build1
 libgudev-1.0-0=1:238-5ubuntu1
@@ -269,6 +270,7 @@ libjson-c5=0.17-1build1
 libjsoncpp-dev=1.9.5-6build1
 libjxl0.7=0.7.0-10.2ubuntu6.1
 libjxr0t64=1.2~git20170615.f752187-5.1ubuntu2
+libk5crypto3=1.20.1-6ubuntu2.13
 libkadm5clnt-mit12=1.20.1-6ubuntu2.13
 libkadm5srv-mit12=1.20.1-6ubuntu2.13
 libkdb5-10t64=1.20.1-6ubuntu2.13
@@ -279,7 +281,9 @@ libkmldom1t64=1.3.0-12build1
 libkmlengine1t64=1.3.0-12build1
 libkmlregionator1t64=1.3.0-12build1
 libkmlxsd1t64=1.3.0-12build1
+libkrb5-3=1.20.1-6ubuntu2.13
 libkrb5-dev=1.20.1-6ubuntu2.13
+libkrb5support0=1.20.1-6ubuntu2.13
 liblapack-dev=3.12.0-3build1.1
 liblcms2-2=2.14-2ubuntu0.1
 liblerc-dev=4.0.0+ds-4ubuntu2
@@ -424,9 +428,9 @@ libtheora0=1.1.1+dfsg.1-16.1build3
 libtiff-dev=4.5.1+git230720-4ubuntu2.7
 libtiff6=4.5.1+git230720-4ubuntu2.7
 libtiffxx6=4.5.1+git230720-4ubuntu2.7
-libtirpc-common=1.3.4+ds-1.1build1
-libtirpc-dev=1.3.4+ds-1.1build1
-libtirpc3t64=1.3.4+ds-1.1build1
+libtirpc-common=1.3.4+ds-1.1ubuntu0.1
+libtirpc-dev=1.3.4+ds-1.1ubuntu0.1
+libtirpc3t64=1.3.4+ds-1.1ubuntu0.1
 libtwolame0=0.4.0-2build3
 libudfread0=1.1.2-1build1
 libunibreak5=5.1-2build1
