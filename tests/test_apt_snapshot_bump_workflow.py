@@ -12,6 +12,7 @@ this suite.
 from __future__ import annotations
 
 import re
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -194,3 +195,314 @@ def test_weakening_the_snapshot_bump_workflow_fails(description, mutate):
     assert weakened != text, description
     with pytest.raises(AssertionError):
         assert_bump_workflow_is_safe(weakened)
+
+
+def _extract_step_script(text: str, step_name: str) -> str:
+    import textwrap
+
+    lines = text.splitlines()
+    marker = f"      - name: {step_name}"
+    start = lines.index(marker)
+    run_idx = None
+    for idx in range(start + 1, len(lines)):
+        if lines[idx].startswith("      - name:"):
+            break
+        if lines[idx] == "        run: |":
+            run_idx = idx
+            break
+    assert run_idx is not None, f"expected 'run: |' for step {step_name!r}"
+    body = []
+    for line in lines[run_idx + 1 :]:
+        if line and not line.startswith("          "):
+            break
+        body.append(line)
+    return textwrap.dedent("\n".join(body)) + "\n"
+
+
+def _write_executable(path: Path, content: str) -> None:
+    import os
+    import stat
+
+    path.write_text(content, encoding="utf-8")
+    path.chmod(os.stat(path).st_mode | stat.S_IXUSR)
+
+
+@pytest.mark.parametrize(
+    "step_name",
+    [
+        "Regenerate the lock at the latest 24 hours-old midnight snapshot",
+        "Open draft pull request or report pushed branch",
+    ],
+)
+def test_bump_workflow_step_scripts_parse_with_bash(step_name):
+    import subprocess
+
+    script = _extract_step_script(WORKFLOW.read_text(encoding="utf-8"), step_name)
+    result = subprocess.run(
+        ["bash", "-n"], input=script, text=True, capture_output=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def _run_pr_step(tmp_path: Path, gh_script: str, branch_status: str = "pushed"):
+    import os
+    import subprocess
+
+    script = _extract_step_script(
+        WORKFLOW.read_text(encoding="utf-8"),
+        "Open draft pull request or report pushed branch",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _write_executable(bin_dir / "gh", gh_script)
+    summary = tmp_path / "summary.md"
+    args_log = tmp_path / "gh-args.log"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GH_ARGS_LOG": str(args_log),
+        "GH_TOKEN": "stub-token",
+        "GH_HOST": "github.com",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_REPOSITORY": "Living-Proof-Labs/livingproof-sim-gazebo",
+        "GITHUB_RUN_ID": "123456789",
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "SNAPSHOT_ID": "20270101T000000Z",
+        "BRANCH": "apt-snapshot/20270101T000000Z",
+        "COMMIT_SHA": "0123456789abcdef0123456789abcdef01234567",
+        "BRANCH_STATUS": branch_status,
+    }
+    result = subprocess.run(
+        ["bash", "-c", script], env=env, text=True, capture_output=True, check=False
+    )
+    summary_text = summary.read_text(encoding="utf-8") if summary.exists() else ""
+    calls = (
+        args_log.read_text(encoding="utf-8").splitlines() if args_log.exists() else []
+    )
+    return result, summary_text, calls
+
+
+def test_pr_step_reports_existing_pr_without_creating(tmp_path):
+    result, summary, calls = _run_pr_step(
+        tmp_path,
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$GH_ARGS_LOG"
+if [[ $1 == pr && $2 == view ]]; then
+  echo "https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/pull/999"
+  exit 0
+fi
+exit 99
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 1 and calls[0].startswith("pr view ")
+    assert "already exists" in summary
+    assert "/pull/999" in summary
+
+
+def test_pr_step_opens_draft_pr_when_permitted(tmp_path):
+    result, summary, calls = _run_pr_step(
+        tmp_path,
+        """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$GH_ARGS_LOG"
+if [[ $1 == pr && $2 == view ]]; then
+  exit 1
+fi
+if [[ $1 == pr && $2 == create ]]; then
+  echo "https://github.com/Living-Proof-Labs/livingproof-sim-gazebo/pull/1000"
+  exit 0
+fi
+exit 99
+""",
+    )
+    assert result.returncode == 0, result.stderr
+    create_calls = [c for c in calls if c.startswith("pr create ")]
+    assert len(create_calls) == 1
+    assert "--draft" in create_calls[0]
+    assert "--base main" in create_calls[0]
+    assert "--head apt-snapshot/20270101T000000Z" in create_calls[0]
+    assert "draft pull request opened" in summary
+    assert "/pull/1000" in summary
+
+
+@pytest.mark.parametrize(
+    "branch_status,expected_heading",
+    [
+        ("pushed", "### Apt snapshot bump pushed (draft pull request pending)"),
+        (
+            "existing",
+            "### Apt snapshot bump branch already exists (draft pull request pending)",
+        ),
+    ],
+)
+def test_pr_step_reports_policy_block_without_failing(
+    tmp_path, branch_status, expected_heading
+):
+    result, summary, _ = _run_pr_step(
+        tmp_path,
+        """#!/usr/bin/env bash
+if [[ $1 == pr && $2 == view ]]; then
+  exit 1
+fi
+echo "pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)" >&2
+exit 1
+""",
+        branch_status=branch_status,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "::warning title=Draft pull request not created::" in result.stdout
+    assert expected_heading in summary
+    assert "20270101T000000Z" in summary
+    assert "apt-snapshot/20270101T000000Z" in summary
+    assert "0123456789abcdef0123456789abcdef01234567" in summary
+    assert "/pull/new/apt-snapshot/20270101T000000Z" in summary
+    assert "No repository permissions were changed." in summary
+    assert (
+        "gh pr create --repo Living-Proof-Labs/livingproof-sim-gazebo --draft"
+        in summary
+    )
+
+
+def test_pr_step_fails_on_unexpected_gh_error(tmp_path):
+    result, summary, _ = _run_pr_step(
+        tmp_path,
+        """#!/usr/bin/env bash
+if [[ $1 == pr && $2 == view ]]; then
+  exit 1
+fi
+echo "HTTP 502: Bad Gateway" >&2
+exit 7
+""",
+    )
+    assert result.returncode == 7
+    assert "HTTP 502: Bad Gateway" in result.stderr
+    assert "### Apt snapshot bump failed to open draft pull request" in summary
+    assert "HTTP 502: Bad Gateway" in summary
+
+
+def _run_regenerate_step(tmp_path: Path, mutate_lock: bool, precreate_branch: bool):
+    import os
+    import subprocess
+
+    remote = tmp_path / "remote.git"
+    work = tmp_path / "work"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True)
+    subprocess.run(["git", "clone", str(remote), str(work)], check=True)
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "checkout", "-b", "main"], cwd=work, check=True)
+    tools = work / "tools"
+    tools.mkdir()
+    for name in (
+        "ubuntu-packages.lock",
+        "ubuntu-packages-arm64.lock",
+        "ubuntu-snapshot.pin",
+    ):
+        (tools / name).write_text("initial\n", encoding="utf-8")
+    change_cmd = (
+        'printf "%s\\n" "$1" > tools/ubuntu-snapshot.pin' if mutate_lock else "true"
+    )
+    _write_executable(
+        tools / "regenerate-ubuntu-lock.sh",
+        f"#!/usr/bin/env bash\n{change_cmd}\n",
+    )
+    subprocess.run(["git", "add", "."], cwd=work, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=work, env=git_env, check=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=work, check=True)
+
+    from datetime import datetime, timedelta
+
+    snap_id = (
+        (datetime.now(UTC) - timedelta(hours=24))
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .strftime("%Y%m%dT%H%M%SZ")
+    )
+    branch = f"apt-snapshot/{snap_id}"
+    pre_sha = None
+    if precreate_branch:
+        subprocess.run(["git", "checkout", "-b", branch], cwd=work, check=True)
+        (tools / "ubuntu-snapshot.pin").write_text("prior-remote\n", encoding="utf-8")
+        subprocess.run(
+            ["git", "commit", "-am", "prior"], cwd=work, env=git_env, check=True
+        )
+        pre_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=work, text=True
+        ).strip()
+        subprocess.run(["git", "push", "origin", branch], cwd=work, check=True)
+        subprocess.run(["git", "checkout", "main"], cwd=work, check=True)
+
+    output_file = tmp_path / "github_output.txt"
+    summary_file = tmp_path / "github_summary.md"
+    script = _extract_step_script(
+        WORKFLOW.read_text(encoding="utf-8"),
+        "Regenerate the lock at the latest 24 hours-old midnight snapshot",
+    )
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=work,
+        env={
+            **git_env,
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_OUTPUT": str(output_file),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    outputs = dict(
+        line.split("=", 1)
+        for line in output_file.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    summary = summary_file.read_text(encoding="utf-8") if summary_file.exists() else ""
+    remote_sha_proc = subprocess.run(
+        ["git", "ls-remote", "--heads", str(remote), f"refs/heads/{branch}"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    remote_sha = (
+        remote_sha_proc.stdout.split()[0] if remote_sha_proc.stdout.strip() else None
+    )
+    return result, outputs, summary, snap_id, branch, pre_sha, remote_sha
+
+
+def test_regenerate_step_reports_no_changes(tmp_path):
+    result, outputs, summary, snap_id, _, _, remote_sha = _run_regenerate_step(
+        tmp_path, mutate_lock=False, precreate_branch=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs == {"changed": "false"}
+    assert f"No lock or snapshot changes for `{snap_id}`." in summary
+    assert remote_sha is None
+
+
+def test_regenerate_step_pushes_new_snapshot_branch(tmp_path):
+    result, outputs, _, snap_id, branch, _, remote_sha = _run_regenerate_step(
+        tmp_path, mutate_lock=True, precreate_branch=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs["changed"] == "true"
+    assert outputs["snapshot_id"] == snap_id
+    assert outputs["branch"] == branch
+    assert outputs["branch_status"] == "pushed"
+    assert remote_sha == outputs["commit_sha"]
+
+
+def test_regenerate_step_keeps_existing_remote_branch_untouched(tmp_path):
+    result, outputs, _, snap_id, branch, pre_sha, remote_sha = _run_regenerate_step(
+        tmp_path, mutate_lock=True, precreate_branch=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs["changed"] == "true"
+    assert outputs["snapshot_id"] == snap_id
+    assert outputs["branch"] == branch
+    assert outputs["branch_status"] == "existing"
+    assert outputs["commit_sha"] == pre_sha
+    assert remote_sha == pre_sha
