@@ -45,9 +45,11 @@ simulator never ends a trial, so `boundaries` is checked for shape (at least 3
 floor-plane vertices, one edge per vertex, each with a unique non-empty `name`
 and a `kind` of `wall`, `floor-edge` or `finish-line`) and builds nothing. A malformed
 `boundaries` is `UNSUPPORTED`. Geometry and places are unchanged, so both
-versions build the same SDF. hallway-open 0.9.0 keeps `livingproof-world/0.1`,
-extends the floor 1.0 m beyond `exit` (to `x = +4.0 m`), and declares `exit` as
-`finish-line`, leaving walls, places, and physics unchanged.
+versions build the same SDF.
+
+hallway-open 0.9.0 keeps `livingproof-world/0.1`, extends the floor 1.0 m beyond
+`exit` (to `x = +4.0 m`), and declares `exit` as `finish-line`, leaving walls,
+places, and physics unchanged.
 
 hallway-corner 0.3.0 uses `livingproof-world/0.3`, which adds `traversals`
 naming existing places (`from` and `finish`: `segment`, `start`: `pose`,

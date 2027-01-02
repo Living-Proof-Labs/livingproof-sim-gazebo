@@ -199,14 +199,14 @@ def test_hallway_open_090_preserves_walls_physics_and_refusals():
     new_doc = _hallway_open_090()
     new = _translate(new_doc)
 
-    def walls(root):
+    def walls_and_places(root):
         return {
             m.attrib["name"]: ET.tostring(m)
             for m in root.findall("./world/model")
-            if m.attrib["name"].startswith("wall-")
+            if m.attrib["name"].startswith("wall-") or m.attrib["name"] == "places"
         }
 
-    assert walls(new) == walls(old)
+    assert walls_and_places(new) == walls_and_places(old)
     assert {m.attrib["name"] for m in new.findall("./world/model")} == {
         m.attrib["name"] for m in old.findall("./world/model")
     }
@@ -214,17 +214,34 @@ def test_hallway_open_090_preserves_walls_physics_and_refusals():
         old.find("./world/physics")
     )
 
+    as_floor_edge = copy.deepcopy(new_doc)
+    for edge in as_floor_edge["boundaries"]["edges"]:
+        if edge["name"] == "exit":
+            edge["kind"] = "floor-edge"
+    assert ET.tostring(_translate(as_floor_edge)) == ET.tostring(new)
+
     # Explicit 0.9.0 realization cannot be bypassed by declaring format 0.4.
     drift = copy.deepcopy(new_doc)
     drift["format"] = realization.FORMAT_04
     digest = hashlib.sha256(json.dumps(drift).encode()).hexdigest()
-    with pytest.raises(realization.SpecMismatch):
+    with pytest.raises(realization.SpecMismatch) as exc_info:
         realization.accept(
             drift,
             sha256=digest,
             world_id="hallway-open",
             content_version="0.9.0",
         )
+    assert exc_info.value.reason is None
+    assert exc_info.value.expected == {
+        "id": "hallway-open",
+        "version": "0.9.0",
+        "format": "livingproof-world/0.1",
+    }
+    assert exc_info.value.received == {
+        "id": "hallway-open",
+        "version": "0.9.0",
+        "format": realization.FORMAT_04,
+    }
 
     bad = copy.deepcopy(new_doc)
     bad["boundaries"]["edges"][1]["kind"] = "unknown-boundary"
