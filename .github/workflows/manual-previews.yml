@@ -82,7 +82,7 @@ jobs:
     steps:
       - name: Resolve latest released manual
         id: release
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@06340f28edfc6f942a9fc1c914748e2560208f28 # v2.14.7
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/resolve-latest-release@73f28fce7e2a25136e23e77d37195fd2be701d61 # v2.14.10
 
       - name: Check out latest release tag
         if: steps.release.outputs.has-release == 'true'
@@ -125,7 +125,7 @@ jobs:
 
       - name: Stage shared docs theme
         if: steps.release.outputs.has-release == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io@06340f28edfc6f942a9fc1c914748e2560208f28 # v2.14.7
+        uses: Living-Proof-Labs/living-proof-labs.github.io@73f28fce7e2a25136e23e77d37195fd2be701d61 # v2.14.10
         with:
           destination: ${{ runner.temp }}/brand.css
 
@@ -165,7 +165,7 @@ jobs:
 
       - name: Publish versioned release reports
         if: steps.release.outputs.has-release == 'true' && steps.download-report.outcome == 'success'
-        uses: Living-Proof-Labs/report-action@cbcce6008aefadd93dd467b5d13ced9c967aaf75 # v1.14.0
+        uses: Living-Proof-Labs/report-action@bee93e61ff1f8eb0a525e8a2f519211911741d9e # v1.14.4
         with:
           viewer-dir: ${{ runner.temp }}/gazebo-release-viewer
           report-version: ${{ steps.release.outputs.version }}
@@ -173,22 +173,22 @@ jobs:
           compress-trial-data: 'true'
           output: ${{ github.workspace }}/artifacts/manual/reports
           upload-artifact: 'false'
-          image: ghcr.io/living-proof-labs/livingproof:17.9.39@sha256:b121121f1bec7bff111e8ca6fe28f76e4da9f4f77b2090c8d7a12212b8200de3
+          image: ghcr.io/living-proof-labs/livingproof:18.0.3@sha256:4174ae4d52b06fba438f2a8becb9c81cf33b7106bd7e5bafae0c4f2b2f07394c
 
       - name: Preserve published versioned reports
         if: steps.release.outputs.has-release == 'true' && steps.download-report.outcome != 'success'
-        uses: Living-Proof-Labs/report-action@cbcce6008aefadd93dd467b5d13ced9c967aaf75 # v1.14.0
+        uses: Living-Proof-Labs/report-action@bee93e61ff1f8eb0a525e8a2f519211911741d9e # v1.14.4
         with:
           preserve-previous: 'true'
           previous-site: https://docs.livingprooflabs.com/livingproof-sim-gazebo/
           output: ${{ github.workspace }}/artifacts/manual/reports
           upload-artifact: 'false'
-          image: ghcr.io/living-proof-labs/livingproof:17.9.39@sha256:b121121f1bec7bff111e8ca6fe28f76e4da9f4f77b2090c8d7a12212b8200de3
+          image: ghcr.io/living-proof-labs/livingproof:18.0.3@sha256:4174ae4d52b06fba438f2a8becb9c81cf33b7106bd7e5bafae0c4f2b2f07394c
 
       - name: Assemble open PR previews and scenario overlay over latest release
         id: assemble
         if: steps.release.outputs.has-release == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@06340f28edfc6f942a9fc1c914748e2560208f28 # v2.14.7
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/publish-pr-previews@73f28fce7e2a25136e23e77d37195fd2be701d61 # v2.14.10
         with:
           main-dir: artifacts/manual
           preview-workflow: verify.yml
@@ -208,6 +208,6 @@ jobs:
       - name: Deploy Pages
         id: deployment
         if: steps.assemble.outputs.published == 'true'
-        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@06340f28edfc6f942a9fc1c914748e2560208f28 # v2.14.7
+        uses: Living-Proof-Labs/living-proof-labs.github.io/.github/actions/deploy-pages@73f28fce7e2a25136e23e77d37195fd2be701d61 # v2.14.10
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
